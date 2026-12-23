@@ -926,9 +926,10 @@ def build_suite(definition: Mapping[str, Any], environment: Environment) -> Suit
                 request[field] = value
         for source_field, request_field in (definition.get("fields") or {}).items():
             request[request_field] = record[source_field] if source_field in record else _field(record, source_field)
-        for field in definition.get("fit_to_request", []):  # an image at the request's width x height
-            request[field] = str(_cover_crop(request[field], Path(environment["hf_datasets_cache"]),
-                                             int(request["width"]), int(request["height"])))
+        for field in definition.get("fit_to_request", []):  # an image at the request's (or catalog base's) width x height
+            fit_w = int(request["width"]) if request.get("width") is not None else int(base["width"])
+            fit_h = int(request["height"]) if request.get("height") is not None else int(base["height"])
+            request[field] = str(_cover_crop(request[field], Path(environment["hf_datasets_cache"]), fit_w, fit_h))
         if isinstance(request.get("prompt"), str) and (definition.get("prompt_prefix") or definition.get("prompt_suffix")):
             request["prompt"] = f"{definition.get('prompt_prefix', '')}{request['prompt']}{definition.get('prompt_suffix', '')}"
         try:  # the media go to the shared store once; the request keeps their digests

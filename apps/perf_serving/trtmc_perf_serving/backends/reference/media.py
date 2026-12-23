@@ -504,11 +504,6 @@ class Diffusion:
                 kwargs["image"] = images if len(images) > 1 else images[0]
             elif "input_images" in self.parameters:
                 kwargs["input_images"] = images
-                if isinstance(kwargs.get("prompt"), str) and "<|image_1|>" not in kwargs["prompt"]:
-                    tags = " ".join(
-                        f"<img><|image_{idx}|></img>" for idx in range(1, len(images) + 1)
-                    )
-                    kwargs["prompt"] = f"{tags} {kwargs['prompt']}".strip()
             else:
                 raise BackendError(f"{type(self.pipe).__name__} takes no input image to edit")
         num_frames = parse_int("num_frames", request.get("num_frames", 1), minimum=1)

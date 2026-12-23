@@ -23,22 +23,18 @@ class Adapter:
         self.processor = AutoProcessor.from_pretrained(
             root, local_files_only=True, trust_remote_code=False
         )
-        model = (
-            Llama4ForConditionalGeneration.from_pretrained(
-                root,
-                local_files_only=True,
-                dtype=spec.dtype,
-                attn_implementation="eager",
-                trust_remote_code=False,
-            )
-            .eval()
-            .to(spec.device)
+        model = Llama4ForConditionalGeneration.from_pretrained(
+            root,
+            local_files_only=True,
+            dtype=spec.dtype,
+            attn_implementation="eager",
+            trust_remote_code=False,
         )
         if model.vision_model.rotary_embedding.freqs_ci.is_meta:
             model.vision_model.rotary_embedding = Llama4VisionRotaryEmbedding(
                 model.config.vision_config
-            ).to(spec.device)
-        self.model = model
+            )
+        self.model = model.eval().to(spec.device)
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
         torch = self.torch

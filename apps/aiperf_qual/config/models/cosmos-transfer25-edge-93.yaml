@@ -10,8 +10,8 @@ reference:
     num_frames: 93
     controlnet_revision: 8af466a4bbd893916cb24c7b232f2d83034fb6f4
 
-# Cosmos Transfer2.5 bakes geometry (704x960x93) into the bundle; its Task declares no height/width/num_frames.
+# Cosmos Transfer2.5 bakes height/width (704x960) into the bundle; num_frames stays for still-image repeat.
 request:
   height: null
   width: null
-  num_frames: null
+  num_frames: 93

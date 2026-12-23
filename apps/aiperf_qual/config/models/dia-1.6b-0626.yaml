@@ -20,6 +20,8 @@ benchmarks:
       keep_artifacts: true
       sample_rate: 44100
       min_rms: 0.0001
+      min_rms_ratio: 0.85
+      max_rms_ratio: 1.15
       min_cosine: 0.999
       max_abs_error: 0.01
     suite_definition:

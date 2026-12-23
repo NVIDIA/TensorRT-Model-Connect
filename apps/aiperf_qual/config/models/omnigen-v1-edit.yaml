@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# OmniGenPipeline requires <img><|image_1|></img> placeholders in the prompt for input images.
+reference:
+  adapter: families/omnigen/reference/adapter.py
+  mode: eager
