@@ -67,7 +67,7 @@ def test_incompatible_prompt_and_encoder_semantics_are_rejected(tmp_path, change
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"backend": "trt_rtx"},
         {"task": "text_generation"},
         {"max_batch_size": 2},

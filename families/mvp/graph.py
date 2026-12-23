@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned FP32 graph operations for the MVP encoder."""
+"""Family-owned fp16 or fp32 graph operations for the MVP encoder."""
 
 from __future__ import annotations
 
@@ -9,8 +9,24 @@ import numpy as np
 import tensorrt as trt
 
 
+# Network id -> host arrays behind its constants. TensorRT reads constant weights when the
+# engine is built, so a converted (for example fp16) copy must outlive the build.
+_RETAINED: dict[int, list] = {}
+
+
+def retain(network, data):
+    """Keep ``data`` alive until ``release(network)``; return it."""
+    _RETAINED.setdefault(id(network), []).append(data)
+    return data
+
+
+def release(network):
+    """Drop the host arrays kept for ``network`` once its engine is built."""
+    _RETAINED.pop(id(network), None)
+
+
 def add_constant(network, shape, values, dtype=np.float32):
-    data = np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(shape))
+    data = retain(network, np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(shape)))
     return network.add_constant(shape, data).get_output(0)
 
 
