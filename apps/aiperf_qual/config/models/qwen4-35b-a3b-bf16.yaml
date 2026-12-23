@@ -6,3 +6,8 @@ reference:
   requirements: families/qwen4_moe/tests/requirements.txt
   trust_remote_code: true
   mode: eager
+
+# Align thinking mode explicitly on both TRTMC and the native Transformers reference.
+absolute:
+  - name: ocrbench
+    request: {enable_thinking: false}

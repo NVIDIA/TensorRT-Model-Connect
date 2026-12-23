@@ -70,9 +70,7 @@ class Adapter:
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
         torch = self.torch
         text = str(self.host.required(request, "prompt"))
-        if not text.lstrip().startswith("[S"):
-            text = f"[S1] {text}"
-        max_new_tokens = int(request.get("max_new_tokens") or 256)
+        max_new_tokens = int(request.get("max_new_tokens") or 128)
         inputs = self.processor(text=text, return_tensors="pt").to(self.spec.device)
 
         def run() -> np.ndarray:

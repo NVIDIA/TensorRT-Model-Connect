@@ -11,6 +11,17 @@ TOKENIZER_REPO_ID = "bosonai/higgs-audio-v2-tokenizer"
 TOKENIZER_REVISION = "815a03f1b57dcb5ae918db415f22cd0c8a6f0f54"
 
 
+def _sync_symlink(link: Path, target: Path, *, is_dir: bool = False) -> None:
+    resolved = target.resolve()
+    if link.is_symlink():
+        if link.resolve() == resolved:
+            return
+        link.unlink()
+    elif link.exists():
+        return
+    link.symlink_to(resolved, target_is_directory=is_dir)
+
+
 def prepare(model_dir: Path, destination: Path) -> Path:
     model_dir = Path(model_dir)
     if (model_dir / "audio_tokenizer").is_dir():
@@ -26,11 +37,11 @@ def prepare(model_dir: Path, destination: Path) -> Path:
     )
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
+    expected_names = {entry.name for entry in model_dir.iterdir()} | {"audio_tokenizer"}
+    for existing in destination.iterdir():
+        if existing.name not in expected_names and existing.is_symlink():
+            existing.unlink()
     for entry in model_dir.iterdir():
-        link = destination / entry.name
-        if not link.exists() and not link.is_symlink():
-            link.symlink_to(entry.resolve())
-    tokenizer_link = destination / "audio_tokenizer"
-    if not tokenizer_link.exists() and not tokenizer_link.is_symlink():
-        tokenizer_link.symlink_to(codec.resolve(), target_is_directory=True)
+        _sync_symlink(destination / entry.name, entry, is_dir=entry.is_dir())
+    _sync_symlink(destination / "audio_tokenizer", codec, is_dir=True)
     return destination

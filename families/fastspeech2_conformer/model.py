@@ -74,41 +74,73 @@ def build(request, writer):
     )
     from . import graph
 
-    # g2p-en imports can download missing data. Require provisioned resources first,
-    # allowing external_files staged under <model_dir>/nltk_data.
-    staged_nltk = directory / "nltk_data"
-    if staged_nltk.is_dir():
-        tagger_root = (staged_nltk / "taggers").resolve()
-        tagger_dir = tagger_root / "averaged_perceptron_tagger_eng"
-        tagger_zip = tagger_root / "averaged_perceptron_tagger_eng.zip"
-        if not tagger_dir.is_dir() and tagger_zip.is_file():
-            with zipfile.ZipFile(tagger_zip) as archive:
-                for member in archive.infolist():
-                    target = (tagger_root / member.filename).resolve()
-                    if not target.is_relative_to(tagger_root):
-                        raise ValueError(f"unsafe NLTK archive entry: {member.filename}")
-                archive.extractall(tagger_root)
-        if str(staged_nltk) not in nltk.data.path:
-            nltk.data.path.insert(0, str(staged_nltk))
-    for resource in (
+    # g2p-en imports can download missing data. Prefer provisioned NLTK resources; if absent and
+    # external_files staged <model_dir>/nltk_data, unpack into a runner-owned temp dir so read-only
+    # checkpoints are never modified and scope nltk.data.path strictly to tokenizer initialization.
+    required_resources = (
         "corpora/cmudict.zip",
         "taggers/averaged_perceptron_tagger.zip",
         "taggers/averaged_perceptron_tagger_eng",
-    ):
-        nltk.data.find(resource)
-    tokenizer = FastSpeech2ConformerTokenizer.from_pretrained(directory, local_files_only=True)
-    if not tokenizer.should_strip_spaces:
-        raise NotImplementedError(
-            "fastspeech2_conformer requires the publisher's space-stripping tokenizer"
-        )
-    vocab = tokenizer.get_vocab()
-    lexicon = {
-        word: [vocab[phoneme] for phoneme in pronunciations[0]]
-        for word, pronunciations in tokenizer.g2p.cmu.items()
-        if re.fullmatch("[a-z]+(?:'[a-z]+)*", word)
-        and word not in tokenizer.g2p.homograph2features
-        and all(phoneme in vocab for phoneme in pronunciations[0])
-    }
+    )
+
+    def _missing_resources() -> list[str]:
+        missing = []
+        for resource in required_resources:
+            try:
+                nltk.data.find(resource)
+            except LookupError:
+                missing.append(resource)
+        return missing
+
+    staged_nltk = directory / "nltk_data"
+    with tempfile.TemporaryDirectory(prefix="trtmc-fs2-nltk-") as nltk_tmp:
+        added_nltk_path = False
+        if _missing_resources() and staged_nltk.is_dir():
+            tmp_root = Path(nltk_tmp)
+            for rel in ("corpora/cmudict.zip", "taggers/averaged_perceptron_tagger.zip"):
+                src = staged_nltk / rel
+                if src.is_file():
+                    dst = tmp_root / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.symlink_to(src.resolve())
+            tagger_src = staged_nltk / "taggers" / "averaged_perceptron_tagger_eng"
+            tagger_zip = staged_nltk / "taggers" / "averaged_perceptron_tagger_eng.zip"
+            tagger_root = (tmp_root / "taggers").resolve()
+            tagger_root.mkdir(parents=True, exist_ok=True)
+            if tagger_src.is_dir():
+                (tagger_root / "averaged_perceptron_tagger_eng").symlink_to(
+                    tagger_src.resolve(), target_is_directory=True
+                )
+            elif tagger_zip.is_file():
+                with zipfile.ZipFile(tagger_zip) as archive:
+                    for member in archive.infolist():
+                        target = (tagger_root / member.filename).resolve()
+                        if not target.is_relative_to(tagger_root):
+                            raise ValueError(f"unsafe NLTK archive entry: {member.filename}")
+                    archive.extractall(tagger_root)
+            nltk.data.path.insert(0, str(tmp_root))
+            added_nltk_path = True
+        try:
+            for resource in required_resources:
+                nltk.data.find(resource)
+            tokenizer = FastSpeech2ConformerTokenizer.from_pretrained(
+                directory, local_files_only=True
+            )
+            if not tokenizer.should_strip_spaces:
+                raise NotImplementedError(
+                    "fastspeech2_conformer requires the publisher's space-stripping tokenizer"
+                )
+            vocab = tokenizer.get_vocab()
+            lexicon = {
+                word: [vocab[phoneme] for phoneme in pronunciations[0]]
+                for word, pronunciations in tokenizer.g2p.cmu.items()
+                if re.fullmatch("[a-z]+(?:'[a-z]+)*", word)
+                and word not in tokenizer.g2p.homograph2features
+                and all(phoneme in vocab for phoneme in pronunciations[0])
+            }
+        finally:
+            if added_nltk_path:
+                nltk.data.path.remove(str(tmp_root))
     model, info = FastSpeech2ConformerModel.from_pretrained(
         directory, local_files_only=True, output_loading_info=True
     )

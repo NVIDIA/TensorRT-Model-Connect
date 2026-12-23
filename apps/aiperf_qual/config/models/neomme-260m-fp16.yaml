@@ -11,7 +11,7 @@ benchmarks:
   neomme_image_feature_parity:
     suite: neomme-image-feature-parity
     metric: vector_parity
-    gate: {min_cosine: 0.999, max_relative_l2: 0.03}
+    gate: {field: last_hidden_state, min_cosine: 0.999, max_relative_l2: 0.03}
     suite_definition:
       suite: neomme-coco-20
       version: 1

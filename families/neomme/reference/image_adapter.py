@@ -41,4 +41,9 @@ class Adapter:
                 return self.model(**batch).last_hidden_state.float()
 
         hidden, model_ms = self.host.timed(run)
-        return self.host.invocation(self.host.tensor_observation(hidden, artifact_base), model_ms)
+        array = hidden.cpu().numpy()
+        obs = self.host.deferred_values(
+            {"last_hidden_state_shape": list(array.shape)},
+            {"last_hidden_state": array},
+        )
+        return self.host.invocation(obs, model_ms)
