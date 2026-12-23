@@ -12,13 +12,24 @@ from .config import PREFILL_CHUNK, Config
 
 
 _MASKED_SCORE = float("-inf")
+# Graph key of a decoder projection -> its Hugging Face stem under ``model.layers.N.``.
+_HF_PROJECTIONS = {
+    "q_proj": "self_attn.q_proj",
+    "k_proj": "self_attn.k_proj",
+    "v_proj": "self_attn.v_proj",
+    "o_proj": "self_attn.o_proj",
+    "gate_proj": "mlp.gate_proj",
+    "up_proj": "mlp.up_proj",
+    "down_proj": "mlp.down_proj",
+}
 
 
 class _Network:
     dtype = trt.bfloat16
 
-    def __init__(self, network: trt.INetworkDefinition):
+    def __init__(self, network: trt.INetworkDefinition, quant=None):
         self.network = network
+        self.quant = quant
         self.arrays: list[np.ndarray] = []
 
     def constant(self, values: np.ndarray) -> trt.ITensor:
@@ -101,6 +112,32 @@ class _Network:
         rhs = self.cast(weight_const, self.dtype)
         result = self.matmul(lhs, rhs, transpose_b=True)
         return self.cast(result, self.dtype if output_dtype is None else output_dtype)
+
+    def projection(
+        self,
+        tensor: trt.ITensor,
+        layer_consts: dict,
+        key: str,
+        loop_idx: int,
+        layer_idx: int,
+    ) -> trt.ITensor:
+        """``tensor @ W.T`` of projection ``key``, FP8 when the quantization lists this pass."""
+        if self.quant is not None:
+            from .quantization import STEMS, scale_name
+
+            stem = STEMS.get(_HF_PROJECTIONS[key])
+            name = None if stem is None else scale_name(loop_idx, layer_idx, stem)
+            if name is not None and self.quant.quantized(name):
+                physical = f"model.layers.{layer_idx}.{_HF_PROJECTIONS[key]}"
+                result = self.quant.linear(
+                    self.network,
+                    self.cast(tensor, self.dtype),
+                    layer_consts["weights"][key],
+                    physical,
+                    name,
+                )
+                return self.cast(result, self.dtype)
+        return self.linear_const(tensor, layer_consts[key])
 
     def rms_norm_const(
         self,
@@ -306,18 +343,17 @@ def _decoder_layer(
     hidden: trt.ITensor,
     caches: tuple[trt.ITensor, trt.ITensor],
     io: dict,
+    loop_idx: int = 0,
+    layer_idx: int = 0,
 ) -> tuple[trt.ITensor, list[trt.ITensor]]:
+    def project(tensor: trt.ITensor, key: str) -> trt.ITensor:
+        return net.projection(tensor, layer_consts, key, loop_idx, layer_idx)
+
     normed = net.rms_norm_const(hidden, layer_consts["input_layernorm"], cfg.epsilon)
 
-    query = _rows_to_heads(
-        net, net.linear_const(normed, layer_consts["q_proj"]), cfg.heads, cfg.head_dim
-    )
-    key = _rows_to_heads(
-        net, net.linear_const(normed, layer_consts["k_proj"]), cfg.kv_heads, cfg.head_dim
-    )
-    value = _rows_to_heads(
-        net, net.linear_const(normed, layer_consts["v_proj"]), cfg.kv_heads, cfg.head_dim
-    )
+    query = _rows_to_heads(net, project(normed, "q_proj"), cfg.heads, cfg.head_dim)
+    key = _rows_to_heads(net, project(normed, "k_proj"), cfg.kv_heads, cfg.head_dim)
+    value = _rows_to_heads(net, project(normed, "v_proj"), cfg.kv_heads, cfg.head_dim)
     query = _rope(net, query, io["rope_cos"], io["rope_sin"], io["rope_positions"], cfg.head_dim)
     key = _rope(net, key, io["rope_cos"], io["rope_sin"], io["rope_positions"], cfg.head_dim)
 
@@ -333,17 +369,17 @@ def _decoder_layer(
     keys, values = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
     context = _attention(net, cfg, query, keys, values, io["masks"])
     attended = _heads_to_rows(net, context, cfg.query_width)
-    attn_out = net.linear_const(attended, layer_consts["o_proj"])
+    attn_out = project(attended, "o_proj")
     hidden = net.cast(
         net.add(net.cast(hidden, trt.float32), net.cast(attn_out, trt.float32)),
         net.dtype,
     )
 
     mlp_in = net.rms_norm_const(hidden, layer_consts["post_attention_layernorm"], cfg.epsilon)
-    gate = net.linear_const(mlp_in, layer_consts["gate_proj"])
-    up = net.linear_const(mlp_in, layer_consts["up_proj"])
+    gate = project(mlp_in, "gate_proj")
+    up = project(mlp_in, "up_proj")
     activated = net.mul(net.cast(net.silu_fp32(gate), net.dtype), up)
-    mlp_out = net.linear_const(activated, layer_consts["down_proj"])
+    mlp_out = project(activated, "down_proj")
     hidden = net.cast(
         net.add(net.cast(hidden, trt.float32), net.cast(mlp_out, trt.float32)),
         net.dtype,
@@ -372,7 +408,8 @@ def _rope_tables(cfg: Config) -> tuple[np.ndarray, np.ndarray]:
     return np.ascontiguousarray(cos), np.ascontiguousarray(sin)
 
 
-def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
+def build_engine(cfg: Config, weights: dict, verbose: bool, quant=None) -> bytes:
+    """Serialized plan; ``quant`` (a ``quantization.QuantContext``) makes the listed passes FP8."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -380,7 +417,9 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
     settings.builder_optimization_level = 1
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     settings.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network)
+    if quant is not None:
+        quant.configure(settings)
+    net = _Network(network, quant)
 
     token = network.add_input("token_id", trt.int32, (-1,))
     position = network.add_input("position_id", trt.int32, (-1,))
@@ -414,26 +453,29 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
         "rope_positions": net.reshape(position, (1, -1)),
     }
 
-    physical_layers: list[dict[str, trt.ITensor]] = []
+    physical_layers: list[dict] = []
     for layer_idx in range(cfg.layers):
         prefix = f"model.layers.{layer_idx}."
-        physical_layers.append(
-            {
-                "input_layernorm": net.constant(
-                    weights[prefix + "input_layernorm.weight"].reshape(1, -1)
-                ),
-                "q_proj": net.constant(weights[prefix + "self_attn.q_proj.weight"]),
-                "k_proj": net.constant(weights[prefix + "self_attn.k_proj.weight"]),
-                "v_proj": net.constant(weights[prefix + "self_attn.v_proj.weight"]),
-                "o_proj": net.constant(weights[prefix + "self_attn.o_proj.weight"]),
-                "post_attention_layernorm": net.constant(
+        consts: dict = {
+            "input_layernorm": net.constant(
+                weights[prefix + "input_layernorm.weight"].reshape(1, -1)
+            ),
+            "weights": {},
+        }
+        for key, stem in _HF_PROJECTIONS.items():
+            if key == "gate_proj":
+                consts["post_attention_layernorm"] = net.constant(
                     weights[prefix + "post_attention_layernorm.weight"].reshape(1, -1)
-                ),
-                "gate_proj": net.constant(weights[prefix + "mlp.gate_proj.weight"]),
-                "up_proj": net.constant(weights[prefix + "mlp.up_proj.weight"]),
-                "down_proj": net.constant(weights[prefix + "mlp.down_proj.weight"]),
-            }
-        )
+                )
+            weight = weights[prefix + stem + ".weight"]
+            if quant is not None:
+                from .quantization import STEMS
+
+                consts["weights"][key] = weight
+                if stem in STEMS and quant.every_pass_quantized(layer_idx, STEMS[stem]):
+                    continue
+            consts[key] = net.constant(weight)
+        physical_layers.append(consts)
 
     embed_const = net.constant(weights["model.embed_tokens.weight"])
     norm_const = net.constant(weights["model.norm.weight"].reshape(1, -1))
@@ -448,7 +490,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
                 network.add_input(f"cache_v_{kv_idx}", net.dtype, kv_shape),
             )
             hidden, presents = _decoder_layer(
-                net, cfg, physical_layers[layer_idx], hidden, caches, io
+                net, cfg, physical_layers[layer_idx], hidden, caches, io, loop_idx, layer_idx
             )
             for kv_name, present in zip(("k", "v"), presents, strict=True):
                 present.name = f"present_{kv_name}_{kv_idx}"
