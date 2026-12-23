@@ -3,3 +3,4 @@
 
 reference:
   requirements: families/higgs_audio_v2/requirements.txt
+  mode: eager

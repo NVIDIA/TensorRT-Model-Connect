@@ -26,15 +26,17 @@ _PRETOKENIZED_PROFILES = (
 
 _TRUST_REMOTE_CODE_PROFILES = {
     "chinese-babylm-nanochat-d22-step10000": None,
-    "hyperclovax-seed-think-14b": None,
+    "hyperclovax-seed-think-14b": "families/hyperclovax/requirements.txt",
     "llada2.1-mini": "families/llada2_moe/requirements.txt",
-    "minicpm3-4b": "families/minicpm3/requirements.txt",
+    "minicpm3-4b": "families/minicpm3/tests/requirements.txt",
     "vela3-fast-backbone": None,
 }
 
 
 def _env(tmp_path: Path) -> Environment:
-    return Environment({"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)})
+    return Environment(
+        {"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)}
+    )
 
 
 def test_pretokenized_replaces_prompt_with_clamped_token_ids_and_updates_sha(monkeypatch):
@@ -53,10 +55,14 @@ def test_pretokenized_replaces_prompt_with_clamped_token_ids_and_updates_sha(mon
     out = absolute._pretokenized(model, samples, limit=256)
     assert out[0]["request"] == {"token_ids": [101, 200, 300, 400]}
     assert out[0]["request_sha"] != "old"
-    assert seen_calls == [{"text": "hello world", "add_special_tokens": True, "truncation": True, "max_length": 4}]
+    assert seen_calls == [
+        {"text": "hello world", "add_special_tokens": True, "truncation": True, "max_length": 4}
+    ]
 
     # Rejects empty tokenization explicitly rather than silently emitting empty token_ids.
-    monkeypatch.setattr(absolute, "_candidate_tokenizer", lambda model: (lambda text, **k: {"input_ids": []}))
+    monkeypatch.setattr(
+        absolute, "_candidate_tokenizer", lambda model: lambda text, **k: {"input_ids": []}
+    )
     with pytest.raises(ValueError, match="empty token_ids"):
         absolute._pretokenized(model, samples, limit=4)
 
@@ -77,7 +83,10 @@ def test_pretokenized_and_remote_code_profiles_resolve_contracts(tmp_path):
             assert (REPO / expected_req).is_file()
 
     for prof in ("neomme-260m-bf16", "neomme-260m-fp16"):
-        assert resolve_model(prof, env)["reference"]["requirements"] == "families/neomme/requirements.txt"
+        assert (
+            resolve_model(prof, env)["reference"]["requirements"]
+            == "families/neomme/requirements.txt"
+        )
 
     for llava in ("llava-next-mistral-7b", "llava-next-mistral-7b-fp8"):
         assert resolve_model(llava, env)["absolute"][0]["suite_definition"]["request"] == {
@@ -85,12 +94,16 @@ def test_pretokenized_and_remote_code_profiles_resolve_contracts(tmp_path):
             "do_sample": False,
         }
 
-    qwen_audio = resolve_model("qwen2-audio-7b-instruct", env)["absolute"][0]["suite_definition"]["request"]
+    qwen_audio = resolve_model("qwen2-audio-7b-instruct", env)["absolute"][0]["suite_definition"][
+        "request"
+    ]
     assert qwen_audio == {
         "prompt": "Transcribe the spoken English in this audio. Output only the transcription.",
         "max_new_tokens": 128,
     }
-    assert resolve_model("sew-d-tiny-100k-ft-ls100h", env)["absolute"][0]["suite_definition"]["request"] == {
+    assert resolve_model("sew-d-tiny-100k-ft-ls100h", env)["absolute"][0]["suite_definition"][
+        "request"
+    ] == {
         "language": "en",
     }
     got = resolve_model("got-ocr-2.0-hf-fp32", env)["absolute"][0]

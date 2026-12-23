@@ -2,5 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 reference:
+  requirements: families/minicpm3/tests/requirements.txt
   trust_remote_code: true
-  requirements: families/minicpm3/requirements.txt
+  mode: eager
