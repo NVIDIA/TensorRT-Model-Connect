@@ -24,6 +24,10 @@ import numpy as np
 import tensorrt as trt
 
 from .config import TORCH_LAYER_NORM_EPS, ModelConfig
+from .quantization import CROSS_ATTENTION_PROJECTIONS, SELF_ATTENTION_PROJECTIONS
+
+# Hugging Face projection stem under ``layers.N.`` -> activation-scale stem.
+_STEMS = dict(SELF_ATTENTION_PROJECTIONS + CROSS_ATTENTION_PROJECTIONS)
 
 # torch.finfo(torch.float32).min: the reference's additive mask value.
 _FLOAT32_MIN = float(np.finfo(np.float32).min)
@@ -298,8 +302,11 @@ def build_vision(config: ModelConfig, weights, *, verbose: bool = False) -> byte
     return g.finish("vision")
 
 
-def build_decoder(config: ModelConfig, weights, capacity: int, *, verbose: bool = False) -> bytes:
+def build_decoder(config: ModelConfig, weights, capacity: int, *, verbose: bool = False,
+                  quant=None) -> bytes:
     """Language model prefill/decode over a fixed cache; new K/V rows and last-row logits.
+
+    ``quant`` (a ``quantization.QuantContext``) makes the listed projections FP8.
 
     ``attention_mask`` is [1, rows, capacity + rows]; cache slots that hold no
     token yet are masked by the caller. ``cross_attention_rows`` [rows, 1] is 1
@@ -310,6 +317,8 @@ def build_decoder(config: ModelConfig, weights, capacity: int, *, verbose: bool 
     if not 1 <= capacity <= text.max_position_embeddings:
         raise ValueError("Mllama sequence capacity exceeds the text context")
     g = _Graph(verbose, 4 << 30)
+    if quant is not None:
+        quant.configure(g.config)
     n, d = g.network, text.head_dim
     keys = vision.num_vision_tokens
     heads, kv_heads = text.num_attention_heads, text.num_key_value_heads
@@ -348,30 +357,37 @@ def build_decoder(config: ModelConfig, weights, capacity: int, *, verbose: bool 
         rotated = g.mul(n.add_gather(value, rotate, 2).get_output(0), signs)
         return g.cast(g.add(g.mul(value, cos), g.mul(rotated, sin)), g.dtype)
 
-    def mlp(norm, prefix):
-        gate = g.activation(g.linear(norm, weights[f"{prefix}.mlp.gate_proj.weight"]), "silu")
-        up = g.linear(norm, weights[f"{prefix}.mlp.up_proj.weight"])
-        return g.linear(g.mul(gate, up), weights[f"{prefix}.mlp.down_proj.weight"])
+    def project(value, index, key):
+        """``value @ W.T`` for projection ``key`` of layer ``index``; FP8 when the recipe lists it."""
+        weight = weights[f"text.layers.{index}.{key}.weight"]
+        name = f"layer.{index}.{_STEMS[key]}"
+        if quant is None or not quant.quantized(name):
+            return g.linear(value, weight)
+        return quant.project(n, value, weight, name)
+
+    def mlp(norm, index):
+        gate = g.activation(project(norm, index, "mlp.gate_proj"), "silu")
+        up = project(norm, index, "mlp.up_proj")
+        return project(g.mul(gate, up), index, "mlp.down_proj")
 
     for index in range(text.num_hidden_layers):
         prefix = f"text.layers.{index}"
         norm = g.rms_norm(x, weights[f"{prefix}.input_layernorm.weight"], text.rms_norm_eps)
         if index in text.cross_attention_layers:
             attn = f"{prefix}.cross_attn"
-            q = g.reshape(g.linear(norm, weights[f"{attn}.q_proj.weight"]), (-1, heads, d))
+            q = g.reshape(project(norm, index, "cross_attn.q_proj"), (-1, heads, d))
             q = g.reshape(g.rms_norm(q, weights[f"{attn}.q_norm.weight"], text.rms_norm_eps),
                           (-1, heads, d), (1, 0, 2))
             image = [n.add_gather(n.add_input(f"cross_{kind}_{index}", g.dtype, (kv_heads, keys, d)),
                                   repeat, 0).get_output(0) for kind in ("k", "v")]
-            attended = g.linear(g.merge_heads(g.attention(q, image[0], image[1], d, cross_mask),
-                                              heads * d), weights[f"{attn}.o_proj.weight"])
+            attended = project(g.merge_heads(g.attention(q, image[0], image[1], d, cross_mask),
+                                             heads * d), index, "cross_attn.o_proj")
             x = g.add(x, g.mul(attended, g.scalar(_tanh(weights[f"{prefix}.cross_attn_attn_gate"]), 2)))
             norm = g.rms_norm(x, weights[f"{prefix}.post_attention_layernorm.weight"], text.rms_norm_eps)
-            hidden = g.mul(mlp(norm, prefix), row_gate)
+            hidden = g.mul(mlp(norm, index), row_gate)
             x = g.add(x, g.mul(hidden, g.scalar(_tanh(weights[f"{prefix}.cross_attn_mlp_gate"]), 2)))
             continue
-        attn = f"{prefix}.self_attn"
-        q, k, v = [g.heads(g.linear(norm, weights[f"{attn}.{kind}_proj.weight"]), count, d)
+        q, k, v = [g.heads(project(norm, index, f"self_attn.{kind}_proj"), count, d)
                    for kind, count in (("q", heads), ("k", kv_heads), ("v", kv_heads))]
         q, k = rotary(q), rotary(k)
         g.output(k, f"present_k_{index}")
@@ -381,9 +397,9 @@ def build_decoder(config: ModelConfig, weights, capacity: int, *, verbose: bool 
             past = n.add_input(f"cache_{kind}_{index}", g.dtype, (kv_heads, capacity, d))
             cached.append(n.add_gather(g.concat([past, current], 1), repeat, 0).get_output(0))
         attended = g.merge_heads(g.attention(q, cached[0], cached[1], d, mask), heads * d)
-        x = g.add(x, g.linear(attended, weights[f"{attn}.o_proj.weight"]))
+        x = g.add(x, project(attended, index, "self_attn.o_proj"))
         norm = g.rms_norm(x, weights[f"{prefix}.post_attention_layernorm.weight"], text.rms_norm_eps)
-        x = g.add(x, mlp(norm, prefix))
+        x = g.add(x, mlp(norm, index))
     shape = n.add_shape(x).get_output(0)
     first = n.add_slice(shape, (0,), (1,), (1,)).get_output(0)
     one = n.add_constant((1,), np.ones(1, np.int64)).get_output(0)
