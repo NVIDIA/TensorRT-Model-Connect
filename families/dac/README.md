@@ -70,3 +70,35 @@ Build `trtmc`, `trtmc_backend_trt`, `trtmc_model_dac` and `dac_e2e`, then run
 `pytest families/dac/tests --e2e-model dac -q` with `TRTMC_DAC_MODEL_DIR`,
 `TRTMC_RUNTIME_ROOT` and `TRTMC_BINARY` configured. Quantization, mixed precision,
 sharding, dynamic KV caches, text, image and video profiles are rejected.
+
+## FP8 quantization study (not shipped)
+
+FP8 was measured and is not offered: it is no faster than the fp16 default on B200 or
+B300. Quantizing the encoder changes 70% of the codes, and quantizing only the decoder
+raises the decoder error against Transformers about 23x. The only gain is a smaller plan.
+
+Recipe: the dense convolutions of the encoder and decoder (`conv1`, `conv2` of every
+residual unit, the block down-sampling convolutions and the first and last
+convolutions; the transposed up-sampling convolutions and the quantizer stayed fp16),
+54 layers, as `Quantize -> Dequantize(fp16) -> Convolution` with an FP8 weight
+(per-output-channel scale `amax / 448`, computed at build time) and a static
+per-tensor input scale (max of `|input| / 448` over 16 LibriSpeech clean validation
+clips). The plans run FP8 implicit-GEMM kernels (about 60% of the profiled time is in
+layers that read FP8 tensors).
+
+TensorRT 11.5, 65,536 samples, 16 held-out LibriSpeech test-clean clips against
+Transformers FP32:
+
+| Item | fp16 (default) | FP8 all | FP8 decoder only | FP8 encoder only |
+|---|---|---|---|---|
+| Round trip with copies, B200 | 2.52 ms | 2.38 ms (1.06x) | 2.52 ms (1.00x) | 2.42 ms (1.04x) |
+| Round trip with copies, B300 | 2.35 ms | 2.34 ms (1.00x) | 2.40 ms (0.98x) | 2.37 ms (0.99x) |
+| Plans (encoder + decoder) | 45 + 106 MiB | 27 + 83 MiB | 45 + 83 MiB | 27 + 106 MiB |
+| Codes equal to Transformers | 95.4% | 30.2% | 95.4% | 30.2% |
+| Decoder relative L2 on the reference codes, mean / worst | 0.08% / 0.14% | 1.9% / 3.1% | 1.9% / 3.1% | 0.08% / 0.14% |
+| Round-trip SNR against the input (FP32: 12.62 dB) | 12.63 dB | 12.67 dB | 12.62 dB | 12.68 dB |
+| Non-finite values | 0 | 0 | 0 | 0 |
+
+The codec is lossy anyway, so the round-trip SNR hides the FP8 error, but FP8 either
+changes most codes (the product of `encode`) or makes the decoder depart from the
+reference 23x more, for a 0% to 6% speed change.
