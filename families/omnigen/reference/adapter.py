@@ -25,6 +25,8 @@ class Adapter:
         ).to(spec.device)
         if hasattr(self.pipe, "set_progress_bar_config"):
             self.pipe.set_progress_bar_config(disable=True)
+        self.height = int(spec.options.get("height") or 0)
+        self.width = int(spec.options.get("width") or 0)
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
         torch = self.torch
@@ -40,10 +42,12 @@ class Adapter:
                 tags = " ".join(f"<img><|image_{idx}|></img>" for idx in range(1, len(images) + 1))
                 prompt = f"{tags} {prompt}".strip()
         kwargs["prompt"] = prompt
-        if request.get("height") is not None:
-            kwargs["height"] = int(request["height"])
-        if request.get("width") is not None:
-            kwargs["width"] = int(request["width"])
+        height = request.get("height") if request.get("height") is not None else self.height
+        width = request.get("width") if request.get("width") is not None else self.width
+        if height:
+            kwargs["height"] = int(height)
+        if width:
+            kwargs["width"] = int(width)
         if request.get("num_steps") is not None:
             kwargs["num_inference_steps"] = int(request["num_steps"])
         if request.get("guidance_scale") is not None:

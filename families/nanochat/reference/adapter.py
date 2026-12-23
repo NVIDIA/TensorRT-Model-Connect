@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping
 
+DEFAULT_MAX_NEW_TOKENS = 32
+
 
 class Adapter:
     def __init__(self, spec: Any, host: Any) -> None:
@@ -32,16 +34,25 @@ class Adapter:
         from families.nanochat.tests.reference import generate
 
         prompt = str(self.host.required(request, "prompt"))
-        raw_tokens = request.get("max_new_tokens", 16)
+        temperature = request.get("temperature", 0.0)
+        top_k = request.get("top_k", 1)
+        if temperature not in (None, 0, 0.0) and top_k != 1:
+            raise self.host.Error(
+                f"NanoChat reference supports greedy decoding only (got temperature={temperature!r}, top_k={top_k!r})"
+            )
+        encoded = [self.config.bos, *self.tokenizer.encode_ordinary(prompt)]
+        capacity = int(getattr(self.config, "sequence_len", 1024))
+        remaining = capacity - len(encoded)
+        raw_tokens = request.get("max_new_tokens", DEFAULT_MAX_NEW_TOKENS)
         if (
             isinstance(raw_tokens, bool)
             or not isinstance(raw_tokens, int)
-            or not (1 <= raw_tokens <= 256)
+            or raw_tokens < 1
+            or raw_tokens > remaining
         ):
             raise self.host.Error(
-                f"max_new_tokens must be an integer in [1, 256], got {raw_tokens!r}"
+                f"max_new_tokens must be an integer in [1, {remaining}] for prompt length {len(encoded)}, got {raw_tokens!r}"
             )
-        encoded = [self.config.bos, *self.tokenizer.encode_ordinary(prompt)]
 
         def run() -> list[int]:
             with self.torch.inference_mode():

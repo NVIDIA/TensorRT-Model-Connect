@@ -78,19 +78,22 @@ def build(request, writer):
     # external_files staged <model_dir>/nltk_data, unpack into a runner-owned temp dir so read-only
     # checkpoints are never modified and scope nltk.data.path strictly to tokenizer initialization.
     required_resources = (
-        "corpora/cmudict",
-        "taggers/averaged_perceptron_tagger",
-        "taggers/averaged_perceptron_tagger_eng",
+        ("corpora/cmudict", "corpora/cmudict.zip"),
+        ("taggers/averaged_perceptron_tagger", "taggers/averaged_perceptron_tagger.zip"),
+        ("taggers/averaged_perceptron_tagger_eng", "taggers/averaged_perceptron_tagger_eng.zip"),
     )
 
-    def _missing_resources() -> list[str]:
-        missing = []
-        for resource in required_resources:
+    def _has_resource(candidates: tuple[str, ...]) -> bool:
+        for candidate in candidates:
             try:
-                nltk.data.find(resource)
+                nltk.data.find(candidate)
+                return True
             except LookupError:
-                missing.append(resource)
-        return missing
+                continue
+        return False
+
+    def _missing_resources() -> list[tuple[str, ...]]:
+        return [group for group in required_resources if not _has_resource(group)]
 
     staged_nltk = directory / "nltk_data"
     with tempfile.TemporaryDirectory(prefix="trtmc-fs2-nltk-") as nltk_tmp:
@@ -106,8 +109,6 @@ def build(request, writer):
                 parent_dir.mkdir(parents=True, exist_ok=True)
                 src_dir = staged_nltk / subdir / name
                 src_zip = staged_nltk / subdir / f"{name}.zip"
-                if src_zip.is_file():
-                    (parent_dir / f"{name}.zip").symlink_to(src_zip.resolve())
                 if src_dir.is_dir():
                     (parent_dir / name).symlink_to(src_dir.resolve(), target_is_directory=True)
                 elif src_zip.is_file():
@@ -125,8 +126,9 @@ def build(request, writer):
             nltk.data.path.insert(0, str(tmp_root))
             added_nltk_path = True
         try:
-            for resource in required_resources:
-                nltk.data.find(resource)
+            for group in required_resources:
+                if not _has_resource(group):
+                    nltk.data.find(group[0])
             tokenizer = FastSpeech2ConformerTokenizer.from_pretrained(
                 directory, local_files_only=True
             )

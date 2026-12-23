@@ -5,6 +5,7 @@
 reference:
   adapter: families/omnigen/reference/adapter.py
   mode: eager
+  options: {height: 512, width: 512}
 
 # OmniGen's Task bakes output geometry and declares negative_prompt/num_steps/guidance_scale/image_guidance_scale/seed.
 request:

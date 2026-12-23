@@ -460,7 +460,7 @@ def _pretokenize_via_reference_python(
 ) -> list[list[int]]:
     """Tokenize prompts inside the model's reference Python venv when its tokenizer needs family packages
     (such as rjieba or sacremoses) absent from the orchestrator environment."""
-    from .services import reference_python
+    from .services import _serve_env, reference_python
 
     python = reference_python(environment, dict(model))
     if not python:
@@ -488,11 +488,16 @@ def _pretokenize_via_reference_python(
         "out = [[int(t) for t in tok(p, **kw)['input_ids']] for p in cfg['prompts']]\n"
         "print(json.dumps(out))\n"
     )
+    env = _serve_env(environment)
+    if not model.get("reference", {}).get("offline"):
+        env.pop("HF_HUB_OFFLINE", None)
     completed = subprocess.run(
         [python, "-c", script],
         input=payload,
         capture_output=True,
         text=True,
+        cwd=environment.path("repo"),
+        env=env,
         timeout=300,
         check=True,
     )
