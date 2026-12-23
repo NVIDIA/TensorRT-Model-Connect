@@ -155,7 +155,8 @@ class _Writer:
     ({"video_num_frames": 4}, ValueError),
     ({"fp32_layers": (0,)}, ValueError),
     ({"mtp_seq_len": 2}, ValueError),
-    ({"quantization": "fp8"}, ValueError),
+    ({"quantization": "int8"}, ValueError),
+    ({"quantization": "nvfp4"}, ValueError),
     ({"precision": "fp16"}, ValueError),
     ({"precision": "fp32"}, ValueError),
 ])

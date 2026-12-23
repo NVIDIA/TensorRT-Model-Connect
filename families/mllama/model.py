@@ -190,8 +190,9 @@ def build(request, writer):
     ):
         if value != default:
             raise ValueError(f"Mllama does not support a non-default {name}")
-    if (request.quantization or "none") != "none":
-        raise ValueError("Mllama supports no quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"Mllama quantization must be none or fp8, not {quantization!r}")
     if request.precision.lower() != "bf16":
         raise ValueError("Mllama precision must be bf16 (the checkpoint's storage type)")
     root = Path(request.model_dir)
@@ -209,10 +210,16 @@ def build(request, writer):
     weights = CheckpointWeights(root)
     _check_tensors(weights, config)
     inverse_frequency = llama3_inverse_frequencies(config.text)
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(config.text, weights["text.norm.weight"], quantization)
 
     writer.set_header(family="mllama", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan", build_vision(config, weights, verbose=request.verbose))
-    writer.add_bytes("decoder.plan", build_decoder(config, weights, capacity, verbose=request.verbose))
+    writer.add_bytes("decoder.plan", build_decoder(config, weights, capacity, verbose=request.verbose,
+                                                   quant=quant))
     writer.add_bytes("tokenizer.json", tokenizer)
     text, vision = config.text, config.vision
     writer.add_json("runtime.json", {
