@@ -19,12 +19,23 @@ from tensorrt_model_connect.build import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 
 
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests" / "joyai-image-edit.json").read_text(encoding="utf-8")
-)
-CASES = {item["name"]: item for item in MANIFEST["testcases"]}
+_MANIFEST_DIR = Path(__file__).parent / "manifests"
+MANIFEST = json.loads((_MANIFEST_DIR / "joyai-image-edit.json").read_text(encoding="utf-8"))
+# The FP8 manifest builds the same checkpoint and resolution with quantization=fp8.
+MANIFESTS = [MANIFEST] + [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted(_MANIFEST_DIR.glob("*.json"))
+    if path.name != "joyai-image-edit.json"
+]
+CASES = {item["name"]: item for manifest in MANIFESTS for item in manifest["testcases"]}
+CASE_MANIFESTS = {
+    item["name"]: manifest for manifest in MANIFESTS for item in manifest["testcases"]
+}
+_SHARED = ("hf_id", "hf_revision", "image_height", "image_width", "max_sequence_length")
+assert all(manifest[key] == MANIFEST[key] for manifest in MANIFESTS for key in _SHARED)
 # The two B300 bring-up runs measured above 53 dB and 0.997 SSIM. An
-# identity-output control on the same source measures 17.38 dB.
+# identity-output control on the same source measures 17.38 dB. A case may
+# set its own minimum_psnr_db and minimum_ssim.
 MIN_PSNR_DB = 20.0
 MIN_SSIM = 0.85
 _POSTERIOR_SALT = 0xD1B54A32D192ED03
@@ -57,11 +68,12 @@ def pytest_generate_tests(metafunc):
     names = [
         name
         for name in CASES
-        if (not models or models & {MANIFEST["family"], MANIFEST["name"], name})
+        if (not models or models & {MANIFEST["family"], CASE_MANIFESTS[name]["name"], name})
         and (not cases or name in cases)
     ]
     selected = bool(models or models_path or cases)
-    if not names and models & {MANIFEST["family"], MANIFEST["name"], *CASES}:
+    manifest_names = {manifest["name"] for manifest in MANIFESTS}
+    if not names and models & {MANIFEST["family"], *manifest_names, *CASES}:
         raise pytest.UsageError("JoyImage E2E selection matches no declared case")
     metafunc.parametrize(
         "case_name",
@@ -231,7 +243,7 @@ def _reference(model_dir, source, output, case, noise):
     result.save(output)
 
 
-def _compare(native, reference, source, size):
+def _compare(native, reference, source, size, min_psnr_db=MIN_PSNR_DB, min_ssim=MIN_SSIM):
     from PIL import Image
 
     def pixels(path):
@@ -269,8 +281,8 @@ def _compare(native, reference, source, size):
             "passed": value >= limit,
         }
         for name, label, value, limit in (
-            ("psnr_db", "PSNR (dB)", psnr, MIN_PSNR_DB),
-            ("ssim", "Windowed SSIM", ssim, MIN_SSIM),
+            ("psnr_db", "PSNR (dB)", psnr, min_psnr_db),
+            ("ssim", "Windowed SSIM", ssim, min_ssim),
         )
     ]
     # Reject an identity pipeline and record the actual direction of the edit.
@@ -327,6 +339,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
     case = CASES[case_name]
+    manifest = CASE_MANIFESTS[case_name]
     model_dir, checkpoint = _checkpoint()
     size = (MANIFEST["image_height"], MANIFEST["image_width"])
     source = tmp_path / "source.png"
@@ -335,19 +348,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     record_evidence("checkpoint", checkpoint)
     with evidence_stage("tokenizer"):
         _check_tokenizer(model_dir)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 model_dir=model_dir,
                 output_path=bundle,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
+                family=manifest["family"],
+                task=manifest["task"],
+                precision=manifest["precision"],
                 image_height=size[0],
                 image_width=size[1],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     noise = np.random.default_rng(case["seed"]).standard_normal(
@@ -392,4 +406,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         _reference(model_dir, source, reference, case, noise)
     record_evidence("reference", {"image": reference})
     with evidence_stage("compare"):
-        _compare(native, reference, source, size)
+        _compare(
+            native,
+            reference,
+            source,
+            size,
+            case.get("minimum_psnr_db", MIN_PSNR_DB),
+            case.get("minimum_ssim", MIN_SSIM),
+        )

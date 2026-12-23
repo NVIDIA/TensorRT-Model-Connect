@@ -258,6 +258,55 @@ def linear(
     return cast(graph, result, graph.compute)
 
 
+def linear_fp8(
+    graph: Graph,
+    tensor: trt.ITensor,
+    weight: np.ndarray,
+    bias: np.ndarray | None,
+    input_scale: float,
+) -> trt.ITensor:
+    """FP8 (e4m3) ``tensor @ weight.T (+ bias)`` with a static per-tensor activation scale.
+
+    The weight is quantized here with the scale ``max(abs(weight)) / 448``. Both operands
+    are dequantized to BF16, so TensorRT runs one FP8 GEMM that writes BF16; the bias is
+    added in BF16.
+    """
+    from .quantization import quantize_fp8_weight
+
+    if graph.compute != BF16:
+        raise ValueError("FP8 projections need a BF16 graph")
+    if not math.isfinite(input_scale) or input_scale <= 0:
+        raise ValueError("FP8 activation scale must be positive and finite")
+    out_features, in_features = weight.shape
+    rank = len(tensor.shape)
+    if int(tensor.shape[-1]) != in_features:
+        raise ValueError(f"linear expects {in_features} input features, got {tensor.shape[-1]}")
+    network = graph.network
+    quantized, weight_scale = quantize_fp8_weight(weight)
+    graph.anchors.append(quantized)
+    activation_scale = constant(graph, np.asarray(input_scale, dtype=np.float32))
+    activation = network.add_quantize(cast(graph, tensor, BF16), activation_scale, trt.fp8)
+    activation = network.add_dequantize(activation.get_output(0), activation_scale, BF16)
+    stored = network.add_constant(
+        (1,) * (rank - 2) + (out_features, in_features),
+        trt.Weights(trt.fp8, quantized.ctypes.data, quantized.size),
+    ).get_output(0)
+    kernel = network.add_dequantize(
+        stored, constant(graph, np.asarray(weight_scale, dtype=np.float32)), BF16
+    )
+    result = network.add_matrix_multiply(
+        activation.get_output(0),
+        trt.MatrixOperation.NONE,
+        kernel.get_output(0),
+        trt.MatrixOperation.TRANSPOSE,
+    ).get_output(0)
+    if bias is not None:
+        result = add(
+            graph, result, constant_compute(graph, np.reshape(bias, (1,) * (rank - 1) + (-1,)))
+        )
+    return result
+
+
 def div(graph: Graph, left: trt.ITensor, right: trt.ITensor) -> trt.ITensor:
     return _elementwise(graph, left, right, trt.ElementWiseOperation.DIV)
 

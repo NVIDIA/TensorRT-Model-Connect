@@ -258,11 +258,13 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise NotImplementedError("joyimage does not support dynamic_kv_cache")
     if (
         request.video_num_frames is not None
-        or request.quantization not in {None, "none"}
         or request.fp32_layers
         or request.mtp_seq_len is not None
     ):
         raise ValueError("JoyImage does not support video, MTP or precision overrides")
+    quantization = request.quantization or "none"
+    if quantization not in {"none", "fp8"}:
+        raise ValueError(f"JoyImage quantization must be none or fp8, got {quantization!r}")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("joyimage does not support max_prefill_tokens")
     if (request.image_height is None) != (request.image_width is None):
@@ -282,6 +284,11 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     text_config = text.load_config(root / "text_encoder")
     vae_config = vae.load_config(root / "vae")
     dit_config = dit.load_config(root / "transformer")
+    fp8_scales = None
+    if quantization == "fp8":
+        from .quantization import load_activation_scales
+
+        fp8_scales = load_activation_scales(dit_config)
     scale = vae_config.spatial_scale
     if (
         vision_config.output != text_config.hidden
@@ -352,6 +359,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
             latent_width=width // scale,
             text_tokens=text_tokens,
             verbose=request.verbose,
+            fp8_scales=fp8_scales,
         )
 
     writer.add_bytes("tokenizer.json", tokenizer)
