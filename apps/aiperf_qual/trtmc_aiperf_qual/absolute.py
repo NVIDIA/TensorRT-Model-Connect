@@ -251,7 +251,13 @@ def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, 
         samples = suite.samples
         if item.get("pretokenize"):  # pretokenized-only runtimes: identical token_ids on both sides
             limit = int(item["truncate_tokens"]) if item.get("truncate_tokens") else None
-            samples = _pretokenized(model, samples, limit, environment=environment)
+            samples = _pretokenized(
+                model,
+                samples,
+                limit,
+                environment=environment,
+                tokenizer_class=item.get("tokenizer_class"),
+            )
         elif item.get("truncate_tokens"):  # the same text on both sides, whatever each side's own cut
             samples = _head_truncated(model, samples, int(item["truncate_tokens"]))
         if item.get("fit_prompt"):  # text prompts on a generation bundle: the shipped length decides
@@ -457,6 +463,7 @@ def _pretokenize_via_reference_python(
     prompts: Sequence[str],
     effective: int | None,
     environment: Environment,
+    tokenizer_class: str | None = None,
 ) -> list[list[int]]:
     """Tokenize prompts inside the model's reference Python venv when its tokenizer needs family packages
     (such as rjieba or sacremoses) absent from the orchestrator environment."""
@@ -474,21 +481,20 @@ def _pretokenize_via_reference_python(
             "trust_remote_code": trust,
             "max_length": effective,
             "prompts": list(prompts),
+            "tokenizer_class": tokenizer_class,
         }
     )
     script = (
         "import json, sys\n"
-        "from transformers import AutoConfig, AutoTokenizer, TOKENIZER_MAPPING\n"
+        "import transformers\n"
         "cfg = json.loads(sys.stdin.read())\n"
         "src, rev, trust = cfg['source'], cfg['revision'], cfg['trust_remote_code']\n"
-        "try:\n"
-        "    tok = AutoTokenizer.from_pretrained(src, revision=rev, trust_remote_code=trust)\n"
-        "except Exception:\n"
-        "    mc = AutoConfig.from_pretrained(src, revision=rev, trust_remote_code=trust)\n"
-        "    entry = TOKENIZER_MAPPING.get(type(mc), None)\n"
-        "    cls = (entry[0] or entry[1]) if isinstance(entry, tuple) else entry\n"
-        "    tok = (cls.from_pretrained(src, revision=rev, trust_remote_code=trust) if cls is not None\n"
-        "           else AutoTokenizer.from_pretrained(src, revision=rev, trust_remote_code=trust, use_fast=False))\n"
+        "cls_name = cfg.get('tokenizer_class')\n"
+        "if cls_name:\n"
+        "    cls = getattr(transformers, cls_name)\n"
+        "    tok = cls.from_pretrained(src, revision=rev, trust_remote_code=trust)\n"
+        "else:\n"
+        "    tok = transformers.AutoTokenizer.from_pretrained(src, revision=rev, trust_remote_code=trust)\n"
         "kw = {'add_special_tokens': True}\n"
         "if cfg['max_length'] is not None:\n"
         "    kw.update(truncation=True, max_length=int(cfg['max_length']))\n"
@@ -517,7 +523,8 @@ def _pretokenize_via_reference_python(
 
 def _pretokenized(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]],
                   limit: int | None = None, *,
-                  environment: Environment | None = None) -> list[dict[str, Any]]:
+                  environment: Environment | None = None,
+                  tokenizer_class: str | None = None) -> list[dict[str, Any]]:
     """Replace ``prompt`` with ``token_ids`` from the checkpoint tokenizer, capped to the bundle's
     ``max_sequence_length`` (and ``limit`` when set), so pretokenized-only runtimes and native references
     run on identical token IDs."""
@@ -532,12 +539,17 @@ def _pretokenized(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]]
     ]
     encoded_list: list[list[int]] | None = None
     tokenizer: Any = None
-    try:
-        tokenizer = _candidate_tokenizer(model)
-    except Exception:
-        if environment is None or not model.get("reference", {}).get("requirements"):
-            raise
-        encoded_list = _pretokenize_via_reference_python(model, prompts, effective, environment)
+    if tokenizer_class and environment is not None and model.get("reference", {}).get("requirements"):
+        encoded_list = _pretokenize_via_reference_python(
+            model, prompts, effective, environment, tokenizer_class=tokenizer_class
+        )
+    else:
+        try:
+            tokenizer = _candidate_tokenizer(model)
+        except Exception:
+            if environment is None or not model.get("reference", {}).get("requirements"):
+                raise
+            encoded_list = _pretokenize_via_reference_python(model, prompts, effective, environment)
     result = []
     encoded_idx = 0
     for sample in samples:

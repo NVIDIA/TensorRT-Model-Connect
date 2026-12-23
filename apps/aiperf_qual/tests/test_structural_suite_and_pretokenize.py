@@ -29,8 +29,8 @@ def test_pretokenized_falls_back_to_reference_python_for_family_tokenizer_deps(
 
     seen: list[tuple[list[str], int | None]] = []
 
-    def _fake_ref(_model, prompts, effective, _env):
-        seen.append((list(prompts), effective))
+    def _fake_ref(_model, prompts, effective, _env, tokenizer_class=None):
+        seen.append((list(prompts), effective, tokenizer_class))
         return [[11, 22, 33] for _ in prompts]
 
     monkeypatch.setattr(absolute, "_candidate_tokenizer", _fail_local)
@@ -43,8 +43,10 @@ def test_pretokenized_falls_back_to_reference_python_for_family_tokenizer_deps(
     samples = [
         {"sample_id": "s0", "request": {"prompt": "hello", "max_new_tokens": 8}, "request_sha": "a"}
     ]
-    out = absolute._pretokenized(model, samples, environment=_env(tmp_path))
-    assert seen == [(["hello"], 128)]
+    out = absolute._pretokenized(
+        model, samples, environment=_env(tmp_path), tokenizer_class="CpmAntTokenizer"
+    )
+    assert seen == [(["hello"], 128, "CpmAntTokenizer")]
     assert out[0]["request"] == {"token_ids": [11, 22, 33], "max_new_tokens": 8}
     assert out[0]["request_sha"] != "a"
 

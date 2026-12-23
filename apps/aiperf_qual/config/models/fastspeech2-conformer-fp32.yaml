@@ -6,3 +6,40 @@ reference:
   requirements: families/fastspeech2_conformer/requirements.txt
   precision: fp32
   mode: eager
+
+# FastSpeech2 Conformer's compiled lexicon accepts in-dictionary CMUdict words up to 128 phonemes.
+supplementary:
+  - check: tts_intelligibility
+    suite:
+      suite: fastspeech2-in-dict-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: hello
+            request: {prompt: "Hello world, this is a simple test of speech synthesis."}
+            label: "Hello world, this is a simple test of speech synthesis."
+          - id: weather
+            request: {prompt: "The weather is clear and bright this morning."}
+            label: "The weather is clear and bright this morning."
+          - id: train
+            request: {prompt: "The express train arrives at platform seven in five minutes."}
+            label: "The express train arrives at platform seven in five minutes."
+          - id: music
+            request: {prompt: "She played a short melody on the acoustic piano."}
+            label: "She played a short melody on the acoustic piano."
+      selection: {method: first, count: 4}
+    model: openai/whisper-large-v3-turbo
+    revision: 41f01f3fe87f28c78e2fbf8b568835947dd65ed9
+    gate: {margin: 2.0, relative_margin: 0.1}
+performance:
+  suite:
+    suite: fastspeech2-in-dict-prompts-1
+    version: 1
+    source:
+      kind: inline
+      records:
+        - id: hello
+          request: {prompt: "Hello world, this is a simple test of speech synthesis."}
+          label: "Hello world, this is a simple test of speech synthesis."
+    selection: {method: first, count: 1}
