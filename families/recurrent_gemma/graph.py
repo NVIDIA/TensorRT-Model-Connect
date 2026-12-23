@@ -18,8 +18,9 @@ Mat = trt.MatrixOperation
 
 
 class StepGraph:
-    def __init__(self, network, config: GemmaConfig, weights: dict, capacity: int):
+    def __init__(self, network, config: GemmaConfig, weights: dict, capacity: int, quant=None):
         self.network = network
+        self.quant = quant
         self.config = config
         self.weights = weights
         self.capacity = capacity
@@ -83,7 +84,12 @@ class StepGraph:
         return self.ew(value, self.scalar(factor, len(value.shape)), Op.PROD)
 
     def linear(self, value, name, *, bias=True):
-        product = self.mm(value, self.weight(name + ".weight"), transpose=True)
+        """``value @ W.T (+ b)``; FP8 when ``quant`` lists projection ``name``."""
+        key = name.removeprefix("model.")
+        if self.quant is not None and self.quant.quantized(key):
+            product = self.quant.linear(self.network, value, self.weights[name + ".weight"], key)
+        else:
+            product = self.mm(value, self.weight(name + ".weight"), transpose=True)
         if bias:
             fp32 = self.cast(product, trt.float32)
             bias_tensor = self.cast(
