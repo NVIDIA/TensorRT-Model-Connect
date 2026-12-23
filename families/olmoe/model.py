@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""OLMoE cached decoding with TensorRT top-k routing and gathered expert banks."""
+"""OLMoE cached decoding with TensorRT top-k routing and sliced expert banks.
+
+``precision`` ``bf16`` (the default) keeps the checkpoint's bf16 projection weights, the
+embedding, ``lm_head`` and the expert stacks and runs their GEMMs in bf16; the residual stream,
+norms, router, rotary, attention and the KV cache stay fp32 in both precisions, so the engine
+inputs and outputs do not change. ``fp32`` runs everything in fp32.
+"""
 
 from contextlib import ExitStack
 import json
@@ -56,8 +62,19 @@ def rotary_tables(length, dim, theta):
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
 
 
-def load_weights(root, config):
+PRECISIONS = ("bf16", "fp32")
+
+
+def load_weights(root, config, precision="fp32"):
+    """Checkpoint tensors in the graph layout.
+
+    With ``precision`` ``bf16`` the embedding, ``lm_head``, the attention projections and the
+    expert stacks are ``np.uint16`` arrays holding bf16 bits; the router and norms stay fp32.
+    """
     geometry(config)
+    if precision not in PRECISIONS:
+        raise ValueError(f"olmoe precision must be one of {PRECISIONS}, not {precision!r}")
+    sixteen = precision == "bf16"
     index_path = root / "model.safetensors.index.json"
     index = json.loads(index_path.read_text())["weight_map"] if index_path.is_file() else None
     names = sorted(set(index.values())) if index is not None else ["model.safetensors"]
@@ -68,18 +85,21 @@ def load_weights(root, config):
         if index is None:
             index = {name: names[0] for name in readers[names[0]].keys()}
 
-        def tensor(name, shape):
+        def tensor(name, shape, bf16=False):
             if name not in index:
                 raise ValueError(f"olmoe missing checkpoint tensor: {name}")
             reader = readers[index[name]]
             if tuple(reader.get_slice(name).get_shape()) != shape:
                 raise ValueError(f"olmoe invalid checkpoint tensor geometry: {name}, expected {shape}")
+            if bf16:
+                return reader.get_tensor(name).astype(ml_dtypes.bfloat16).view(np.uint16)
             return reader.get_tensor(name).astype(np.float32)
 
         width, inner = config["hidden_size"], config["intermediate_size"]
         experts = config["num_experts"]
-        weights = {"model.embed_tokens.weight": tensor("model.embed_tokens.weight", (config["vocab_size"], width)),
-                   "lm_head.weight": tensor("lm_head.weight", (config["vocab_size"], width)),
+        dtype = np.uint16 if sixteen else np.float32
+        weights = {"model.embed_tokens.weight": tensor("model.embed_tokens.weight", (config["vocab_size"], width), sixteen),
+                   "lm_head.weight": tensor("lm_head.weight", (config["vocab_size"], width), sixteen),
                    "model.norm.weight": tensor("model.norm.weight", (width,))}
         for layer in range(config["num_hidden_layers"]):
             prefix = f"model.layers.{layer}"
@@ -88,16 +108,16 @@ def load_weights(root, config):
                 weights[name] = tensor(name, (width,))
             for projection in ("q_proj", "k_proj", "v_proj", "o_proj"):
                 name = prefix + ".self_attn." + projection + ".weight"
-                weights[name] = tensor(name, (width, width))
+                weights[name] = tensor(name, (width, width), sixteen)
             name = prefix + ".mlp.gate.weight"
             weights[name] = tensor(name, (experts, width))
-            gate_up = np.empty((experts, width, 2 * inner), np.float32)
-            down = np.empty((experts, inner, width), np.float32)
+            gate_up = np.empty((experts, width, 2 * inner), dtype)
+            down = np.empty((experts, inner, width), dtype)
             for expert in range(experts):
                 name = prefix + f".mlp.experts.{expert}."
-                gate_up[expert, :, :inner] = tensor(name + "gate_proj.weight", (inner, width)).T
-                gate_up[expert, :, inner:] = tensor(name + "up_proj.weight", (inner, width)).T
-                down[expert] = tensor(name + "down_proj.weight", (width, inner)).T
+                gate_up[expert, :, :inner] = tensor(name + "gate_proj.weight", (inner, width), sixteen).T
+                gate_up[expert, :, inner:] = tensor(name + "up_proj.weight", (inner, width), sixteen).T
+                down[expert] = tensor(name + "down_proj.weight", (width, inner), sixteen).T
             weights[prefix + ".mlp.gate_up"] = gate_up
             weights[prefix + ".mlp.down"] = down
     return weights
@@ -110,9 +130,23 @@ class Graph:
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
+        """A constant; ``np.uint16`` arrays hold bf16 bits and become bf16 constants."""
+        if isinstance(value, np.ndarray) and value.dtype == np.uint16:
+            value = np.ascontiguousarray(value)
+            self.constants.append(value)
+            return self.n.add_constant(value.shape, trt.Weights(trt.bfloat16, value.ctypes.data, value.size)).get_output(0)
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
+
+    def matmul(self, x, weight):
+        """``x @ weight`` in the type of ``weight`` (fp32 or bf16), returned as fp32."""
+        product = self.n.add_matrix_multiply(self.cast(x, weight.dtype), trt.MatrixOperation.NONE,
+                                             weight, trt.MatrixOperation.NONE).get_output(0)
+        return self.cast(product, trt.float32)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -125,8 +159,7 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
+        x = self.matmul(x, self.constant(self.w[name + ".weight"].T))
         if name + ".bias" in self.w:
             x = self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
         return x
@@ -152,6 +185,22 @@ class Graph:
                              self.binary(concat.get_output(0), sin, trt.ElementWiseOperation.PROD))
         return self.reshape(output, (1, self.c["hidden_size"]))
 
+    def pick(self, stack, selected):
+        """The selected experts ``[top_k, ...]`` of a constant stack, one dynamic slice each.
+
+        Slices copy only the chosen experts; a Gather over the large stack is slower.
+        """
+        zeros = self.constant(np.zeros(len(stack.shape) - 1), np.int32)
+        rows = []
+        for slot in range(self.c["num_experts_per_tok"]):
+            expert = self.n.add_slice(selected, (slot,), (1,), (1,)).get_output(0)
+            pick = self.n.add_slice(stack, (0,) * len(stack.shape), (1, *stack.shape[1:]), (1,) * len(stack.shape))
+            pick.set_input(1, self.n.add_concatenation([expert, zeros]).get_output(0))
+            rows.append(pick.get_output(0))
+        joined = self.n.add_concatenation(rows)
+        joined.axis = 0
+        return joined.get_output(0)
+
     def moe(self, x, prefix):
         top_k, inner, width = self.c["num_experts_per_tok"], self.c["intermediate_size"], self.c["hidden_size"]
         probabilities = self.n.add_softmax(self.linear(x, prefix + ".gate"))
@@ -164,15 +213,14 @@ class Graph:
         if self.c.get("norm_topk_prob", False):
             total = self.n.add_reduce(scores, trt.ReduceOperation.SUM, 1 << 1, True).get_output(0)
             scores = self.binary(scores, total, trt.ElementWiseOperation.DIV)
-        up = self.n.add_gather(self.constant(self.w[prefix + ".gate_up"]), selected, 0).get_output(0)
-        down = self.n.add_gather(self.constant(self.w[prefix + ".down"]), selected, 0).get_output(0)
-        projected = self.n.add_matrix_multiply(self.reshape(x, (1, 1, width)), trt.MatrixOperation.NONE,
-                                               up, trt.MatrixOperation.NONE).get_output(0)
+        up = self.pick(self.constant(self.w[prefix + ".gate_up"]), selected)
+        down = self.pick(self.constant(self.w[prefix + ".down"]), selected)
+        projected = self.matmul(self.reshape(x, (1, 1, width)), up)
         gate = self.n.add_slice(projected, (0, 0, 0), (top_k, 1, inner), (1, 1, 1)).get_output(0)
         value = self.n.add_slice(projected, (0, 0, inner), (top_k, 1, inner), (1, 1, 1)).get_output(0)
         sigmoid = self.n.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         gated = self.binary(self.binary(gate, sigmoid, trt.ElementWiseOperation.PROD), value, trt.ElementWiseOperation.PROD)
-        output = self.n.add_matrix_multiply(gated, trt.MatrixOperation.NONE, down, trt.MatrixOperation.NONE).get_output(0)
+        output = self.matmul(gated, down)
         weighted = self.binary(output, self.reshape(scores, (top_k, 1, 1)), trt.ElementWiseOperation.PROD)
         reduced = self.n.add_reduce(weighted, trt.ReduceOperation.SUM, 1 << 0, False).get_output(0)
         return self.reshape(reduced, (1, width))
@@ -181,7 +229,7 @@ class Graph:
         heads, dim, width = self.c["num_attention_heads"], self.dim, self.c["hidden_size"]
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
-        x = self.n.add_gather(self.constant(self.w["model.embed_tokens.weight"]), ids, 0).get_output(0)
+        x = self.cast(self.n.add_gather(self.constant(self.w["model.embed_tokens.weight"]), ids, 0).get_output(0), trt.float32)
         cos, sin = [self.reshape(self.n.add_gather(self.constant(table), position, 0).get_output(0),
                                  (1, 1, dim)) for table in rotary_tables(self.capacity, dim, rope_theta(self.c))]
         indices = self.constant(np.arange(self.capacity), np.int32)
@@ -239,8 +287,8 @@ def build(request, writer):
         raise NotImplementedError("olmoe does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("olmoe does not support max_prefill_tokens")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("olmoe requires text_generation, precision=fp32, backend=trt")
+    if request.task != "text_generation" or request.precision not in PRECISIONS or request.backend != "trt":
+        raise ValueError("olmoe requires text_generation, precision bf16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -258,7 +306,7 @@ def build(request, writer):
     capacity = request.max_sequence_length or 256
     if capacity > config["max_position_embeddings"]:
         raise ValueError("olmoe sequence capacity exceeds checkpoint positions")
-    weights = load_weights(root, config)
+    weights = load_weights(root, config, request.precision)
     writer.set_header(family="olmoe", task=request.task, backend=request.backend)
     writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())

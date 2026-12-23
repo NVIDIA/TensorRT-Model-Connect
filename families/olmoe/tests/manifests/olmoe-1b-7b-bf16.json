@@ -1,0 +1,33 @@
+{
+  "name": "olmoe-1b-7b-bf16",
+  "hf_id": "allenai/OLMoE-1B-7B-0924",
+  "hf_revision": "6d84c48581ece794365f2b8e9cfb043c68ade9c5",
+  "bundle": "olmoe-1b-7b-bf16.bundle",
+  "family": "olmoe",
+  "task": "text_generation",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "olmoe-1b-7b-bf16-teacher-forced",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "teacher_forced_tokens": 64,
+      "prompts": [
+        "The capital of France is",
+        "The sum of two and three is",
+        "Café is a French word for"
+      ],
+      "teacher_forced_prompts": [
+        "The theory of relativity states that",
+        "def fibonacci(n):\n    ",
+        "Once upon a time, in a small village,",
+        "The main causes of the First World War were"
+      ],
+      "teacher_forced_top1_min": 0.95,
+      "teacher_forced_kl_mean": 0.003
+    }
+  ]
+}
