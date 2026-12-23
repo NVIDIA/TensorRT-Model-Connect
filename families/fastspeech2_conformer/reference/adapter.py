@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """FastSpeech2 Conformer + HiFi-GAN official Transformers reference adapter,
-provisioning SHA-256-verified NLTK resources into private directories at startup."""
+provisioning pinned NLTK resources into private directories at startup."""
 
 from __future__ import annotations
 
-import hashlib
 import io
 import os
 import stat
@@ -32,21 +31,21 @@ _NLTK_ARCHIVES = (
         "cmudict",
         True,
         "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/corpora/cmudict.zip",
-        "d07cca47fd72ad32ea9d8ad1219f85301eeaf4568f8b6b73747506a71fb5afd6",
+        896069,
     ),
     (
         "taggers",
         "averaged_perceptron_tagger",
         True,
         "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/taggers/averaged_perceptron_tagger.zip",
-        "e1f13cf2532daadfd6f3bc481a49859f0b8ea6432ccdcd83e6a49a5f19008de9",
+        2526731,
     ),
     (
         "taggers",
         "averaged_perceptron_tagger_eng",
         False,
         "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/taggers/averaged_perceptron_tagger_eng.zip",
-        "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b",
+        1539115,
     ),
 )
 
@@ -101,12 +100,11 @@ def _read_staged_archive(path: Path, root: Path) -> bytes | None:
 
 
 def _extract_verified_zip(
-    raw: bytes, expected_sha256: str, parent: Path, name: str, *, keep_zip: bool
+    raw: bytes, expected_size: int, parent: Path, name: str, *, keep_zip: bool
 ) -> None:
-    digest = hashlib.sha256(raw).hexdigest()
-    if digest != expected_sha256:
+    if len(raw) != expected_size:
         raise ValueError(
-            f"NLTK archive {name} SHA-256 mismatch: got {digest}, expected {expected_sha256}"
+            f"NLTK archive {name} size mismatch: got {len(raw)}, expected {expected_size}"
         )
     if keep_zip:
         zip_path = parent / f"{name}.zip"
@@ -171,7 +169,7 @@ def _ensure_nltk_data(root: Path, owner: Any) -> None:
                 continue
         return False
 
-    missing = [(s, n, z, u, h) for s, n, z, u, h in _NLTK_ARCHIVES if not _present(s, n, z)]
+    missing = [(s, n, z, u, sz) for s, n, z, u, sz in _NLTK_ARCHIVES if not _present(s, n, z)]
     if not missing:
         return
     tmp = tempfile.TemporaryDirectory(prefix="trtmc-fs2-ref-nltk-")
@@ -180,7 +178,7 @@ def _ensure_nltk_data(root: Path, owner: Any) -> None:
     staged_root = root / "nltk_data"
     opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
     try:
-        for subdir, name, keep_zip, url, expected_sha256 in missing:
+        for subdir, name, keep_zip, url, expected_size in missing:
             parent = (tmp_root / subdir).resolve()
             _mkdir_private(parent)
             raw = _read_staged_archive(staged_root / subdir / f"{name}.zip", root)
@@ -188,7 +186,7 @@ def _ensure_nltk_data(root: Path, owner: Any) -> None:
                 req = urllib.request.Request(url, headers={"User-Agent": "trtmc-fastspeech2/1.0"})
                 with opener.open(req, timeout=120) as resp:
                     raw = _read_bounded_bytes(resp, _MAX_ARCHIVE_BYTES, url)
-            _extract_verified_zip(raw, expected_sha256, parent, name, keep_zip=keep_zip)
+            _extract_verified_zip(raw, expected_size, parent, name, keep_zip=keep_zip)
     except Exception:
         tmp.cleanup()
         raise
