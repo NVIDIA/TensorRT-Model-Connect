@@ -14,7 +14,7 @@ def test_model_type_owns_audio_reconstruction():
     assert support is not None
     assert support.tasks == ("audio_to_audio",)
     assert support.default_task == "audio_to_audio"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_architecture_owns_audio_reconstruction():

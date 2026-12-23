@@ -143,7 +143,8 @@ def test_loads_bfloat16_kernel_as_contiguous_float32(tmp_path):
     np.testing.assert_array_equal(kernel, [0.25, -1.5, 2.0])
 
 
-def test_build_serializes_towers_independently(tmp_path, config, processor, monkeypatch):
+@pytest.mark.parametrize("precision", ["fp16", "fp32", "FP16"])
+def test_build_serializes_towers_independently(tmp_path, config, processor, monkeypatch, precision):
     (tmp_path / "config.json").write_text(json.dumps(config))
     (tmp_path / "preprocessor_config.json").write_text(json.dumps(processor))
     checkpoint = object()
@@ -156,10 +157,11 @@ def test_build_serializes_towers_independently(tmp_path, config, processor, monk
         output_path=tmp_path / "model.bundle",
         family="vibevoice_acoustic_tokenizer",
         task="audio_to_audio",
-        precision="fp32",
+        precision=precision,
     ), writer)
-    assert compile_tower.call_args_list == [call(checkpoint, False, "encoder"),
-                                          call(checkpoint, False, "decoder")]
+    work = precision.lower()
+    assert compile_tower.call_args_list == [call(checkpoint, False, "encoder", work),
+                                          call(checkpoint, False, "decoder", work)]
     assert writer.add_bytes.call_args_list == [call("encode.plan", memoryview(b"engine")),
                                                call("decode.plan", memoryview(b"engine"))]
 
@@ -188,3 +190,56 @@ def test_rejects_unsupported_build_requests_before_loading_weights(tmp_path, ove
     expected = NotImplementedError if overrides.get("dynamic_kv_cache") else ValueError
     with pytest.raises(expected, match=error):
         model.build(BuildRequest(**arguments), None)
+
+
+@pytest.mark.trt
+def test_fp16_block_keeps_float32_residual_stream():
+    import tensorrt as trt
+    import torch
+
+    width, frames = 16, 40
+    rng = np.random.default_rng(0)
+    tensors = {
+        name: (rng.standard_normal(shape) * (0.5 if name.endswith("weight") else 0.1)).astype(
+            np.float32
+        )
+        for name, shape in model._block_tensors("block", width).items()
+    }
+
+    class Weights:
+        def float32(self, name):
+            return tensors[name]
+
+    source = (rng.standard_normal((1, width, 1, frames)) * 300).astype(np.float32)
+    results = {}
+    logger = trt.Logger(trt.Logger.WARNING)
+    for precision in ("fp32", "fp16"):
+        builder = trt.Builder(logger)
+        network = builder.create_network(
+            1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+        )
+        config = builder.create_builder_config()
+        config.clear_flag(trt.BuilderFlag.TF32)
+        graph = model.Graph(trt, network, Weights(), precision)
+        x = network.add_input("x", trt.float32, source.shape)
+        y = graph.block(x, "block", width)
+        # The residual stream is float32 in both precisions, so large inputs survive.
+        assert y.dtype == trt.float32
+        y.name = "y"
+        network.mark_output(y)
+        plan = builder.build_serialized_network(network, config)
+        assert plan is not None
+        engine = trt.Runtime(logger).deserialize_cuda_engine(plan)
+        context = engine.create_execution_context()
+        inputs = torch.as_tensor(source, device="cuda")
+        outputs = torch.empty_like(inputs)
+        assert context.set_tensor_address("x", inputs.data_ptr())
+        assert context.set_tensor_address("y", outputs.data_ptr())
+        stream = torch.cuda.current_stream()
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        results[precision] = outputs.cpu().numpy()
+    assert np.isfinite(results["fp16"]).all()
+    update = results["fp32"] - source
+    error = np.linalg.norm(results["fp16"] - results["fp32"]) / np.linalg.norm(update)
+    assert error < 5e-3, error

@@ -18,10 +18,14 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import mark_loaded, record_evidence
 
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads(
-    (ROOT / "manifests/vibevoice-acoustic-tokenizer.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+# One manifest per precision; they share the checkpoint and its pinned revision.
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+MANIFEST = next(item for item in MANIFESTS if item["precision"] == "fp32")
+MANIFEST_OF = {case["name"]: item for item in MANIFESTS for case in item["testcases"]}
+CASES = {case["name"]: case for item in MANIFESTS for case in item["testcases"]}
 FAMILY = MANIFEST["family"]
 SAMPLE_RATE = 24000
 HOP = 3200
@@ -48,7 +52,7 @@ def selected_case(request, case_name):
     cases = _filters(request.config, "--e2e-testcase")
     if not models and not cases:
         pytest.skip("direct E2E requires an explicit selection")
-    aliases = {FAMILY, MANIFEST["name"]}
+    aliases = {FAMILY, *(item["name"] for item in MANIFESTS)}
     if models and not models & (aliases | set(CASES)):
         pytest.skip("selected a different model family")
     eligible = set(CASES) if not models or models & aliases else models & set(CASES)
@@ -104,8 +108,7 @@ def _input(case, path):
     return _read_waveform(path, SAMPLE_RATE)
 
 
-@pytest.fixture(scope="session")
-def prepared_bundle(tmp_path_factory):
+def _snapshot():
     from huggingface_hub import hf_hub_download
 
     snapshot = Path(hf_hub_download(
@@ -113,25 +116,42 @@ def prepared_bundle(tmp_path_factory):
     )).parent
     for filename in ("model.safetensors", "preprocessor_config.json"):
         assert (snapshot / filename).is_file(), f"cached checkpoint is missing {filename}"
-    bundle = tmp_path_factory.mktemp("vibevoice-acoustic") / MANIFEST["bundle"]
-    build(BuildRequest(
-        model_dir=snapshot,
-        output_path=bundle,
-        family=FAMILY,
-        task=MANIFEST["task"],
-        precision=MANIFEST["precision"],
-        tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-    ))
-    assert bundle.is_file()
-    return snapshot, bundle
+    return snapshot
 
 
 @pytest.fixture(scope="session")
-def reference_model(prepared_bundle):
+def prepared_bundles(tmp_path_factory):
+    """The bundle of each manifest, built once per session on first use."""
+    bundles = {}
+
+    def prepare(manifest):
+        if manifest["name"] not in bundles:
+            assert (manifest["hf_id"], manifest["hf_revision"]) == (
+                MANIFEST["hf_id"], MANIFEST["hf_revision"]
+            )
+            snapshot = _snapshot()
+            bundle = tmp_path_factory.mktemp("vibevoice-acoustic") / manifest["bundle"]
+            build(BuildRequest(
+                model_dir=snapshot,
+                output_path=bundle,
+                family=FAMILY,
+                task=manifest["task"],
+                precision=manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+            ))
+            assert bundle.is_file()
+            bundles[manifest["name"]] = snapshot, bundle
+        return bundles[manifest["name"]]
+
+    return prepare
+
+
+@pytest.fixture(scope="session")
+def reference_model():
     import torch
     from transformers import AutoFeatureExtractor, VibeVoiceAcousticTokenizerModel
 
-    snapshot, _ = prepared_bundle
+    snapshot = _snapshot()
     assert torch.cuda.is_available(), "selected E2E requires a CUDA GPU"
     extractor = AutoFeatureExtractor.from_pretrained(snapshot, local_files_only=True)
     model = VibeVoiceAcousticTokenizerModel.from_pretrained(
@@ -193,17 +213,22 @@ def test_e2e(tmp_path, case_name, selected_case, request, monkeypatch):
     input_path = tmp_path / f"{case_name}.wav"
     waveform = _input(selected_case, input_path)
     record_evidence("inputs", {"audio": input_path, "sample_count": waveform.size})
-    _, bundle = request.getfixturevalue("prepared_bundle")
+    _, bundle = request.getfixturevalue("prepared_bundles")(MANIFEST_OF[case_name])
     native = _native(bundle, input_path, tmp_path / "native.f32")
     mark_loaded()
     extractor, model = request.getfixturevalue("reference_model")
     reference, unnormalized = _reference(extractor, model, waveform, monkeypatch)
     assert native.size == reference.size == waveform.size
     error = _errors(native, reference)
-    # Calibration on GB300 with TensorRT 11.5 and Transformers 5.2:
+    # FP32 calibration on GB300 with TensorRT 11.5 and Transformers 5.2:
     # 2 independent builds x 2 input clips, worst relative L2 8.82e-6 and
     # worst absolute error 1.74e-5. Across the same clips, bypassing
     # normalization or shifting alignment gave relative L2 >= 0.466.
+    # The fp16 bounds are in the fp16 manifest: over two runs on B200 and B300 the
+    # speech case measured relative L2 <= 8.5e-3 and absolute error <= 0.032, the
+    # sweep <= 5.1e-3 and <= 1.1e-3 (16 held-out LibriSpeech clips:
+    # worst relative L2 3.8e-3, absolute error 8.2e-3).
+    print(f"{case_name}: relative L2 {error[0]:.3g}, max absolute error {error[1]:.3g}")
     assert error[0] <= selected_case["relative_l2_max"], error
     assert error[1] <= selected_case["max_abs_max"], error
     controls = {
@@ -252,6 +277,15 @@ def test_fixture_inputs_are_nonempty_canonical_wavs(tmp_path):
         assert np.max(np.abs(waveform)) > 0.01
         assert path.read_bytes()[36:40] == b"data"
     assert lengths == {HOP - 1, 224000 - 1}
+
+
+def test_every_manifest_shares_the_checkpoint_and_names_its_cases():
+    assert sorted(item["precision"] for item in MANIFESTS) == ["fp16", "fp32"]
+    for item in MANIFESTS:
+        assert (item["hf_id"], item["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+        for case in item["testcases"]:
+            assert case["premerge"] is True
+            assert case["name"].startswith(item["name"] + "-")
 
 
 def test_wav_preview_saturates_finite_values_before_scaling(tmp_path):
