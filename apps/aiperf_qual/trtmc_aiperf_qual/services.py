@@ -1265,6 +1265,8 @@ def serving(environment: Environment, model: dict[str, Any], backend: str, out: 
                "--records", str(out / "records.jsonl"), "--scratch", str(out / "scratch")]
     if operation := model.get("operation"):
         command += ["--operation", operation]
+    for key, value in (model.get("catalog_request") or {}).items():
+        command += ["--set", f"request.{key}={json.dumps(value)}"]
     reference = model["reference"]
     if reference.get("latent_adapter"):
         command += ["--latent-replay-adapter", str(repo / reference["latent_adapter"])]

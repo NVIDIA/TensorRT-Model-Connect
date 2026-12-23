@@ -4,3 +4,29 @@
 # CpmAntTokenizer requires rjieba declared in families/cpmant/requirements.txt.
 reference:
   requirements: families/cpmant/requirements.txt
+
+# The CPM-Ant 10B bundle compiles with max_sequence_length=128 (shorter than MMLU-0shot prompts);
+# qualify deterministic Chinese continuation parity over trtmc_task within the 128-token budget.
+absolute: [cpmant_continuation_parity]
+benchmarks:
+  cpmant_continuation_parity:
+    suite: cpmant-continuation-parity
+    metric: text_parity
+    gate: {max_distance: 0.05}
+    suite_definition:
+      suite: cpmant-short-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: weather
+            request: {prompt: "今天天气不错，", max_new_tokens: 16, temperature: 0.0}
+          - id: science
+            request: {prompt: "人工智能技术在医疗领域的应用包括", max_new_tokens: 16, temperature: 0.0}
+          - id: autumn
+            request: {prompt: "秋天到了，树叶渐渐变黄，", max_new_tokens: 16, temperature: 0.0}
+          - id: history
+            request: {prompt: "丝绸之路是古代连接东西方的重要", max_new_tokens: 16, temperature: 0.0}
+      selection: {method: first, count: 4}
+performance:
+  suite: {from_benchmark: cpmant-continuation-parity}

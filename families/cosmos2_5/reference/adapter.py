@@ -34,6 +34,8 @@ class Adapter:
             with_kwargs=True,
         )
         self.frames = int(spec.options.get("num_frames") or 9)
+        self.height = int(spec.options.get("height") or 0)
+        self.width = int(spec.options.get("width") or 0)
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
         import cv2
@@ -45,8 +47,8 @@ class Adapter:
         else:
             img = self.host.load_image(str(self.host.required(request, "image_path"))).convert("RGB")
             pil_frames = [img] * int(request.get("num_frames") or self.frames)
-        height = int(request.get("height") or pil_frames[0].height)
-        width = int(request.get("width") or pil_frames[0].width)
+        height = int(request.get("height") or self.height or pil_frames[0].height)
+        width = int(request.get("width") or self.width or pil_frames[0].width)
         raw_frames = [
             np.asarray(frame.resize((width, height)) if frame.size != (width, height) else frame, dtype=np.uint8)
             for frame in pil_frames

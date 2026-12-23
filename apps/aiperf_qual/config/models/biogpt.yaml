@@ -3,3 +3,29 @@
 
 reference:
   requirements: families/biogpt/requirements.txt
+
+# BioGptTokenizer depends on sacremoses unavailable in the AIPerf client venv; qualify deterministic
+# biomedical continuation parity over trtmc_task where both sides use BioGpt's native tokenizer.
+absolute: [biogpt_continuation_parity]
+benchmarks:
+  biogpt_continuation_parity:
+    suite: biogpt-continuation-parity
+    metric: text_parity
+    gate: {max_distance: 0.05}
+    suite_definition:
+      suite: biogpt-biomedical-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: covid
+            request: {prompt: "COVID-19 is", max_new_tokens: 16, temperature: 0.0}
+          - id: insulin
+            request: {prompt: "Insulin resistance is associated with", max_new_tokens: 16, temperature: 0.0}
+          - id: tumor
+            request: {prompt: "The role of p53 in cancer progression", max_new_tokens: 16, temperature: 0.0}
+          - id: antibiotic
+            request: {prompt: "Antibiotic resistance in hospital settings", max_new_tokens: 16, temperature: 0.0}
+      selection: {method: first, count: 4}
+performance:
+  suite: {from_benchmark: biogpt-continuation-parity}

@@ -5,3 +5,29 @@
 reference:
   adapter: families/xlstm/reference/adapter.py
   mode: eager
+
+# The xLSTM-7B bundle compiles with max_sequence_length=128 (shorter than MMLU-0shot prompts);
+# qualify deterministic greedy continuation parity over trtmc_task within the 128-token budget.
+absolute: [xlstm_continuation_parity]
+benchmarks:
+  xlstm_continuation_parity:
+    suite: xlstm-continuation-parity
+    metric: text_parity
+    gate: {max_distance: 0.05}
+    suite_definition:
+      suite: xlstm-short-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: solar
+            request: {prompt: "The largest planet in our solar system is", max_new_tokens: 16, temperature: 0.0}
+          - id: water
+            request: {prompt: "Water boils at standard atmospheric pressure at", max_new_tokens: 16, temperature: 0.0}
+          - id: neural
+            request: {prompt: "Recurrent neural networks process sequential data by", max_new_tokens: 16, temperature: 0.0}
+          - id: prime
+            request: {prompt: "The first five prime numbers are", max_new_tokens: 16, temperature: 0.0}
+      selection: {method: first, count: 4}
+performance:
+  suite: {from_benchmark: xlstm-continuation-parity}

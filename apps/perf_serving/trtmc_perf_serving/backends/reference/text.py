@@ -487,6 +487,9 @@ class TextGeneration:
         )
         # max_new_tokens excludes the decoder start token, as TRTMC's budget does: the same work.
         kwargs = {**gen_kwargs, **language}
+        gen_cfg = getattr(self.model, "generation_config", None)
+        if getattr(gen_cfg, "stop_strings", None) and "tokenizer" not in kwargs:
+            kwargs["tokenizer"] = self.tokenizer
         if self.static_cache:
             try:
                 output, model_ms = timed(

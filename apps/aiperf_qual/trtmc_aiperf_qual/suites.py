@@ -696,7 +696,7 @@ def unstated_defaults(request: Mapping[str, Any], operation: str | None = None,
     problems = [field for field in MODEL_DEFAULT_FIELDS if request.get(field) in (-1, -1.0)]
     if operation == "generate_image":
         required = [field for field in ("num_steps", "guidance_scale", "height", "width") if field not in absent]
-        if request.get("media_type") == "video":
+        if request.get("media_type") == "video" and "num_frames" not in absent:
             required.append("num_frames")
         if all(request.get(name) not in (None, "") for name in ("min_guidance_scale", "max_guidance_scale")):
             required.remove("guidance_scale")  # a per-frame guidance range (Stable Video Diffusion) states it

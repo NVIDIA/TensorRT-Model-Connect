@@ -175,6 +175,10 @@ def _suite(
     )
     if catalog_request and on_catalog:
         suite["request"] = {**dict(catalog_request), **dict(suite.get("request") or {})}
+    elif catalog_request:
+        suppressed = {k: None for k, v in catalog_request.items() if v is None}
+        if suppressed:
+            suite["request"] = {**suppressed, **dict(suite.get("request") or {})}
     return suite
 
 
