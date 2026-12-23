@@ -67,7 +67,7 @@ def test_pretokenized_encoders_and_task_request_overrides_resolve(tmp_path: Path
         "vela3-fast-backbone",
     ):
         resolved = resolve_model(profile, env)
-        assert resolved["absolute"][0]["suite_definition"]["pretokenize"] is True
+        assert resolved["absolute"][0]["pretokenize"] is True
 
     emu3 = resolve_model("emu3-chat-hf", env)
     assert emu3["absolute"][0]["suite_definition"]["letterbox"] == {"image": [512, 512]}

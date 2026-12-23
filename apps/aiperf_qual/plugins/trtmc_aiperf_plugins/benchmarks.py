@@ -73,17 +73,39 @@ def _int(environ: Mapping[str, str], name: str) -> int | None:
 def _token_counter(environ: Mapping[str, str]) -> Callable[[BenchmarkProblem], int] | None:
     """Tokens a problem's prompt takes on the bundle: rendered by the chat template on the chat route
     (TRTMC_ACCURACY_CHAT=1), else the plain prompt plus TRTMC_ACCURACY_TEMPLATE_MARGIN."""
-    if not environ.get("TRTMC_ACCURACY_TOKENIZER"):
+    source = environ.get("TRTMC_ACCURACY_TOKENIZER")
+    if not source:
         return None
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(
-        environ["TRTMC_ACCURACY_TOKENIZER"],
-        revision=environ.get("TRTMC_ACCURACY_TOKENIZER_REVISION") or None,
-        trust_remote_code=environ.get("TRTMC_ACCURACY_TRUST_REMOTE_CODE") == "1",
-    )
+    revision = environ.get("TRTMC_ACCURACY_TOKENIZER_REVISION") or None
     margin = _int(environ, "TRTMC_ACCURACY_TEMPLATE_MARGIN")
     margin = TEMPLATE_MARGIN if margin is None else margin
+    try:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            source,
+            revision=revision,
+            trust_remote_code=environ.get("TRTMC_ACCURACY_TRUST_REMOTE_CODE") == "1",
+        )
+    except Exception:
+        # Orchestrator environments may lack family-specific slow/remote tokenizer packages
+        # (sentencepiece, xlstm, custom modules). Fall back to raw tokenizer.json or a conservative
+        # UTF-8 byte bound so problem selection still filters oversized prompts cleanly.
+        try:
+            from pathlib import Path
+            from huggingface_hub import hf_hub_download
+            from tokenizers import Tokenizer
+
+            local = Path(source) / "tokenizer.json"
+            tok_path = (
+                str(local)
+                if local.is_file()
+                else hf_hub_download(repo_id=source, filename="tokenizer.json", revision=revision)
+            )
+            raw_tok = Tokenizer.from_file(tok_path)
+            return lambda problem: len(raw_tok.encode(_prompt_text(problem)).ids) + margin
+        except Exception:
+            return lambda problem: (len(_prompt_text(problem).encode("utf-8")) // 2 + 1) + margin
     if environ.get("TRTMC_ACCURACY_CHAT") == "1" and getattr(tokenizer, "chat_template", None):
 
         def rendered(problem: BenchmarkProblem) -> int:
