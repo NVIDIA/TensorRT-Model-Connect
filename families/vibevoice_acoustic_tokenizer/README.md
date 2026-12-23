@@ -35,3 +35,33 @@ A float16 residual stream was both slower and less accurate, so it stays float32
 
 See [ASSET_LICENSES.md](../../ASSET_LICENSES.md)
 for the owned test audio.
+
+## FP8 quantization study (not shipped)
+
+FP8 was measured and is not offered: it is no faster than the fp16 default on B200 or
+B300, and the waveform error against Transformers FP32 grows about 20x. The only gain is
+a smaller plan.
+
+Recipe: both feed-forward linears (`ffn.linear1`, `ffn.linear2`, run as 1x1
+convolutions) of every encoder and decoder block, 104 layers, as
+`Quantize -> Dequantize(fp16) -> Convolution` with an FP8 weight (per-output-channel
+scale `amax / 448`, computed at build time) and a static per-tensor input scale (max of
+`|input| / 448` over 16 LibriSpeech clean validation clips). The depthwise mixers,
+norms, the stem and the heads stayed fp16. The plans run FP8 implicit-GEMM kernels
+(about 60% of the profiled time is in layers that read FP8 tensors).
+
+TensorRT 11.5, encoder plus decoder, 16 held-out LibriSpeech test-clean clips against
+Transformers FP32:
+
+| Item | fp16 (default) | FP8 all | FP8 decoder only | FP8 encoder only |
+|---|---|---|---|---|
+| 70 hops, B200 | 4.41 ms | 4.33 ms (1.02x) | 4.35 ms (1.01x) | 4.37 ms (1.01x) |
+| 70 hops, B300 | 4.20 ms | 4.16 ms (1.01x) | 4.20 ms (1.00x) | 4.19 ms (1.00x) |
+| Plans (encoder + decoder) | 658 + 658 MiB | 371 + 371 MiB | 658 + 371 MiB | 371 + 658 MiB |
+| Relative L2, mean / worst clip | 0.17% / 0.37% | 4.1% / 9.6% | 3.3% / 6.6% | 2.3% / 5.7% |
+| SNR of the output against the input, mean | 7.39 dB | 7.35 dB | 7.35 dB | not measured |
+| Non-finite values | 0 | 0 | 0 | 0 |
+
+The reconstruction is lossy anyway (the FP32 reference reaches 7.39 dB SNR against the
+input), so FP8 moves that metric little (worst clip -0.54 dB), but the output departs
+from the reference by 3% to 10%, which is not a small loss for a 0% to 2% speed change.
