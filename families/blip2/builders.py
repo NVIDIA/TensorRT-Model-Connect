@@ -18,7 +18,8 @@ WORK_TYPES = {"fp16": np.float16, "fp32": np.float32}
 
 
 class Graph:
-    def __init__(self, weights, verbose, precision="fp32"):
+    def __init__(self, weights, verbose, precision="fp32", quant=None):
+        self.quant = quant
         self.dtype = WORK_TYPES[precision]
         self.work = trt.float16 if self.dtype == np.float16 else trt.float32
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -29,6 +30,8 @@ class Graph:
         self.options = self.builder.create_builder_config()
         self.options.builder_optimization_level = 3
         self.options.clear_flag(trt.BuilderFlag.TF32)
+        if quant is not None:
+            quant.configure(self.options)
         self.weights = weights
 
     def const(self, x, dtype=None):
@@ -51,13 +54,14 @@ class Graph:
     def mul(self, a, b):
         return self.net.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
-    def linear(self, x, name):
+    def linear(self, x, name, key=None):
+        """``x @ W^T + b``; ``key`` names a projection the quantization context may take."""
+        weight = self.weights[name + ".weight"]
+        matmul = None
+        if self.quant is not None and key is not None:
+            matmul = self.quant.matmul(key, weight)
         return g.add_linear(
-            self.net,
-            x,
-            self.weights[name + ".weight"],
-            self.weights.get(name + ".bias"),
-            dtype=self.dtype,
+            self.net, x, weight, self.weights.get(name + ".bias"), dtype=self.dtype, matmul=matmul
         )
 
     def norm(self, x, name, eps):
@@ -184,8 +188,9 @@ def build_vision(weights, config, verbose=False, precision="fp32"):
     return graph.finish()
 
 
-def build_decoder(weights, config, length, verbose=False, precision="fp32"):
-    graph = Graph(weights, verbose, precision)
+def build_decoder(weights, config, length, verbose=False, precision="fp32", quant=None):
+    """The OPT decoder; ``quant`` (a ``quantization.QuantContext``) quantizes its projections."""
+    graph = Graph(weights, verbose, precision, quant)
     net = graph.net
     cfg = config["text_config"]
     width = cfg["hidden_size"]
@@ -218,15 +223,20 @@ def build_decoder(weights, config, length, verbose=False, precision="fp32"):
     for index in range(cfg["num_hidden_layers"]):
         name = prefix + f".layers.{index}"
         normalized = graph.norm(hidden, name + ".self_attn_layer_norm", 1e-5)
+        key = f"layer.{index}."
         q, k, v = [
-            graph.linear(normalized, name + ".self_attn." + x)
+            graph.linear(normalized, name + ".self_attn." + x, key + x)
             for x in ("q_proj", "k_proj", "v_proj")
         ]
         attended = graph.attention(q, k, v, cfg["num_attention_heads"], mask)
-        hidden = graph.add(hidden, graph.linear(attended, name + ".self_attn.out_proj"))
-        inner = graph.linear(graph.norm(hidden, name + ".final_layer_norm", 1e-5), name + ".fc1")
+        hidden = graph.add(
+            hidden, graph.linear(attended, name + ".self_attn.out_proj", key + "out_proj")
+        )
+        inner = graph.linear(
+            graph.norm(hidden, name + ".final_layer_norm", 1e-5), name + ".fc1", key + "fc1"
+        )
         inner = net.add_activation(inner, trt.ActivationType.RELU).get_output(0)
-        hidden = graph.add(hidden, graph.linear(inner, name + ".fc2"))
+        hidden = graph.add(hidden, graph.linear(inner, name + ".fc2", key + "fc2"))
     hidden = graph.norm(hidden, prefix + ".final_layer_norm", 1e-5)
     selected = net.add_gather(hidden, last, 0).get_output(0)
     logits = g.add_linear(

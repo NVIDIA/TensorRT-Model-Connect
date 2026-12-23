@@ -19,7 +19,6 @@ def build(request, writer):
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.dynamic_kv_cache
         or request.image_height is not None
@@ -30,6 +29,11 @@ def build(request, writer):
         raise NotImplementedError(
             "BLIP-2 supports one fp16 or fp32 image/question at its native image resolution"
         )
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"BLIP-2 quantization must be none or fp8, not {quantization!r}")
+    if quantization != "none" and precision != "fp16":
+        raise NotImplementedError("BLIP-2 quantization requires precision fp16")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("blip2 does not support max_prefill_tokens")
     from transformers import AutoConfig, AutoProcessor
@@ -69,6 +73,11 @@ def build(request, writer):
         with safe_open(str(directory / shard), framework="pt", device="cpu") as handle:
             for key in handle.keys():
                 weights[key] = handle.get_tensor(key).float().numpy()
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(cfg, weights, quantization)
     processor = AutoProcessor.from_pretrained(directory, use_fast=False)
     generation = json.loads((directory / "generation_config.json").read_text())
     eos = generation["eos_token_id"]
@@ -76,7 +85,7 @@ def build(request, writer):
     writer.set_header(family="blip2", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan", build_vision(weights, cfg, request.verbose, precision))
     writer.add_bytes(
-        "decoder.plan", build_decoder(weights, cfg, length, request.verbose, precision)
+        "decoder.plan", build_decoder(weights, cfg, length, request.verbose, precision, quant)
     )
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
