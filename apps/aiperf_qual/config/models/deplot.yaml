@@ -6,10 +6,20 @@ reference:
   precision: fp32
   mode: eager
 
-# DePlot's compiled header raster is fixed to the published chart-to-table question.
-absolute:
-  - name: ocrbench_text
-    request:
-      prompt: "Generate underlying data table of the figure below:"
-      max_new_tokens: 128
-      temperature: 0.0
+absolute: [deplot_chart_table_parity]
+benchmarks:
+  deplot_chart_table_parity:
+    suite: deplot-chart-table-parity
+    metric: family_parity
+    gate:
+      checker: families.deplot.reference.validation:check_deplot_table_parity
+      max_relative_error: 0.02
+    suite_definition:
+      suite: deplot-chart-fixture-1
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/deplot/reference/inputs.py
+      selection: {method: first, count: 1}
+performance:
+  suite: {from_benchmark: deplot-chart-table-parity}

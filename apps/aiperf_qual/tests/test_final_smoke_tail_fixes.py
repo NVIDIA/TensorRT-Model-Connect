@@ -32,9 +32,10 @@ def test_final_smoke_tail_profiles_resolve(tmp_path: Path) -> None:
 
     deplot = resolve_model("deplot", env)
     assert deplot["reference"]["adapter"] == "families/deplot/reference/adapter.py"
+    assert deplot["absolute"][0]["suite"] == "deplot-chart-table-parity"
     assert (
-        deplot["absolute"][0]["suite_definition"]["request"]["prompt"]
-        == "Generate underlying data table of the figure below:"
+        deplot["absolute"][0]["gate"]["checker"]
+        == "families.deplot.reference.validation:check_deplot_table_parity"
     )
 
     higgs = resolve_model("higgs-tts-2-3b-base", env)
@@ -42,10 +43,15 @@ def test_final_smoke_tail_profiles_resolve(tmp_path: Path) -> None:
 
     dia = resolve_model("dia-1.6b-0626", env)
     assert dia["supplementary"] == []
-    assert dia["absolute"][0]["suite"] == "dia-dialogue-audio-parity"
+    assert dia["absolute"][0]["suite"] == "dia-dialogue-waveform-parity"
+    assert (
+        dia["absolute"][0]["gate"]["checker"]
+        == "families.dia.reference.validation:check_dia_waveform_parity"
+    )
 
     diar = resolve_model("nemotron-3-diarization", env)
     assert diar["absolute"][0]["suite_definition"]["source"]["audio_sample_rate"] == 16000
+    assert diar["absolute"][0]["suite_definition"]["request"] == {}
 
     fuyu = resolve_model("fuyu-8b-bf16", env)
     req = fuyu["absolute"][0]["suite_definition"]["request"]

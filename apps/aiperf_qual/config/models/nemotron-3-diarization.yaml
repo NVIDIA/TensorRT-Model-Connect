@@ -24,5 +24,6 @@ benchmarks:
         audio_sample_rate: 16000
       selection: {method: seeded, count: 20}
       fields: {audio: audio_path}
+      request: {}
 performance:
   suite: {from_benchmark: diarization-logit-parity}

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """DePlot official Transformers Pix2Struct reference adapter,
-matching families/deplot/tests/test_e2e.py."""
+resolving the pinned Arial font at startup (matching families/deplot/tests/test_e2e.py)."""
 
 from __future__ import annotations
 
@@ -10,12 +10,29 @@ from pathlib import Path
 from typing import Any, Mapping
 
 DEFAULT_PROMPT = "Generate underlying data table of the figure below:"
+FONT_REPO_ID = "ybelkada/fonts"
+FONT_REVISION = "7f29c3755a0de4c552c4b474cef01d10eb3d5e8b"
 
 
 def _checkpoint_dir(spec: Any) -> Path:
     from tensorrt_model_connect.model_support import resolve_model
 
     return resolve_model(spec.model, spec.revision)
+
+
+def _pinned_font_path() -> str:
+    from huggingface_hub import hf_hub_download
+    from tensorrt_model_connect.model_support import _hub_offline
+
+    local_only = {"local_files_only": True} if _hub_offline() else {}
+    return str(
+        hf_hub_download(
+            repo_id=FONT_REPO_ID,
+            revision=FONT_REVISION,
+            filename="Arial.TTF",
+            **local_only,
+        )
+    )
 
 
 class Adapter:
@@ -25,6 +42,7 @@ class Adapter:
 
         self.spec, self.host, self.torch = spec, host, torch
         root = _checkpoint_dir(spec)
+        self.font_path = _pinned_font_path()
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         self.processor = AutoProcessor.from_pretrained(
@@ -51,7 +69,12 @@ class Adapter:
             raise self.host.Error(
                 f"max_new_tokens must be an integer in [1, 512], got {raw_tokens!r}"
             )
-        inputs = self.processor(images=image, text=prompt, return_tensors="pt").to(self.spec.device)
+        inputs = self.processor.image_processor.preprocess(
+            images=image,
+            header_text=prompt,
+            font_path=self.font_path,
+            return_tensors="pt",
+        ).to(self.spec.device)
 
         def run():
             with torch.inference_mode():

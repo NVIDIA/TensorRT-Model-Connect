@@ -7,34 +7,35 @@ reference:
   precision: fp32
   mode: eager
 
-# Dia requires explicit [S1]/[S2] speaker tags on both TRTMC and the native reference; plain untagged
-# SeedTTS prompts produce silence on both sides.
+# Dia requires explicit [S1]/[S2] speaker tags on both TRTMC and the native reference; validate
+# content-sensitive deterministic FP32 waveform parity rather than untagged SeedTTS inputs.
 supplementary: []
-absolute: [dia_audio_parity]
+absolute: [dia_waveform_parity]
 benchmarks:
-  dia_audio_parity:
-    suite: dia-dialogue-audio-parity
-    metric: audio_parity
+  dia_waveform_parity:
+    suite: dia-dialogue-waveform-parity
+    metric: family_parity
     gate:
-      min_duration_ratio: 0.95
-      max_duration_ratio: 1.05
-      min_rms_ratio: 0.85
-      max_rms_ratio: 1.15
-      max_log_spectral_distance: 2.0
+      checker: families.dia.reference.validation:check_dia_waveform_parity
+      keep_artifacts: true
+      sample_rate: 44100
+      min_rms: 0.005
+      min_cosine: 0.999
+      max_abs_error: 0.01
     suite_definition:
       suite: dia-dialogue-prompts
       version: 1
       source:
         kind: inline
         records:
-          - id: hello
-            request: {prompt: "[S1] Hello! It is great to see you today.", max_new_tokens: 128}
+          - id: welcome
+            request: {prompt: "[S1] Hello, welcome to our show.", max_new_tokens: 48}
           - id: weather
-            request: {prompt: "[S1] The weather is clear and bright this morning. [S2] Yes, let us go for a walk.", max_new_tokens: 128}
+            request: {prompt: "[S1] The weather is beautiful today.", max_new_tokens: 48}
+          - id: dialogue
+            request: {prompt: "[S1] How are you? [S2] I am doing well.", max_new_tokens: 48}
           - id: train
-            request: {prompt: "[S1] The express train arrives at platform seven in five minutes.", max_new_tokens: 128}
-          - id: music
-            request: {prompt: "[S1] She played a short melody on the acoustic piano.", max_new_tokens: 128}
+            request: {prompt: "[S1] The express train arrives at platform seven.", max_new_tokens: 48}
       selection: {method: first, count: 4}
 performance:
-  suite: {from_benchmark: dia-dialogue-audio-parity}
+  suite: {from_benchmark: dia-dialogue-waveform-parity}

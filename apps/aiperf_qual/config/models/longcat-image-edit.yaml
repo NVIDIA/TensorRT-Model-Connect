@@ -5,3 +5,6 @@
 reference:
   adapter: families/longcat_image/reference/adapter.py
   mode: eager
+request:
+  height: null
+  width: null
