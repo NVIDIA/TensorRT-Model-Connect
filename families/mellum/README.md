@@ -61,3 +61,78 @@ the host and back every step.
   may leave the FP32 text after one near tie, so it is not compared token by
   token. `mellum2.1-12b-thinking` (fp32, premerge) matches the FP32
   `transformers` greedy tokens exactly.
+
+## Quantization
+
+`quantization="fp8"` quantizes the routed experts of the original BF16
+checkpoint at build time, on top of the default bf16 build;
+`--quantization fp8 --precision fp32` stops with an error.
+
+```python
+BuildRequest(
+    model_dir=...,
+    output_path="mellum2.1-12b-thinking-fp8.bundle",
+    family="mellum",
+    task="text_continuation",
+    precision="bf16",
+    max_sequence_length=128,
+    quantization="fp8",
+)
+```
+
+Recipe (W8A8, static per-tensor scales):
+
+- No ModelOpt FP8 checkpoint of Mellum exists; the community FP8 exports use
+  per-channel weight scales and dynamic per-token activations
+  (compressed-tensors), which TensorRT cannot run as an FP8 GEMM, so the
+  weights are quantized from the BF16 checkpoint instead.
+- Quantized: the fused gate/up projection of all 64 experts of every layer
+  (about 61 % of the weights). One weight scale per layer, `max(abs(w)) /
+  448`. Activation scales `amax / 448` were calibrated once with
+  `calibrate_fp8_scales.py` (BF16 model in PyTorch, 384 cnn_dailymail
+  training articles and 111 Python standard library modules, 512 or 1024
+  tokens each, the largest expert input per layer) and are stored in
+  `fp8_activation_scales.json`.
+- Not quantized: the expert down projection, attention, the router, the
+  embedding, `lm_head` and the norms. Measured and not kept: FP8 down
+  projections as well (KL to FP32 0.040 instead of 0.030, 0.79x of bf16 decode
+  on B300 because the FP8 Gather of the second stack is slow there; the
+  last-layer down input also has an amax 400 times the median), and FP8
+  attention q/k/v/o on top (KL +64 %, no decode gain).
+- Graph: the eight selected experts are gathered from a constant of FP8 grid
+  values, then `Quantize(1.0)` and `Dequantize(scale)` to bf16; TensorRT
+  stores the gate/up experts as FP8 and runs the batched expert matmul as an
+  FP8 GEMM (84 FP8 layers in the plan).
+
+Results against the default bf16 build: TensorRT 11.5, `max_sequence_length`
+128, same setup as above, one job per GPU.
+
+| GPU | Decode bf16 / FP8 | Native request bf16 / FP8 |
+|---|---|---|
+| B200 | 4.23 / 3.98 ms (1.06x) | 373 / 351 ms (1.06x) |
+| B300 | 4.15 / 4.44 ms (0.93x) | 364 / 387 ms (0.94x) |
+
+| Engine | KL vs PyTorch BF16 mean / p99 | Top-1 vs BF16 | KL vs PyTorch FP32 mean / p99 | Top-1 vs FP32 | Perplexity |
+|---|---|---|---|---|---|
+| bf16 (default) | 0.016 / 0.17 | 94.7 % | 0.0062 / 0.083 | 96.9 % | 15.44 |
+| FP8 (expert gate/up) | 0.032 / 0.34 | 92.8 % | 0.030 / 0.32 | 92.5 % | 15.47 |
+| FP8, gate/up and down (down of layer 27 bf16) | 0.044 / 0.44 | 90.9 % | 0.040 / 0.41 | 91.4 % | 15.25 |
+
+- Size: plan 15.8 GiB (FP8), 22.6 GiB (bf16). On B300 FP8 decodes slower
+  than bf16 (the FP8 expert Gather runs at half the B200 speed there) and is
+  kept for the smaller plan.
+- NaN scan: no non-finite FP8 logit on B200 or B300 (same inputs as above).
+- E2E (`mellum2.1-12b-thinking-fp8`, premerge): the same teacher-forced
+  check as bf16 with top-1 agreement of at least 95 % and a mean
+  KL(FP32 || engine) of at most 0.006. Measured 0.984 / 0.0026 on B200 and
+  B300 (TensorRT 11.5); activation scales x0.3 give 0.975 / 0.0146 and x0.1
+  give 0.708 / 1.09 (both fail).
+
+### NVFP4 (measured, not shipped)
+
+NVFP4 W4A4 of the expert gate/up projections (block-16 e4m3 scales, every
+expert in one batched GEMM, the eight selected rows picked after it; down
+projection bf16) decodes 1.03x (B200) and 1.15x (B300) faster than FP8 with a
+12.7 GiB plan, but its KL to FP32 is 0.146 (4.9x FP8, top-1 84.3 %,
+perplexity 16.29), above the 2x quality limit for NVFP4. With the down
+projections in NVFP4 as well the KL is 0.220.

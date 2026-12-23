@@ -1,0 +1,32 @@
+{
+  "mellum-h2304-l28-e64-i896-n5991.1511": {
+    "layer.0.experts.gate_up": 0.005301339285714286,
+    "layer.1.experts.gate_up": 0.005336216517857143,
+    "layer.2.experts.gate_up": 0.007882254464285714,
+    "layer.3.experts.gate_up": 0.007428850446428571,
+    "layer.4.experts.gate_up": 0.007986886160714286,
+    "layer.5.experts.gate_up": 0.008440290178571428,
+    "layer.6.experts.gate_up": 0.009486607142857142,
+    "layer.7.experts.gate_up": 0.010951450892857142,
+    "layer.8.experts.gate_up": 0.014927455357142858,
+    "layer.9.experts.gate_up": 0.015415736607142858,
+    "layer.10.experts.gate_up": 0.018415178571428572,
+    "layer.11.experts.gate_up": 0.018694196428571428,
+    "layer.12.experts.gate_up": 0.018136160714285716,
+    "layer.13.experts.gate_up": 0.021623883928571428,
+    "layer.14.experts.gate_up": 0.020089285714285716,
+    "layer.15.experts.gate_up": 0.029157366071428572,
+    "layer.16.experts.gate_up": 0.03473772321428571,
+    "layer.17.experts.gate_up": 0.04045758928571429,
+    "layer.18.experts.gate_up": 0.048828125,
+    "layer.19.experts.gate_up": 0.054966517857142856,
+    "layer.20.experts.gate_up": 0.06110491071428571,
+    "layer.21.experts.gate_up": 0.06277901785714286,
+    "layer.22.experts.gate_up": 0.06668526785714286,
+    "layer.23.experts.gate_up": 0.07087053571428571,
+    "layer.24.experts.gate_up": 0.07645089285714286,
+    "layer.25.experts.gate_up": 0.12667410714285715,
+    "layer.26.experts.gate_up": 0.10714285714285714,
+    "layer.27.experts.gate_up": 0.46651785714285715
+  }
+}
