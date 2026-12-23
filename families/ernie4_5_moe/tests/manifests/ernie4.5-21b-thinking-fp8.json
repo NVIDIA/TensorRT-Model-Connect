@@ -1,0 +1,32 @@
+{
+  "name": "ernie4.5-21b-thinking-fp8",
+  "hf_id": "baidu/ERNIE-4.5-21B-A3B-Thinking",
+  "hf_revision": "4341bb42644d5422859509fa25d41544c57181f8",
+  "bundle": "ernie4.5-21b-thinking-fp8.bundle",
+  "family": "ernie4_5_moe",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "ernie4.5-21b-thinking-fp8",
+      "premerge": true,
+      "max_new_tokens": 48,
+      "prompts": [
+        "def add(a, b):\n    return",
+        "中国的首都是"
+      ],
+      "teacher_forced_prompts": [
+        "The theory of relativity states that",
+        "import numpy as np\n\n",
+        "Once upon a time, in a small village,",
+        "The main causes of the First World War were",
+        "Water boils at"
+      ],
+      "teacher_forced_top1_min": 0.9,
+      "teacher_forced_kl_mean": 0.09
+    }
+  ]
+}
