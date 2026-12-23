@@ -28,11 +28,12 @@ def test_family_reference_and_requirements_profiles_resolve(tmp_path: Path) -> N
     assert ds["reference"]["requirements"] == "families/deepseek_v4/requirements.txt"
 
     higgs = resolve_model("higgs-tts-2-3b-base", env)
+    assert higgs["reference"]["adapter"] == "families/higgs_audio_v2/reference/adapter.py"
     assert higgs["reference"]["requirements"] == "families/higgs_audio_v2/requirements.txt"
 
     hclx = resolve_model("hyperclovax-seed-think-14b", env)
     assert hclx["reference"]["requirements"] == "families/hyperclovax/requirements.txt"
-    assert hclx["reference"]["trust_remote_code"] is True
+    assert hclx["reference"]["trust_remote_code"] is False
 
     olmo = resolve_model("olmo-hybrid-7b", env)
     assert olmo["reference"]["requirements"] == "families/olmo_hybrid/tests/requirements.txt"

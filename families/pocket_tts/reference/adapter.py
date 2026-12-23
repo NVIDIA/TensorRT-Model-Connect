@@ -40,6 +40,9 @@ class Adapter:
         text = str(self.host.required(request, "prompt"))
 
         def run() -> np.ndarray:
+            import mlx.core as mx
+
+            mx.set_default_device(mx.cpu)
             state = self.model.init_state()
             self.model._run_flow_lm_and_increment_step(
                 model_state=state, audio_conditioning=self.voice

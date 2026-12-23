@@ -2,5 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 reference:
+  adapter: families/higgs_audio_v2/reference/adapter.py
   requirements: families/higgs_audio_v2/requirements.txt
+  precision: fp32
   mode: eager
