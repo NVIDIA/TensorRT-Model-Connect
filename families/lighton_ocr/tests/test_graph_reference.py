@@ -84,19 +84,26 @@ def _run(plan, inputs):
     return {name: _numpy(buffers[name]) for name in outputs}
 
 
-def _compare(actual, expected, absolute):
+# Relative L2 and absolute bounds per build precision: FP32 is exact up to rounding order, BF16
+# carries 8 mantissa bits through the projections, attention and residual stream.
+TOLERANCES = {"fp32": (1e-4, 1.0), "bf16": (3e-2, 20.0)}
+
+
+def _compare(actual, expected, absolute, precision="fp32"):
+    relative_bound, absolute_factor = TOLERANCES[precision]
     assert actual.shape == expected.shape
     assert np.isfinite(actual).all() and np.isfinite(expected).all()
     difference = actual.astype(np.float64) - expected.astype(np.float64)
     relative = np.linalg.norm(difference) / max(np.linalg.norm(expected.astype(np.float64)), 1e-12)
-    assert relative <= 1e-4
-    assert np.abs(difference).max() <= absolute
+    assert relative <= relative_bound
+    assert np.abs(difference).max() <= absolute * absolute_factor
 
 
 @pytest.mark.gpu
 @pytest.mark.trt
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
 @pytest.mark.parametrize("image_shape", [(28, 56), (42, 70)])
-def test_pixtral_and_projector_match_official_even_and_odd_patch_grids(image_shape):
+def test_pixtral_and_projector_match_official_even_and_odd_patch_grids(image_shape, precision):
     torch = _dependencies()
     from transformers import LightOnOcrConfig
     from transformers.models.lighton_ocr.modeling_lighton_ocr import LightOnOcrMultiModalProjector
@@ -119,15 +126,16 @@ def test_pixtral_and_projector_match_official_even_and_odd_patch_grids(image_sha
     side = config.vision_config["image_size"] // config.vision_config["patch_size"]
     rows, columns = (dimension // config.vision_config["patch_size"] for dimension in image_shape)
     positions = (np.arange(rows)[:, None] * side + np.arange(columns)[None]).reshape(-1).astype(np.int32)
-    plan = build_vision_engine(config, weights)
+    plan = build_vision_engine(config, weights, precision=precision)
     actual = _run(plan, {"pixel_values": _numpy(pixels), "vision_position_ids": positions})["image_features"]
     assert actual.shape == ((rows // 2) * (columns // 2), config.text_config["hidden_size"])
-    _compare(actual, expected, 0.005)
+    _compare(actual, expected, 0.005, precision)
 
 
 @pytest.mark.gpu
 @pytest.mark.trt
-def test_qwen3_decoder_matches_official_empty_and_nonempty_compact_cache():
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
+def test_qwen3_decoder_matches_official_empty_and_nonempty_compact_cache(precision):
     torch = _dependencies()
     from transformers import Qwen3Config, Qwen3ForCausalLM
     from families.lighton_ocr.graph import build_decoder_engine
@@ -138,7 +146,7 @@ def test_qwen3_decoder_matches_official_empty_and_nonempty_compact_cache():
     reference_config._attn_implementation = "eager"
     model = Qwen3ForCausalLM(reference_config).eval().float().cuda()
     weights = {name.removeprefix("model."): _numpy(value) for name, value in model.state_dict().items()}
-    plan = build_decoder_engine(config, weights, 16)
+    plan = build_decoder_engine(config, weights, 16, precision=precision)
     cache = None
     actual_cache = {name: np.empty((1, 2, 0, 4), np.float32) for name in ("past_key", "past_value")}
     past = 0
@@ -153,11 +161,12 @@ def test_qwen3_decoder_matches_official_empty_and_nonempty_compact_cache():
         actual = _run(plan, {"inputs_embeds": _numpy(embeddings.squeeze(0)), "position_ids": positions,
                              "attention_mask": mask, **actual_cache})
         logits = _numpy(reference.logits[:, -1])
-        _compare(actual["logits"], logits, 0.01)
-        np.testing.assert_array_equal(actual["logits"].argmax(-1), logits.argmax(-1))
+        _compare(actual["logits"], logits, 0.01, precision)
+        if precision == "fp32":
+            np.testing.assert_array_equal(actual["logits"].argmax(-1), logits.argmax(-1))
         for name, expected in (("key", cache.layers[0].keys), ("value", cache.layers[0].values)):
             observed = actual["present_" + name]
-            _compare(observed, _numpy(expected), 0.005)
+            _compare(observed, _numpy(expected), 0.005, precision)
             if past:
                 np.testing.assert_array_equal(observed[:, :, :past], actual_cache["past_" + name])
             actual_cache["past_" + name] = observed

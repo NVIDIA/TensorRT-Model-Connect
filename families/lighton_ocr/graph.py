@@ -9,29 +9,56 @@ import numpy as np
 import tensorrt as trt
 
 
-class Graph:
-    """Family-owned mathematical operators and constant-buffer lifetimes."""
+PRECISIONS = {"fp32": trt.float32, "bf16": trt.bfloat16}
 
-    def __init__(self, network, weights):
-        self.net, self.weights = network, weights
+
+def _bfloat16_bits(values):
+    """Round FP32 values to the nearest bfloat16 (ties to even) and return the raw 16-bit words."""
+    bits = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
+    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+class Graph:
+    """Family-owned mathematical operators and constant-buffer lifetimes.
+
+    ``dtype`` is the compute type of weights and activations. BF16 graphs keep every RMS
+    normalization in FP32 and read and write FP32 tensors at the engine boundary.
+    """
+
+    def __init__(self, network, weights, dtype=trt.float32):
+        self.net, self.weights, self.dtype = network, weights, dtype
         self.buffers, self.constants = [], {}
 
-    def const(self, values):
-        shape = np.asarray(values).shape
-        values = np.ascontiguousarray(values)
+    def typed_weights(self, values, dtype=None):
+        """TensorRT weights of ``values`` (``dtype`` None keeps the array type) kept alive until serialization."""
+        if dtype == trt.bfloat16:
+            values = _bfloat16_bits(values)
+            self.buffers.append(values)
+            return trt.Weights(trt.bfloat16, values.ctypes.data, values.size)
+        values = np.ascontiguousarray(values, dtype=None if dtype is None else np.float32)
         self.buffers.append(values)
-        return self.net.add_constant(shape, trt.Weights(values)).get_output(0)
+        return trt.Weights(values)
 
-    def weight(self, name):
-        if name not in self.constants:
-            self.constants[name] = self.const(np.asarray(self.weights[name], dtype=np.float32))
-        return self.constants[name]
+    def const(self, values, dtype=None):
+        shape = np.asarray(values).shape
+        return self.net.add_constant(shape, self.typed_weights(values, dtype)).get_output(0)
+
+    def weight(self, name, dtype=None):
+        dtype = self.dtype if dtype is None else dtype
+        if (name, dtype) not in self.constants:
+            self.constants[name, dtype] = self.const(np.asarray(self.weights[name], dtype=np.float32), dtype)
+        return self.constants[name, dtype]
+
+    def cast(self, value, dtype):
+        if value.dtype == dtype:
+            return value
+        return self.net.add_cast(value, dtype).get_output(0)
 
     def op(self, left, right, kind):
         return self.net.add_elementwise(left, right, kind).get_output(0)
 
     def scalar(self, value, factor):
-        return self.op(value, self.const(np.full((1,) * len(value.shape), factor, np.float32)),
+        return self.op(value, self.const(np.full((1,) * len(value.shape), factor, np.float32), value.dtype),
                        trt.ElementWiseOperation.PROD)
 
     def add(self, left, right):
@@ -84,6 +111,8 @@ class Graph:
                                              weight, trt.MatrixOperation.TRANSPOSE).get_output(0)
 
     def norm(self, value, name, epsilon):
+        dtype = value.dtype
+        value = self.cast(value, trt.float32)
         rank = len(value.shape)
         square = self.op(value, value, trt.ElementWiseOperation.PROD)
         mean = self.net.add_reduce(square, trt.ReduceOperation.AVG, 1 << (rank - 1), True).get_output(0)
@@ -91,8 +120,8 @@ class Graph:
         root = self.net.add_unary(shifted, trt.UnaryOperation.SQRT).get_output(0)
         inverse = self.net.add_unary(root, trt.UnaryOperation.RECIP).get_output(0)
         normalized = self.op(value, inverse, trt.ElementWiseOperation.PROD)
-        gamma = self.reshape(self.weight(name + ".weight"), (1,) * (rank - 1) + (-1,))
-        return self.op(normalized, gamma, trt.ElementWiseOperation.PROD)
+        gamma = self.reshape(self.weight(name + ".weight", trt.float32), (1,) * (rank - 1) + (-1,))
+        return self.cast(self.op(normalized, gamma, trt.ElementWiseOperation.PROD), dtype)
 
     def silu(self, value):
         gate = self.net.add_activation(value, trt.ActivationType.SIGMOID).get_output(0)
@@ -101,7 +130,7 @@ class Graph:
     def gelu(self, value):
         scaled = self.scalar(value, 2.0 ** -0.5)
         erf = self.net.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
-        offset = self.add(erf, self.const(np.ones((1,) * len(value.shape), np.float32)))
+        offset = self.add(erf, self.const(np.ones((1,) * len(value.shape), np.float32), value.dtype))
         return self.op(self.scalar(value, 0.5), offset, trt.ElementWiseOperation.PROD)
 
     def mlp(self, value, prefix):
@@ -193,18 +222,26 @@ def _decoder_layer(graph, hidden, positions, mask, past_key, past_value, config,
     return graph.add(hidden, graph.mlp(normalized, prefix + ".mlp")), key, value
 
 
-def build_decoder_engine(config, weights, capacity=4096, *, verbose=False):
+def _attention_mask(graph, mask):
+    """FP32 additive mask in the compute type; BF16 masks saturate at a finite large negative bias."""
+    if graph.dtype == trt.float32:
+        return mask
+    floor = graph.const(np.full((1, 1), -30000.0, np.float32))
+    return graph.cast(graph.op(mask, floor, trt.ElementWiseOperation.MAX), graph.dtype)
+
+
+def build_decoder_engine(config, weights, capacity=4096, *, precision="fp32", verbose=False):
     """All decoder layers with compact, explicit request-owned K/V tensors."""
     text = config.text_config
     logger, builder, network, settings = create_network(verbose)
-    graph = Graph(network, weights)
-    hidden = network.add_input("inputs_embeds", trt.float32, (-1, text["hidden_size"]))
+    graph = Graph(network, weights, PRECISIONS[precision])
+    hidden = graph.cast(network.add_input("inputs_embeds", trt.float32, (-1, text["hidden_size"])), graph.dtype)
     positions = network.add_input("position_ids", trt.int32, (-1,))
-    mask = network.add_input("attention_mask", trt.float32, (-1, -1))
+    mask = _attention_mask(graph, network.add_input("attention_mask", trt.float32, (-1, -1)))
     cache_shape = (text["num_hidden_layers"], text["num_key_value_heads"], -1, text["head_dim"])
-    past_key = network.add_input("past_key", trt.float32, cache_shape)
-    past_value = network.add_input("past_value", trt.float32, cache_shape)
-    tables = tuple(graph.const(value) for value in decoder_rope_tables(text, capacity))
+    past_key = graph.cast(network.add_input("past_key", trt.float32, cache_shape), graph.dtype)
+    past_value = graph.cast(network.add_input("past_value", trt.float32, cache_shape), graph.dtype)
+    tables = tuple(graph.const(value, graph.dtype) for value in decoder_rope_tables(text, capacity))
     keys, values = [], []
     for index in range(text["num_hidden_layers"]):
         hidden, key, value = _decoder_layer(graph, hidden, positions, mask, past_key, past_value, text, index, tables)
@@ -214,11 +251,11 @@ def build_decoder_engine(config, weights, capacity=4096, *, verbose=False):
     sequence = graph.dimension(hidden, 0)
     last = graph.op(sequence, graph.shape_constant([1], sequence.dtype), trt.ElementWiseOperation.SUB)
     logits = graph.linear(graph.gather(hidden, last), "lm_head")
-    graph.mark(logits, "logits")
+    graph.mark(graph.cast(logits, trt.float32), "logits")
     for tensors, name in ((keys, "present_key"), (values, "present_value")):
         layer = network.add_concatenation(tensors)
         layer.axis = 0
-        graph.mark(layer.get_output(0), name)
+        graph.mark(graph.cast(layer.get_output(0), trt.float32), name)
     profile = builder.create_optimization_profile()
     optimum = min(256, capacity)
     profile.set_shape("inputs_embeds", (1, text["hidden_size"]), (optimum, text["hidden_size"]),

@@ -27,7 +27,6 @@ def request(tmp_path):
     {"task": "text_generation"},
     {"backend": "trt_rtx"},
     {"precision": "fp16"},
-    {"precision": "bf16"},
     {"max_batch_size": 2},
     {"max_batch_size": True},
     {"tensor_parallel_size": 2},
@@ -89,17 +88,18 @@ def test_missing_tokenizer_fails_before_runtime_assets_weights_or_bundle_output(
         model.build(replace(request(tmp_path), model_dir=directory), object())
 
 
-@pytest.mark.parametrize(("capacity", "output_budget"), [
-    (512, 512), (1023, 1023), (1024, 1024), (1025, 1024), (4096, 1024),
+@pytest.mark.parametrize(("capacity", "output_budget", "precision"), [
+    (512, 512, "fp32"), (1023, 1023, "fp32"), (1024, 1024, "bf16"), (1025, 1024, "fp32"), (4096, 1024, "bf16"),
 ])
-def test_runtime_metadata_retains_original_preprocessing_and_generation(tmp_path, monkeypatch, capacity, output_budget):
+def test_runtime_metadata_retains_original_preprocessing_and_generation(tmp_path, monkeypatch, capacity, output_budget,
+                                                                        precision):
     data = Path(__file__).parent / "data"
     config = Config.from_dict(json.loads((data / "checkpoint-config.json").read_text()))
     (tmp_path / "processor_config.json").write_bytes((data / "processor-config.json").read_bytes())
     (tmp_path / "generation_config.json").write_bytes((data / "generation-config.json").read_bytes())
     monkeypatch.setattr(model, "_prompt_tokens", lambda _directory, _config: ([1, 3], [4, 5]))
-    runtime = model.runtime_config(tmp_path, config, capacity)
-    assert runtime["precision"] == "fp32" and runtime["max_sequence_length"] == capacity
+    runtime = model.runtime_config(tmp_path, config, capacity, precision)
+    assert runtime["precision"] == precision and runtime["max_sequence_length"] == capacity
     assert runtime["max_new_tokens"] == output_budget
     assert 0 < runtime["max_new_tokens"] <= runtime["max_sequence_length"]
     assert runtime["num_key_value_heads"] == 8 and runtime["head_dim"] == 128

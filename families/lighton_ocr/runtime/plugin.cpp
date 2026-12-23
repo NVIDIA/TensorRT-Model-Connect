@@ -23,8 +23,10 @@ std::vector<char> section(const BundleReader& reader, const char* name) {
 
 RuntimeConfig runtime_config(const std::vector<char>& bytes) {
     const auto json = nlohmann::json::parse(bytes.begin(), bytes.end());
-    if (json.at("format_version") != 1 || json.at("precision") != "fp32")
-        throw std::runtime_error("LightOnOCR requires its FP32 runtime format version 1");
+    const auto precision = json.at("precision");
+    if (json.at("format_version") != 1 || (precision != "fp32" && precision != "bf16"))
+        throw std::runtime_error(
+            "LightOnOCR requires runtime format version 1 with FP32 engine I/O");
     RuntimeConfig config;
     config.max_sequence_length = json.at("max_sequence_length");
     config.max_new_tokens = json.at("max_new_tokens");

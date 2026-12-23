@@ -13,12 +13,15 @@ import sys
 import numpy as np
 import pytest
 
-from families.lighton_ocr.tests.oracle import compare_generation, compare_observations
+from families.lighton_ocr.tests.oracle import character_error_rate, compare_generation, compare_observations
 from families.lighton_ocr.tests import test_e2e as e2e
 
 
-CASE_NAME = next(iter(e2e.CASES))
+CASE_NAME = "lightonocr-2-1b-fp32-invoice"
 LIMITS = json.loads((Path(__file__).parent / "thresholds" / (CASE_NAME + ".json")).read_text())["threshold_overrides"]
+BOUNDED_CASE = "lightonocr-2-1b-bf16-invoice"
+BOUNDED_LIMITS = json.loads(
+    (Path(__file__).parent / "thresholds" / (BOUNDED_CASE + ".json")).read_text())["threshold_overrides"]
 
 
 def _arrays():
@@ -168,6 +171,32 @@ def test_ocr_semantics_and_exact_output_cannot_be_replaced_by_partial_matches(mu
         expected = deepcopy(actual)
     with pytest.raises(AssertionError):
         _compare_generation(actual, expected)
+
+
+def test_character_error_rate_counts_edits_over_the_reference_length():
+    assert character_error_rate("LIGHTON OCR", "LIGHTON OCR") == 0
+    assert character_error_rate("LIGHT0N OCR", "LIGHTON OCR") == pytest.approx(1 / 11)
+    assert character_error_rate("", "abcd") == 1
+    assert character_error_rate("abcdx", "abcd") == pytest.approx(1 / 4)
+
+
+def test_bounded_generation_accepts_small_text_differences_only():
+    assert BOUNDED_LIMITS["generation_exact_token_ids"] is False
+    assert BOUNDED_LIMITS["generation_exact_text"] is False
+    bound = BOUNDED_LIMITS["generation_maximum_character_error_rate"]
+    expected = _generation()
+    expected["text"] = "LIGHTON OCR\nINVOICE 1042\nDate: 2026-11-11\nItem Amount\nPaper 12.00\nInk 18.00\nTOTAL 30.00"
+    options = dict(max_new_tokens=1024, expected_fragments=["LIGHTON OCR", "1042", "30.00"], vocab_size=16)
+    close = deepcopy(expected)
+    close["token_ids"] = [5, 7, 2]
+    close["text"] = expected["text"].replace("Paper", "Paper:")
+    assert character_error_rate(close["text"], expected["text"]) <= bound
+    compare_generation(close, expected, BOUNDED_LIMITS, **options)
+    far = deepcopy(expected)
+    far["text"] = "LIGHTON OCR 1042 30.00"
+    assert character_error_rate(far["text"], expected["text"]) > bound
+    with pytest.raises(AssertionError, match="character error rate"):
+        compare_generation(far, expected, BOUNDED_LIMITS, **options)
 
 
 @pytest.mark.parametrize("mutation", ["missing_timing", "nonfinite_timing"])
