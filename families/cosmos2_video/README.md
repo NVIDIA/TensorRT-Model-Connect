@@ -10,7 +10,8 @@ schedule, Euler updates, classifier-free guidance and decoded video layout.
 The first profile accepts a 128x128 RGB initial image and produces five
 128x128 frames at 16 FPS. It supports one request, at most 64 text tokens,
 2–32 sampling steps, a seed and optional negative prompt/guidance. Other
-profiles, quantization and distributed execution are rejected. This small
+profiles, quantization other than FP8 (below) and distributed execution are
+rejected. This small
 profile validates the full checkpoint computation and does not establish
 quality at the upstream production resolution.
 
@@ -61,3 +62,48 @@ in both. No output was non-finite.
 The bf16 E2E case compares 2- and 4-step videos without guidance against the
 Diffusers float32 reference (largest error 0.2, at least 36 dB PSNR; measured
 0.07 to 0.09 and 41 to 47 dB).
+
+## Quantization
+
+`--quantization fp8` (with the default `--precision bf16`) quantizes the
+feed-forward up and down projections of all 28 denoiser blocks to FP8 (e4m3)
+while the engine is built: per-tensor weight scales from the bf16 checkpoint
+and static per-tensor activation scales from `fp8_activation_scales.json`. No
+FP8 checkpoint of this model is published. The default stays
+`--quantization none`.
+
+The scales were calibrated once with `calibrate_fp8_scales.py`
+(`max(abs(input)) / 448` over every denoiser call of 16 prompts and real
+images at 4, 8 and 32 steps with guidance 3). Users do not run calibration;
+another model config raises and names the tool.
+
+Kept bf16: the attention projections (their inputs have outliers, and FP8
+q, k and v doubled the 2-step LPIPS against fp32; an FP8 Quantize after the
+fused attention does not build with TensorRT 11.5), the adaptive norms, the
+embeddings, the final layer, the text encoder and the VAE.
+
+TensorRT 11.5, same timing as above, FP8 against the bf16 default:
+
+| GPU | 2 steps, no guidance | 32 steps, guidance 3 | Denoiser call | Denoiser plan |
+|---|---|---|---|---|
+| B200 | 9.11 ms (1.01x) | 202.3 ms (1.03x) | 3.16 ms (1.03x) | 2842 MiB (-24%) |
+| B300 | 8.74 ms (1.05x) | 189.3 ms (1.14x) | 3.08 ms (1.13x) | 2842 MiB (-24%) |
+
+Quality on the same 8 held-out images and prompts (mean LPIPS against the
+Diffusers fp32 pipeline; B200 and B300 within 0.001 for FP8):
+
+| Sampling | bf16 engine | FP8 engine |
+|---|---|---|
+| 2 steps, no guidance | 0.022 | 0.050 |
+| 4 steps, guidance 3 | 0.178 | 0.226 |
+| 16 steps, guidance 3 | 0.147 | 0.203 |
+
+One denoiser call has a relative error of 0.066 against fp32 (bf16: 0.033).
+No output was non-finite. The FP8 E2E case uses the bf16 case's videos and
+reference with a largest error of 0.3 and at least 32 dB PSNR (measured 0.12
+to 0.13 and 36.8 to 40.7 dB on B200 and B300); activation scales multiplied
+by 0.1 (largest error 0.77) or 0.3 (27.1 dB) fail it.
+
+NVFP4 of the same projections was measured and is not supported: it is not
+faster than FP8 (2 steps 9.04 ms on B200 and 8.80 ms on B300) and its error
+is about 2.3x the FP8 error in the E2E videos (RMS), 2.1x in 2-step LPIPS.
