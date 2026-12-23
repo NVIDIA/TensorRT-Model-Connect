@@ -15,14 +15,24 @@ from pathlib import Path
 import torch
 
 
-from .graphs import Denoiser, TextEncoder, VideoDecoder, VideoEncoder
+from .graphs import Denoiser, Precision, TextEncoder, VideoDecoder, VideoEncoder
+
+# Precision of the four engines. Engine inputs and outputs stay float32 in both,
+# so the runtime and runtime.json do not depend on the build precision.
+PRECISIONS = {"bf16": torch.bfloat16, "fp32": torch.float32}
 
 
-def export_component(module, inputs, names, outputs, path, *, dynamo=False):
-    """Retain external weights when an ONNX graph exceeds protobuf's 2 GB bound."""
+def export_component(module, inputs, names, outputs, path, *, dynamo=False, dtype=torch.float32):
+    """Retain external weights when an ONNX graph exceeds protobuf's 2 GB bound.
+
+    ``module`` already holds its weights in ``dtype``; float inputs and outputs stay float32.
+    """
+    module = module.eval()
+    if dtype != torch.float32:
+        module = Precision(module, dtype)
     with torch.no_grad():
         torch.onnx.export(
-            module.eval().float(),
+            module,
             inputs,
             str(path),
             input_names=names,
@@ -34,12 +44,14 @@ def export_component(module, inputs, names, outputs, path, *, dynamo=False):
         )
 
 
-def compile_component(module, inputs, names, outputs, verbose=False, *, dynamo=False):
+def compile_component(
+    module, inputs, names, outputs, verbose=False, *, dynamo=False, dtype=torch.float32
+):
     import tensorrt as trt
 
     with tempfile.TemporaryDirectory(prefix="cosmos2-onnx-") as directory:
         path = Path(directory) / "component.onnx"
-        export_component(module, inputs, names, outputs, path, dynamo=dynamo)
+        export_component(module, inputs, names, outputs, path, dynamo=dynamo, dtype=dtype)
         logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         builder = trt.Builder(logger)
         net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -63,16 +75,19 @@ def build(request, writer):
         raise NotImplementedError("cosmos2_video does not support dynamic_kv_cache")
     if request.backend != "trt" or request.task != "initial_image_text_to_video":
         raise ValueError("Cosmos Predict2 requires TensorRT initial-image/text-to-video execution")
+    precision = str(request.precision).lower()
+    if precision not in PRECISIONS:
+        raise NotImplementedError("Cosmos Predict2 builds bf16 (default) or fp32 engines")
+    dtype = PRECISIONS[precision]
     if (
-        request.precision != "fp32"
-        or request.max_batch_size != 1
+        request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.fp32_layers
         or request.quantization not in (None, "none")
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("Cosmos Predict2 initially supports one FP32 video on one device")
+        raise NotImplementedError("Cosmos Predict2 initially supports one video on one device")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("cosmos2_video does not support max_prefill_tokens")
     height = request.image_height or 128
@@ -101,7 +116,7 @@ def build(request, writer):
     text = TextEncoder(
         T5EncoderModel.from_pretrained(
             root / "text_encoder",
-            dtype=torch.float32,
+            dtype=dtype,
             attn_implementation="eager",
             local_files_only=True,
         )
@@ -114,13 +129,14 @@ def build(request, writer):
             ["input_ids", "attention_mask"],
             ["context"],
             request.verbose,
+            dtype=dtype,
         ),
     )
     text_vocab_size = int(text.module.get_input_embeddings().weight.shape[0])
     del text
     gc.collect()
     vae = AutoencoderKLWan.from_pretrained(
-        root / "vae", torch_dtype=torch.float32, local_files_only=True
+        root / "vae", torch_dtype=dtype, local_files_only=True
     ).eval()
     writer.add_bytes(
         "vae_encoder.plan",
@@ -130,6 +146,10 @@ def build(request, writer):
             ["pixels"],
             ["mean", "std"],
             request.verbose,
+            # In bf16 the legacy exporter's encoder graph returns non-finite
+            # latents; the FX export matches PyTorch.
+            dynamo=dtype != torch.float32,
+            dtype=dtype,
         ),
     )
     latent_shape = (1, 16, 2, 16, 16)
@@ -144,13 +164,14 @@ def build(request, writer):
             # The legacy exporter corrupts recurrent feature-cache reuse on
             # later frames. Export the complete causal decoder through FX.
             dynamo=True,
+            dtype=dtype,
         ),
     )
     means, stds = vae.config.latents_mean, vae.config.latents_std
     del vae
     gc.collect()
     denoiser = CosmosTransformer3DModel.from_pretrained(
-        root / "transformer", torch_dtype=torch.float32, local_files_only=True
+        root / "transformer", torch_dtype=dtype, local_files_only=True
     ).eval()
     writer.add_bytes(
         "denoiser.plan",
@@ -165,6 +186,7 @@ def build(request, writer):
             ["hidden_states", "timestep", "encoder_hidden_states", "condition_mask"],
             ["prediction"],
             request.verbose,
+            dtype=dtype,
         ),
     )
     scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(

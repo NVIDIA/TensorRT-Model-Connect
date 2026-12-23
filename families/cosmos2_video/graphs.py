@@ -6,6 +6,22 @@ import torch
 from torch.nn import functional as F
 
 
+class Precision(torch.nn.Module):
+    """Run a component in ``dtype`` behind float32 inputs and outputs."""
+
+    def __init__(self, module, dtype):
+        super().__init__()
+        self.module = module
+        self.dtype = dtype
+
+    def forward(self, *inputs):
+        inputs = tuple(x.to(self.dtype) if x.is_floating_point() else x for x in inputs)
+        outputs = self.module(*inputs)
+        if isinstance(outputs, tuple):
+            return tuple(output.float() for output in outputs)
+        return outputs.float()
+
+
 class TextEncoder(torch.nn.Module):
     def __init__(self, module):
         super().__init__()
@@ -79,7 +95,7 @@ class Denoiser(torch.nn.Module):
         super().__init__()
         self.module = module
         self.fps = fps
-        self.register_buffer("padding", torch.zeros(1, 1, height, width))
+        self.register_buffer("padding", torch.zeros(1, 1, height, width, dtype=module.dtype))
 
     def forward(self, hidden_states, timestep, encoder_hidden_states, condition_mask):
         return self.module(
