@@ -65,6 +65,7 @@ def vision(g, config, size, debug):
     pixels = g.n.add_input(
         "pixel_values", trt.float32, (count, c.get("in_channels", 3) * temporal * patch * patch)
     )
+    pixels = g.cast(pixels, g.work)
     w = g.weight(p + ".patch_embed.proj.weight").reshape(h, -1)
     x = g.n.add_matrix_multiply(
         pixels, trt.MatrixOperation.NONE, g.constant(w), trt.MatrixOperation.TRANSPOSE
@@ -133,7 +134,7 @@ def text(g, config, capacity, size, debug):
     ids = g.n.add_input("input_ids", trt.int32, (1, capacity))
     indices = g.n.add_input("image_indices", trt.int32, (1, capacity))
     position_ids = g.n.add_input("position_ids", trt.int32, (3, capacity))
-    features = g.n.add_input("image_features", trt.float32, (1, count, h))
+    features = g.cast(g.n.add_input("image_features", trt.float32, (1, count, h)), g.work)
     last = g.n.add_input("last_index", trt.int32, (1,))
     embedded = g.n.add_gather(g.constant(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(
         0
@@ -169,7 +170,7 @@ def text(g, config, capacity, size, debug):
         return g.reshape(values, (1, capacity, 1, rot))
 
     cos, sin = interleave(cos_parts), interleave(sin_parts)
-    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
+    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1), None)
 
     def rotate(q, n_heads):
         q = g.reshape(q, (1, capacity, n_heads, dim))
@@ -207,14 +208,16 @@ def text(g, config, capacity, size, debug):
     g.output(g.linear(x, "lm_head", False), "logits")
 
 
-def compile_engine(weights, config, capacity, size, mode, verbose=False, debug=False):
+def compile_engine(
+    weights, config, capacity, size, mode, verbose=False, debug=False, precision="fp32"
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, precision)
     if mode == "vision":
         vision(graph, config, size, debug)
     elif mode == "text":
@@ -267,9 +270,9 @@ def build(request, writer):
     if (
         request.task != "images_text_to_text"
         or request.backend not in {"trt", "trt_rtx"}
-        or request.precision != "fp32"
+        or request.precision not in {"bf16", "fp32"}
     ):
-        raise ValueError("glm4v supports FP32 images_text_to_text on TensorRT")
+        raise ValueError("glm4v supports bf16 and FP32 images_text_to_text on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -323,12 +326,12 @@ def build(request, writer):
         raise ValueError("glm4v unsupported resize or rescaling")
     weights = load_weights(root)
     writer.set_header(family="glm4v", task=request.task, backend=request.backend)
-    writer.add_bytes(
-        "vision.plan", compile_engine(weights, config, 256, 224, "vision", request.verbose)
-    )
-    writer.add_bytes(
-        "text.plan", compile_engine(weights, config, 256, 224, "text", request.verbose)
-    )
+    for mode in ("vision", "text"):
+        plan = compile_engine(
+            weights, config, 256, 224, mode, request.verbose, precision=request.precision
+        )
+        writer.add_bytes(f"{mode}.plan", plan)
+        del plan
     writer.add_json("tokenizer.json", runtime_tokenizer(root))
     writer.add_json(
         "runtime.json",

@@ -3,30 +3,41 @@
 """Family test execution of the exact TensorRT engine bytes."""
 
 
+class Plan:
+    """One deserialized engine, executed many times."""
+
+    def __init__(self, plan):
+        import tensorrt as trt
+
+        self.runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+        self.engine = self.runtime.deserialize_cuda_engine(plan)
+        assert self.engine is not None
+        self.context = self.engine.create_execution_context()
+
+    def __call__(self, inputs):
+        import torch
+        import tensorrt as trt
+
+        tensors = {name: value.contiguous().cuda() for name, value in inputs.items()}
+        outputs = {}
+        for i in range(self.engine.num_io_tensors):
+            name = self.engine.get_tensor_name(i)
+            if self.engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
+                shape = tuple(self.context.get_tensor_shape(name))
+                outputs[name] = torch.empty(shape, device="cuda")
+        tensors.update(outputs)
+        for name, value in tensors.items():
+            assert self.context.set_tensor_address(name, value.data_ptr())
+        assert self.context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        return {name: value.cpu() for name, value in outputs.items()}
+
+
 def execute(plan, inputs):
-    import torch
-    import tensorrt as trt
-
-    logger = trt.Logger(trt.Logger.WARNING)
-    runtime = trt.Runtime(logger)
-    engine = runtime.deserialize_cuda_engine(plan)
-    assert engine is not None
-    context = engine.create_execution_context()
-    tensors = {name: value.contiguous().cuda() for name, value in inputs.items()}
-    outputs = {}
-    for i in range(engine.num_io_tensors):
-        name = engine.get_tensor_name(i)
-        if engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
-            outputs[name] = torch.empty(tuple(context.get_tensor_shape(name)), device="cuda")
-    tensors.update(outputs)
-    for name, value in tensors.items():
-        assert context.set_tensor_address(name, value.data_ptr())
-    assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
-    torch.cuda.synchronize()
-    return {name: value.cpu() for name, value in outputs.items()}
+    return Plan(plan)(inputs)
 
 
-def bundle_plan(path):
+def bundle_plan(path, name="vision.plan"):
     import json
     import struct
 
@@ -35,7 +46,7 @@ def bundle_plan(path):
         size = struct.unpack("<Q", file.read(8))[0]
         assert 0 < size <= 100 * 1024 * 1024
         header = json.loads(file.read(size))
-        section = header["sections"]["vision.plan"]
+        section = header["sections"][name]
         file.seek(16 + size + section["offset"])
         plan = file.read(section["length"])
         assert len(plan) == section["length"]
