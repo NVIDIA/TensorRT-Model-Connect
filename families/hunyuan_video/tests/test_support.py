@@ -15,7 +15,7 @@ def test_published_pipeline_resolves(tmp_path):
     family, support = resolve_family(load_model_metadata(tmp_path))
     assert family == "hunyuan_video"
     assert support.default_task == "image_generation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
 
 
 def test_other_pipelines_are_not_claimed():
@@ -48,3 +48,15 @@ def test_unsupported_builds_fail_before_reading_assets(tmp_path):
     for change in cases:
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **change), None)
+
+
+def test_bf16_and_fp32_builds_pass_validation(tmp_path):
+    from families.hunyuan_video.model import build
+
+    for precision in ("bf16", "BF16", "fp32"):
+        request = BuildRequest(
+            tmp_path, tmp_path / "video.bundle", "hunyuan_video", "image_generation", precision
+        )
+        # Validation passes; the build then stops at the missing pipeline index.
+        with pytest.raises(FileNotFoundError):
+            build(request, None)

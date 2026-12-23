@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Family-owned FP32 TensorRT graph construction for Hunyuan Video."""
+"""Family-owned TensorRT graph construction for Hunyuan Video."""
 
 import tensorrt as trt
 from .graph import Graph
@@ -10,7 +10,16 @@ from .transformer import transformer
 
 
 def compile_engine(
-    weights, c, mode, height=8, frames=2, debug=False, verbose=False, capacity=111, crop=95
+    weights,
+    c,
+    mode,
+    height=8,
+    frames=2,
+    debug=False,
+    verbose=False,
+    capacity=111,
+    crop=95,
+    precision="fp32",
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -18,7 +27,11 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights)
+    # bf16 builds run the linear layers and convolutions of the text encoders, the
+    # transformer and the VAE in bf16; norms, attention, positional math and the
+    # flow step stay fp32.
+    bf16 = precision == "bf16" and mode in ("llama", "clip", "transformer", "vae")
+    g = Graph(network, weights, trt.bfloat16 if bf16 else trt.float32)
     if mode == "vae":
         vae(g, c, height, frames, debug)
     elif mode == "llama":
@@ -123,12 +136,13 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("hunyuan_video does not support dynamic_kv_cache")
+    precision = request.precision.lower()
     if (
         request.task != "image_generation"
-        or request.precision != "fp32"
+        or precision not in ("bf16", "fp32")
         or request.backend != "trt"
     ):
-        raise ValueError("hunyuan_video requires FP32 image_generation with backend=trt")
+        raise ValueError("hunyuan_video requires bf16 or fp32 image_generation with backend=trt")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -237,7 +251,12 @@ def build(request, writer):
         weights = component_weights(root, name)
         capacity = 111 if mode == "llama" else 77 if mode == "clip" else 16
         plan = compile_engine(
-            weights, configs[name], mode, capacity=capacity, verbose=request.verbose
+            weights,
+            configs[name],
+            mode,
+            capacity=capacity,
+            verbose=request.verbose,
+            precision=precision,
         )
         with writer.open_section(mode + ".plan") as section:
             section.write(memoryview(plan))
