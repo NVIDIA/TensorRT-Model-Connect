@@ -17,6 +17,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import ModelConfig
+from .quantization import (
+    FORMATS,
+    gemm_input_scales,
+    load_activation_scales,
+    reject_quantized_checkpoint,
+)
 from .weights import load_weights
 
 if TYPE_CHECKING:
@@ -172,8 +178,13 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     if precision not in {"bf16", "fp32"}:
         raise ValueError(f"ministral3 precision must be bf16 or fp32, got {request.precision!r}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("ministral3 does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"ministral3 quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
+    if quantization is not None and precision != "bf16":
+        raise ValueError(f"ministral3 quantization={quantization} requires precision bf16")
     if request.fp32_layers:
         raise NotImplementedError("ministral3 does not support fp32_layers")
     if request.max_batch_size != 1:
@@ -202,13 +213,19 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
 
     from .graph import build_engine
 
+    reject_quantized_checkpoint(model_dir)
+    weights = load_weights(model_dir, config)
+    fp8_scales = None
+    if quantization is not None:
+        fp8_scales = gemm_input_scales(config.num_hidden_layers, load_activation_scales(config))
     plan = build_engine(
         config,
-        load_weights(model_dir, config),
+        weights,
         precision=precision,
         max_sequence_length=max_sequence_length,
         opt_sequence_length=opt_sequence_length,
         verbose=bool(request.verbose),
+        fp8_scales=fp8_scales,
     )
     writer.set_header(family="ministral3", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

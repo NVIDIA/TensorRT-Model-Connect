@@ -22,9 +22,10 @@ def case_of(rows):
 
 def test_every_manifest_case_is_well_formed():
     premerge = [name for name, (_, _, case) in test_e2e.CASES.items() if case.get("premerge")]
-    assert premerge == ["nemotron-3-embed-1b-bf16"]
+    assert premerge == ["nemotron-3-embed-1b-bf16", "nemotron-3-embed-1b-fp8"]
     for _, manifest, case in test_e2e.CASES.values():
         assert manifest["precision"] in {"bf16", "fp32"}
+        assert manifest.get("quantization") in {None, "fp8"}
         assert case["queries"] and case["documents"]
 
 
