@@ -9,15 +9,14 @@ from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, V
 _SUPPORT = FamilySupport(
     tasks=("conditional_text_generation",),
     default_task="conditional_text_generation",
-    default_precision="fp32",
-    variants=(Variant("fp32"),),
+    default_precision="fp16",
+    variants=(Variant("fp16"), Variant("fp32")),
 )
 
 
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
-    if (
-        metadata.model_type == "plbart"
-        and metadata.architectures == ("PLBartForConditionalGeneration",)
+    if metadata.model_type == "plbart" and metadata.architectures == (
+        "PLBartForConditionalGeneration",
     ):
         return _SUPPORT
     return None

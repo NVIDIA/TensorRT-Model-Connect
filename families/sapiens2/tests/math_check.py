@@ -3,7 +3,13 @@
 """Upstream register tokens, 2D rotary GQA and pose-head stage comparisons."""
 
 
-def check_stages():
+def check_stages(precision="fp32", residual_offset=0.0):
+    """Compare every stage of a tiny engine with Transformers FP32.
+
+    FP32 engines must match each stage to 5e-5. Other precisions return the largest relative
+    L2 error of each stage over the inputs, for the caller to bound. ``residual_offset`` is
+    added to one channel of the class token, so the residual stream holds that value.
+    """
     import torch
     import tensorrt as trt
     from transformers import Sapiens2Config, Sapiens2ForPoseEstimation
@@ -38,6 +44,8 @@ def check_stages():
     )
     config._attn_implementation = "eager"
     model = Sapiens2ForPoseEstimation(config).cuda().eval()
+    with torch.no_grad():
+        model.model.embeddings.cls_token[..., 0] += residual_offset
     weights = {k: v.detach().cpu().numpy().copy() for k, v in model.state_dict().items()}
     expected = {}
 
@@ -57,9 +65,12 @@ def check_stages():
         layer.register_forward_hook(hook(f"head_{i}"))
     logger = trt.Logger(trt.Logger.WARNING)
     runtime = trt.Runtime(logger)
-    engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, debug=True))
+    engine = runtime.deserialize_cuda_engine(
+        compile_engine(config.to_dict(), weights, debug=True, precision=precision)
+    )
     assert engine is not None
     context = engine.create_execution_context()
+    errors = {}
     for seed in (41, 43):
         torch.manual_seed(seed)
         pixels = torch.randn(1, 3, 32, 24, device="cuda")
@@ -78,8 +89,15 @@ def check_stages():
         torch.cuda.synchronize()
         assert outputs.keys() == expected.keys()
         for name, value in outputs.items():
-            print(name, seed, float((value - expected[name]).abs().max()), flush=True)
-            torch.testing.assert_close(value, expected[name], atol=5e-5, rtol=5e-5)
+            wanted = expected[name].reshape(value.shape)
+            print(name, seed, float((value - wanted).abs().max()), flush=True)
+            if precision == "fp32":
+                torch.testing.assert_close(value, wanted, atol=5e-5, rtol=5e-5)
+                continue
+            assert torch.isfinite(value).all(), f"{precision} {name} is not finite"
+            relative = float((value - wanted).norm() / wanted.norm())
+            errors[name] = max(errors.get(name, 0.0), relative)
+    return errors
 
 
 def check_postprocess():

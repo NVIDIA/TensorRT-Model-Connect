@@ -18,8 +18,28 @@ from tools.variant_coverage import covers_variant
 
 ROOT = Path(__file__).parent
 FAMILY = "plbart"
-MANIFEST = json.loads((ROOT / "manifests" / "plbart-base.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    path.name: json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+}
+# Case name -> (manifest file name, case).
+CASES = {
+    case["name"]: (source, case)
+    for source, manifest in MANIFESTS.items()
+    for case in manifest["testcases"]
+}
+# Every manifest uses one checkpoint and one capacity; manifests differ in precision.
+_SOURCES = {
+    (manifest["hf_id"], manifest["hf_revision"], manifest["max_sequence_length"])
+    for manifest in MANIFESTS.values()
+}
+assert len(_SOURCES) == 1, _SOURCES
+((HF_ID, HF_REVISION, MAX_SEQUENCE_LENGTH),) = _SOURCES
+NAMES = {manifest["name"] for manifest in MANIFESTS.values()}
+
+
+def _variant(manifest) -> tuple[str, str]:
+    return manifest["precision"], manifest.get("quantization") or "none"
 
 
 def _selector_set(items) -> set[str]:
@@ -42,16 +62,24 @@ def pytest_generate_tests(metafunc) -> None:
     if "case_name" not in metafunc.fixturenames:
         return
     models, cases = _selection(metafunc.config)
+    # Each E2E test covers the cases of the manifests of its variant.
+    variant = getattr(getattr(metafunc, "function", None), "trtmc_variant", None)
+    own = {
+        name
+        for name, (source, _) in CASES.items()
+        if variant is None or _variant(MANIFESTS[source]) == variant
+    }
     if not models and not cases:
         metafunc.parametrize(
             "case_name",
             [
                 pytest.param(name, marks=pytest.mark.skip(reason="explicit E2E selector required"))
                 for name in CASES
+                if name in own
             ],
         )
         return
-    model_names = {FAMILY, MANIFEST["name"], *CASES}
+    model_names = {FAMILY, *NAMES, *CASES}
     if models and not (models & model_names) and not any(n.startswith("plbart-") for n in models):
         metafunc.parametrize("case_name", [])
         return
@@ -59,13 +87,15 @@ def pytest_generate_tests(metafunc) -> None:
     if unknown:
         raise pytest.UsageError(f"Unknown PLBART E2E selectors: {sorted(unknown)}")
     allowed = [
-        name for name in CASES if not models or models.intersection({FAMILY, MANIFEST["name"], name})
+        name
+        for name, (source, _) in CASES.items()
+        if not models or models.intersection({FAMILY, MANIFESTS[source]["name"], name})
     ]
     selected = [name for name in allowed if not cases or name in cases]
     excluded = (cases & CASES.keys()) - set(allowed)
     if excluded or (not selected and (models & model_names)):
         raise pytest.UsageError("The E2E selectors did not select the requested PLBART cases")
-    metafunc.parametrize("case_name", selected)
+    metafunc.parametrize("case_name", [name for name in selected if name in own])
 
 
 def _required_path(name: str) -> Path:
@@ -103,13 +133,13 @@ def _model_dir() -> tuple[Path, str]:
 
     snapshot = Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
+            repo_id=HF_ID,
+            revision=HF_REVISION,
             local_files_only=True,
         )
     )
-    assert snapshot.name == MANIFEST["hf_revision"]
-    return snapshot, MANIFEST["hf_revision"]
+    assert snapshot.name == HF_REVISION
+    return snapshot, HF_REVISION
 
 
 @pytest.fixture(scope="module")
@@ -130,12 +160,12 @@ def checkpoint(tmp_path_factory):
 
     output = tmp_path_factory.mktemp("plbart")
     tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
-    cfg = Config.from_directory(directory, MANIFEST["max_sequence_length"])
+    cfg = Config.from_directory(directory, MAX_SEQUENCE_LENGTH)
     tokenizer_path = output / "tokenizer.json"
     tokenizer_path.write_text(json.dumps(tokenizer_config(directory, cfg)), encoding="utf-8")
 
     parity_prompts = [
-        *(case["prompt"] for case in CASES.values()),
+        *dict.fromkeys(case["prompt"] for _, case in CASES.values()),
         "def factorial(n): if n <= 1: return 1 else: return n * <mask>(n - 1)",
         "<s> hello <mask> world </s> __en_XX__",
         "__python__ def f(x): <mask>",
@@ -158,19 +188,26 @@ def checkpoint(tmp_path_factory):
         tokenizer.decode(seq, skip_special_tokens=True) for seq in decode_seqs
     ]
 
-    bundle = output / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=directory,
-            output_path=bundle,
-            family=FAMILY,
-            task=MANIFEST["task"],
-            backend="trt",
-            precision=MANIFEST["precision"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
-    )
+    bundles = {}
+
+    def bundle_for(manifest) -> Path:
+        """Build each manifest's bundle once per module."""
+        if manifest["name"] not in bundles:
+            bundle = output / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=directory,
+                    output_path=bundle,
+                    family=FAMILY,
+                    task=manifest["task"],
+                    backend="trt",
+                    precision=manifest["precision"],
+                    max_sequence_length=MAX_SEQUENCE_LENGTH,
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            bundles[manifest["name"]] = bundle
+        return bundles[manifest["name"]]
 
     prior_matmul = torch.backends.cuda.matmul.allow_tf32
     prior_cudnn = torch.backends.cudnn.allow_tf32
@@ -184,7 +221,7 @@ def checkpoint(tmp_path_factory):
         )
         assert not any(info[k] for k in ("missing_keys", "unexpected_keys", "mismatched_keys"))
         reference = model.cuda().eval()
-        yield binary, native_dir, runtime, bundle, reference, tokenizer, verified_revision
+        yield binary, native_dir, runtime, bundle_for, reference, tokenizer, verified_revision
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prior_matmul
         torch.backends.cudnn.allow_tf32 = prior_cudnn
@@ -239,23 +276,35 @@ def _check_generation(tmp_path: Path, label: str, native: dict, reference: dict)
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 def test_plbart_reference_e2e(case_name: str, request, tmp_path: Path) -> None:
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+def test_plbart_fp16_reference_e2e(case_name: str, request, tmp_path: Path) -> None:
+    _check_case(case_name, request, tmp_path)
+
+
+def _check_case(case_name: str, request, tmp_path: Path) -> None:
     import torch
 
-    binary, native_dir, runtime, bundle, reference, tokenizer, verified_revision = (
+    binary, native_dir, runtime, bundle_for, reference, tokenizer, verified_revision = (
         request.getfixturevalue("checkpoint")
     )
-    case = CASES[case_name]
+    source_name, case = CASES[case_name]
+    manifest = MANIFESTS[source_name]
     prompt = case["prompt"]
     count = int(case["max_new_tokens"])
     record_evidence("inputs", {"prompt": prompt, "max_new_tokens": count})
     record_evidence(
         "checkpoint",
         {
-            "hf_id": MANIFEST["hf_id"],
+            "hf_id": HF_ID,
             "hf_revision": verified_revision,
-            "precision": MANIFEST["precision"],
+            "precision": manifest["precision"],
         },
     )
+    bundle = bundle_for(manifest)
 
     with evidence_stage("reference"), torch.inference_mode():
         source = tokenizer(prompt, return_tensors="pt").to("cuda")
@@ -326,9 +375,9 @@ def test_plbart_reference_e2e(case_name: str, request, tmp_path: Path) -> None:
                 max_new_tokens=count,
                 do_sample=False,
             )[0, 1:].tolist()
-            forced_ref = reference.generate(
-                **source, max_new_tokens=1, do_sample=False
-            )[0, 1:].tolist()
+            forced_ref = reference.generate(**source, max_new_tokens=1, do_sample=False)[
+                0, 1:
+            ].tolist()
         assert forced_ref == [2]
         for label, actual, expected_ids in zip(
             ("sdk-cpp-text", "sdk-cpp-padded-ids", "sdk-cpp-forced-eos"),
