@@ -10,8 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
-from families.dia.reference.validation import check_dia_waveform_parity
 from trtmc_aiperf_qual.config import Environment
+from trtmc_aiperf_qual.gold_metrics import family_parity
 from trtmc_aiperf_qual.models import resolve_model
 from trtmc_aiperf_qual.suites import unstated_defaults
 from trtmc_perf_serving.profiles import resolve_profile
@@ -70,6 +70,7 @@ def test_dia_waveform_parity_rejects_attenuated_candidate(tmp_path: Path) -> Non
     np.save(ref_path, ref)
     np.save(cand_path, attenuated)
     gate = {
+        "checker": "families.dia.reference.validation:check_dia_waveform_parity",
         "sample_rate": 44100,
         "min_rms": 0.0001,
         "min_rms_ratio": 0.85,
@@ -77,7 +78,7 @@ def test_dia_waveform_parity_rejects_attenuated_candidate(tmp_path: Path) -> Non
         "min_cosine": 0.999,
         "max_abs_error": 0.01,
     }
-    passed, detail = check_dia_waveform_parity(
+    passed, detail = family_parity(
         {"artifact": str(cand_path), "artifact_directory": str(tmp_path), "sample_rate": 44100},
         {"artifact": str(ref_path), "artifact_directory": str(tmp_path), "sample_rate": 44100},
         gate,
