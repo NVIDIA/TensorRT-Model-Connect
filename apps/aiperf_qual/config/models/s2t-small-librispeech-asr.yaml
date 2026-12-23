@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Bound max_new_tokens within Speech2Text's compiled decoder capacity (max_length - 1 = 199).
+absolute:
+  - name: librispeech
+    request: {max_new_tokens: 192}

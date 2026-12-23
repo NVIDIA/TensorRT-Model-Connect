@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# JoyAI-Image-Edit's Task declares cfg_scale (not guidance_scale); Diffusers maps cfg_scale to guidance_scale.
+request:
+  guidance_scale: null
+  cfg_scale: 4.0

@@ -61,13 +61,21 @@ _BASE_CONTROL_KEY_MAP = {
 }
 
 
-def _testcase_control_defaults(model: ModelDescriptor, case_name: str | None) -> dict[str, Any]:
+def _testcase_control_defaults(
+    model: ModelDescriptor, case_name: str | None, *, operation: str | None = None
+) -> dict[str, Any]:
     """Extract non-media request controls from a manifest testcase when a dataset suite supplies the inputs."""
     from trtmc_benchmark.catalog import _select_testcase
 
     testcase = _select_testcase(model, case_name)
     raw: dict[str, Any] = {}
-    for source in (model.build_settings if isinstance(getattr(model, "build_settings", None), Mapping) else {}, testcase):
+    sources: list[Mapping[str, Any]] = []
+    if operation == "generate_image" and isinstance(
+        getattr(model, "build_settings", None), Mapping
+    ):
+        sources.append(model.build_settings)
+    sources.append(testcase)
+    for source in sources:
         for key, value in source.items():
             mapped = _BASE_CONTROL_KEY_MAP.get(key)
             if mapped and value is not None:
@@ -90,13 +98,29 @@ def resolve_profile(
     """``request_optional`` (a server whose clients send whole requests, or a dataset suite using ``base_profile``):
     a testcase whose media/prompt asset is absent still resolves, keeping declared scalar control defaults."""
     model = ManifestCatalog(manifest_root).resolve(selector)
-    case = resolve_case(model, bundle or _UNUSED_BUNDLE, case_name=testcase, operation=operation,
-                        selected_task=selected_task, overrides=overrides, bundle_only=request_optional)
+    case = resolve_case(
+        model,
+        bundle or _UNUSED_BUNDLE,
+        case_name=testcase,
+        operation=operation,
+        selected_task=selected_task,
+        overrides=overrides,
+        bundle_only=request_optional,
+    )
     if case.request_error:
-        controls = _testcase_control_defaults(model, testcase) if request_optional else {}
+        controls = (
+            _testcase_control_defaults(model, testcase, operation=case.operation)
+            if request_optional
+            else {}
+        )
         case = replace(case, request_error=None, request={**controls, **dict(case.request or {})})
     request = case.with_values(runtime_root=runtime_root or Path("/")).worker_request()
     if runtime_root is None:
         request.pop("runtime_root")
-    return ServingProfile(model=model, testcase=case.testcase_name, operation=case.operation,
-                          worker_request=request, task=case.selected_task or model.task)
+    return ServingProfile(
+        model=model,
+        testcase=case.testcase_name,
+        operation=case.operation,
+        worker_request=request,
+        task=case.selected_task or model.task,
+    )

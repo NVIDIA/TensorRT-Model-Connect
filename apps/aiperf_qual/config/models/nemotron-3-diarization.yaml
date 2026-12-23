@@ -11,6 +11,7 @@ benchmarks:
   diarization_parity:
     suite: diarization-logit-parity
     suite_definition: librispeech-test-clean-speech-20
+    request: {max_new_tokens: null}
     metric: vector_parity
     gate: {min_cosine: 0.999, max_relative_l2: 0.02}
 performance:

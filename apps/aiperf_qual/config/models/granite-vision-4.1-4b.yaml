@@ -3,3 +3,8 @@
 
 reference:
   requirements: families/granite4_vision/requirements.txt
+
+# Granite 4 Vision's runtime accepts temperature=1.0 with top_k=1 as its greedy setting.
+absolute:
+  - name: ocrbench
+    request: {enable_thinking: null, temperature: 1.0, top_k: 1, top_p: 1.0}
