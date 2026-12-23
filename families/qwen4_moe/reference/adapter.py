@@ -14,8 +14,14 @@ def _checkpoint_dir(spec: Any) -> Path:
     if path.is_dir():
         return path
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
-    return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
+    try:
+        return Path(
+            snapshot_download(repo_id=spec.model, revision=spec.revision, local_files_only=True)
+        )
+    except LocalEntryNotFoundError:
+        return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
 
 
 class Adapter:
@@ -74,4 +80,5 @@ class Adapter:
                 "output_tokens": len(token_ids),
             },
             model_ms,
+            prompt_tokens=prompt_tokens,
         )

@@ -16,19 +16,22 @@ DAC_REPO_ID = "descript/dac_44khz"
 DAC_REVISION = "c1bc521685adf9cfe247bc39a5ca58917eda1ac4"
 
 
-def _checkpoint_dir(spec: Any) -> Path:
-    path = Path(spec.model)
+def _resolve_snapshot(repo_id: str, revision: str | None) -> Path:
+    path = Path(repo_id)
     if path.is_dir():
         return path
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
-    return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
+    try:
+        return Path(snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True))
+    except LocalEntryNotFoundError:
+        return Path(snapshot_download(repo_id=repo_id, revision=revision))
 
 
 class Adapter:
     def __init__(self, spec: Any, host: Any) -> None:
         import torch
-        from huggingface_hub import snapshot_download
         from transformers import (
             DacModel,
             DiaFeatureExtractor,
@@ -38,11 +41,11 @@ class Adapter:
         )
 
         self.spec, self.host, self.torch = spec, host, torch
-        root = _checkpoint_dir(spec)
+        root = _resolve_snapshot(spec.model, spec.revision)
         codec_dir = (
             root / "audio_tokenizer"
             if (root / "audio_tokenizer").is_dir()
-            else Path(snapshot_download(repo_id=DAC_REPO_ID, revision=DAC_REVISION))
+            else _resolve_snapshot(DAC_REPO_ID, DAC_REVISION)
         )
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
