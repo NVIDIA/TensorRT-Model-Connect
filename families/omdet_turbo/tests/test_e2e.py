@@ -31,6 +31,8 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 # - 2 defective negative controls on the default prompt:
 #   unmasked task_attn_bias drops sky (1 vs 2 dets) and shifts car score by 0.1470;
 #   wrong EOS pooling index drops all detections (0 vs 2 dets).
+# - FP16 engine (TensorRT 11.5, B200 and B300) on the default prompt: worst IoU 0.9984,
+#   score delta 0.0056.
 # Bounds keep headroom for aarch64/GB300 while rejecting both defective controls.
 _MIN_IOU = 0.95
 _MAX_SCORE_ERROR = 0.04

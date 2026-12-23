@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure-NumPy geometry helpers and TensorRT FP32 graph primitives for OmDet-Turbo."""
+"""Pure-NumPy geometry helpers and TensorRT FP32 / FP16 graph primitives for OmDet-Turbo."""
 
 from __future__ import annotations
 
@@ -131,22 +131,55 @@ def shifted_window_mask(padded_h: int, padded_w: int, window_size: int, shift_si
     return np.ascontiguousarray(np.where(diff != 0, -100.0, 0.0).astype(np.float32))
 
 
-class Graph:
-    """Thin FP32 TensorRT builder wrapper retaining weight buffers for the build lifetime."""
+FP16_MAX = float(np.finfo(np.float16).max)
 
-    def __init__(self, network):
+
+class Graph:
+    """Thin TensorRT builder wrapper retaining weight buffers for the build lifetime.
+
+    ``dtype`` is the activation and weight type of the graph (FP32 or FP16).
+    LayerNorm statistics always run in FP32.
+    """
+
+    def __init__(self, network, dtype=np.float32):
         self.network = network
+        self.dtype = np.dtype(dtype)
+        if self.dtype not in (np.dtype(np.float32), np.dtype(np.float16)):
+            raise ValueError(f"Unsupported OmDet-Turbo graph dtype: {self.dtype}")
         self._keepalive: list[np.ndarray] = []
 
-    def constant(self, values, shape: tuple[int, ...] | None = None, dtype=np.float32):
-        arr = np.ascontiguousarray(np.asarray(values, dtype=dtype))
+    def _float_array(self, values, dtype) -> np.ndarray:
+        arr = np.asarray(values, dtype=np.float32)
+        if np.dtype(dtype) == np.float16:
+            # Saturate masks and sentinels to the finite FP16 range.
+            arr = np.clip(arr, -FP16_MAX, FP16_MAX)
+        return arr.astype(dtype)
+
+    def constant(self, values, shape: tuple[int, ...] | None = None, dtype=None):
+        dtype = self.dtype if dtype is None else np.dtype(dtype)
+        if dtype in (np.float32, np.float16):
+            arr = np.ascontiguousarray(self._float_array(values, dtype))
+        else:
+            arr = np.ascontiguousarray(np.asarray(values, dtype=dtype))
         if shape is not None:
             arr = np.ascontiguousarray(arr.reshape(shape))
         self._keepalive.append(arr)
         return self.network.add_constant(arr.shape, arr).get_output(0)
 
-    def scalar(self, value: float, rank: int, dtype=np.float32):
-        return self.constant(np.full((1,) * rank, value, dtype=dtype), dtype=dtype)
+    def scalar(self, value: float, rank: int, dtype=None):
+        return self.constant(np.full((1,) * rank, value, dtype=np.float32), dtype=dtype)
+
+    def cast(self, x, dtype):
+        """Cast ``x`` to the NumPy float ``dtype`` (no layer when it already matches)."""
+        import tensorrt as trt
+
+        target = trt.float16 if np.dtype(dtype) == np.float16 else trt.float32
+        if x.dtype == target:
+            return x
+        return self.network.add_cast(x, target).get_output(0)
+
+    def to_compute(self, x):
+        return self.cast(x, self.dtype)
 
     def binary(self, left, right, op):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -226,10 +259,10 @@ class Graph:
     def conv2d(self, x, weight: np.ndarray, bias: np.ndarray | None = None, *, stride=(1, 1), padding=(0, 0)):
         import tensorrt as trt
 
-        w = np.ascontiguousarray(weight, dtype=np.float32)
+        w = np.ascontiguousarray(self._float_array(weight, self.dtype))
         self._keepalive.append(w)
         if bias is not None:
-            b = np.ascontiguousarray(bias, dtype=np.float32)
+            b = np.ascontiguousarray(self._float_array(bias, self.dtype))
             self._keepalive.append(b)
             b_weights = trt.Weights(b)
         else:
@@ -244,7 +277,7 @@ class Graph:
         import tensorrt as trt
 
         rank = len(tuple(x.shape))
-        w = np.ascontiguousarray(weight, dtype=np.float32)
+        w = np.asarray(weight, dtype=np.float32)
         w_shape = (1,) * (rank - 2) + tuple(w.shape)
         w_const = self.constant(w, w_shape)
         op_b = trt.MatrixOperation.TRANSPOSE if transpose else trt.MatrixOperation.NONE
@@ -263,16 +296,22 @@ class Graph:
     def layer_norm(self, x, gamma: np.ndarray, beta: np.ndarray, eps: float):
         import tensorrt as trt
 
+        # Squared deviations can exceed the FP16 range: the statistics run in FP32.
+        x = self.cast(x, np.float32)
         rank = len(tuple(x.shape))
         axis = rank - 1
         width = int(gamma.shape[0])
         mean = self.reduce(x, trt.ReduceOperation.AVG, axis, keep_dims=True)
         centered = self.sub(x, mean)
         var = self.reduce(self.mul(centered, centered), trt.ReduceOperation.AVG, axis, keep_dims=True)
-        std = self.unary(self.add(var, self.scalar(eps, rank)), trt.UnaryOperation.SQRT)
+        std = self.unary(self.add(var, self.scalar(eps, rank, np.float32)), trt.UnaryOperation.SQRT)
         normed = self.div(centered, std)
         affine_shape = (1,) * (rank - 1) + (width,)
-        return self.add(self.mul(normed, self.constant(gamma, affine_shape)), self.constant(beta, affine_shape))
+        out = self.add(
+            self.mul(normed, self.constant(gamma, affine_shape, np.float32)),
+            self.constant(beta, affine_shape, np.float32),
+        )
+        return self.to_compute(out)
 
     def resize_nearest(self, x, height: int, width: int):
         import tensorrt as trt
@@ -348,12 +387,15 @@ class Graph:
         denom = self.maximum(norm_scaled, self.scalar(1.0, rank))
         return self.div(scaled, denom)
 
-    def inverse_sigmoid(self, x, eps: float = INVERSE_SIGMOID_EPS):
-        """Clamped inverse sigmoid matching OmDetTurbo _inverse_sigmoid(x, eps=1e-5)."""
+    def inverse_sigmoid(self, x, eps: float = INVERSE_SIGMOID_EPS, dtype=None):
+        """Clamped inverse sigmoid matching OmDetTurbo _inverse_sigmoid(x, eps=1e-5).
+
+        ``dtype`` is the type of ``x`` (default: the graph dtype).
+        """
         rank = len(tuple(x.shape))
-        zero = self.scalar(0.0, rank)
-        one = self.scalar(1.0, rank)
-        eps_c = self.scalar(eps, rank)
+        zero = self.scalar(0.0, rank, dtype)
+        one = self.scalar(1.0, rank, dtype)
+        eps_c = self.scalar(eps, rank, dtype)
         clamped = self.minimum(self.maximum(x, zero), one)
         x1 = self.maximum(clamped, eps_c)
         x2 = self.maximum(self.sub(one, clamped), eps_c)

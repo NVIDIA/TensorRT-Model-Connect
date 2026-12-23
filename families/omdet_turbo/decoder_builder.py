@@ -183,9 +183,11 @@ def build_decoder(
     topk_layer = g.network.add_topk(max_cls_sim, trt.TopKOperation.MAX, num_queries, 1 << 1)
     topk_ind = topk_layer.get_output(1)
 
+    # Box coordinates stay in FP32: the invalid-anchor sentinel and the inverse
+    # sigmoid of coordinates near 0 or 1 exceed the FP16 range.
     enc_bboxes = g.add(
-        _mlp(g, enc_vis, weights, "decoder.encoder_bbox_head", 3),
-        g.constant(anchors_np, (1, total_tokens, 4)),
+        g.cast(_mlp(g, enc_vis, weights, "decoder.encoder_bbox_head", 3), np.float32),
+        g.constant(anchors_np, (1, total_tokens, 4), np.float32),
     )
 
     gather_refs = g.network.add_gather_v2(enc_bboxes, topk_ind, trt.GatherMode.DEFAULT)
@@ -203,7 +205,8 @@ def build_decoder(
     final_boxes = None
     for layer_idx in range(num_layers):
         lp = f"decoder.layers.{layer_idx}"
-        query_pos = _mlp(g, reference_points, weights, "decoder.query_position_head", 2)
+        reference_compute = g.to_compute(reference_points)
+        query_pos = _mlp(g, reference_compute, weights, "decoder.query_position_head", 2)
 
         # Joint self-attention over [queries (Q), task_tokens (77)].
         qk_vis = g.add(decoder_emb, query_pos)
@@ -232,7 +235,7 @@ def build_decoder(
             g,
             posed,
             vision_memory,
-            reference_points,
+            reference_compute,
             weights,
             f"{lp}.cross_attn",
             shapes,
@@ -260,7 +263,9 @@ def build_decoder(
 
         # Iterative bounding box refinement.
         bbox_delta = _mlp(g, decoder_emb, weights, f"decoder.decoder_bbox_head.{layer_idx}", 3)
-        refined_bbox = g.sigmoid(g.add(bbox_delta, g.inverse_sigmoid(reference_points)))
+        refined_bbox = g.sigmoid(
+            g.add(g.cast(bbox_delta, np.float32), g.inverse_sigmoid(reference_points, dtype=np.float32))
+        )
 
         if layer_idx == num_layers - 1:
             dec_cls_proj = g.linear(
