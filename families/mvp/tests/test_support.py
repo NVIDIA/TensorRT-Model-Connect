@@ -9,7 +9,7 @@ def test_legacy_checkpoint_resolves_to_encoder_features():
     family, support = resolve_family(ModelMetadata({"model_type": "mvp"}, {}))
     assert family == "mvp"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert (
         describe(
             ModelMetadata(
