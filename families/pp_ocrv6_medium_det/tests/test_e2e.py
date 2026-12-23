@@ -98,6 +98,7 @@ def bundles(checkpoint, tmp_path_factory):
                     family=FAMILY,
                     task=manifest["task"],
                     precision=manifest["precision"],
+                    quantization=manifest.get("quantization"),
                     tensor_parallel_size=manifest["tensor_parallel_size"],
                 )
             )
@@ -225,16 +226,20 @@ def _check(name, actual, operator, expected, passed):
 # The regression tests include shifted boxes and a 0.02 confidence error.
 MIN_IOU = 0.95
 MAX_SCORE_ERROR = 0.015
+# FP8 cases on B200 and B300: box IoU at least 0.957 and score error at most 0.027. Builds
+# with the activation scales multiplied by 0.1 find no box, and by 0.3 give score errors
+# of 0.044 to 0.11 and unmatched boxes, so both fail these bounds.
+BOUNDS = {"none": (MIN_IOU, MAX_SCORE_ERROR), "fp8": (0.90, 0.04)}
 
 
-def _match_boxes(native, reference):
+def _match_boxes(native, reference, min_iou=MIN_IOU, max_score_error=MAX_SCORE_ERROR):
     candidates = [
         [
             j
             for j, expected in enumerate(reference)
             if actual["label"] == expected["label"]
-            and abs(actual["score"] - expected["score"]) <= MAX_SCORE_ERROR
-            and _iou(actual["box"], expected["box"]) >= MIN_IOU
+            and abs(actual["score"] - expected["score"]) <= max_score_error
+            and _iou(actual["box"], expected["box"]) >= min_iou
         ]
         for actual in native
     ]
@@ -267,12 +272,13 @@ def _match_boxes(native, reference):
     return assigned
 
 
-def _comparison(native, reference):
+def _comparison(native, reference, quantization="none"):
+    min_iou, max_score_error = BOUNDS[quantization]
     checks = [
         _check("detection_count", len(native), "==", len(reference), len(native) == len(reference)),
         _check("detected_text_regions", len(native), ">=", 3, len(native) >= 3),
     ]
-    assignments = _match_boxes(native, reference)
+    assignments = _match_boxes(native, reference, min_iou, max_score_error)
     unmatched_native = (i for i in range(len(native)) if i not in assignments)
     unmatched_reference = sorted(set(range(len(reference))) - set(assignments.values()))
     # Pair the remaining boxes only to show the failing metrics in the report.
@@ -285,13 +291,13 @@ def _comparison(native, reference):
         label = detection["label"]
         checks.extend(
             (
-                _check(f"box_{index}_iou", iou, ">=", MIN_IOU, iou >= MIN_IOU),
+                _check(f"box_{index}_iou", iou, ">=", min_iou, iou >= min_iou),
                 _check(
                     f"box_{index}_score_error",
                     delta,
                     "<=",
-                    MAX_SCORE_ERROR,
-                    delta <= MAX_SCORE_ERROR,
+                    max_score_error,
+                    delta <= max_score_error,
                 ),
                 _check(
                     f"box_{index}_class_id", label, "==", match["label"], label == match["label"]
@@ -322,6 +328,7 @@ def test_e2e(case_name, checkpoint, bundle, tmp_path):
             "hf_id": manifest["hf_id"],
             "hf_revision": manifest["hf_revision"],
             "precision": manifest["precision"],
+            "quantization": manifest.get("quantization", "none"),
         },
     )
     binary = _required_path(os.getenv("TRTMC_BINARY"), "TRTMC_BINARY")
@@ -336,7 +343,7 @@ def test_e2e(case_name, checkpoint, bundle, tmp_path):
         x1, y1, x2, y2 = item["box"]
         assert 0 <= x1 < x2 <= size[0] and 0 <= y1 < y2 <= size[1]
         assert item["label"] == 0 and math.isfinite(item["score"]) and 0.0 <= item["score"] <= 1.0
-    checks = _comparison(native, reference)
+    checks = _comparison(native, reference, manifest.get("quantization", "none"))
     if evidence_enabled():
         native_json = tmp_path / "native-boxes.json"
         native_json.write_text(json.dumps(native, indent=2), encoding="utf-8")

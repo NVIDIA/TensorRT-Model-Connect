@@ -25,7 +25,7 @@ def test_support():
     assert support.tasks == ("image_to_boxes",)
     assert support.default_task == "image_to_boxes"
     assert support.default_precision == "fp16"
-    assert support.variants == (Variant("fp16"), Variant("fp32"))
+    assert support.variants == (Variant("fp16"), Variant("fp32"), Variant("fp16", "fp8"))
 
 
 @pytest.mark.parametrize(
