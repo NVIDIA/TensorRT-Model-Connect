@@ -11,10 +11,15 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, fp8_scales=None, nvfp4=()):
         self.net = network
         self.weights = weights
         self.keep = []
+        # Checkpoint name -> activation scale of each projection that runs as an FP8 GEMM.
+        self.fp8_scales = fp8_scales or {}
+        self.fp8_used = set()
+        # Projections of ``fp8_scales`` that run as NVFP4 instead.
+        self.nvfp4 = set(nvfp4)
 
     def constant(self, array, dtype=trt.float32):
         host_type = {trt.float32: np.float32, trt.bfloat16: ml_dtypes.bfloat16, trt.int32: np.int32}[dtype]
@@ -93,6 +98,8 @@ class Graph:
         dtype = x.dtype if compute is None else compute
         dim_in = x.shape[-1]
         weights = self.weights[key + ".weight", (width, dim_in)]
+        if key in self.fp8_scales:
+            return self._fp8_linear(x, key, weights, bias=bias)
         if bias and dtype == trt.bfloat16:
             # A 1x1 convolution keeps the bias in the projection's accumulator.
             # Separate BF16 MatMul and Add nodes round twice and lose cancellation.
@@ -111,6 +118,75 @@ class Graph:
         if bias:
             offset = self.constant(self.weights[key + ".bias", (width,)].reshape(prefix + (1, width)), trt.bfloat16)
             out = self.add(out, self.cast(offset, dtype))
+        return out
+
+    def split_linear(self, kept, quantized, key, width):
+        """``linear`` of ``concat([kept, quantized])``; for an FP8 ``key`` only the ``quantized`` columns run FP8."""
+        if key not in self.fp8_scales:
+            return self.linear(self.concat([kept, quantized], -1), key, width)
+        columns = kept.shape[-1]
+        weights = self.weights[key + ".weight", (width, columns + quantized.shape[-1])]
+        prefix = (1,) * (len(kept.shape) - 2)
+        head = np.ascontiguousarray(weights[:, :columns]).reshape(prefix + (width, columns))
+        head = self.matmul(kept, self.constant(head, trt.bfloat16), transpose_rhs=True)
+        return self.add(head, self._fp8_linear(quantized, key, np.ascontiguousarray(weights[:, columns:]), bias=True))
+
+    def _scale(self, value):
+        return self.constant(np.array(value), trt.bfloat16)
+
+    def _fp8_linear(self, x, key, weights, *, bias):
+        from .quantization import quantize_fp8_weight
+
+        if x.dtype != trt.bfloat16:
+            raise ValueError(f"FP8 projection {key} needs a BF16 input")
+        self.fp8_used.add(key)
+        width, dim_in = weights.shape
+        prefix = (1,) * (len(x.shape) - 2)
+        if key in self.nvfp4:
+            return self._nvfp4_linear(x, key, weights, bias=bias)
+        quantized, weight_scale = quantize_fp8_weight(weights.astype(np.float32))
+        stored = np.ascontiguousarray(quantized.reshape(prefix + (width, dim_in))).view(np.uint8)
+        self.keep.append(stored)
+        weight = self.net.add_constant(stored.shape, trt.Weights(trt.fp8, stored.ctypes.data, stored.size)).get_output(0)
+        weight = self.net.add_dequantize(weight, self._scale(weight_scale), trt.bfloat16).get_output(0)
+        scale = self._scale(self.fp8_scales[key])
+        activation = self.net.add_quantize(x, scale, trt.fp8).get_output(0)
+        activation = self.net.add_dequantize(activation, scale, trt.bfloat16).get_output(0)
+        out = self.matmul(activation, weight, transpose_rhs=True)
+        if bias:
+            offset = self.constant(self.weights[key + ".bias", (width,)].reshape(prefix + (1, width)), trt.bfloat16)
+            out = self.add(out, offset)
+        return out
+
+    def _nvfp4_linear(self, x, key, weights, *, bias):
+        from .quantization import E2M1_MAX, NVFP4_BLOCK_SIZE, quantize_nvfp4_weight
+
+        width, dim_in = weights.shape
+        batch, tokens, _ = x.shape
+        packed, block_scale, weight_scale_2 = quantize_nvfp4_weight(weights.astype(np.float32))
+        self.keep += [packed, block_scale]
+        constant = self.net.add_constant(
+            (width, dim_in), trt.Weights(trt.fp4, packed.ctypes.data, width * dim_in)).get_output(0)
+        blocks = self.net.add_constant(
+            (width, dim_in // NVFP4_BLOCK_SIZE), trt.Weights(trt.fp8, block_scale.ctypes.data, block_scale.size)
+        ).get_output(0)
+        scale_2 = self.constant(np.array([weight_scale_2]))
+        w_scale = self.net.add_dequantize(blocks, scale_2, trt.float32).get_output(0)
+        w_dequant = self.net.add_dequantize(constant, w_scale, trt.float32)
+        w_dequant.axis = 1
+        matrix = self.cast(w_dequant.get_output(0), trt.bfloat16)
+        flat = self.reshape(x, (batch * tokens, dim_in))
+        a_scale = self.constant(np.array([self.fp8_scales[key] / E2M1_MAX]))
+        dynamic = self.net.add_dynamic_quantize(flat, 1, NVFP4_BLOCK_SIZE, trt.fp4, trt.fp8)
+        dynamic.set_input(1, a_scale)
+        a_block = self.net.add_dequantize(dynamic.get_output(1), self.cast(a_scale, trt.bfloat16), trt.bfloat16)
+        a_dequant = self.net.add_dequantize(dynamic.get_output(0), a_block.get_output(0), trt.bfloat16)
+        a_dequant.axis = 1
+        out = self.matmul(a_dequant.get_output(0), matrix, transpose_rhs=True)
+        out = self.reshape(out, (batch, tokens, width))
+        if bias:
+            offset = self.constant(self.weights[key + ".bias", (width,)].reshape(1, 1, width), trt.bfloat16)
+            out = self.add(out, offset)
         return out
 
     def silu_fp32(self, x):
