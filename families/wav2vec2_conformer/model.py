@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Rotary Wav2Vec2 Conformer with dynamic, unpadded mono audio and CTC logits."""
+"""Rotary Wav2Vec2 Conformer with dynamic, unpadded mono audio and CTC logits.
+
+The graph computes in fp16 (default) or fp32. In fp16 every normalization takes its
+statistics and affine term in fp32, and the engine still reads fp32 audio and writes
+fp32 logits, so the runtime and the bundle format are the same for both precisions.
+"""
 
 import json
 from pathlib import Path
@@ -12,6 +17,7 @@ import tensorrt as trt
 
 PREFIX = "wav2vec2_conformer."
 SAMPLE_RATE = 16000
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
 def geometry(config):
@@ -114,15 +120,21 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, frames):
+    def __init__(self, network, config, weights, frames, precision="fp32"):
         self.n, self.c, self.w = network, config, weights
         self.width, self.frames = geometry(config), frames
+        self.dtype, self.numpy_dtype = PRECISIONS[precision]
+        self.half = precision == "fp16"
         self.constants = []
 
-    def constant(self, value, dtype=np.float32):
-        value = np.ascontiguousarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        """Constant in ``dtype``; floating constants default to the compute type."""
+        value = np.ascontiguousarray(value, dtype=self.numpy_dtype if dtype is None else dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -158,10 +170,13 @@ class Graph:
         return x
 
     def norm(self, x, name, epsilon=1e-5):
-        layer = self.n.add_normalization(x, self.constant(self.w[name + ".weight"].reshape(1, -1)),
-                                        self.constant(self.w[name + ".bias"].reshape(1, -1)), 1 << 1)
+        # fp16 graphs take the statistics and the affine term in fp32.
+        source = x.dtype
+        layer = self.n.add_normalization(self.cast(x, trt.float32),
+                                        self.constant(self.w[name + ".weight"].reshape(1, -1), np.float32),
+                                        self.constant(self.w[name + ".bias"].reshape(1, -1), np.float32), 1 << 1)
         layer.epsilon = epsilon
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), source)
 
     def to_conv(self, x, width):
         return self.reshape(x, (1, -1, width, 1), (0, 2, 3, 1))
@@ -174,10 +189,11 @@ class Graph:
 
     def conv(self, x, name, stride=1, padding=0, groups=1):
         weight = self.w[name + ".weight"]
-        weight = np.ascontiguousarray(weight[:, :, None, :])
+        weight = np.ascontiguousarray(weight[:, :, None, :], dtype=self.numpy_dtype)
         bias = self.w.get(name + ".bias")
         self.constants.append(weight)
         if bias is not None:
+            bias = np.ascontiguousarray(bias, dtype=self.numpy_dtype)
             self.constants.append(bias)
         layer = self.n.add_convolution_nd(x, weight.shape[0], (1, weight.shape[-1]), trt.Weights(weight),
                                           trt.Weights() if bias is None else trt.Weights(bias))
@@ -224,9 +240,13 @@ class Graph:
         rotated = self.rotary(x, cos, sin)
         query, key, value = [self.reshape(self.linear(source, prefix + "." + name), (-1, heads, dim), (1, 0, 2))
                              for source, name in ((rotated, "linear_q"), (rotated, "linear_k"), (x, "linear_v"))]
+        if self.half:
+            # Scale the fp16 query before the product so that long clips keep finite scores.
+            query = self.binary(query, self.constant([[[dim ** -0.5]]]), trt.ElementWiseOperation.PROD)
         scores = self.n.add_matrix_multiply(query, trt.MatrixOperation.NONE, key,
                                             trt.MatrixOperation.TRANSPOSE).get_output(0)
-        scores = self.binary(scores, self.constant([[[dim ** 0.5]]]), trt.ElementWiseOperation.DIV)
+        if not self.half:
+            scores = self.binary(scores, self.constant([[[dim ** 0.5]]]), trt.ElementWiseOperation.DIV)
         probabilities = self.n.add_softmax(scores)
         probabilities.axes = 1 << 2
         context = self.n.add_matrix_multiply(probabilities.get_output(0), trt.MatrixOperation.NONE, value,
@@ -242,8 +262,10 @@ class Graph:
         centered = self.binary(x, mean, trt.ElementWiseOperation.SUB)
         variance = self.n.add_reduce(self.binary(centered, centered, trt.ElementWiseOperation.PROD),
                                      trt.ReduceOperation.AVG, 1, True).get_output(0)
-        denominator = self.n.add_unary(self.binary(variance, self.constant([1e-7])), trt.UnaryOperation.SQRT).get_output(0)
-        x = self.reshape(self.binary(centered, denominator, trt.ElementWiseOperation.DIV), (1, 1, 1, -1))
+        denominator = self.n.add_unary(self.binary(variance, self.constant([1e-7], np.float32)),
+                                       trt.UnaryOperation.SQRT).get_output(0)
+        x = self.binary(centered, denominator, trt.ElementWiseOperation.DIV)
+        x = self.reshape(self.cast(x, self.dtype), (1, 1, 1, -1))
         for index, (channels, stride) in enumerate(zip(self.c["conv_dim"], self.c["conv_stride"])):
             prefix = PREFIX + f"feature_extractor.conv_layers.{index}"
             x = self.from_conv(self.conv(x, prefix + ".conv", stride=stride), channels)
@@ -269,18 +291,19 @@ class Graph:
             x = self.norm(self.binary(x, self.binary(branch, self.constant([[0.5]]), trt.ElementWiseOperation.PROD)),
                           prefix + ".final_layer_norm")
         output = self.linear(self.norm(x, PREFIX + "encoder.layer_norm", self.c["layer_norm_eps"]), "lm_head")
+        output = self.cast(output, trt.float32)
         output.name = "logits"
         self.n.mark_output(output)
 
 
-def compile_engine(config, weights, frames, verbose=False):
+def compile_engine(config, weights, frames, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, frames)
+    graph = Graph(network, config, weights, frames, precision)
     graph.build()
     minimum, maximum = sample_bounds(config, frames)
     profile = builder.create_optimization_profile()
@@ -297,8 +320,9 @@ def build(request, writer):
         raise NotImplementedError("wav2vec2_conformer does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("wav2vec2_conformer does not support max_prefill_tokens")
-    if request.task != "transcription" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("wav2vec2_conformer requires transcription, precision=fp32, backend=trt")
+    precision = str(request.precision).lower()
+    if request.task != "transcription" or precision not in PRECISIONS or request.backend != "trt":
+        raise ValueError("wav2vec2_conformer requires transcription, precision=fp16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -329,6 +353,6 @@ def build(request, writer):
     minimum, maximum = sample_bounds(config, frames)
     weights = load_weights(root, config)
     writer.set_header(family="wav2vec2_conformer", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", compile_engine(config, weights, frames, request.verbose))
+    writer.add_bytes("model.plan", compile_engine(config, weights, frames, request.verbose, precision))
     writer.add_json("runtime.json", {"schema_version": 1, "labels": labels, "blank_id": config["pad_token_id"],
         "max_frames": frames, "min_samples": minimum, "max_samples": maximum, "sample_rate": SAMPLE_RATE})
