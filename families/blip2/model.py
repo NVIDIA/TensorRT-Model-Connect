@@ -13,8 +13,9 @@ def build(request, writer):
         raise ValueError("BLIP-2 requires images_text_to_text with backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("blip2 does not support dynamic_kv_cache")
+    precision = str(request.precision).lower()
     if (
-        request.precision != "fp32"
+        precision not in ("fp16", "fp32")
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -27,7 +28,7 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "BLIP-2 supports one fp32 image/question at its native image resolution"
+            "BLIP-2 supports one fp16 or fp32 image/question at its native image resolution"
         )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("blip2 does not support max_prefill_tokens")
@@ -73,8 +74,10 @@ def build(request, writer):
     eos = generation["eos_token_id"]
     eos = eos if isinstance(eos, list) else [eos]
     writer.set_header(family="blip2", task=request.task, backend=request.backend)
-    writer.add_bytes("vision.plan", build_vision(weights, cfg, request.verbose))
-    writer.add_bytes("decoder.plan", build_decoder(weights, cfg, length, request.verbose))
+    writer.add_bytes("vision.plan", build_vision(weights, cfg, request.verbose, precision))
+    writer.add_bytes(
+        "decoder.plan", build_decoder(weights, cfg, length, request.verbose, precision)
+    )
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",
