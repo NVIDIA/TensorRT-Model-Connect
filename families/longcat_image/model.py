@@ -132,6 +132,12 @@ def _tokenizer(root):
     return document, prefix, suffix
 
 
+def _optimization_level(name):
+    # The denoiser runs twice per sampling step; level 3 finds faster kernels for it with
+    # identical output. The other plans run once per request and keep the quicker level-1 build.
+    return 3 if name == "denoiser" else 1
+
+
 def _build_component(writer, name, directory, define, verbose):
     import tensorrt as trt
 
@@ -142,7 +148,7 @@ def _build_component(writer, name, directory, define, verbose):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
-    config.builder_optimization_level = 1
+    config.builder_optimization_level = _optimization_level(name)
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 * 2**30)
     with ExitStack() as readers:
