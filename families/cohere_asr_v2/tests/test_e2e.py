@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import struct
 import subprocess
 import wave
 from fnmatch import fnmatchcase
@@ -21,10 +22,16 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "cohere_asr_v2"
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads(
-    (ROOT / "manifests" / "cohere-transcribe-2.0.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    path.stem: json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+}
+# The default (unquantized) manifest; every manifest pins the same checkpoint revision.
+MANIFEST = MANIFESTS["cohere-transcribe-2.0"]
+CASES = {case["name"]: case for manifest in MANIFESTS.values() for case in manifest["testcases"]}
+CASE_MANIFEST = {
+    case["name"]: manifest for manifest in MANIFESTS.values() for case in manifest["testcases"]
+}
 
 
 def _filters(config, option: str) -> set[str]:
@@ -49,8 +56,10 @@ def _select(request, case_name: str) -> None:
     if not models and not testcases:
         pytest.skip("select an E2E model or testcase explicitly")
     model_cases = set(CASES)
-    if models and not models.intersection({FAMILY, MANIFEST["name"]}):
-        model_cases = models.intersection(CASES)
+    if models and FAMILY not in models:
+        model_cases = {
+            name for name in CASES if name in models or CASE_MANIFEST[name]["name"] in models
+        }
         if not model_cases:
             pytest.skip("another family was selected")
     collected = {
@@ -202,6 +211,144 @@ def _reference(
     return {"text": text, "token_ids": new_ids}
 
 
+def _bundle_sections(bundle: Path) -> dict[str, bytes]:
+    data = Path(bundle).read_bytes()
+    (header_length,) = struct.unpack("<Q", data[8:16])
+    header = json.loads(data[16 : 16 + header_length])
+    base = 16 + header_length
+    return {
+        name: data[base + item["offset"] : base + item["offset"] + item["length"]]
+        for name, item in header["sections"].items()
+    }
+
+
+def teacher_forced_kl(
+    bundle: Path,
+    checkpoint: Path,
+    waveform: np.ndarray,
+    reference_ids: list[int],
+    *,
+    source_language: str | None,
+    transcript_mode: str,
+) -> tuple[float, float]:
+    """Mean KL(Transformers || engine) of the next-token distributions along ``reference_ids``.
+
+    The bundle's encoder runs from Python on the Transformers features of one chunk; the decoder
+    runs the 6-token prompt and then one reference token per step, with its new K/V rows written
+    into the time-major cache as the runtime does. Transformers (bf16, the E2E reference) scores
+    the same tokens in one teacher-forced pass. Returns the mean KL and the share of steps with
+    the same top token.
+    """
+    import tensorrt as trt
+    import torch
+    from transformers import CohereAsrV2ForConditionalGeneration, CohereAsrV2Processor
+
+    processor = CohereAsrV2Processor.from_pretrained(checkpoint, local_files_only=True)
+    model = (
+        CohereAsrV2ForConditionalGeneration.from_pretrained(
+            checkpoint, local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa"
+        )
+        .eval()
+        .to("cuda")
+    )
+    inputs = processor.apply_transcription_request(
+        audio=waveform,
+        language=source_language,
+        transcript_mode=transcript_mode,
+        sampling_rate=16000,
+    )
+    features = inputs["input_features"].float()
+    assert features.shape[0] == 1, "teacher-forced KL covers single-chunk audio"
+    prompt = inputs["decoder_input_ids"][0].tolist()
+    tokens = prompt + list(reference_ids[:-1])
+    with torch.inference_mode():
+        expected = (
+            model(
+                input_features=features.to("cuda", torch.bfloat16),
+                attention_mask=inputs["attention_mask"].to("cuda")
+                if "attention_mask" in inputs
+                else None,
+                decoder_input_ids=torch.tensor([tokens], device="cuda"),
+            )
+            .logits[0, len(prompt) - 1 :]
+            .float()
+        )
+    del model
+    torch.cuda.empty_cache()
+
+    if features.shape[1] != 128 or features.shape[2] == 128:
+        mel = features
+    else:
+        mel = features.transpose(1, 2)
+    mel = mel.contiguous().cuda()
+    valid = int(inputs["attention_mask"].sum()) if "attention_mask" in inputs else mel.shape[1]
+    sections = _bundle_sections(bundle)
+    runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+    encoder = runtime.deserialize_cuda_engine(sections["encoder.plan"])
+    decoder = runtime.deserialize_cuda_engine(sections["decoder.plan"])
+    torch_type = {trt.bfloat16: torch.bfloat16, trt.float32: torch.float32, trt.int32: torch.int32}
+    stream = torch.cuda.current_stream()
+
+    def bind(engine, context, given: dict) -> dict:
+        for name, tensor in given.items():
+            if engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
+                context.set_input_shape(name, tuple(tensor.shape))
+        buffers = dict(given)
+        for index in range(engine.num_io_tensors):
+            name = engine.get_tensor_name(index)
+            if name not in buffers:
+                buffers[name] = torch.empty(
+                    tuple(context.get_tensor_shape(name)),
+                    dtype=torch_type[engine.get_tensor_dtype(name)],
+                    device="cuda",
+                )
+            context.set_tensor_address(name, buffers[name].data_ptr())
+        return buffers
+
+    enc_context = encoder.create_execution_context()
+    enc = bind(
+        encoder,
+        enc_context,
+        {"input_features": mel, "mel_length": torch.tensor([valid], dtype=torch.int32).cuda()},
+    )
+    enc_context.execute_async_v3(stream.cuda_stream)
+    cache_shape = tuple(decoder.get_tensor_shape("cache_k"))
+    cache_dtype = torch_type[decoder.get_tensor_dtype("cache_k")]
+    cache_k = torch.zeros(cache_shape, dtype=cache_dtype, device="cuda")
+    cache_v = torch.zeros(cache_shape, dtype=cache_dtype, device="cuda")
+    dec_context = decoder.create_execution_context()
+    actual = []
+    steps = [(0, prompt)] + [(len(prompt) + i, [tok]) for i, tok in enumerate(reference_ids[:-1])]
+    for past, ids in steps:
+        out = bind(
+            decoder,
+            dec_context,
+            {
+                "input_ids": torch.tensor([ids], dtype=torch.int32).cuda(),
+                "position_ids": torch.arange(past, past + len(ids), dtype=torch.int32)
+                .reshape(1, -1)
+                .cuda(),
+                "cross_k": enc["cross_k"],
+                "cross_v": enc["cross_v"],
+                "enc_length": enc["enc_length"],
+                "cache_k": cache_k,
+                "cache_v": cache_v,
+                "past_length": torch.tensor([past], dtype=torch.int32).cuda(),
+            },
+        )
+        dec_context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        actual.append(out["logits"].reshape(-1).float().cpu())
+        cache_k[past : past + len(ids)] = out["new_k"]
+        cache_v[past : past + len(ids)] = out["new_v"]
+    actual_logits = torch.stack(actual)
+    assert torch.isfinite(actual_logits).all(), "engine logits are not finite"
+    reference_log = torch.log_softmax(expected.cpu(), -1)
+    kl = (reference_log.exp() * (reference_log - torch.log_softmax(actual_logits, -1))).sum(-1)
+    agreement = (expected.cpu().argmax(-1) == actual_logits.argmax(-1)).float().mean()
+    return float(kl.mean()), float(agreement)
+
+
 def _record_comparison(
     tmp_path: Path,
     native: dict,
@@ -210,6 +357,7 @@ def _record_comparison(
     wer: float,
     max_wer: float,
     require_exact_token_ids: bool,
+    require_exact_transcript: bool,
     sdk_outputs: dict[str, dict],
     label: str,
 ) -> None:
@@ -229,16 +377,19 @@ def _record_comparison(
             "expected": max_wer,
             "passed": wer <= max_wer,
         },
-        {
-            "name": "exact_transcript",
-            "label": "Exact transcript equality",
-            "scope": scope,
-            "actual": int(native["text"] == reference["text"]),
-            "operator": "==",
-            "expected": 1,
-            "passed": native["text"] == reference["text"],
-        },
     ]
+    if require_exact_transcript:
+        checks.append(
+            {
+                "name": "exact_transcript",
+                "label": "Exact transcript equality",
+                "scope": scope,
+                "actual": int(native["text"] == reference["text"]),
+                "operator": "==",
+                "expected": 1,
+                "passed": native["text"] == reference["text"],
+            }
+        )
     if require_exact_token_ids:
         checks.append(
             {
@@ -290,26 +441,30 @@ def _record_comparison(
     )
 
 
-_BUNDLE_CACHE: dict[Path, Path] = {}
+_BUNDLE_CACHE: dict[tuple[Path, str], Path] = {}
 
 
-def _get_or_build_bundle(checkpoint: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    cached = _BUNDLE_CACHE.get(checkpoint)
+def _get_or_build_bundle(
+    checkpoint: Path, manifest: dict, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    key = (checkpoint, manifest["name"])
+    cached = _BUNDLE_CACHE.get(key)
     if cached is not None and cached.is_file():
         return cached
-    bundle = tmp_path_factory.mktemp("cohere_asr_v2_bundle") / MANIFEST["bundle"]
+    bundle = tmp_path_factory.mktemp("cohere_asr_v2_bundle") / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=checkpoint,
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
+            max_sequence_length=manifest["max_sequence_length"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
-    _BUNDLE_CACHE[checkpoint] = bundle
+    _BUNDLE_CACHE[key] = bundle
     return bundle
 
 
@@ -331,6 +486,7 @@ def test_e2e(
     repeat_audio = int(case.get("repeat_audio", 1))
     silence_gap_s = float(case.get("silence_gap_seconds", 0.0))
     require_exact_token_ids = bool(case.get("require_exact_token_ids", False))
+    require_exact_transcript = bool(case.get("require_exact_transcript", True))
 
     base_waveform = _read_wav_pcm(audio_path)
     if repeat_audio > 1:
@@ -362,7 +518,7 @@ def test_e2e(
     )
     assert reference["text"], "reference produced empty transcript"
 
-    bundle = _get_or_build_bundle(checkpoint, tmp_path_factory)
+    bundle = _get_or_build_bundle(checkpoint, CASE_MANIFEST[case_name], tmp_path_factory)
 
     binary = Path(os.environ["TRTMC_BINARY"]).resolve(strict=True)
     root = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve(strict=True)
@@ -428,6 +584,7 @@ def test_e2e(
         wer=wer,
         max_wer=max_wer,
         require_exact_token_ids=require_exact_token_ids,
+        require_exact_transcript=require_exact_transcript,
         sdk_outputs=sdk_outputs,
         label=f"Cohere Transcribe 2.0 ({source_language or 'auto'}, {transcript_mode})",
     )
@@ -435,7 +592,8 @@ def test_e2e(
     assert wer <= max_wer, (
         f"WER {wer:.4f} > {max_wer}: native={native_text!r} vs ref={reference_text!r}"
     )
-    assert native_text == reference_text
+    if require_exact_transcript:
+        assert native_text == reference_text
     if require_exact_token_ids:
         assert native_ids == reference_ids, (
             f"token IDs disagreed with reference: native={native_ids!r} vs ref={reference_ids!r}"
@@ -443,3 +601,16 @@ def test_e2e(
     for language in ("c", "cpp"):
         assert sdk_outputs[language]["text"] == native_text
         assert sdk_outputs[language]["token_ids"] == native_ids
+    if "max_teacher_forced_kl" in case:
+        kl, agreement = teacher_forced_kl(
+            bundle,
+            checkpoint,
+            waveform,
+            reference_ids,
+            source_language=source_language,
+            transcript_mode=transcript_mode,
+        )
+        record_evidence("teacher_forced", {"kl": kl, "top_token_agreement": agreement})
+        assert kl <= float(case["max_teacher_forced_kl"]), (
+            f"teacher-forced KL {kl:.4g} > {case['max_teacher_forced_kl']}"
+        )

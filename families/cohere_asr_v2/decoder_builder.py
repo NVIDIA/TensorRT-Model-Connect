@@ -49,8 +49,12 @@ def build_decoder_engine(
     verbose: bool = False,
     optimization_level: int = 3,
     workspace_bytes: int = _DECODER_WORKSPACE_BYTES,
+    quant: object | None = None,
 ) -> trt.IHostMemory:
-    """Build ``decoder.plan`` handling both 6-token prompt prefill and 1-token decode steps."""
+    """Build ``decoder.plan`` handling both 6-token prompt prefill and 1-token decode steps.
+
+    ``quant`` (a ``quantization.CohereAsrV2QuantContext``) makes the listed projections FP8.
+    """
     dec = spec.decoder
     max_t = spec.max_target_positions
     max_enc = spec.max_enc_frames
@@ -62,6 +66,7 @@ def build_decoder_engine(
         workspace_bytes=workspace_bytes,
         optimization_level=optimization_level,
         compute=compute,
+        quant=quant,
     )
 
     input_ids = graph.network.add_input("input_ids", I32, (1, -1))
@@ -169,9 +174,24 @@ def build_decoder_engine(
 
         # Causal GQA self-attention with per-head QK RMSNorm before RoPE
         h = rms_norm(graph, x, weights[f"{lp}.self_norm.weight"], dec.rms_norm_eps)
-        q = linear(graph, h, weights[f"{lp}.self_attention.q_proj.weight"])
-        k = linear(graph, h, weights[f"{lp}.self_attention.k_proj.weight"])
-        v = linear(graph, h, weights[f"{lp}.self_attention.v_proj.weight"])
+        q = linear(
+            graph,
+            h,
+            weights[f"{lp}.self_attention.q_proj.weight"],
+            name=f"{lp}.self_attention.q_proj",
+        )
+        k = linear(
+            graph,
+            h,
+            weights[f"{lp}.self_attention.k_proj.weight"],
+            name=f"{lp}.self_attention.k_proj",
+        )
+        v = linear(
+            graph,
+            h,
+            weights[f"{lp}.self_attention.v_proj.weight"],
+            name=f"{lp}.self_attention.v_proj",
+        )
         q = rms_norm(
             graph,
             reshape(graph, q, (1, -1, dec.num_attention_heads, dec.head_dim)),
@@ -216,12 +236,22 @@ def build_decoder_engine(
 
         attn = scaled_dot_product_attention(graph, q, all_k, all_v, self_mask, dec.head_dim)
         attn = reshape(graph, transpose(graph, attn, (0, 2, 1, 3)), (1, -1, dec.hidden_size))
-        attn = linear(graph, attn, weights[f"{lp}.self_attention.o_proj.weight"])
+        attn = linear(
+            graph,
+            attn,
+            weights[f"{lp}.self_attention.o_proj.weight"],
+            name=f"{lp}.self_attention.o_proj",
+        )
         x = elementwise(graph, trt.ElementWiseOperation.SUM, x, attn)
 
         # Multi-head cross-attention over precomputed encoder K/V
         h = rms_norm(graph, x, weights[f"{lp}.cross_norm.weight"], dec.rms_norm_eps)
-        cq = linear(graph, h, weights[f"{lp}.cross_attention.q_proj.weight"])
+        cq = linear(
+            graph,
+            h,
+            weights[f"{lp}.cross_attention.q_proj.weight"],
+            name=f"{lp}.cross_attention.q_proj",
+        )
         cq = rms_norm(
             graph,
             reshape(graph, cq, (1, -1, dec.num_attention_heads, dec.head_dim)),
@@ -233,7 +263,12 @@ def build_decoder_engine(
         cv = slice_axis_static(graph, cross_v, axis=0, start=layer_idx, size=1)
         cross = scaled_dot_product_attention(graph, cq, ck, cv, cross_mask, dec.head_dim)
         cross = reshape(graph, transpose(graph, cross, (0, 2, 1, 3)), (1, -1, dec.hidden_size))
-        cross = linear(graph, cross, weights[f"{lp}.cross_attention.o_proj.weight"])
+        cross = linear(
+            graph,
+            cross,
+            weights[f"{lp}.cross_attention.o_proj.weight"],
+            name=f"{lp}.cross_attention.o_proj",
+        )
         x = elementwise(graph, trt.ElementWiseOperation.SUM, x, cross)
 
         # SwiGLU MLP
@@ -244,6 +279,7 @@ def build_decoder_engine(
             weights[f"{lp}.ffn.gate_proj.weight"],
             weights[f"{lp}.ffn.up_proj.weight"],
             weights[f"{lp}.ffn.down_proj.weight"],
+            prefix=f"{lp}.ffn",
         )
         x = elementwise(graph, trt.ElementWiseOperation.SUM, x, ffn)
 

@@ -28,6 +28,8 @@ class Graph:
     config: trt.IBuilderConfig
     compute: trt.DataType = BF16
     anchors: list[np.ndarray] = field(default_factory=list)
+    # FP8 projections (``quantization.CohereAsrV2QuantContext``), or None for an unquantized build.
+    quant: object | None = None
 
 
 _LOGGERS: dict[bool, trt.Logger] = {}
@@ -45,6 +47,7 @@ def create_graph(
     workspace_bytes: int,
     optimization_level: int,
     compute: trt.DataType,
+    quant: object | None = None,
 ) -> Graph:
     if compute not in (BF16, FP32):
         raise ValueError(f"cohere_asr_v2: unsupported compute dtype {compute}")
@@ -53,8 +56,11 @@ def create_graph(
     config.builder_optimization_level = optimization_level
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_bytes)
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    return Graph(builder=builder, network=network, config=config, compute=compute)
+    return Graph(builder=builder, network=network, config=config, compute=compute, quant=quant)
 
 
 def serialize(graph: Graph, label: str) -> trt.IHostMemory:
@@ -222,15 +228,24 @@ def linear(
     x: trt.ITensor,
     weight: np.ndarray,
     bias: np.ndarray | None = None,
+    *,
+    name: str | None = None,
 ) -> trt.ITensor:
-    """Compute ``x @ weight.T (+ bias)`` in ``graph.compute`` dtype."""
+    """Compute ``x @ weight.T (+ bias)`` in ``graph.compute`` dtype.
+
+    ``name`` is the checkpoint name of the projection (without ``.weight``); an FP8 build
+    quantizes the product when the quantization context has a scale for it.
+    """
     rank = len(x.shape)
-    w = constant_compute(graph, weight)
-    if rank > 2:
-        w = reshape(graph, w, (1,) * (rank - 2) + weight.shape)
-    out = graph.network.add_matrix_multiply(
-        x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-    ).get_output(0)
+    if graph.quant is not None and graph.quant.should_quantize(name):
+        out = graph.quant.matmul(graph.network, x, name, weight)
+    else:
+        w = constant_compute(graph, weight)
+        if rank > 2:
+            w = reshape(graph, w, (1,) * (rank - 2) + weight.shape)
+        out = graph.network.add_matrix_multiply(
+            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
     if bias is not None:
         b = constant_compute(graph, bias)
         b = reshape(graph, b, (1,) * (rank - 1) + (bias.shape[0],))
@@ -282,14 +297,19 @@ def swiglu_mlp(
     gate_bias: np.ndarray | None = None,
     up_bias: np.ndarray | None = None,
     down_bias: np.ndarray | None = None,
+    prefix: str | None = None,
 ) -> trt.ITensor:
-    gate = silu(graph, linear(graph, x, gate_weight, gate_bias))
-    up = linear(graph, x, up_weight, up_bias)
+    def proj(stem: str) -> str | None:
+        return f"{prefix}.{stem}" if prefix is not None else None
+
+    gate = silu(graph, linear(graph, x, gate_weight, gate_bias, name=proj("gate_proj")))
+    up = linear(graph, x, up_weight, up_bias, name=proj("up_proj"))
     return linear(
         graph,
         elementwise(graph, trt.ElementWiseOperation.PROD, gate, up),
         down_weight,
         down_bias,
+        name=proj("down_proj"),
     )
 
 
