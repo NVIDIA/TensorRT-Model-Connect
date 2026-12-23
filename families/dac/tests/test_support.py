@@ -7,4 +7,5 @@ from families.dac.support import describe
 def test_dac_codec_owner():
     family, support = resolve_family(ModelMetadata(config={"model_type": "dac"}, model_index={}))
     assert family == "dac" and support.default_task == "audio_codec"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "encodec"}, model_index={})) is None

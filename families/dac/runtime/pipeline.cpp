@@ -30,12 +30,15 @@ const Tensor& output(const TensorMap& values, const char* name,
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                    Config config)
     : encoder_(std::move(encoder)), decoder_(std::move(decoder)), config_(std::move(config)) {
-    constexpr std::string_view prefix = "dac-44khz-fp32:bundle-v1:";
+    // The builder writes the precision of the plans into the identity prefix.
+    const auto valid_identity = [this](std::string_view prefix) {
+        return config_.codec_id.size() == prefix.size() + 32 &&
+               config_.codec_id.compare(0, prefix.size(), prefix) == 0 &&
+               std::all_of(config_.codec_id.begin() + prefix.size(), config_.codec_id.end(),
+                           [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+    };
     const bool identity =
-        config_.codec_id.size() == prefix.size() + 32 &&
-        config_.codec_id.compare(0, prefix.size(), prefix) == 0 &&
-        std::all_of(config_.codec_id.begin() + prefix.size(), config_.codec_id.end(),
-                    [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+        valid_identity("dac-44khz-fp16:bundle-v1:") || valid_identity("dac-44khz-fp32:bundle-v1:");
     if (!encoder_ || !decoder_ || !encoder_->ok() || !decoder_->ok() ||
         config_.sample_rate != 44100 || config_.codebooks != 9 || config_.codebook_size != 1024 ||
         config_.hop != 512 || config_.max_samples != 65536 || !identity)

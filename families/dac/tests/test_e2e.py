@@ -16,7 +16,13 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/dac-44khz.json").read_text())
+# One manifest per precision; they share the checkpoint and its pinned revision.
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+MANIFEST = next(item for item in MANIFESTS if item["precision"] == "fp32")
+CASES = {case["name"]: (item, case) for item in MANIFESTS for case in item["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +38,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"dac", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"dac", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -115,9 +121,9 @@ def read_float_wav(path):
     return format_data[2], pcm
 
 
-def reference(root, audio, case, tmp_path):
+def reference_model(root):
     import torch
-    from transformers import DacModel, DacFeatureExtractor
+    from transformers import DacModel
 
     torch.set_num_threads(8)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -129,7 +135,14 @@ def reference(root, audio, case, tmp_path):
         output_loading_info=True,
     )
     assert not info["missing_keys"] and not info["mismatched_keys"] and not info["error_msgs"]
-    model = model.cuda().eval()
+    return model.cuda().eval()
+
+
+def reference(root, audio, case, tmp_path):
+    import torch
+    from transformers import DacFeatureExtractor
+
+    model = reference_model(root)
     processor = DacFeatureExtractor.from_pretrained(root)
     results = []
     with torch.inference_mode():
@@ -155,11 +168,58 @@ def reference(root, audio, case, tmp_path):
     return results
 
 
+def reference_decode(root, items, case):
+    """Transformers FP32 waveforms of the native codes (codebook-major lists)."""
+    import torch
+
+    model = reference_model(root)
+    waveforms = []
+    with torch.inference_mode():
+        for codes, samples in items:
+            tokens = torch.tensor(codes, dtype=torch.long, device="cuda").reshape(
+                1, case["codebooks"], -1
+            )
+            waveforms.append(
+                model.decode(audio_codes=tokens).audio_values[0, :samples].cpu().numpy()
+            )
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+    return waveforms
+
+
+def snr_db(pcm, values):
+    """Signal-to-noise ratio of ``pcm`` against the input ``values``."""
+    values = np.asarray(values, np.float64)
+    error = np.sum((pcm - values) ** 2)
+    return float(10 * np.log10(np.sum(values**2) / max(error, 1e-30)))
+
+
+def code_agreement(observed, wanted, codebooks):
+    observed = np.asarray(observed).reshape(codebooks, -1)
+    wanted = np.asarray(wanted).reshape(codebooks, -1)
+    assert observed.shape == wanted.shape
+    return float(np.mean(observed == wanted)), float(np.mean(observed[0] == wanted[0]))
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.dac.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
+    assert (manifest["hf_id"], manifest["hf_revision"]) == (
+        MANIFEST["hf_id"],
+        MANIFEST["hf_revision"],
+    )
+    # fp16 plans round differently from the FP32 reference, so near ties in the quantizer can
+    # pick other codes: one flip in the first codebook changes all later codebooks of its frame,
+    # and the steady tones and the chirp have many near ties. Such a case bounds the code
+    # agreement over all inputs, requires the native round trip to reproduce each input about as
+    # well as the reference round trip (SNR against the input), and checks the decoder against
+    # the reference decoding of the native codes. TensorRT 11.5, B200 and B300: code agreement
+    # 0.55 (first codebook 0.83); round-trip SNR within 1.2 dB of the reference (tones and
+    # chirps, 6 signals) while 16 LibriSpeech clips matched 95% of the codes.
+    tolerant = "min_code_match" in case
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
@@ -171,7 +231,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_dac.so").is_file()
     audio = fixtures(case)
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
@@ -184,16 +244,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         expected = reference(root, audio, case, tmp_path)
     assert expected[0] == expected[-1]
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     requests = []
@@ -209,8 +269,46 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
     assert len(actual) == len(expected) and actual[0] == actual[-1]
-    for observed, wanted, values in zip(actual, expected, audio):
-        assert observed["codes"] == wanted["codes"]
+    if tolerant:
+        with evidence_stage("reference"):
+            reference_pcm = reference_decode(
+                root, [(item["codes"], len(values)) for item, values in zip(actual, audio)], case
+            )
+    else:
+        reference_pcm = [wanted["pcm"] for wanted in expected]
+    agreement = []
+    if tolerant:
+        for observed, wanted, values in zip(actual, expected, audio):
+            match, first = code_agreement(observed["codes"], wanted["codes"], case["codebooks"])
+            agreement.append(
+                {"samples": len(values), "code_match": match, "first_codebook_match": first}
+            )
+            print(f"{case_name}: {len(values)} samples, code match {match:.4f}, first {first:.4f}")
+        match, first = code_agreement(
+            *(
+                np.hstack([np.reshape(item["codes"], (case["codebooks"], -1)) for item in items])
+                for items in (actual, expected)
+            ),
+            case["codebooks"],
+        )
+        print(f"{case_name}: all inputs, code match {match:.4f}, first {first:.4f}")
+        assert match >= case["min_code_match"], agreement
+        assert first >= case["min_first_codebook_match"], agreement
+        for observed, wanted, values in zip(actual, expected, audio):
+            if not np.any(values):
+                continue
+            native, reference_snr = (
+                snr_db(np.asarray(pcm, np.float64), values)
+                for pcm in (observed["pcm"], wanted["pcm"])
+            )
+            print(
+                f"{case_name}: {len(values)} samples, round-trip SNR {native:.2f} dB "
+                f"(reference {reference_snr:.2f} dB)"
+            )
+            assert native >= reference_snr - case["max_round_trip_snr_loss_db"], len(values)
+    for observed, wanted, values, pcm in zip(actual, expected, audio, reference_pcm):
+        if not tolerant:
+            assert observed["codes"] == wanted["codes"]
         assert (
             observed["codebooks"] == case["codebooks"]
             and observed["sample_rate"] == case["sample_rate"]
@@ -218,12 +316,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert observed["audio_frames"] == len(values) and observed["channels"] == 1
         assert observed["frames"] == (len(values) + case["hop_length"] - 1) // case["hop_length"]
         assert observed["codec_id"] == actual[0]["codec_id"]
-        prefix = "dac-44khz-fp32:bundle-v1:"
+        prefix = f"dac-44khz-{manifest['precision']}:bundle-v1:"
         assert observed["codec_id"].startswith(prefix)
         assert uuid.UUID(hex=observed["codec_id"][len(prefix) :]).version == 4
+        if tolerant:
+            print(
+                f"{case_name}: waveform max abs error {np.max(np.abs(observed['pcm'] - pcm)):.3g}"
+            )
         np.testing.assert_allclose(
-            observed["pcm"], wanted["pcm"], atol=case["waveform_atol"], rtol=case["waveform_rtol"]
+            observed["pcm"], pcm, atol=case["waveform_atol"], rtol=case["waveform_rtol"]
         )
+    record_evidence("metrics", {"code_agreement": agreement})
     wav, codes_file, decoded = (
         tmp_path / "input.wav",
         tmp_path / "codes.json",
@@ -244,7 +347,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         ]
         subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
         payload = json.loads(codes_file.read_text())
-        assert payload["codes"] == expected[0]["codes"] and payload["audio_frames"] == len(audio[0])
+        expected_codes = actual[0]["codes"] if tolerant else expected[0]["codes"]
+        assert payload["codes"] == expected_codes and payload["audio_frames"] == len(audio[0])
         assert payload["codec_id"] == actual[0]["codec_id"]
         record_evidence("commands", {"argv": command})
         command = [
@@ -262,7 +366,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         rate, pcm = read_float_wav(decoded)
         assert rate == case["sample_rate"] and pcm.shape == audio[0].shape
         np.testing.assert_allclose(
-            pcm, expected[0]["pcm"], atol=case["waveform_atol"], rtol=case["waveform_rtol"]
+            pcm, reference_pcm[0], atol=case["waveform_atol"], rtol=case["waveform_rtol"]
         )
         record_evidence("commands", {"argv": command})
     record_evidence("native", actual)
