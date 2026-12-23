@@ -29,8 +29,8 @@ supplementary:
             request: {prompt: "She played a short melody on the acoustic piano."}
             label: "She played a short melody on the acoustic piano."
       selection: {method: first, count: 4}
-    model: openai/whisper-large-v3-turbo
-    revision: 41f01f3fe87f28c78e2fbf8b568835947dd65ed9
+    asr_model: openai/whisper-large-v3-turbo
+    asr_revision: 41f01f3fe87f28c78e2fbf8b568835947dd65ed9
     gate: {margin: 2.0, relative_margin: 0.1}
 performance:
   suite:
