@@ -88,6 +88,35 @@ def test_shared_and_routed_weights_are_loaded_independently(tmp_path):
         )
 
 
+@pytest.mark.parametrize("source", ["fp32", "bf16"])
+def test_bf16_storage_rounds_fp32_and_keeps_bf16_checkpoints(tmp_path, source):
+    import ml_dtypes
+    import numpy as np
+    from safetensors.numpy import save_file
+
+    from families.granitemoeshared.checkpoint import (
+        BF16,
+        STORAGE,
+        GraniteMoeSharedWeights,
+        expected_tensors,
+    )
+
+    cfg = _write_config(tmp_path)
+    dtype = {"fp32": np.float32, "bf16": ml_dtypes.bfloat16}[source]
+    value = np.float32(1 + 2.0**-12)
+    tensors = {
+        name: np.full(shape, value, np.float32).astype(dtype)
+        for name, shape in expected_tensors(cfg).items()
+    }
+    save_file(tensors, tmp_path / "model.safetensors")
+    loaded = GraniteMoeSharedWeights(tmp_path, cfg, STORAGE["bf16"]).tensors
+    assert loaded["embed"] is loaded["lm_head"]
+    assert {tensor.dtype for tensor in loaded.values()} == {BF16}
+    np.testing.assert_array_equal(loaded["layer.1.expert_out"].astype(np.float32), 1.0)
+    with pytest.raises(ValueError, match="unsupported"):
+        GraniteMoeSharedWeights(tmp_path, cfg, np.float16)
+
+
 @pytest.mark.parametrize("invalid", ["dtype", "shape", "nonfinite"])
 def test_rejects_invalid_shared_weights(tmp_path, invalid):
     import numpy as np

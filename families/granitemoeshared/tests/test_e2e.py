@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline native continuations against the pinned Transformers checkpoint."""
+"""Offline native continuations against the pinned Transformers checkpoint.
+
+A BF16 or FP32 bundle must reproduce the greedy tokens of the Transformers model
+in ``reference_precision`` (FP32 when the manifest omits it) exactly.
+"""
 
 import json
 import os
@@ -172,7 +176,7 @@ def _native_prompt_ids(model_dir, prompt):
     return rows[0]["ids"]
 
 
-def _reference(model_dir, prompt, max_new_tokens):
+def _reference(model_dir, prompt, max_new_tokens, precision):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -182,7 +186,7 @@ def _reference(model_dir, prompt, max_new_tokens):
         AutoModelForCausalLM.from_pretrained(
             model_dir,
             local_files_only=True,
-            dtype=torch.float32,
+            dtype={"fp32": torch.float32, "bf16": torch.bfloat16}[precision],
             attn_implementation="eager",
         )
         .eval()
@@ -250,7 +254,7 @@ def test_e2e(case_name, request, _bundles, tmp_path):
     assert len(native_ids) >= 2, "the case must exercise decoding beyond prefill"
     assert len(native_prompt_ids) >= case["min_prompt_tokens"]
     prompt_ids, reference_ids, reference_text = _reference(
-        model_dir, prompt, case["max_new_tokens"]
+        model_dir, prompt, case["max_new_tokens"], manifest.get("reference_precision", "fp32")
     )
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
     native_path = tmp_path / "native.json"

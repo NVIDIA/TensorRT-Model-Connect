@@ -12,7 +12,7 @@ import pytest
 pytestmark = pytest.mark.trt
 
 
-def _run(input_array, define):
+def _run(input_array, define, work=None):
     import tensorrt as trt
     import torch
 
@@ -23,7 +23,7 @@ def _run(input_array, define):
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
     config.clear_flag(trt.BuilderFlag.TF32)
-    graph = _Graph(network)
+    graph = _Graph(network) if work is None else _Graph(network, work)
     x = network.add_input("input", trt.float32, input_array.shape)
     output = define(graph, x)
     output.name = "output"
@@ -130,3 +130,19 @@ def test_attention_excludes_nonfinite_stale_cache_rows():
 
     actual = _run(np.array([[4.0, 8.0]], np.float32), define)
     np.testing.assert_array_equal(actual, [[3.0, 6.0]])
+
+
+def test_bf16_build_runs_weight_products_as_bf16_gemms_with_float32_results():
+    import ml_dtypes
+    import tensorrt as trt
+
+    # 1 + 2**-10 rounds to 1 in BF16; the FP32 router keeps it.
+    x = np.array([[1 + 2.0**-10, 1.0]], np.float32)
+    weight = np.array([[3.0, 0.0], [0.0, 5.0]], np.float32)
+    bf16 = weight.astype(ml_dtypes.bfloat16)
+    projected = _run(x, lambda graph, tensor: graph.project(tensor, bf16), trt.bfloat16)
+    np.testing.assert_array_equal(projected, [[3.0, 5.0]])
+    routed = _run(x, lambda graph, tensor: graph.linear(tensor, bf16), trt.bfloat16)
+    np.testing.assert_allclose(routed, x @ weight.T, rtol=1e-6)
+    exact = _run(x, lambda graph, tensor: graph.project(tensor, weight))
+    np.testing.assert_allclose(exact, x @ weight.T, rtol=1e-6)

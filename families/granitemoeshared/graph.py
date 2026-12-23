@@ -10,7 +10,7 @@ import math
 import numpy as np
 import tensorrt as trt
 
-from .checkpoint import GraniteMoeSharedWeights
+from .checkpoint import BF16, GraniteMoeSharedWeights
 from .config import GraniteMoeSharedConfig
 
 
@@ -29,8 +29,10 @@ def layer_tensor_name(stem: str, layer: int) -> str:
 class _Graph:
     """Network plus the host arrays its raw-pointer constants reference."""
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType = trt.float32) -> None:
         self.net = network
+        # Storage and GEMM precision of the checkpoint weights; everything else stays FP32.
+        self.work = work
         self._keep: list[np.ndarray] = []
 
     def const(self, array: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -38,10 +40,19 @@ class _Graph:
         shape = tuple(array.shape) if shape is None else shape
         # TensorRT keeps only a pointer to the host data; every array must outlive the build.
         self._keep.append(array)
-        return self.net.add_constant(shape, trt.Weights(array)).get_output(0)
+        if array.dtype == BF16:
+            weights = trt.Weights(trt.bfloat16, array.ctypes.data, array.size)
+        else:
+            weights = trt.Weights(array)
+        return self.net.add_constant(shape, weights).get_output(0)
 
     def scalar(self, value: float, rank: int) -> trt.ITensor:
         return self.const(np.full((1,) * rank, value, dtype=np.float32))
+
+    def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+        if tensor.dtype == dtype:
+            return tensor
+        return self.net.add_cast(tensor, dtype).get_output(0)
 
     def ew(self, a: trt.ITensor, b: trt.ITensor, op: trt.ElementWiseOperation) -> trt.ITensor:
         return self.net.add_elementwise(a, b, op).get_output(0)
@@ -55,10 +66,27 @@ class _Graph:
         return layer.get_output(0)
 
     def linear(self, x: trt.ITensor, weight: np.ndarray) -> trt.ITensor:
-        """Multiply by transposed FP32 checkpoint weights, broadcasting the expert axis."""
+        """FP32 ``x @ weight.T`` for a checkpoint weight, broadcasting the expert axis."""
         rank = len(x.shape)
         shape = (1,) * (rank - weight.ndim) + tuple(weight.shape)
-        return self.matmul(x, self.const(weight, shape), _TRANSPOSE)
+        return self.matmul(x, self.cast(self.const(weight, shape), trt.float32), _TRANSPOSE)
+
+    def project(self, x: trt.ITensor, weight: np.ndarray) -> trt.ITensor:
+        """``x @ weight.T`` for a checkpoint weight, broadcasting the expert axis."""
+        rank = len(x.shape)
+        shape = (1,) * (rank - weight.ndim) + tuple(weight.shape)
+        return self.weight_matmul(x, self.const(weight, shape))
+
+    def weight_matmul(self, x: trt.ITensor, weight: trt.ITensor) -> trt.ITensor:
+        """``x`` times a transposed checkpoint weight constant, with a float32 result.
+
+        A BF16 build rounds ``x`` to BF16 and multiplies in BF16 with FP32
+        accumulation, as Transformers BF16 does; an FP32 build multiplies in FP32.
+        """
+        if self.work == trt.float32:
+            return self.matmul(x, weight, _TRANSPOSE)
+        product = self.matmul(self.cast(x, self.work), weight, _TRANSPOSE)
+        return self.cast(product, trt.float32)
 
     def matmul(self, x, weight, operation):
         return self.net.add_matrix_multiply(x, _NONE, weight, operation).get_output(0)
@@ -81,7 +109,7 @@ class _Graph:
         normalized = self.ew(scaled, denom, _EW.DIV)
         shape = [1] * rank
         shape[axis] = gamma.shape[0]
-        affine = self.const(gamma, tuple(shape))
+        affine = self.cast(self.const(gamma, tuple(shape)), trt.float32)
         return self.ew(normalized, affine, _EW.PROD)
 
     def silu(self, x: trt.ITensor) -> trt.ITensor:
@@ -154,7 +182,7 @@ def _attention(g, cfg, weights, prefix, normed, caches, mask, positions, tables)
     kv_heads = cfg.num_key_value_heads
     width = cfg.head_dim
     q, k, v = (
-        g.linear(normed, weights[f"{prefix}.{name}"]) for name in ("q_proj", "k_proj", "v_proj")
+        g.project(normed, weights[f"{prefix}.{name}"]) for name in ("q_proj", "k_proj", "v_proj")
     )
     q = _rope(g, q, heads, width, tables, positions, width)
     k = _rope(g, k, kv_heads, width, tables, positions, width)
@@ -185,7 +213,7 @@ def _attention(g, cfg, weights, prefix, normed, caches, mask, positions, tables)
     probabilities.axes = 1 << 3
     context = g.matmul(probabilities.get_output(0), values, _NONE)
     context = _heads_to_rows(g, g.reshape(context, (1, heads, -1, width)), cfg.hidden_size)
-    return g.linear(context, weights[f"{prefix}.o_proj"]), k, v
+    return g.project(context, weights[f"{prefix}.o_proj"]), k, v
 
 
 def _moe(g, cfg, weights, prefix, x):
@@ -204,14 +232,14 @@ def _moe(g, cfg, weights, prefix, x):
 
     # Packed checkpoint projection order is [gate, up]. The expert dimension
     # broadcasts over the input rather than replicating activations or weights.
-    packed = g.linear(g.reshape(x, (1, -1, cfg.hidden_size)), weights[f"{prefix}.expert_in"])
+    packed = g.project(g.reshape(x, (1, -1, cfg.hidden_size)), weights[f"{prefix}.expert_in"])
     projected = g.reshape(packed, (experts, -1, 2, inner))
     pick_gate = g.const(np.array(0, dtype=np.int32), ())
     pick_up = g.const(np.array(1, dtype=np.int32), ())
     gate = g.net.add_gather(projected, pick_gate, 2).get_output(0)
     up = g.net.add_gather(projected, pick_up, 2).get_output(0)
     expert_hidden = g.ew(g.silu(gate), up, _EW.PROD)
-    expert_out = g.linear(expert_hidden, weights[f"{prefix}.expert_out"])
+    expert_out = g.project(expert_hidden, weights[f"{prefix}.expert_out"])
     routing = g.net.add_shuffle(dense)
     routing.first_transpose = trt.Permutation([1, 0])
     routing.reshape_dims = (0, 0, 1)
@@ -224,13 +252,13 @@ def _moe(g, cfg, weights, prefix, x):
 
 
 def _shared_mlp(g, cfg, weights, prefix, x):
-    packed = g.linear(x, weights[f"{prefix}.shared_in"])
+    packed = g.project(x, weights[f"{prefix}.shared_in"])
     projected = g.reshape(packed, (0, 2, cfg.shared_intermediate_size))
     gate_index = g.const(np.array(0, dtype=np.int32), ())
     up_index = g.const(np.array(1, dtype=np.int32), ())
     gate = g.net.add_gather(projected, gate_index, 1).get_output(0)
     up = g.net.add_gather(projected, up_index, 1).get_output(0)
-    return g.linear(g.ew(g.silu(gate), up, _EW.PROD), weights[f"{prefix}.shared_out"])
+    return g.project(g.ew(g.silu(gate), up, _EW.PROD), weights[f"{prefix}.shared_out"])
 
 
 def _feed_forward(g, cfg, weights, prefix, x):
@@ -250,15 +278,20 @@ def define_network(
     weights: GraniteMoeSharedWeights,
     max_cache: int,
 ) -> _Graph:
-    """Populate the network and retain its weights until serialization."""
-    g = _Graph(network)
+    """Populate the network and retain its weights until serialization.
+
+    A BF16 build stores the checkpoint weights in BF16 and runs the weight
+    products as BF16 GEMMs; the residual stream, the norms, RoPE, the router,
+    the attention core, the KV cache and the expert mix stay FP32.
+    """
+    g = _Graph(network, trt.bfloat16 if weights.storage == BF16 else trt.float32)
     w = weights.tensors
     token_ids = network.add_input("token_id", trt.int32, (-1,))
     positions = g.reshape(network.add_input("position_id", trt.int32, (-1,)), (1, -1))
     mask = _mask_4d(g, network.add_input("attention_mask", trt.float32, (-1, -1)))
     tables = tuple(g.const(table) for table in _rope_tables(cfg, max_cache))
     embed = g.const(w["embed"])
-    hidden = network.add_gather(embed, token_ids, 0).get_output(0)
+    hidden = g.cast(network.add_gather(embed, token_ids, 0).get_output(0), trt.float32)
     hidden = g.ew(hidden, g.scalar(cfg.embedding_multiplier, 2), _EW.PROD)
     for index in range(cfg.num_hidden_layers):
         prefix = f"layer.{index}"
@@ -280,7 +313,7 @@ def define_network(
 
     hidden = g.rms_norm(_last_row(g, hidden, cfg.hidden_size), w["final_norm"], cfg.rms_norm_eps, 1)
     head = embed if cfg.tie_word_embeddings else g.const(w["lm_head"])
-    logits = g.matmul(hidden, head, _TRANSPOSE)
+    logits = g.weight_matmul(hidden, head)
     logits = g.ew(logits, g.scalar(cfg.logits_scaling, 2), _EW.DIV)
     logits.name = "logits"
     network.mark_output(logits)

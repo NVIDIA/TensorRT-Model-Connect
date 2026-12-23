@@ -98,8 +98,9 @@ ITask* create(const FamilyContext& context) {
     const auto head_dim = get("head_dim", 65536);
     if (head_dim % 2 != 0 || heads > 65536 / head_dim)
         throw std::runtime_error("GraniteMoEShared runtime.json has invalid attention dimensions");
+    // The weight precision only; both builds keep FP32 cache and logits tensors.
     const auto precision = metadata.at("precision");
-    if (precision != "fp32")
+    if (precision != "bf16" && precision != "fp32")
         throw std::runtime_error("GraniteMoEShared runtime.json has invalid precision");
     constexpr auto dtype = DType::kFloat32;
     const auto& eos_ids = metadata.at("eos_token_ids");

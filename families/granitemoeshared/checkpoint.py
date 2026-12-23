@@ -5,11 +5,15 @@
 
 from pathlib import Path
 
-import ml_dtypes  # noqa: F401 - registers safetensors NumPy dtypes
+import ml_dtypes
 import numpy as np
 from safetensors import safe_open
 
 from .config import GraniteMoeSharedConfig, read_object
+
+
+BF16 = np.dtype(ml_dtypes.bfloat16)
+STORAGE = {"bf16": BF16, "fp32": np.dtype(np.float32)}
 
 
 def _layout(cfg: GraniteMoeSharedConfig):
@@ -73,7 +77,12 @@ def _open_safetensors(model_dir: Path) -> dict:
 class GraniteMoeSharedWeights:
     """Network weights kept in the selected storage precision."""
 
-    def __init__(self, model_dir: Path, config: GraniteMoeSharedConfig):
+    def __init__(
+        self, model_dir: Path, config: GraniteMoeSharedConfig, storage: np.dtype = STORAGE["fp32"]
+    ):
+        self.storage = np.dtype(storage)
+        if self.storage not in STORAGE.values():
+            raise ValueError(f"unsupported GraniteMoEShared weight dtype {storage}")
         readers = _open_safetensors(model_dir)
         expected = expected_tensors(config)
         if readers.keys() != expected.keys():
@@ -86,14 +95,14 @@ class GraniteMoeSharedWeights:
             header = readers[name].get_slice(name)
             if tuple(header.get_shape()) != shape:
                 raise ValueError(f"{name} shape must be {shape}, got {header.get_shape()}")
-            if header.get_dtype() != "F32":
+            if header.get_dtype() not in ("BF16", "F32"):
                 raise ValueError(f"{name} has unsupported dtype {header.get_dtype()}")
         self.tensors = {}
         for key, name, _ in _layout(config):
             tensor = readers[name].get_tensor(name)
             if not np.isfinite(tensor).all():
                 raise ValueError(f"{name} contains nonfinite weights")
-            self.tensors[key] = np.ascontiguousarray(tensor)
+            self.tensors[key] = np.ascontiguousarray(tensor, dtype=self.storage)
         if config.tie_word_embeddings:
             self.tensors["lm_head"] = self.tensors["embed"]
 
