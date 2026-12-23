@@ -18,9 +18,10 @@ _MASKED_SCORE = float("-inf")
 class _Network:
     dtype = trt.bfloat16
 
-    def __init__(self, network):
+    def __init__(self, network, quant_ctx=None):
         self.network = network
         self.arrays = []
+        self.quant_ctx = quant_ctx
 
     def constant(self, values):
         array = np.asarray(values)
@@ -56,7 +57,12 @@ class _Network:
         layer.reshape_dims = dims
         return layer.get_output(0)
 
-    def linear(self, tensor, weight, *, output_dtype=None):
+    def linear(self, tensor, weight, *, output_dtype=None, name=None):
+        quantized = None if self.quant_ctx is None else self.quant_ctx.matmul(name)
+        if quantized is not None:
+            # Q/DQ GEMM on the BF16 activation; TensorRT accumulates in FP32.
+            result = quantized(self.network, self.cast(tensor, self.dtype))
+            return self.cast(result, self.dtype if output_dtype is None else output_dtype)
         lhs = self.cast(tensor, trt.float32)
         rhs = self.cast(self.constant(weight), trt.float32)
         result = self.network.add_matrix_multiply(
@@ -224,12 +230,16 @@ def _rope(
     return layer.get_output(0)
 
 
-def _decoder_layer(net, cfg, w, hidden, caches, io):
+def _decoder_layer(net, cfg, w, hidden, caches, io, layer=0):
     normed = net.rms_norm(hidden, w["input_layernorm.weight"], cfg.epsilon)
+    base = f"model.layers.{layer}."
+
+    def linear(source, name):
+        return net.linear(source, w[name + ".weight"], name=base + name)
 
     def project(name, heads, rotary):
         prefix = "self_attn." + name
-        rows = net.linear(normed, w[prefix + ".weight"])
+        rows = linear(normed, prefix)
         rows = _rows_to_heads(net, rows, heads, cfg.head_dim)
         if rotary:
             rows = _rope(
@@ -252,10 +262,10 @@ def _decoder_layer(net, cfg, w, hidden, caches, io):
     keys, values = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
     context = _attention(net, cfg, query, keys, values, io["masks"])
     attended = _heads_to_rows(net, context, cfg.query_width)
-    hidden = net.add(hidden, net.linear(attended, w["self_attn.o_proj.weight"]))
+    hidden = net.add(hidden, linear(attended, "self_attn.o_proj"))
     normed = net.rms_norm(hidden, w["post_attention_layernorm.weight"], cfg.epsilon)
-    up = net.linear(normed, w["mlp.up_proj.weight"])
-    hidden = net.add(hidden, net.linear(net.square_relu(up), w["mlp.down_proj.weight"]))
+    up = linear(normed, "mlp.up_proj")
+    hidden = net.add(hidden, linear(net.square_relu(up), "mlp.down_proj"))
     return hidden, updates
 
 
@@ -278,7 +288,7 @@ def _rope_tables(cfg):
     )
 
 
-def build_engine(cfg: Config, weights: dict, verbose: bool):
+def build_engine(cfg: Config, weights: dict, verbose: bool, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -286,7 +296,9 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
     settings.builder_optimization_level = 1
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     settings.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network)
+    if quant_ctx is not None:
+        quant_ctx.configure(settings)
+    net = _Network(network, quant_ctx)
 
     token = network.add_input("token_id", trt.int32, (-1,))
     position = network.add_input("position_id", trt.int32, (-1,))
@@ -330,7 +342,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
         layer_weights = {
             key[len(prefix) :]: value for key, value in weights.items() if key.startswith(prefix)
         }
-        hidden, presents = _decoder_layer(net, cfg, layer_weights, hidden, caches, io)
+        hidden, presents = _decoder_layer(net, cfg, layer_weights, hidden, caches, io, layer)
         for kind, present in zip(("k", "v"), presents, strict=True):
             present.name = f"present_{kind}_{layer}"
             network.mark_output(present)
