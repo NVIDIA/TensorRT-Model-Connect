@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build deterministic VibeVoice acoustic encoding and decoding engines."""
+"""Build deterministic VibeVoice acoustic encoding and decoding engines (fp16 by default, or FP32)."""
 
 import json
 from math import prod
@@ -23,6 +23,8 @@ RMS_EPS = 1e-5
 RATIOS = (2, 2, 4, 5, 5, 8)
 DEPTHS = (3, 3, 3, 3, 3, 3, 8)
 HOP_LENGTH = prod(RATIOS)
+# fp16 (the default) runs the convolutions in float16; fp32 runs every layer in float32.
+PRECISIONS = ("fp16", "fp32")
 
 _MODEL = {
     "model_type": FAMILY,
@@ -155,16 +157,34 @@ class Checkpoint:
 
 
 class Graph:
-    def __init__(self, trt, network, checkpoint):
+    """Encoder or decoder tower.
+
+    ``precision`` sets the type of the convolutions, the activations between them and the
+    layer scales (``fp32`` or ``fp16``). The residual stream, the RMS-norm statistics and
+    the engine input and output stay float32 in both precisions.
+    """
+
+    def __init__(self, trt, network, checkpoint, precision="fp32"):
         self.trt = trt
         self.network = network
         self.checkpoint = checkpoint
         self.weights = []
+        self.work = trt.float16 if precision == "fp16" else trt.float32
 
-    def weight(self, name):
-        value = self.checkpoint.float32(name)
+    def weight(self, name, dtype=np.float32):
+        value = self.checkpoint.float32(name).astype(dtype)
+        if not np.isfinite(value).all():
+            raise ValueError(f"{FAMILY} tensor {name} overflows {np.dtype(dtype).name}")
         self.weights.append(value)
         return value
+
+    def numpy_type(self, x):
+        return np.float16 if x.dtype == self.trt.float16 else np.float32
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.network.add_cast(x, dtype).get_output(0)
 
     def constant(self, value):
         self.weights.append(value)
@@ -177,20 +197,26 @@ class Graph:
         return self.network.add_elementwise(x, y, self.trt.ElementWiseOperation.SUM).get_output(0)
 
     def scale(self, x, name):
-        return self.multiply(x, self.constant(self.weight(name).reshape(1, -1, 1, 1)))
+        weight = self.weight(name, self.numpy_type(x))
+        return self.multiply(x, self.constant(weight.reshape(1, -1, 1, 1)))
 
     def rms_norm(self, x, name):
+        """Float32 statistics and scale; the result in the work type."""
+        x = self.cast(x, self.trt.float32)
         mean_square = self.network.add_reduce(
             self.multiply(x, x), self.trt.ReduceOperation.AVG, 1 << 1, keep_dims=True
         ).get_output(0)
         offset = self.add(mean_square, self.constant(np.full((1, 1, 1, 1), RMS_EPS, np.float32)))
         root = self.network.add_unary(offset, self.trt.UnaryOperation.SQRT).get_output(0)
         scale = self.network.add_unary(root, self.trt.UnaryOperation.RECIP).get_output(0)
-        return self.scale(self.multiply(x, scale), name)
+        return self.cast(self.scale(self.multiply(x, scale), name), self.work)
 
     def conv(self, x, name, *, stride=1, groups=1, transpose=False):
-        weight = self.weight(f"{name}.weight")
-        bias = self.weight(f"{name}.bias")
+        """Convolution in the work type; ``x`` and the result in the work type."""
+        x = self.cast(x, self.work)
+        dtype = self.numpy_type(x)
+        weight = self.weight(f"{name}.weight", dtype)
+        bias = self.weight(f"{name}.bias", dtype)
         # The FFN linears act independently at each time step, as 1x1 convolutions.
         kernel = weight.shape[2] if weight.ndim == 3 else 1
         weights_2d = weight.reshape(weight.shape[0], weight.shape[1], 1, kernel)
@@ -207,28 +233,33 @@ class Graph:
             layer.pre_padding = (0, kernel - stride)
         return layer.get_output(0)
 
+    def residual(self, x, update):
+        return self.add(x, self.cast(update, x.dtype))
+
     def block(self, x, prefix, width):
         mixer = self.rms_norm(x, f"{prefix}.norm.weight")
         mixer = self.conv(mixer, f"{prefix}.mixer.conv", groups=width)
-        x = self.add(x, self.scale(mixer, f"{prefix}.gamma"))
+        x = self.residual(x, self.scale(mixer, f"{prefix}.gamma"))
         ffn = self.rms_norm(x, f"{prefix}.ffn_norm.weight")
         ffn = self.conv(ffn, f"{prefix}.ffn.linear1")
         ffn = self.network.add_activation(ffn, self.trt.ActivationType.GELU_ERF).get_output(0)
         ffn = self.conv(ffn, f"{prefix}.ffn.linear2")
-        return self.add(x, self.scale(ffn, f"{prefix}.ffn_gamma"))
+        return self.residual(x, self.scale(ffn, f"{prefix}.ffn_gamma"))
 
     def tower(self, x, tower):
+        """``x`` and the result in float32; the residual stream stays float32."""
         for prefix, _, width, depth, stride in _stages(tower):
             if tower == "decoder" and stride > 1:
                 x = self.conv(x, f"{prefix}.convtr.convtr", stride=stride, transpose=True)
             else:
                 x = self.conv(x, f"{prefix}.conv.conv", stride=stride)
+            x = self.cast(x, self.trt.float32)
             for block in range(depth):
                 x = self.block(x, f"{prefix}.stage.{block}", width)
-        return self.conv(x, f"{tower}.head.conv")
+        return self.cast(self.conv(x, f"{tower}.head.conv"), self.trt.float32)
 
 
-def _compile(checkpoint, verbose, tower):
+def _compile(checkpoint, verbose, tower, precision="fp32"):
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -243,7 +274,7 @@ def _compile(checkpoint, verbose, tower):
     else:
         input_name, output_name, channels, step = "latents", "audio", LATENT_SIZE, 1
     inputs = network.add_input(input_name, trt.float32, (1, channels, 1, -1))
-    graph = Graph(trt, network, checkpoint)
+    graph = Graph(trt, network, checkpoint, precision)
     output = graph.tower(inputs, tower)
     output.name = output_name
     network.mark_output(output)
@@ -263,8 +294,9 @@ def _compile(checkpoint, verbose, tower):
 
 
 def build(request, writer):
-    if request.task != TASK or request.precision != "fp32":
-        raise ValueError(f"{FAMILY} supports FP32 {TASK}")
+    precision = str(request.precision).lower()
+    if request.task != TASK or precision not in PRECISIONS:
+        raise ValueError(f"{FAMILY} supports fp16 or FP32 {TASK}")
     if request.backend != "trt":
         raise ValueError(f"{FAMILY} supports backend=trt")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
@@ -295,5 +327,5 @@ def build(request, writer):
     validate_config(config, processor)
     checkpoint = Checkpoint(root / "model.safetensors", expected_tensors())
     writer.set_header(family="vibevoice_acoustic_tokenizer", task=request.task, backend=request.backend)
-    writer.add_bytes("encode.plan", memoryview(_compile(checkpoint, request.verbose, "encoder")))
-    writer.add_bytes("decode.plan", memoryview(_compile(checkpoint, request.verbose, "decoder")))
+    for name, tower in (("encode.plan", "encoder"), ("decode.plan", "decoder")):
+        writer.add_bytes(name, memoryview(_compile(checkpoint, request.verbose, tower, precision)))

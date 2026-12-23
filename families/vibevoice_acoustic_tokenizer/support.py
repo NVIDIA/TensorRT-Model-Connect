@@ -8,5 +8,5 @@ describe = family_support(
     architectures=("VibeVoiceAcousticTokenizerModel",),
     tasks=("audio_to_audio",),
     default_task="audio_to_audio",
-    default_precision="fp32",
+    default_precision="fp16",
 )
