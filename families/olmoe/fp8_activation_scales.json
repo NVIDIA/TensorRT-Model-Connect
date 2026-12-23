@@ -1,0 +1,48 @@
+{
+  "olmoe-h2048-l16-e64-i1024": {
+    "final_norm_head": [
+      2.21875,
+      2.25,
+      2.1875,
+      2.1875,
+      2.15625,
+      2.203125,
+      2.21875,
+      2.125
+    ],
+    "scales": {
+      "layer.0.experts.gate_up": 0.009626116071428572,
+      "layer.0.experts.down": 0.014857700892857142,
+      "layer.1.experts.gate_up": 0.014997209821428572,
+      "layer.1.experts.down": 0.17299107142857142,
+      "layer.2.experts.gate_up": 0.029157366071428572,
+      "layer.2.experts.down": 0.12165178571428571,
+      "layer.3.experts.gate_up": 0.02734375,
+      "layer.3.experts.down": 0.027204241071428572,
+      "layer.4.experts.gate_up": 0.030831473214285716,
+      "layer.4.experts.down": 0.17522321428571427,
+      "layer.5.experts.gate_up": 0.03376116071428571,
+      "layer.5.experts.down": 0.06361607142857142,
+      "layer.6.experts.gate_up": 0.033900669642857144,
+      "layer.6.experts.down": 0.09319196428571429,
+      "layer.7.experts.gate_up": 0.03376116071428571,
+      "layer.7.experts.down": 0.05022321428571429,
+      "layer.8.experts.gate_up": 0.0341796875,
+      "layer.8.experts.down": 0.09821428571428571,
+      "layer.9.experts.gate_up": 0.035435267857142856,
+      "layer.9.experts.down": 0.07645089285714286,
+      "layer.10.experts.gate_up": 0.04408482142857143,
+      "layer.10.experts.down": 0.07366071428571429,
+      "layer.11.experts.gate_up": 0.056361607142857144,
+      "layer.11.experts.down": 0.08482142857142858,
+      "layer.12.experts.gate_up": 0.078125,
+      "layer.12.experts.down": 0.10491071428571429,
+      "layer.13.experts.gate_up": 0.07366071428571429,
+      "layer.13.experts.down": 0.14732142857142858,
+      "layer.14.experts.gate_up": 0.09151785714285714,
+      "layer.14.experts.down": 0.1953125,
+      "layer.15.experts.gate_up": 0.06640625,
+      "layer.15.experts.down": 0.19419642857142858
+    }
+  }
+}

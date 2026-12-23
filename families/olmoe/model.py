@@ -6,7 +6,8 @@
 ``precision`` ``bf16`` (the default) keeps the checkpoint's bf16 projection weights, the
 embedding, ``lm_head`` and the expert stacks and runs their GEMMs in bf16; the residual stream,
 norms, router, rotary, attention and the KV cache stay fp32 in both precisions, so the engine
-inputs and outputs do not change. ``fp32`` runs everything in fp32.
+inputs and outputs do not change. ``fp32`` runs everything in fp32. ``quantization="fp8"``
+(bf16 only) runs the routed experts as FP8 GEMMs, see ``quantization.py``.
 """
 
 from contextlib import ExitStack
@@ -124,8 +125,8 @@ def load_weights(root, config, precision="fp32"):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
-        self.n, self.c, self.w, self.capacity = network, config, weights, capacity
+    def __init__(self, network, config, weights, capacity, quant=None):
+        self.n, self.c, self.w, self.capacity, self.quant = network, config, weights, capacity, quant
         self.dim = geometry(config)
         self.constants = []
 
@@ -201,7 +202,18 @@ class Graph:
         joined.axis = 0
         return joined.get_output(0)
 
-    def moe(self, x, prefix):
+    def experts(self, x, prefix, projection, selected, layer):
+        """``x @ W[selected]`` of one expert projection, returned as fp32; FP8 when quantized."""
+        fp8 = None if self.quant is None else self.quant.experts.get(layer, {}).get(projection)
+        if fp8 is None:
+            return self.matmul(x, self.pick(self.constant(self.w[prefix + "." + projection]), selected))
+        weight = self.quant.dequantize_weight(
+            self.n, self.pick(self.quant.weight_grid(self.n, fp8), selected), fp8, trt.bfloat16)
+        x = self.quant.activation(self.n, x, fp8.input_scale, trt.bfloat16)
+        product = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.NONE)
+        return self.cast(product.get_output(0), trt.float32)
+
+    def moe(self, x, prefix, layer):
         top_k, inner, width = self.c["num_experts_per_tok"], self.c["intermediate_size"], self.c["hidden_size"]
         probabilities = self.n.add_softmax(self.linear(x, prefix + ".gate"))
         probabilities.axes = 1 << 1
@@ -213,14 +225,12 @@ class Graph:
         if self.c.get("norm_topk_prob", False):
             total = self.n.add_reduce(scores, trt.ReduceOperation.SUM, 1 << 1, True).get_output(0)
             scores = self.binary(scores, total, trt.ElementWiseOperation.DIV)
-        up = self.pick(self.constant(self.w[prefix + ".gate_up"]), selected)
-        down = self.pick(self.constant(self.w[prefix + ".down"]), selected)
-        projected = self.matmul(self.reshape(x, (1, 1, width)), up)
+        projected = self.experts(self.reshape(x, (1, 1, width)), prefix, "gate_up", selected, layer)
         gate = self.n.add_slice(projected, (0, 0, 0), (top_k, 1, inner), (1, 1, 1)).get_output(0)
         value = self.n.add_slice(projected, (0, 0, inner), (top_k, 1, inner), (1, 1, 1)).get_output(0)
         sigmoid = self.n.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         gated = self.binary(self.binary(gate, sigmoid, trt.ElementWiseOperation.PROD), value, trt.ElementWiseOperation.PROD)
-        output = self.matmul(gated, down)
+        output = self.experts(gated, prefix, "down", selected, layer)
         weighted = self.binary(output, self.reshape(scores, (top_k, 1, 1)), trt.ElementWiseOperation.PROD)
         reduced = self.n.add_reduce(weighted, trt.ReduceOperation.SUM, 1 << 0, False).get_output(0)
         return self.reshape(reduced, (1, width))
@@ -261,20 +271,22 @@ class Graph:
                         caches[1], trt.MatrixOperation.NONE).get_output(0)
             context = self.reshape(context, (1, width))
             x = self.binary(x, self.linear(context, prefix + ".self_attn.o_proj"))
-            x = self.binary(x, self.moe(self.norm(x, prefix + ".post_attention_layernorm"), prefix + ".mlp"))
+            x = self.binary(x, self.moe(self.norm(x, prefix + ".post_attention_layernorm"), prefix + ".mlp", layer))
         logits = self.linear(self.norm(x, "model.norm"), "lm_head")
         logits.name = "logits"
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False):
+def compile_engine(config, weights, capacity, verbose=False, quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    if quant is not None:
+        quant.configure(options)
+    graph = Graph(network, config, weights, capacity, quant)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -298,17 +310,24 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"olmoe does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("olmoe does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and (quantization != "fp8" or request.precision != "bf16"):
+        raise NotImplementedError("olmoe supports quantization fp8 with precision bf16 only")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
     capacity = request.max_sequence_length or 256
     if capacity > config["max_position_embeddings"]:
         raise ValueError("olmoe sequence capacity exceeds checkpoint positions")
+    quant = None
+    if quantization is not None:
+        from families.olmoe.quantization import experts_fp8, refuse_quantized_checkpoint
+        refuse_quantized_checkpoint(root, config)
     weights = load_weights(root, config, request.precision)
+    if quantization is not None:
+        quant = experts_fp8(config, weights)
     writer.set_header(family="olmoe", task=request.task, backend=request.backend)
-    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
+    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose, quant))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     bos = config.get("bos_token_id")
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
