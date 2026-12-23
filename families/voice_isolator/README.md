@@ -8,7 +8,7 @@ This family implements foreground voice isolation for the published offline
 
 * Checkpoint: `inworld/voice-isolator@9b0285b3fe8403aa8e2f1dbb2165a80a4294c970`,
   `denoiser.safetensors`, 64,047,112 parameters.
-* FP32 TensorRT, batch one, tensor/context parallel size one.
+* fp16 (default) or FP32 TensorRT, batch one, tensor/context parallel size one.
 * Exactly 384,000 finite mono samples in `[-1,1]`, with an explicit 48,000 Hz
   rate, one 8-second offline window.
 
@@ -30,6 +30,30 @@ The family validates and extracts the embedded JSON before building. Neither
 stage modifies the Hugging Face cache or executes family code while credentials
 are present.
 
+## Precision
+
+| `--precision` | float16 | float32 |
+|---|---|---|
+| `fp16` (default) | band encoders, transformer blocks, Mamba input projections, convolutions and step projections, decoder heads | layer-norm statistics, exclusive self-attention projection, selective scan, Mamba output path, bidirectional output projection, engine input and output |
+| `fp32` | none | everything (TF32 off) |
+
+The Mamba outputs exceed the float16 range, so their path stays float32 (an
+all-fp16 plan returns NaN). TensorRT 11.5, one 8 s window, 24 noisy LibriSpeech
+test-clean mixtures (speech plus white noise or babble at 0, 5 and 10 dB SNR)
+against the official FP32 network:
+
+| | B200 FP32 | B200 fp16 | B300 FP32 | B300 fp16 |
+|---|---|---|---|---|
+| Engine | 127.8 ms | 58.0 ms | 120.4 ms | 55.1 ms |
+| Request (GPU STFT/ISTFT included) | 128.9 ms | 58.9 ms | 121.7 ms | 56.4 ms |
+| SNR vs FP32 reference, worst mixture | 120 dB | 53.7 dB | 125 dB | 54.5 dB |
+| Plan | 250 MiB | 146 MiB | 250 MiB | 153 MiB |
+
+The SI-SDR against the clean speech (12.82 dB for the reference, 5.0 dB for the
+input) changes by less than 0.02 dB on every mixture. The fp16 E2E case requires
+an SNR of at least 35 dB and an absolute error of at most 0.002 on the synthetic
+input (measured 40.9 to 41.9 dB and 5.2e-4).
+
 ## Build and run
 
 Install the family requirements for the official validation reference:
@@ -50,7 +74,7 @@ build(
         output_path=Path("voice-isolator.bundle"),
         family="voice_isolator",
         task="audio_to_audio",
-        precision="fp32",
+        precision="fp16",
     )
 )
 ```
@@ -77,7 +101,7 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m pytest -q \
   families/voice_isolator/tests/test_graph.py
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest -q \
   families/voice_isolator/tests/test_e2e.py \
-  --e2e-testcase voice-isolator-v1-offline-fp32
+  --e2e-testcase voice-isolator-v1-offline-fp16,voice-isolator-v1-offline-fp32
 ```
 
 Set `TRTMC_VOICE_ISOLATOR_MODEL_DIR` to a compatible local snapshot. E2E

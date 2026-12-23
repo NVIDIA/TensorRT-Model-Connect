@@ -8,6 +8,8 @@ from safetensors import safe_open
 
 from .config import validate_config
 
+PRECISIONS = ("fp16", "fp32")
+
 
 def _load_checkpoint(checkpoint):
     with safe_open(checkpoint, framework="np") as reader:
@@ -25,8 +27,9 @@ def _load_checkpoint(checkpoint):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("voice_isolator does not support dynamic_kv_cache")
-    if request.task != "audio_to_audio" or request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("voice_isolator supports only fp32 audio_to_audio on TensorRT")
+    precision = str(request.precision).lower()
+    if request.task != "audio_to_audio" or request.backend != "trt" or precision not in PRECISIONS:
+        raise ValueError("voice_isolator supports fp16 or FP32 audio_to_audio on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -49,7 +52,7 @@ def build(request, writer):
     config, weights = _load_checkpoint(checkpoint)
     from .graph import compile_engine
 
-    plan = compile_engine(weights, config, 801, request.verbose)
+    plan = compile_engine(weights, config, 801, request.verbose, precision)
     writer.set_header(family="voice_isolator", task=request.task, backend=request.backend)
     writer.add_bytes("isolate.plan", plan)
     writer.add_json(
