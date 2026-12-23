@@ -302,9 +302,16 @@ class TextGeneration:
             model_cls = transformers.AutoModelForImageTextToText
         else:
             self.processor = None
-            self.tokenizer = transformers.AutoTokenizer.from_pretrained(
-                spec.model, **spec.pretrained_kwargs()
-            )
+            try:
+                self.tokenizer = transformers.AutoTokenizer.from_pretrained(
+                    spec.model, **spec.pretrained_kwargs()
+                )
+            except Exception:
+                entry = transformers.TOKENIZER_MAPPING.get(type(config), None)
+                cls = (entry[0] or entry[1]) if isinstance(entry, tuple) else entry
+                if cls is None:
+                    raise
+                self.tokenizer = cls.from_pretrained(spec.model, **spec.pretrained_kwargs())
             model_cls = (
                 transformers.AutoModelForSeq2SeqLM
                 if config.is_encoder_decoder
