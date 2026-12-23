@@ -1,0 +1,32 @@
+{
+  "name": "ling-3.0-tiny-fp8",
+  "hf_id": "inclusionAI/Ling-3.0-tiny",
+  "hf_revision": "9a98e35fe1c9ee255f78dd64771c7ae15a799481",
+  "bundle": "ling-3.0-tiny-fp8.bundle",
+  "family": "bailing_hybrid",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "quantization": "fp8",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "reference_environment": "isolated",
+  "testcases": [
+    {
+      "name": "ling-3.0-tiny-fp8",
+      "premerge": true,
+      "max_new_tokens": 16,
+      "prompts": [
+        "The capital of Germany is",
+        "def add(a, b):\n    return"
+      ],
+      "runtime_timeout_s": 3600,
+      "logit_margin": 1.0,
+      "teacher_forced_texts": [
+        "The history of the printing press begins in the fifteenth century, when Johannes Gutenberg combined movable metal type, oil-based ink and a wooden screw press into a practical system. Within a few decades, print shops had spread to more than two hundred cities across Europe, and the price of books fell sharply. Scholars could now compare identical copies of the same text, which made it easier to correct errors and to build on earlier work. The new technology also changed religion, politics and science, because ideas could travel faster than ever before.",
+        "def merge_sorted(left, right):\n    \"\"\"Merge two sorted lists into one sorted list.\"\"\"\n    result = []\n    i = j = 0\n    while i < len(left) and j < len(right):\n        if left[i] <= right[j]:\n            result.append(left[i])\n            i += 1\n        else:\n            result.append(right[j])\n            j += 1\n    result.extend(left[i:])\n    result.extend(right[j:])\n    return result\n\n\ndef merge_sort(values):\n    if len(values) <= 1:\n        return values\n    middle = len(values) // 2\n    return merge_sorted(merge_sort(values[:middle]), merge_sort(values[middle:]))\n",
+        "Photosynthesis is the process by which green plants, algae and some bacteria turn light energy into chemical energy. In the chloroplasts, chlorophyll absorbs mostly blue and red light. The energy splits water molecules, releasing oxygen as a by-product, and drives the production of ATP and NADPH. In the Calvin cycle, these molecules are used to fix carbon dioxide from the air into sugars. The overall reaction can be summarized as six molecules of carbon dioxide and six of water forming one molecule of glucose and six of oxygen."
+      ],
+      "teacher_forced_kl_max": 0.02
+    }
+  ]
+}

@@ -29,8 +29,11 @@ class Weights:
 
 
 class Graph:
-    def __init__(self, weights, cfg, logger):
+    def __init__(self, weights, cfg, logger, quant=None):
         self.weights, self.cfg, self.logger = weights, cfg, logger
+        # FP8 context of a quantized build (quantization.QuantContext), else None.
+        self.quant = quant
+        self.keep_alive = []
         self.builder = trt.Builder(logger)
         self.net = self.builder.create_network(
             1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
@@ -106,12 +109,15 @@ class Graph:
         options = self.builder.create_builder_config()
         options.builder_optimization_level = 3
         options.clear_flag(trt.BuilderFlag.TF32)
+        if self.quant is not None:
+            self.quant.configure(options)
         # Keep serialization bounded to the current engine. The caller releases
         # this graph before loading the next layer's weights.
         plan = self.builder.build_serialized_network(self.net, options)
         if plan is None:
             raise RuntimeError("Ling3 engine build failed")
         stream.write(memoryview(plan))
+        self.keep_alive.clear()
 
     def kda(self, hidden, prefix):
         net, cfg = self.net, self.cfg
@@ -334,18 +340,36 @@ class Graph:
             up[expert, :middle] = self.weights.read(name + ".gate_proj.weight")
             up[expert, middle:] = self.weights.read(name + ".up_proj.weight")
             down[expert] = self.weights.read(name + ".down_proj.weight")
-        up = net.add_gather(self.const(up), ids, 0).get_output(0)
-        down = net.add_gather(self.const(down), ids, 0).get_output(0)
+        stacks = {"gate_up": up, "down": down}
+        quantized = {
+            kind: self.quant is not None and self.quant.quantized(f"{prefix}.experts.{kind}")
+            for kind in stacks
+        }
+        for kind, stack in stacks.items():
+            if quantized[kind]:
+                # The FP8 stack, gathered from its grid values, then dequantized to fp32.
+                name = f"{prefix}.experts.{kind}"
+                picked = net.add_gather(self.quant.expert_grid(self, stack, name), ids, 0)
+                stacks[kind] = self.quant.dequantize_experts(self, picked.get_output(0), name)
+            else:
+                stacks[kind] = net.add_gather(self.const(stack), ids, 0).get_output(0)
+        up, down = stacks["gate_up"], stacks["down"]
+        inner_input = self.reshape(hidden, (1, 1, width))
+        if quantized["gate_up"]:
+            inner_input = self.quant.activation(self, inner_input, f"{prefix}.experts.gate_up")
         projected = net.add_matrix_multiply(
-            self.reshape(hidden, (1, 1, width)),
+            inner_input,
             trt.MatrixOperation.NONE,
             up,
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
         gate = net.add_slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1)).get_output(0)
         value = net.add_slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1)).get_output(0)
+        inner = self.mul(self.silu(gate), value)
+        if quantized["down"]:
+            inner = self.quant.activation(self, inner, f"{prefix}.experts.down")
         result = net.add_matrix_multiply(
-            self.mul(self.silu(gate), value),
+            inner,
             trt.MatrixOperation.NONE,
             down,
             trt.MatrixOperation.TRANSPOSE,
@@ -389,8 +413,8 @@ def _build_embedding(weights, cfg, logger, section):
     graph.save(section)
 
 
-def _build_layer(weights, cfg, logger, section, layer, kind, length):
-    graph = Graph(weights, cfg, logger)
+def _build_layer(weights, cfg, logger, section, layer, kind, length, quant=None):
+    graph = Graph(weights, cfg, logger, quant)
     prefix = f"model.layers.{layer}"
     hidden = graph.net.add_input("hidden", trt.float32, (1, cfg["hidden_size"]))
     normal = graph.norm(hidden, prefix + ".input_layernorm")
@@ -420,12 +444,14 @@ def build(request, writer):
         raise ValueError("Ling3 requires text_continuation with backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("bailing_hybrid does not support dynamic_kv_cache")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(f"Ling3 quantization must be none or fp8, not {quantization!r}")
     if (
         request.precision != "fp32"
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.dynamic_kv_cache
         or request.image_height is not None
@@ -440,6 +466,11 @@ def build(request, writer):
         raise NotImplementedError("bailing_hybrid does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
+    if cfg.get("quantization_config"):
+        raise ValueError(
+            "Ling3 prequantized checkpoints are not supported; build from the original BF16 "
+            "checkpoint (quantization=fp8 quantizes it while the engines are built)"
+        )
     if (
         cfg["model_type"] != "bailing_hybrid"
         or cfg["hidden_act"] != "silu"
@@ -475,13 +506,18 @@ def build(request, writer):
     ]
     with ExitStack() as stack:
         weights = Weights(directory, stack)
+        quant = None
+        if quantization == "fp8":
+            from .quantization import fp8_context
+
+            quant = fp8_context(cfg, weights)
         # Each helper owns all of its tensor handles. They leave scope before
         # constructing the next network, including the embedding input tensor.
         with writer.open_section("embedding.plan") as section:
             _build_embedding(weights, cfg, logger, section)
         for layer, kind in enumerate(kinds):
             with writer.open_section(f"layer.{layer}.plan") as section:
-                _build_layer(weights, cfg, logger, section, layer, kind, length)
+                _build_layer(weights, cfg, logger, section, layer, kind, length, quant)
         with writer.open_section("head.plan") as section:
             _build_head(weights, cfg, logger, section)
     writer.add_bytes("tokenizer.json", tokenizer_data.encode())
