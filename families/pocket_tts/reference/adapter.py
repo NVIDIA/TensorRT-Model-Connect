@@ -36,7 +36,8 @@ class Adapter:
             model = load(root)
             model.temp = 0.0
             voice = mx.load(str(root / VOICE_FILE))["audio_prompt"]
-            mx.eval(voice)
+            if hasattr(mx, "eval"):
+                mx.eval(voice)
             return model, voice
 
         self.model, self.voice = self._executor.submit(_load).result()
@@ -54,7 +55,8 @@ class Adapter:
             )
             self.model._slice_flow_cache(state, self.voice.shape[1])
             audio = self.model.generate_audio(state, text)
-            mx.eval(audio)
+            if hasattr(mx, "eval"):
+                mx.eval(audio)
             samples = np.asarray(audio, dtype=np.float32).reshape(-1)
             if samples.size == 0 or not np.isfinite(samples).all():
                 raise self.host.Error("Pocket TTS MLX reference returned invalid speech samples")
