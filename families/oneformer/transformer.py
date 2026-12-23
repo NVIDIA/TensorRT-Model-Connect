@@ -97,10 +97,8 @@ def _query_transformer(g, task_token, memory, memory_position, weights, config):
     eps = config.layer_norm_eps
     heads = config.num_attention_heads
     count = config.num_queries - 1
-    query_position = g.constant(weights.get(f"{PREFIX}.queries_embedder.weight")[:count][None])
-    output = g.add(
-        task_token, g.constant(np.zeros((1, count, config.hidden_dim), dtype=np.float32))
-    )
+    query_position = g.work(weights.get(f"{PREFIX}.queries_embedder.weight")[:count][None])
+    output = g.add(task_token, g.work(np.zeros((1, count, config.hidden_dim), dtype=np.float32)))
     keys = g.add(memory, memory_position)
     prefix = f"{DECODER}.query_transformer.decoder"
     for layer in range(config.query_dec_layers):
@@ -193,11 +191,13 @@ def _decoder_layer(g, output, feature, position, query_position, blocked, weight
 def build_transformer(g, levels, mask_features, task_ids, weights, config, dim_t):
     """Return (class logits (1, Q, classes + 1), mask logits (1, Q, H/4, W/4))."""
     eps = config.layer_norm_eps
+    # The token ids enter the task MLP as values (up to about 5e4): it runs in float32.
     task = g.constant(np.asarray(task_ids, dtype=np.float32)[None])
     task = _mlp(g, task, weights, "model.task_encoder.task_mlp", 2)
     task_token = _norm(
         g, g.reshape(task, (1, 1, config.hidden_dim)), weights, f"{DECODER}.decoder_norm", eps
     )
+    task_token = g.to_work(task_token)
 
     mask_height, mask_width = g.dim(mask_features, 2), g.dim(mask_features, 3)
     memory = sine_tokens(g, mask_height, mask_width, dim_t)
@@ -216,9 +216,9 @@ def build_transformer(g, levels, mask_features, task_ids, weights, config, dim_t
         height, width = g.dim(feature, 2), g.dim(feature, 3)
         sizes.append((height, width))
         tokens = g.reshape(feature, (1, config.hidden_dim, -1), second=(0, 2, 1))
-        features.append(g.add(tokens, g.constant(level_embed[level], shape=(1, 1, -1))))
+        features.append(g.add(tokens, g.like(level_embed[level], tokens, (1, 1, -1))))
         positions.append(sine_tokens(g, height, width, dim_t))
-    query_position = g.constant(weights.get(f"{PREFIX}.queries_embedder.weight")[None])
+    query_position = g.work(weights.get(f"{PREFIX}.queries_embedder.weight")[None])
 
     mask_flat = g.reshape(mask_features, (1, config.mask_dim, -1))
     mask_shape = [1, config.num_queries, mask_height, mask_width]
@@ -243,8 +243,9 @@ def build_transformer(g, levels, mask_features, task_ids, weights, config, dim_t
 
 
 def semantic_scores(g, logits, masks, config):
-    """einsum("qc,qhw->chw", softmax(logits)[:, :-1], sigmoid(masks)) as (1, classes, H/4, W/4)."""
+    """einsum("qc,qhw->chw", softmax(logits)[:, :-1], sigmoid(masks)) as float32 (1, classes, H/4, W/4)."""
     classes = config.num_labels
+    logits, masks = g.cast(logits, trt.float32), g.cast(masks, trt.float32)
     probabilities = g.softmax(logits, 2)
     probabilities = g.slice(probabilities, [0, 0, 0], [1, config.num_queries, classes])
     flat = g.sigmoid(g.reshape(masks, (1, config.num_queries, -1)))

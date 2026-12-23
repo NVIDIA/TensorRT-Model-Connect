@@ -49,13 +49,15 @@ def _deformable_attention(g, hidden, query, reference, shapes, starts, weights, 
         weights.get(f"{prefix}.sampling_offsets.weight"),
         weights.get(f"{prefix}.sampling_offsets.bias"),
     )
-    offsets = g.reshape(offsets, (-1, heads, levels, points, 2))
+    # Sampling locations and the bilinear sampling run in float32.
+    offsets = g.reshape(g.cast(offsets, trt.float32), (-1, heads, levels, points, 2))
     scores = g.linear(
         query,
         weights.get(f"{prefix}.attention_weights.weight"),
         weights.get(f"{prefix}.attention_weights.bias"),
     )
-    scores = g.softmax(g.reshape(scores, (-1, heads, levels * points)), 2)
+    scores = g.cast(g.softmax(g.reshape(scores, (-1, heads, levels * points)), 2), trt.float32)
+    value = g.cast(value, trt.float32)
 
     normaliser = g.concat([g.vec([width, height]) for height, width in shapes], 0)
     normaliser = g.reshape(g.as_float(normaliser), (1, 1, levels, 1, 2))
@@ -75,7 +77,7 @@ def _deformable_attention(g, hidden, query, reference, shapes, starts, weights, 
     reduced = g.network.add_reduce(
         g.ew(joined, weighted, E.PROD), trt.ReduceOperation.SUM, 1 << 3, False
     ).get_output(0)
-    out = g.reshape(reduced, (1, channels, -1), second=(0, 2, 1))
+    out = g.to_work(g.reshape(reduced, (1, channels, -1), second=(0, 2, 1)))
     return g.linear(
         out, weights.get(f"{prefix}.output_proj.weight"), weights.get(f"{prefix}.output_proj.bias")
     )
@@ -126,7 +128,7 @@ def build_pixel_decoder(g, features, weights, config, dim_t):
         shapes.append((height, width))
         sources.append(_tokens(g, projected))
         position = sine_tokens(g, height, width, dim_t)
-        positions.append(g.add(position, g.constant(level_embed[level], shape=(1, 1, -1))))
+        positions.append(g.add(position, g.like(level_embed[level], position, (1, 1, -1))))
         references.append(reference_points(g, height, width))
     hidden = g.concat(sources, 1)
     position = g.concat(positions, 1)

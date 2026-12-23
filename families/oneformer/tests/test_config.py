@@ -131,7 +131,7 @@ def test_builder_rejects_unsupported_requests_before_reading_weights(tmp_path: P
     )
     for request, message in (
         (replace(base, task="image_to_boxes"), "only task"),
-        (replace(base, precision="fp16"), "precision"),
+        (replace(base, precision="bf16"), "precision"),
         (replace(base, precision="int8"), "precision"),
         (replace(base, max_batch_size=2), "max_batch_size"),
         (replace(base, tensor_parallel_size=2), "parallelism"),

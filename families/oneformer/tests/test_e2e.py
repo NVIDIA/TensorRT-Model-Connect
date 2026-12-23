@@ -47,8 +47,10 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 # Oracle per engine precision: (minimum label agreement, largest reference
 # score margin of a differing pixel). The FP32 engine's stride-4 score maps
 # match the reference's to 1.6e-5 (scores span 0 to about 1.4), so a pixel may
-# differ only where the reference is within 1e-3 of a tie.
-ORACLE = {"fp32": (0.9999, 1e-3)}
+# differ only where the reference is within 1e-3 of a tie. The FP16 engine
+# changes as many pixels as the reference itself run in float16: on the five
+# geometries 99.57% to 99.96% agreement and margins up to 0.082 (B200, B300).
+ORACLE = {"fp32": (0.9999, 1e-3), "fp16": (0.99, 0.15)}
 # The files the family and the reference read; the repository also carries the
 # original Detectron2 checkpoint (.pth), which neither side uses.
 CHECKPOINT_FILES = [
@@ -111,6 +113,9 @@ def _selected_cases(config) -> tuple[list[str], bool]:
 def pytest_generate_tests(metafunc) -> None:
     if "case_name" in metafunc.fixturenames:
         names, enabled = _selected_cases(metafunc.config)
+        if getattr(metafunc, "function", None) is test_engine_stages_match_the_reference:
+            # The stage-by-stage check holds the fp32 graph to fp32 tolerances.
+            names = [name for name in names if CASES[name][1]["precision"] == "fp32"]
         parameters = names
         if not enabled:
             parameters = [

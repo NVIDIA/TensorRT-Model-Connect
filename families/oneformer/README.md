@@ -4,8 +4,8 @@ This family builds OneFormer universal-segmentation checkpoints with a Swin
 backbone (`shi-labs/oneformer_cityscapes_swin_large`, 219 M parameters, FP32
 weights, 19 Cityscapes classes) for `image_to_semantic_segmentation` as one
 TensorRT engine: batch 1, dynamic image height and width (32 to 2048 pixels per
-side, optimized for 1024 x 2048), fp32 with TF32 disabled. The family has no
-fp16 or quantized build (see "FP16 study" below).
+side, optimized for 1024 x 2048), fp16 by default or fp32 with TF32 disabled
+(see "Precision" below). The family has no quantized build.
 
 ## What runs where
 
@@ -43,19 +43,41 @@ Pillow and Pillow-SIMD, MIT-CMU) and the size rule from Transformers v5.2.0
 - DiNAT backbones (`shi-labs/oneformer_*_dinat_*`) and training checkpoints (text
   mapper) are rejected by the builder.
 
-## FP16 study (not shipped)
+## Precision
 
-A strongly typed fp16 engine of the same graph was built and compared with the
-FP32 reference on the fixture (B300, TensorRT 11.4): 32 ms per image at
-1024 x 1715 against 117 ms for fp32 (both engines with the stage tensors as
-extra outputs, mean of 5 warm runs), but the Swin-L stage-3 and stage-4 outputs
-move by up to 7 (their range is 26 to 28; stage 1 and 2 move by 0.15),
-mask logits by up to 114 and the stride-4 labels agree on 99.92 % of the
-pixels. Computing every LayerNorm and GroupNorm in float32 does not change
-this, so the loss arises inside the fp16 stage-3 blocks (residual stream,
-attention or MLP); it was not narrowed further. An fp16 build would need that
-fixed and an oracle calibrated against the reference's own fp16 drift; until
-then the builder rejects fp16.
+`--precision fp16` is the default. The backbone, pixel decoder and transformer
+decoder run in float16; the task MLP (its inputs are token ids up to about
+5e4), the sine positions, the deformable-attention sampling locations and
+bilinear sampling, the GroupNorm statistics and the final semantic scores run
+in float32, and the engine input and output stay float32. `--precision fp32`
+builds the checkpoint's own precision with TF32 off.
+
+Measured with TensorRT 11.5, batch 1 (median engine time, no pre- or
+post-processing). Quality: stride-4 argmax label maps against Transformers FP32
+(TF32 off) on 30 COCO val2017 images and on 30 street-like COCO val2017 images
+(road and sidewalk cover at least 20% of the reference map), each resized by
+the checkpoint's processor. "Transformers FP16" is the reference model itself
+run in float16 on the same inputs.
+
+| Item | FP32 | FP16 (default) | Transformers FP16 |
+|---|---|---|---|
+| Latency at 1024 x 2048, B200 / B300 | 127.3 / 122.9 ms | 27.0 / 28.0 ms (4.7x / 4.4x) | - |
+| Latency at 1024 x 1556, B200 / B300 | 111.4 / 107.6 ms | 30.8 / 30.9 ms (3.6x / 3.5x) | - |
+| Plan size | 890 MiB | 451 to 454 MiB | - |
+| Equal pixels, COCO (worst image) | 99.998% (99.98%) | 99.62% to 99.70% (98.1%) | 99.65% (98.0%) |
+| Mean IoU, COCO | 1.000 | 0.982 to 0.986 | 0.979 |
+| Equal pixels, street-like COCO (worst image) | 99.98% (99.55%) | 99.44% (95.2%) | 99.34% (93.6%) |
+| Mean IoU, street-like COCO | 0.999 | 0.954 | 0.953 |
+| Non-finite outputs | 0 | 0 | - |
+
+The FP16 engine changes as many pixels as the reference model does in float16:
+the loss comes from float16 itself, not from the graph. Every changed pixel is
+one where the reference's two best class scores are within 0.2 of each other
+(scores span 0 to about 1.4). No single part is responsible: running the Swin
+backbone in float32 and the rest in float16 still changes 0.24% of the COCO
+pixels at 3.2x the FP16 time, and a float32 residual stream or float32 window
+attention changes nothing measurable. The FP16 build takes about 5 minutes
+instead of 2.
 
 ## Validation
 
@@ -70,8 +92,11 @@ TRTMC_BINARY=<build>/trtmc TRTMC_RUNTIME_ROOT=<build> TRTMC_NATIVE_BUILD_DIR=<bu
   python -m pytest families/oneformer/tests/test_e2e.py --e2e-model oneformer -vv
 ```
 
-The E2E reads the same lossless PNG on both sides and requires at least 99.99 %
-label agreement, with every differing pixel within 1e-3 of a tie in the
-reference's own scores. The graph check compares the backbone stages, the
-pixel-decoder levels, the mask features and the class and mask logits of an
-engine built with them as extra outputs against the reference's tensors.
+The E2E reads the same lossless PNG on both sides. The FP32 case requires at
+least 99.99 % label agreement, with every differing pixel within 1e-3 of a tie
+in the reference's own scores; the FP16 case requires at least 99 % agreement,
+with every differing pixel within 0.15 of a tie (measured 99.57 % to 99.96 %
+and 0.082 on B200 and B300). The graph check (FP32 case) compares the backbone
+stages, the pixel-decoder levels, the mask features and the class and mask
+logits of an engine built with them as extra outputs against the reference's
+tensors.

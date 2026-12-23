@@ -47,7 +47,10 @@ def _interleaved(g, angles_base, dim_t_even):
 
 
 def sine_tokens(g, height, width, dim_t: np.ndarray):
-    """Sine positions for an (height, width) map as tokens (1, height*width, 2*F), F = len(dim_t)."""
+    """Sine positions for an (height, width) map as tokens (1, height*width, 2*F), F = len(dim_t).
+
+    Computed in float32 and returned in the graph's work type.
+    """
     if not np.array_equal(dim_t[0::2], dim_t[1::2]):
         raise ValueError("oneformer sine frequencies must come in equal pairs")
     dim_t_even = dim_t[0::2]
@@ -56,7 +59,7 @@ def sine_tokens(g, height, width, dim_t: np.ndarray):
     position = g.concat(
         [_interleaved(g, y_embed, dim_t_even), _interleaved(g, x_embed, dim_t_even)], 2
     )
-    return g.reshape(position, (1, -1, 2 * int(dim_t.shape[0])))
+    return g.to_work(g.reshape(position, (1, -1, 2 * int(dim_t.shape[0]))))
 
 
 def reference_points(g, height, width):
