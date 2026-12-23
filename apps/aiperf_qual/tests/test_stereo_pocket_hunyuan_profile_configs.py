@@ -53,6 +53,7 @@ def test_fast_hunyuan_profile_wires_fixed_latent_video_parity_and_drops_long_pro
         "num_frames": 5,
         "num_steps": 2,
         "guidance_scale": 6.0,
+        "cfg_scale": None,
     }
     assert cfg["supplementary"] == []
     assert cfg["absolute"] == ["hunyuan_video_fixed_latent_parity"]

@@ -8,7 +8,9 @@ reference:
   mode: eager
 
 # FastHunyuan's native runtime enforces a 16-position ASCII prompt profile and 5-frame 64x64 FP32 video.
-request: {height: 64, width: 64, num_frames: 5, num_steps: 2, guidance_scale: 6.0}
+# Guidance is embedded (guidance_scale); the runtime has no true classifier-free guidance and accepts only an
+# unset cfg_scale (or 1.0), so null drops it from every request.
+request: {height: 64, width: 64, num_frames: 5, num_steps: 2, guidance_scale: 6.0, cfg_scale: null}
 supplementary: []
 absolute: [hunyuan_video_fixed_latent_parity]
 benchmarks:
