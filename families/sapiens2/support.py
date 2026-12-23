@@ -8,7 +8,11 @@ _describe = family_support(
     tasks=("keypoint_detection",),
     default_task="keypoint_detection",
     default_precision="fp16",
-    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+        Variant(precision="fp16", quantization="fp8"),
+    ),
 )
 
 
