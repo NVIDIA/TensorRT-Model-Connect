@@ -16,6 +16,7 @@ def test_unispeech_sat_xvector_selects_the_speaker_embedding_task():
     support = describe(ModelMetadata(config=config, model_index={}))
     assert support.default_task == "audio_to_speaker_embedding"
     assert support.tasks == ("audio_to_speaker_embedding",)
+    assert support.default_precision == "fp16"
 
     config["architectures"] = ["UniSpeechSatForCTC"]
     assert describe(ModelMetadata(config=config, model_index={})) is None

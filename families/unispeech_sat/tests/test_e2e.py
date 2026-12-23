@@ -12,13 +12,17 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.variant_coverage import covers_variant
 
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/unispeech-sat-base-plus-sv.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# fp32 bounds; cases of other builds set their own.
+BOUNDS = {"atol": 0.001, "rtol": 0.002, "min_cosine": 0.99999, "pair_error": 0.0002}
 
 
-def _selected(config, case):
+def _selected(config, manifest, case):
     selected = set()
     for option in ("--e2e-model", "--e2e-testcase"):
         for value in config.getoption(option) or []:
@@ -29,19 +33,19 @@ def _selected(config, case):
             for line in Path(path).read_text().splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         )
-    return bool(selected & {MANIFEST["family"], MANIFEST["name"], case["name"]}) or (
+    return bool(selected & {manifest["family"], manifest["name"], case["name"]}) or (
         not selected and os.environ.get("TRTMC_E2E") == "1"
     )
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     if directory := os.environ.get("TRTMC_UNISPEECH_SAT_MODEL_DIR"):
         return Path(directory)
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
 
@@ -57,19 +61,23 @@ def _cosine(first, second):
     return float(np.dot(first, second) / (np.linalg.norm(first) * np.linalg.norm(second)))
 
 
-@pytest.mark.parametrize("case_name", [value["name"] for value in MANIFEST["testcases"]])
+@pytest.mark.gpu
+@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
+@pytest.mark.parametrize("case_name", CASES)
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(value for value in MANIFEST["testcases"] if value["name"] == case_name)
-    if not _selected(request.config, case):
+    manifest, case = CASES[case_name]
+    bounds = {name: case.get(name, value) for name, value in BOUNDS.items()}
+    if not _selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
 
     import torch
     from transformers import UniSpeechSatForXVector, Wav2Vec2FeatureExtractor
 
-    checkpoint = _checkpoint()
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    checkpoint = _checkpoint(manifest)
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+        "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
     )
     build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or os.environ["TRTMC_RUNTIME_ROOT"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
@@ -79,16 +87,17 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             ["cmake", "--build", str(build_dir), "--target", target], check=True, timeout=900
         )
 
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 checkpoint,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
 
@@ -105,7 +114,9 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         waveforms = [_waveform(clip) for clip in case["clips"]]
         with torch.inference_mode():
             expected = [
-                model(**processor(samples, sampling_rate=16000, return_tensors="pt"), return_dict=True)
+                model(
+                    **processor(samples, sampling_rate=16000, return_tensors="pt"), return_dict=True
+                )
                 .embeddings[0]
                 .numpy()
                 for samples in waveforms
@@ -130,8 +141,15 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     actual = [np.asarray(output["values"], dtype=np.float32) for output in outputs]
     record_evidence("native", outputs)
     record_evidence("reference", [embedding.tolist() for embedding in expected])
-    record_evidence(
-        "thresholds", {"atol": 0.001, "rtol": 0.002, "min_cosine": 0.99999, "pair_error": 0.0002}
+    record_evidence("thresholds", bounds)
+    pair_error = abs(_cosine(*actual) - _cosine(*expected))
+    cosines = [
+        _cosine(native, reference) for native, reference in zip(actual, expected, strict=True)
+    ]
+    print(
+        "unispeech_sat",
+        case_name,
+        {"min_cosine": round(min(cosines), 6), "pair_error": round(pair_error, 6)},
     )
     with evidence_stage("compare"):
         assert len(outputs) == len(expected) == 2
@@ -140,6 +158,6 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             assert output["pooling"] == "statistics" and output["normalization"] == "none"
             assert native.shape == reference.shape == (512,)
             assert np.isfinite(native).all() and np.isfinite(reference).all()
-            np.testing.assert_allclose(native, reference, atol=0.001, rtol=0.002)
-            assert _cosine(native, reference) >= 0.99999
-        assert abs(_cosine(*actual) - _cosine(*expected)) <= 0.0002
+            np.testing.assert_allclose(native, reference, atol=bounds["atol"], rtol=bounds["rtol"])
+            assert _cosine(native, reference) >= bounds["min_cosine"]
+        assert pair_error <= bounds["pair_error"]
