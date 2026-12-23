@@ -13,10 +13,14 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/longcat-audiodit-1b-fp32.json").read_text())
+# One manifest per precision; they share the checkpoint and its pinned revision.
+MANIFESTS = {item["precision"]: item for item in (json.loads(path.read_text())
+    for path in sorted((ROOT / "manifests").glob("*.json")))}
+MANIFEST = MANIFESTS["fp32"]
+CASES = {case["name"]: (item, case) for item in MANIFESTS.values() for case in item["testcases"]}
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     names = set()
     for option in ("--e2e-model", "--e2e-testcase"):
         for raw in config.getoption(option) or []:
@@ -26,7 +30,7 @@ def selected(config, case):
         names.update(line.strip() for line in Path(models_file).read_text().splitlines()
                      if line.strip() and not line.lstrip().startswith("#"))
     return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]})
+        names & {manifest["family"], manifest["name"], case["name"]})
 
 
 def initial_noise(seed):
@@ -57,12 +61,19 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("longcat_audio") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(BuildRequest(model_dir=checkpoint, output_path=target, family=MANIFEST["family"],
-            task=MANIFEST["task"], precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def bundle(manifest):
+        if manifest["precision"] not in built:
+            target = tmp_path_factory.mktemp("longcat_audio") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(BuildRequest(model_dir=checkpoint, output_path=target, family=manifest["family"],
+                    task=manifest["task"], precision=manifest["precision"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"]))
+            built[manifest["precision"]] = target
+        return built[manifest["precision"]]
+    return bundle
 
 
 @pytest.fixture(scope="module")
@@ -77,15 +88,16 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest, case = CASES[case_name]
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
+    assert (manifest["hf_id"], manifest["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest)
     pipeline = request.getfixturevalue("reference")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence("checkpoint", {"model_dir": str(directory), "hf_id": MANIFEST["hf_id"],
         "hf_revision": MANIFEST["hf_revision"]})
     data = {key: case[key] for key in ("prompt", "num_steps", "guidance_scale", "seed")}
@@ -102,16 +114,20 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         expected = pipeline(case["prompt"], latents=torch.from_numpy(initial_noise(case["seed"])).cuda(),
             num_inference_steps=case["num_steps"], guidance_scale=case["guidance_scale"], output_type="np").audios[0]
         expected = np.asarray(expected, dtype=np.float32).reshape(-1)
-    record_evidence("thresholds", {"absolute_error": 0.002, "signal_to_noise_db": 40.0})
+    # The FP32 build matches the FP32 reference to rounding; fp16 cases state their own bounds.
+    atol, min_snr = case.get("max_absolute_error", 0.002), case.get("min_signal_to_noise_db", 40.0)
+    record_evidence("thresholds", {"absolute_error": atol, "signal_to_noise_db": min_snr})
     with evidence_stage("compare"):
         assert metadata == {"sample_rate": 24000, "channels": 1, "frames": 22528}
         assert actual.shape == expected.shape == (22528,)
         assert np.isfinite(actual).all() and np.isfinite(expected).all()
-        np.testing.assert_allclose(actual, expected, atol=0.002, rtol=0)
         signal = np.square(expected.astype(np.float64)).mean()
         error = np.square(actual.astype(np.float64) - expected.astype(np.float64)).mean()
-        assert signal > 1e-10
         snr = 10 * np.log10(signal / max(error, 1e-30))
-        assert snr >= 40.0
+        record_evidence("comparison", {"max_absolute_error": float(np.abs(actual - expected).max()),
+            "signal_to_noise_db": float(snr)})
+        np.testing.assert_allclose(actual, expected, atol=atol, rtol=0)
+        assert signal > 1e-10
+        assert snr >= min_snr
     record_evidence("native", {"samples": str(destination) + ".f32", "metadata": metadata})
     record_evidence("reference", {"shape": list(expected.shape), "signal_to_noise_db": float(snr)})
