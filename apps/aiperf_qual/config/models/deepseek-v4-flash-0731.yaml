@@ -3,3 +3,4 @@
 
 reference:
   requirements: families/deepseek_v4/requirements.txt
+  mode: eager

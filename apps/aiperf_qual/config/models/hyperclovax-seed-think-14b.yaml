@@ -2,4 +2,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
 reference:
+  requirements: families/hyperclovax/requirements.txt
   trust_remote_code: true

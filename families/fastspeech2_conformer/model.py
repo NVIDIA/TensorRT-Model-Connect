@@ -6,6 +6,7 @@
 import json
 import re
 import tempfile
+import zipfile
 from pathlib import Path
 
 
@@ -73,7 +74,22 @@ def build(request, writer):
     )
     from . import graph
 
-    # g2p-en imports can download missing data. Require provisioned resources first.
+    # g2p-en imports can download missing data. Require provisioned resources first,
+    # allowing external_files staged under <model_dir>/nltk_data.
+    staged_nltk = directory / "nltk_data"
+    if staged_nltk.is_dir():
+        tagger_root = (staged_nltk / "taggers").resolve()
+        tagger_dir = tagger_root / "averaged_perceptron_tagger_eng"
+        tagger_zip = tagger_root / "averaged_perceptron_tagger_eng.zip"
+        if not tagger_dir.is_dir() and tagger_zip.is_file():
+            with zipfile.ZipFile(tagger_zip) as archive:
+                for member in archive.infolist():
+                    target = (tagger_root / member.filename).resolve()
+                    if not target.is_relative_to(tagger_root):
+                        raise ValueError(f"unsafe NLTK archive entry: {member.filename}")
+                archive.extractall(tagger_root)
+        if str(staged_nltk) not in nltk.data.path:
+            nltk.data.path.insert(0, str(staged_nltk))
     for resource in (
         "corpora/cmudict.zip",
         "taggers/averaged_perceptron_tagger.zip",
