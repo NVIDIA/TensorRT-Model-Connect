@@ -11,10 +11,12 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, quant=None):
         self.net = network
         self.weights = weights
         self.keep = []
+        # Optional FP8 context (see ``quantization``) for the projections it selects.
+        self.quant = quant
 
     def constant(self, array, dtype=trt.float32):
         host_type = {trt.float32: np.float32, trt.bfloat16: ml_dtypes.bfloat16, trt.int32: np.int32}[dtype]
@@ -93,6 +95,10 @@ class Graph:
         dtype = x.dtype
         dim_in = x.shape[-1]
         weights = self.weights[key + ".weight", (width, dim_in)]
+        if self.quant is not None and self.quant.should_quantize(key):
+            if bias:
+                raise ValueError(f"OmniGen quantizes only bias-free projections, not {key}")
+            return self.quant.linear(self.net, x, weights, key)
         if bias and dtype == trt.bfloat16:
             # A 1x1 convolution keeps the bias in the projection's accumulator.
             # Separate BF16 MatMul and Add nodes round twice and lose cancellation.
