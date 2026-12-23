@@ -11,5 +11,6 @@ describe = family_support(
     variants=(
         Variant(precision="fp16", manifests=("voice-isolator-v1-offline-fp16",)),
         Variant(precision="fp32", manifests=("voice-isolator-v1-offline",)),
+        Variant(precision="fp16", quantization="fp8", manifests=("voice-isolator-v1-offline-fp8",)),
     ),
 )

@@ -17,11 +17,13 @@ class Graph:
     the Mamba input, convolution and step projections and decoder heads (``fp32`` or
     ``fp16``). Layer-norm statistics, the exclusive self-attention projection, the selective
     scan, the Mamba output projections and the engine input and output stay float32 in
-    both precisions.
+    both precisions. ``quant`` (``quantization.Fp8Projections``) runs the Mamba ``in_proj``
+    and ``out_proj`` projections it lists in FP8.
     """
 
-    def __init__(self, network, weights, config, frames, precision="fp32"):
+    def __init__(self, network, weights, config, frames, precision="fp32", quant=None):
         self.n, self.w, self.c, self.frames = network, weights, config, frames
+        self.quant = quant
         self.storage, self.used = [], set()
         self.work = trt.float16 if precision == "fp16" else trt.float32
 
@@ -95,6 +97,10 @@ class Graph:
 
     def linear(self, x, key, out_width, bias=True):
         value = self.weight(key + ".weight", (out_width, x.shape[-1]))
+        if self.quant is not None and key in self.quant:
+            if bias:
+                raise ValueError(f"voice_isolator FP8 projection {key} has no bias")
+            return self.quant.linear(self.n, x, key)
         dtype = self.numpy_type(x)
         w = self.constant(value.reshape((1,) * (len(x.shape) - 2) + value.shape), dtype)
         y = self.n.add_matrix_multiply(
@@ -364,14 +370,14 @@ class Graph:
             raise ValueError(f"voice_isolator unused checkpoint tensors: {sorted(unused)}")
 
 
-def compile_engine(weights, config, frames=801, verbose=False, precision="fp32"):
+def compile_engine(weights, config, frames=801, verbose=False, precision="fp32", quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights, config, frames, precision)
+    graph = Graph(network, weights, config, frames, precision, quant)
     graph.network()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
