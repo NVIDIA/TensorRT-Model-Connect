@@ -9,6 +9,17 @@ import numpy as np
 import tensorrt as trt
 
 
+def numpy_type(tensor):
+    return np.float16 if tensor.dtype == trt.float16 else np.float32
+
+
+def cast(network, tensor, dtype):
+    """Cast to ``trt.float16`` or ``trt.float32``; a no-op when the type already matches."""
+    if tensor.dtype == dtype:
+        return tensor
+    return network.add_cast(tensor, dtype).get_output(0)
+
+
 def add_constant(network, shape, values, dtype=np.float32):
     data = np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(shape))
     return network.add_constant(shape, data).get_output(0)

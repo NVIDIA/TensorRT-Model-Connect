@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import tensorrt as trt
 
 from . import graph as g
 
@@ -187,9 +188,10 @@ def build_encoder(network, levels, weights, cfg, dtype=np.float32):
         projected.append(g.add_conv2d(network, level, folded, bias, dtype=dtype))
 
     for slot, level_index in enumerate(cfg["encode_proj_layers"]):
-        projected[level_index] = _aifi(
-            network, projected[level_index], weights, f"{root}.encoder.encoder.{slot}", cfg, dtype
-        )
+        # The transformer layer and its layer norms run in FP32 in every precision.
+        level = g.cast(network, projected[level_index], trt.float32)
+        level = _aifi(network, level, weights, f"{root}.encoder.encoder.{slot}", cfg, np.float32)
+        projected[level_index] = g.cast(network, level, projected[level_index].dtype)
 
     # FPN, high resolution gained by walking down the list.
     inner = [projected[-1]]

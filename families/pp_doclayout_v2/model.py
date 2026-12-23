@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build PP-DocLayoutV2 detection and reading-order engines from FP32 weights."""
+"""Build PP-DocLayoutV2 detection (fp16 by default) and reading-order engines."""
 
+from functools import partial
 from pathlib import Path
 
 from .config import INPUT_SIZE, QUERIES, load_config, validate_config
 
 
-def _detector(network, weights):
+def _detector(network, weights, precision="fp16"):
     import tensorrt as trt
 
     from . import backbone_builder, decoder_builder, encoder_builder
@@ -28,11 +29,17 @@ def _detector(network, weights):
         "offset_scale": 0.5,
     }
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, INPUT_SIZE, INPUT_SIZE))
-    levels = backbone_builder.build_backbone(network, pixels, weights)[1:]
-    fused = encoder_builder.build_encoder(network, levels, weights, settings)
-    projected = encoder_builder.project_for_decoder(network, fused, weights)
+    # In fp16 the backbone and the encoder convolutions run in fp16; the encoder
+    # transformer layer and the whole decoder (query selection, deformable
+    # attention, box refinement) stay FP32, so the outputs are FP32 in both.
+    hidden = g.cast(network, pixels, trt.float16 if precision == "fp16" else trt.float32)
+    levels = backbone_builder.build_backbone(network, hidden, weights)[1:]
+    dtype = g.numpy_type(hidden)
+    fused = encoder_builder.build_encoder(network, levels, weights, settings, dtype)
+    projected = encoder_builder.project_for_decoder(network, fused, weights, dtype)
     shapes = [(int(level.shape[2]), int(level.shape[3])) for level in projected]
     memory = g.concat(network, [g.spatial_to_tokens(network, level) for level in projected], 1)
+    memory = g.cast(network, memory, trt.float32)
     return zip(
         ("logits", "boxes"),
         decoder_builder.build_decoder(network, memory, shapes, weights, settings),
@@ -55,7 +62,8 @@ def _serialize(graph, weights, verbose):
     config.clear_flag(trt.BuilderFlag.TF32)
     serialized = builder.build_serialized_network(network, config)
     if serialized is None:
-        raise RuntimeError(f"PP-DocLayoutV2 {graph.__name__} engine build failed")
+        name = getattr(graph, "func", graph).__name__
+        raise RuntimeError(f"PP-DocLayoutV2 {name} engine build failed")
     return bytes(serialized)
 
 
@@ -64,8 +72,9 @@ def build(request, writer):
         raise ValueError(
             "pp_doclayout_v2 supports document_layout and image_to_boxes with backend=trt"
         )
-    if request.precision != "fp32":
-        raise ValueError("pp_doclayout_v2 requires precision=fp32")
+    precision = request.precision.lower()
+    if precision not in ("fp16", "fp32"):
+        raise ValueError("pp_doclayout_v2 supports precision=fp16 and precision=fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pp_doclayout_v2 does not support dynamic_kv_cache")
     if request.graph_transform is not None:
@@ -96,7 +105,7 @@ def build(request, writer):
     from .weights import load_weights
 
     weights = load_weights(model_dir / "model.safetensors")
-    detector = _serialize(_detector, weights, request.verbose)
+    detector = _serialize(partial(_detector, precision=precision), weights, request.verbose)
     order = _serialize(build_order, weights, request.verbose)
     writer.set_header(family="pp_doclayout_v2", task=request.task, backend=request.backend)
     writer.add_json("runtime.json", runtime)
