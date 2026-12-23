@@ -1,11 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ViViT tubelet projection, full spatiotemporal attention and class head."""
+"""ViViT tubelet projection, full spatiotemporal attention and class head.
+
+The graph computes in fp16 (default) or fp32. In fp16 every layer norm takes its
+statistics and affine term in fp32, and the engine still reads fp32 pixels and writes
+fp32 logits, so the runtime and the bundle format are the same for both precisions.
+"""
 
 import json
 from pathlib import Path
 import numpy as np
 import tensorrt as trt
+
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
+_NUMPY = {trt.float16: np.float16, trt.float32: np.float32}
 
 
 def validate_config(raw):
@@ -25,8 +33,10 @@ def validate_config(raw):
 
 
 class Graph:
-    def __init__(self, network, config, weights, debug=False):
+    def __init__(self, network, config, weights, debug=False, precision="fp32"):
         self.n, self.c, self.w, self.debug = network, config, weights, debug
+        self.dtype, self.numpy_dtype = PRECISIONS[precision]
+        self.half = precision == "fp16"
         self.storage = []
 
     def weight(self, name):
@@ -38,10 +48,14 @@ class Graph:
         self.storage.append(value)
         return value
 
-    def constant(self, value):
-        value = np.ascontiguousarray(value, dtype=np.float32)
+    def constant(self, value, dtype=None):
+        """Constant in ``dtype``, by default the compute type of the encoder."""
+        value = np.ascontiguousarray(value, dtype=self.numpy_dtype if dtype is None else dtype)
         self.storage.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape, transpose=None):
         layer = self.n.add_shuffle(x)
@@ -54,7 +68,7 @@ class Graph:
         return self.n.add_elementwise(x, y, trt.ElementWiseOperation.SUM).get_output(0)
 
     def mul(self, x, value):
-        c = self.constant(np.full((1,) * len(x.shape), value, np.float32))
+        c = self.constant(np.full((1,) * len(x.shape), value), _NUMPY[x.dtype])
         return self.n.add_elementwise(x, c, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(self, x, name, *, bias=True):
@@ -70,16 +84,17 @@ class Graph:
         return y
 
     def norm(self, x, name):
-        rank = len(x.shape)
+        # fp16 encoders take the statistics and the affine term in fp32.
+        source, rank = x.dtype, len(x.shape)
         shape = (1,) * (rank - 1) + (-1,)
         layer = self.n.add_normalization(
-            x,
-            self.constant(self.weight(name + ".weight").reshape(shape)),
-            self.constant(self.weight(name + ".bias").reshape(shape)),
+            self.cast(x, trt.float32),
+            self.constant(self.weight(name + ".weight").reshape(shape), np.float32),
+            self.constant(self.weight(name + ".bias").reshape(shape), np.float32),
             1 << (rank - 1),
         )
         layer.epsilon = self.c["layer_norm_eps"]
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), source)
 
     def output(self, x, name):
         x = self.n.add_identity(x).get_output(0)
@@ -98,10 +113,13 @@ class Graph:
             )
             for part in ("query", "key", "value")
         ]
+        if self.half:
+            # Scale the fp16 query before the product so that the scores stay finite.
+            q = self.mul(q, dim**-0.5)
         scores = self.n.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        probs = self.n.add_softmax(self.mul(scores, dim**-0.5))
+        probs = self.n.add_softmax(scores if self.half else self.mul(scores, dim**-0.5))
         probs.axes = 1 << 3
         context = self.n.add_matrix_multiply(
             probs.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
@@ -115,13 +133,14 @@ class Graph:
         c = self.c
         frames, size, hidden = c["num_frames"], c["image_size"], c["hidden_size"]
         x = self.n.add_input("pixel_values", trt.float32, (1, 3, frames, size, size))
+        x = self.cast(x, self.dtype)
         w = self.weight("vivit.embeddings.patch_embeddings.projection.weight")
+        b = self.weight("vivit.embeddings.patch_embeddings.projection.bias")
+        if self.half:
+            w, b = w.astype(np.float16), b.astype(np.float16)
+            self.storage += [w, b]
         layer = self.n.add_convolution_nd(
-            x,
-            hidden,
-            tuple(c["tubelet_size"]),
-            trt.Weights(w),
-            trt.Weights(self.weight("vivit.embeddings.patch_embeddings.projection.bias")),
+            x, hidden, tuple(c["tubelet_size"]), trt.Weights(w), trt.Weights(b)
         )
         layer.stride_nd = tuple(c["tubelet_size"])
         x = layer.get_output(0)
@@ -144,9 +163,7 @@ class Graph:
             y = self.linear(self.norm(x, p + ".layernorm_after"), p + ".intermediate.dense")
             # Match GELU-fast's published tanh formula and operation order.
             square = self.n.add_elementwise(y, y, trt.ElementWiseOperation.PROD).get_output(0)
-            inner = self.add(
-                self.constant(np.ones((1, 1, 1), np.float32)), self.mul(square, 0.044715)
-            )
+            inner = self.add(self.constant(np.ones((1, 1, 1))), self.mul(square, 0.044715))
             scaled = self.mul(y, 0.7978845608)
             t = self.n.add_activation(
                 self.n.add_elementwise(scaled, inner, trt.ElementWiseOperation.PROD).get_output(0),
@@ -154,7 +171,7 @@ class Graph:
             ).get_output(0)
             y = self.n.add_elementwise(
                 self.mul(y, 0.5),
-                self.add(t, self.constant(np.ones((1, 1, 1), np.float32))),
+                self.add(t, self.constant(np.ones((1, 1, 1)))),
                 trt.ElementWiseOperation.PROD,
             ).get_output(0)
             x = self.add(x, self.linear(y, p + ".output.dense"))
@@ -164,17 +181,18 @@ class Graph:
         if self.debug:
             self.output(x, "hidden")
         x = self.n.add_slice(x, (0, 0, 0), (1, 1, hidden), (1, 1, 1)).get_output(0)
-        self.output(self.linear(self.reshape(x, (1, hidden)), "classifier"), "logits")
+        logits = self.linear(self.reshape(x, (1, hidden)), "classifier")
+        self.output(self.cast(logits, trt.float32), "logits")
 
 
-def compile_engine(config, weights, verbose=False, debug=False):
+def compile_engine(config, weights, verbose=False, debug=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, debug)
+    graph = Graph(network, config, weights, debug, precision)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -187,12 +205,13 @@ def build(request, writer):
         raise NotImplementedError("vivit does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("vivit does not support max_prefill_tokens")
+    precision = str(request.precision).lower()
     if (
         request.task != "video_classification"
-        or request.precision != "fp32"
+        or precision not in PRECISIONS
         or request.backend != "trt"
     ):
-        raise ValueError("vivit requires video_classification, FP32 and backend=trt")
+        raise ValueError("vivit requires video_classification, fp16 or fp32, and backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -238,7 +257,9 @@ def build(request, writer):
     raw = torch.load(root / "pytorch_model.bin", map_location="cpu", weights_only=True)
     weights = {k: v.detach().float().numpy() for k, v in raw.items()}
     writer.set_header(family="vivit", task=request.task, backend=request.backend)
-    writer.add_bytes("classifier.plan", compile_engine(c, weights, request.verbose))
+    writer.add_bytes(
+        "classifier.plan", compile_engine(c, weights, request.verbose, precision=precision)
+    )
     writer.add_json(
         "runtime.json",
         dict(

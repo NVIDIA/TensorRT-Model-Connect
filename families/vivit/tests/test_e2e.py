@@ -13,7 +13,11 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/vivit-b-16x2.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -29,8 +33,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"vivit", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"vivit", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -39,14 +43,14 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def checkpoint():
+def checkpoint(manifest):
     if path := os.environ.get("TRTMC_VIVIT_MODEL_DIR"):
         return Path(path)
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
 
@@ -68,7 +72,7 @@ def clips():
     return [natural, moving, list(reversed(natural)), natural]
 
 
-def reference(root, video, case, tmp_path):
+def reference(root, video, case, tmp_path, manifest):
     import torch
     from transformers import VivitForVideoClassification, VivitImageProcessor
 
@@ -77,7 +81,7 @@ def reference(root, video, case, tmp_path):
     torch.backends.cudnn.allow_tf32 = False
     processor = VivitImageProcessor.from_pretrained(root, local_files_only=True)
     model, info = VivitForVideoClassification.from_pretrained(
-        root, dtype=torch.float32, trust_remote_code=MANIFEST["trust_remote_code"], output_loading_info=True
+        root, dtype=torch.float32, trust_remote_code=manifest["trust_remote_code"], output_loading_info=True
     )
     assert not info["missing_keys"] and not info["mismatched_keys"] and not info["error_msgs"]
     model = model.cuda().eval()
@@ -110,10 +114,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.vivit.tests.math_check import check_stages
     from PIL import Image
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
-    check_stages()
-    root = checkpoint()
+    check_stages(manifest["precision"])
+    root = checkpoint(manifest)
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     command = ["cmake", "--build", str(native_build), "--target", "vivit_e2e"]
@@ -121,23 +125,23 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", {"argv": command})
         subprocess.run(command, check=True, timeout=1800)
     binary = os.environ.get("TRTMC_BINARY", str(runtime / "trtmc"))
-    assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
+    assert resolve_family(load_model_metadata(root))[0] == manifest["family"]
     assert (runtime / "libtrtmc_model_vivit.so").is_file()
     video = clips()
     record_evidence(
         "inputs",
         dict(
-            manifest=MANIFEST,
+            manifest=manifest,
             case=case,
             fixtures=["panning photo", "moving RGB pattern", "reverse photo", "repeat photo"],
         ),
     )
     record_evidence(
         "checkpoint",
-        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
+        dict(model_dir=str(root), hf_id=manifest["hf_id"], hf_revision=manifest["hf_revision"]),
     )
     with evidence_stage("reference"):
-        expected = reference(root, video, case, tmp_path)
+        expected = reference(root, video, case, tmp_path, manifest)
     record_evidence(
         "reference",
         [
@@ -145,16 +149,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             for r in expected
         ],
     )
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     requests = []
@@ -182,6 +187,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             pixels, reference_pixels, atol=case["max_preprocess_abs_error"], rtol=0
         )
         assert len(observed["logits"]) == 400
+        error = float(np.abs(np.asarray(observed["logits"]) - wanted["logits"]).max())
+        print(
+            f"vivit clip {i}: logit error {error:.5f}, top score "
+            f"{observed['top_score']:.5f} / {wanted['top_score']:.5f}, "
+            f"top class {observed['top_class']} / {wanted['top_class']}"
+        )
         np.testing.assert_allclose(
             observed["logits"],
             wanted["logits"],

@@ -7,10 +7,10 @@ from families.vivit.model import Graph, build, validate_config
 
 
 def test_profile_rejections(tmp_path):
-    with pytest.raises(ValueError, match="FP32"):
+    with pytest.raises(ValueError, match="fp16 or fp32"):
         build(
             BuildRequest(
-                tmp_path, tmp_path / "test.bundle", "vivit", "video_classification", "fp16"
+                tmp_path, tmp_path / "test.bundle", "vivit", "video_classification", "bf16"
             ),
             None,
         )
