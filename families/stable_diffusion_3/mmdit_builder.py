@@ -39,8 +39,10 @@ def cropped_position_embedding(weights: dict, cfg: dict, patches_h: int, patches
 class _Block:
     """Weight access and layer helpers for one transformer block."""
 
-    def __init__(self, graph: Graph, weights: dict, cfg: dict, index: int) -> None:
+    def __init__(self, graph: Graph, weights: dict, cfg: dict, index: int,
+                 quantized: dict | None = None) -> None:
         self.graph = graph
+        self.quantized = quantized or {}
         self.weights = weights
         self.prefix = f"transformer_blocks.{index}."
         self.heads = cfg["num_heads"]
@@ -52,6 +54,12 @@ class _Block:
         return take(self.weights, self.prefix + name)
 
     def linear(self, tensor, name: str):
+        input_scale = self.quantized.get(self.prefix + name)
+        if input_scale is not None:
+            from .quantization import quantized_linear
+
+            return quantized_linear(self.graph, tensor, self.w(name + ".weight"),
+                                    self.w(name + ".bias"), input_scale)
         return self.graph.linear(tensor, self.w(name + ".weight"), self.w(name + ".bias"))
 
     def chunks(self, emb, count: int):
@@ -140,8 +148,12 @@ def _joint_block(block: _Block, hidden, context, silu_temb, *, dual: bool, last:
 
 
 def denoise(graph: Graph, latents, encoder_hidden_states, pooled, timestep_proj,
-            weights: dict, cfg: dict, latent_h: int, latent_w: int):
-    """Velocity prediction [B, C, latent_h, latent_w] (FP32)."""
+            weights: dict, cfg: dict, latent_h: int, latent_w: int, quantized: dict | None = None):
+    """Velocity prediction [B, C, latent_h, latent_w] (FP32).
+
+    ``quantized`` maps block projection names to their FP8 activation scale; see
+    ``quantization.py``.
+    """
     width = cfg["width"]
     patch = cfg["patch_size"]
     channels = cfg["in_channels"]
@@ -167,7 +179,7 @@ def denoise(graph: Graph, latents, encoder_hidden_states, pooled, timestep_proj,
     dual_layers = set(cfg["dual_attention_layers"])
     last = cfg["num_layers"] - 1
     for index in range(cfg["num_layers"]):
-        block = _Block(graph, weights, cfg, index)
+        block = _Block(graph, weights, cfg, index, quantized)
         hidden, context = _joint_block(block, hidden, context, silu_temb,
                                        dual=index in dual_layers, last=index == last,
                                        image_tokens=image_tokens)
@@ -185,7 +197,8 @@ def denoise(graph: Graph, latents, encoder_hidden_states, pooled, timestep_proj,
 
 
 def build_transformer_engine(weights: dict, cfg: dict, *, latent_h: int, latent_w: int,
-                             text_tokens: int, max_batch: int, precision: str, verbose: bool):
+                             text_tokens: int, max_batch: int, precision: str, verbose: bool,
+                             quantized: dict | None = None):
     channels = cfg["in_channels"]
     shapes = {
         "hidden_states": (channels, latent_h, latent_w),
@@ -199,9 +212,10 @@ def build_transformer_engine(weights: dict, cfg: dict, *, latent_h: int, latent_
                   for name, shape in shapes.items()}
         velocity = denoise(graph, inputs["hidden_states"], inputs["encoder_hidden_states"],
                            inputs["pooled_projections"], inputs["timestep_proj"],
-                           weights, cfg, latent_h, latent_w)
+                           weights, cfg, latent_h, latent_w, quantized)
         graph.output(velocity, "velocity")
 
     profile = {name: ((1, *shape), (max_batch, *shape), (max_batch, *shape))
                for name, shape in shapes.items()}
-    return build_engine(populate, precision=precision, verbose=verbose, profile=profile)
+    return build_engine(populate, precision=precision, verbose=verbose, profile=profile,
+                        detailed=bool(quantized))
