@@ -7,7 +7,7 @@ from tensorrt_model_connect import BuildRequest
 from families.pp_ocrv5_rec.model import build
 
 
-@pytest.mark.parametrize("change", [{"precision": "fp16"}, {"dynamic_kv_cache": True},
+@pytest.mark.parametrize("change", [{"precision": "bf16"}, {"dynamic_kv_cache": True},
     {"max_batch_size": 2}, {"tensor_parallel_size": 2}, {"context_parallel_size": 2},
     {"image_width": 640}, {"image_height": 32}, {"max_sequence_length": 40}])
 def test_unimplemented_profiles_are_rejected(tmp_path, change):

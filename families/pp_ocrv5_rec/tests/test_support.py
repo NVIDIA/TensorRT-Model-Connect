@@ -9,6 +9,8 @@ def test_recognition_checkpoint_has_a_meaningful_default():
     support = describe(ModelMetadata(config={"model_type": "pp_ocrv5_server_rec"}, model_index={}))
     assert support.tasks == ("images_text_to_text",)
     assert support.default_task == "images_text_to_text"
+    assert support.default_precision == "fp16"
+    assert {variant.precision for variant in support.variants} == {"fp16", "fp32"}
 
 
 def test_detection_and_other_backbones_are_not_claimed():

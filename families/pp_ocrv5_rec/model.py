@@ -11,14 +11,15 @@ import tempfile
 def build(request, writer):
     if request.task != "images_text_to_text":
         raise ValueError("pp_ocrv5_rec supports images_text_to_text")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("pp_ocrv5_rec builds backend=trt with precision=fp32")
+    precision = request.precision.lower()
+    if request.backend != "trt" or precision not in ("fp16", "fp32"):
+        raise NotImplementedError("pp_ocrv5_rec builds backend=trt with precision=fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pp_ocrv5_rec does not support dynamic_kv_cache")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1 or request.max_batch_size != 1:
         raise NotImplementedError("pp_ocrv5_rec builds one image on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("pp_ocrv5_rec builds unquantized FP32")
+        raise NotImplementedError("pp_ocrv5_rec builds unquantized fp16 or FP32")
     if request.video_num_frames is not None or request.mtp_seq_len is not None or request.max_sequence_length is not None:
         raise NotImplementedError("pp_ocrv5_rec takes one image without language generation settings")
     if request.image_height not in (None, 48) or request.image_width not in (None, 320):
@@ -46,7 +47,8 @@ def build(request, writer):
         local_files_only=True, dtype="float32").eval()
     writer.set_header(family="pp_ocrv5_rec", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="pp-ocrv5-rec-") as temporary:
-        plan, sequence_length = export_plan(model, Path(temporary), verbose=bool(request.verbose))
+        plan, sequence_length = export_plan(model, Path(temporary), precision=precision,
+            verbose=bool(request.verbose))
         writer.add_bytes("engine.plan", plan)
     writer.add_json("runtime.json", {"height": 48, "width": 320,
         "sequence_length": sequence_length, "characters": characters})
