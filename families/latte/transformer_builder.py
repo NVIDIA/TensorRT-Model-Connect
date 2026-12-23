@@ -63,9 +63,17 @@ def spatial_positions():
     return np.concatenate((sinusoidal(x, WIDTH // 2), sinusoidal(y, WIDTH // 2)), axis=1)
 
 
-def build_transformer_network(graph, weights):
+def build_transformer_network(graph, weights, precision="fp32"):
+    """The denoiser network; ``precision`` is the type of the transformer blocks.
+
+    FP32 keeps the explicit FP32 attention. FP16 runs the blocks, their weights, the
+    residual stream and the fused attention in FP16; the patch embedding, positional
+    tables, caption and timestep projections, layer-norm statistics, GELU, the final
+    projection and the engine inputs and output stay FP32.
+    """
     import tensorrt as trt
 
+    compute = {"fp32": trt.float32, "fp16": trt.float16}[precision]
     network = graph.network
     latents = network.add_input(
         "hidden_states", trt.float32, (1, CHANNELS, FRAMES, LATENT_SIDE, LATENT_SIDE)
@@ -87,7 +95,10 @@ def build_transformer_network(graph, weights):
 
         q, k, v = project(x, "to_q"), project(context, "to_k"), project(context, "to_v")
         q = graph.mul(q, graph.scalar(HEAD_DIM**-0.5, q))
-        value = graph.fp32_attention(q, k, v, bias)
+        if compute == trt.float32:
+            value = graph.fp32_attention(q, k, v, bias)
+        else:
+            value = graph.fused_attention(q, k, v, bias)
         value = graph.reshape(graph.transpose(value, (0, 2, 1, 3)), x.shape)
         return linear(value, f"{name}.to_out.0")
 
@@ -97,7 +108,7 @@ def build_transformer_network(graph, weights):
 
     def block(x, name, captions=None):
         table = graph.constant(weights[f"{name}.scale_shift_table"].reshape(1, 6, WIDTH))
-        conditioning = graph.add(time_modulation, table)
+        conditioning = graph.cast(graph.add(time_modulation, table), compute)
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = (
             graph.slice(conditioning, (0, index, 0), (1, 1, WIDTH)) for index in range(6)
         )
@@ -117,16 +128,17 @@ def build_transformer_network(graph, weights):
         frame_input, weights["pos_embed.proj.weight"], weights["pos_embed.proj.bias"], stride=PATCH
     )
     x = graph.transpose(graph.reshape(patches, (FRAMES, WIDTH, PATCHES)), (0, 2, 1))
-    x = graph.add(x, graph.constant(spatial_positions()[None]))
+    x = graph.cast(graph.add(x, graph.constant(spatial_positions()[None])), compute)
     text = linear(
         graph.gelu_tanh(linear(text, "caption_projection.linear_1")), "caption_projection.linear_2"
     )
+    text = graph.cast(text, compute)
     time = linear(
         graph.silu(linear(t, "adaln_single.emb.timestep_embedder.linear_1")),
         "adaln_single.emb.timestep_embedder.linear_2",
     )
     time_modulation = graph.reshape(linear(graph.silu(time), "adaln_single.linear"), (1, 6, WIDTH))
-    temporal_positions = graph.constant(sinusoidal(np.arange(FRAMES), WIDTH)[None])
+    temporal_positions = graph.constant(sinusoidal(np.arange(FRAMES), WIDTH)[None], compute)
 
     for index in range(LAYERS):
         x = block(x, f"transformer_blocks.{index}", text)
@@ -136,6 +148,7 @@ def build_transformer_network(graph, weights):
         x = block(x, f"temporal_transformer_blocks.{index}")
         x = graph.transpose(x, (1, 0, 2))
 
+    x = graph.cast(x, trt.float32)
     conditioning = graph.add(
         graph.reshape(time, (1, 1, WIDTH)), graph.constant(weights["scale_shift_table"][None])
     )

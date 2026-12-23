@@ -9,4 +9,5 @@ def test_latte_pipeline_resolves_to_native_video_task():
     assert family == "latte"
     assert support.tasks == ("text_to_video",)
     assert support.default_task == "text_to_video"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert [variant.precision for variant in support.variants] == ["fp16", "fp32"]
