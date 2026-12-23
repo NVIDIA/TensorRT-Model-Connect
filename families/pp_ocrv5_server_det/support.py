@@ -157,5 +157,6 @@ def describe(metadata: ModelMetadata) -> FamilySupport | None:
     return FamilySupport(
         tasks=("image_to_boxes",),
         default_task="image_to_boxes",
-        variants=(Variant("fp32"),),
+        default_precision="fp16",
+        variants=(Variant("fp16"), Variant("fp32")),
     )

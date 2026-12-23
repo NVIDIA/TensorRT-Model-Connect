@@ -35,6 +35,24 @@ def test_reference_checks_detect_geometry_score_and_count_errors():
     } == {"detection_count"}
 
 
+def test_fp16_bounds_allow_small_edge_moves_but_not_shifts():
+    reference = [
+        {"box": [20, 10 + i * 60, 100, 50 + i * 60], "label": 0, "score": 0.9} for i in range(3)
+    ]
+    moved = {**reference[0], "box": [20, 12, 100, 49], "score": 0.94}
+    shifted = {**reference[0], "box": [20, 15, 100, 55]}
+    native = [moved, *reference[1:]]
+    assert all(check["passed"] for check in _comparison(native, reference, "fp16"))
+    assert {
+        check["name"] for check in _comparison(native, reference, "fp32") if not check["passed"]
+    } == {"box_0_iou", "box_0_score_error"}
+    assert {
+        check["name"]
+        for check in _comparison([shifted, *reference[1:]], reference, "fp16")
+        if not check["passed"]
+    } == {"box_0_iou"}
+
+
 def test_ambiguous_boxes_match_in_either_detection_order():
     def box(start, score=0.9):
         return {"box": [start, 10, start + 100, 30], "label": 0, "score": score}

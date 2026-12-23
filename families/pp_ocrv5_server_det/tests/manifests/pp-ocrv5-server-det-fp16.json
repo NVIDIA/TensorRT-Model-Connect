@@ -1,0 +1,16 @@
+{
+  "name": "pp-ocrv5-server-det-fp16",
+  "family": "pp_ocrv5_server_det",
+  "hf_id": "PaddlePaddle/PP-OCRv5_server_det_safetensors",
+  "hf_revision": "cbea9f3c3254c6ff7b0016cfbf90549e1ad4c5bb",
+  "task": "image_to_boxes",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "pp-ocrv5-server-det-fp16.bundle",
+  "reference_environment": "isolated",
+  "testcases": [
+    {"name": "pp-ocrv5-server-det-fp16-landscape", "premerge": true},
+    {"name": "pp-ocrv5-server-det-fp16-portrait", "premerge": true},
+    {"name": "pp-ocrv5-server-det-fp16-strip", "premerge": true}
+  ]
+}

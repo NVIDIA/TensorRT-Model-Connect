@@ -5,6 +5,13 @@
 
 from .support import HGNET_STAGES
 
+# The neck has no normalization between the backbone features and the first batch
+# norm of the head, and its activations reach about 1.6e6 on ordinary pages, far above
+# the fp16 limit (65504). Every neck operation is a convolution, an addition, a
+# nearest resize, a concatenation or a ReLU, so the neck can run scaled by NECK_SCALE
+# and that head batch norm undoes the scale. Scaling by a power of two is exact.
+NECK_SCALE = 2.0**-8
+
 
 def expected_shapes():
     shapes = {}
@@ -89,3 +96,19 @@ def validate_weight_shapes(shapes):
     for key, shape in expected.items():
         if tuple(shapes[key]) != shape:
             raise ValueError(f"invalid PP-OCRv5 weight shape for {key}: expected {shape}")
+
+
+def rescale_neck(weights, scale=NECK_SCALE):
+    """Return weights whose neck activations are ``scale`` times the reference ones."""
+    scaled = dict(weights)
+    for key, value in weights.items():
+        if key.startswith("model.neck.input_channel_adjustment_convolution."):
+            scaled[key] = value * scale
+        elif key.startswith("model.neck.intraclass_blocks.") and key.endswith(
+            (".bias", ".running_mean")
+        ):
+            scaled[key] = value * scale
+    norm = "head.binarize_head.conv_down.norm."
+    scaled[norm + "weight"] = weights[norm + "weight"] / scale
+    scaled[norm + "running_mean"] = weights[norm + "running_mean"] * scale
+    return scaled
