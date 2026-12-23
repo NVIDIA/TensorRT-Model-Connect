@@ -32,6 +32,8 @@ supplementary:
       selection: {method: stride, count: 100}
       letterbox: {image: [512, 512]}
       fields: {image: image_path, prompt: prompt}
-    clip_margin: 1.0
-    dino_margin: 1.0
-    min_changed_ratio: 0.9
+    clip_model: openai/clip-vit-large-patch14
+    clip_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41
+    dino_model: facebook/dino-vits16
+    dino_revision: abe3b354cb6a9b6f146096b14a4a9d7eecbcb4bd
+    gate: {margin: 1.0}
