@@ -85,11 +85,23 @@ def build_text_encoder_network(
     weights: Weights,
     config,
     length: int,
+    quant=None,
 ) -> None:
-    """Build the strongly typed T5 encoder network."""
+    """Build the strongly typed T5 encoder network.
+
+    ``quant`` (a ``quantization.LatteQuantContext``) routes the projections it names through
+    FP8; without it every projection is FP32.
+    """
     import tensorrt as trt
 
     network = graph.network
+
+    def project(x: trt.ITensor, name: str, dtype=None) -> trt.ITensor:
+        weight = weights[f"{name}.weight"]
+        if quant is not None and quant.should_quantize(name):
+            return quant.linear(network, graph.cast(x, trt.float32), weight, name)
+        return graph.linear(x, weight, dtype=dtype)
+
     compute = trt.float32
     heads, head_dim, width = config.num_heads, config.d_kv, config.d_model
 
@@ -110,10 +122,7 @@ def build_text_encoder_network(
     for index in range(config.num_layers):
         prefix = f"encoder.block.{index}.layer"
         x = norm(hidden, f"{prefix}.0.layer_norm.weight")
-        q, k, v = (
-            graph.linear(x, weights[f"{prefix}.0.SelfAttention.{name}.weight"])
-            for name in ("q", "k", "v")
-        )
+        q, k, v = (project(x, f"{prefix}.0.SelfAttention.{name}") for name in ("q", "k", "v"))
         q, k, v = (
             graph.transpose(graph.reshape(item, (1, length, heads, head_dim)), (0, 2, 1, 3))
             for item in (q, k, v)
@@ -130,20 +139,12 @@ def build_text_encoder_network(
 
         x = norm(hidden, f"{prefix}.1.layer_norm.weight")
         gate = graph.gelu_tanh(
-            graph.linear(x, weights[f"{prefix}.1.DenseReluDense.wi_0.weight"]),
-            output_dtype=trt.float32,
+            project(x, f"{prefix}.1.DenseReluDense.wi_0"), output_dtype=trt.float32
         )
-        linear = graph.cast(
-            graph.linear(x, weights[f"{prefix}.1.DenseReluDense.wi_1.weight"]),
-            trt.float32,
-        )
+        linear = graph.cast(project(x, f"{prefix}.1.DenseReluDense.wi_1"), trt.float32)
         # GEGLU product and wo stay in FP32 to prevent FP16 overflow and match T5EncoderModel.
         product = graph.mul(gate, linear)
-        projected = graph.linear(
-            product,
-            weights[f"{prefix}.1.DenseReluDense.wo.weight"],
-            dtype=trt.float32,
-        )
+        projected = project(product, f"{prefix}.1.DenseReluDense.wo", dtype=trt.float32)
         hidden = graph.add(graph.cast(hidden, trt.float32), projected)
 
     output = norm(hidden, "encoder.final_layer_norm.weight")
