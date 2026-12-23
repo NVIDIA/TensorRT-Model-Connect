@@ -24,44 +24,31 @@ _TORTOISE_WEIGHTS = (
 
 
 def _checkpoint_dir(spec: Any) -> Path:
-    path = Path(spec.model)
-    if path.is_dir():
-        return path
-    from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
+    from tensorrt_model_connect.model_support import resolve_model
 
-    try:
-        return Path(
-            snapshot_download(repo_id=spec.model, revision=spec.revision, local_files_only=True)
-        )
-    except LocalEntryNotFoundError:
-        return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
+    return resolve_model(spec.model, spec.revision)
 
 
 def _resolve_auxiliary_weights(root: Path) -> dict[str, Path]:
-    if all((root / name).is_file() for name in _TORTOISE_WEIGHTS):
-        return {name: root / name for name in _TORTOISE_WEIGHTS}
-    if all((root / ".models" / name).is_file() for name in _TORTOISE_WEIGHTS):
-        return {name: root / ".models" / name for name in _TORTOISE_WEIGHTS}
     from huggingface_hub import hf_hub_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
+    from tensorrt_model_connect.model_support import _hub_offline
 
+    local_only = {"local_files_only": True} if _hub_offline() else {}
     paths: dict[str, Path] = {}
     for name in _TORTOISE_WEIGHTS:
-        try:
-            resolved = hf_hub_download(
-                repo_id=TORTOISE_ID,
-                revision=TORTOISE_REVISION,
-                filename=f".models/{name}",
-                local_files_only=True,
+        if (root / name).is_file():
+            paths[name] = root / name
+        elif (root / ".models" / name).is_file():
+            paths[name] = root / ".models" / name
+        else:
+            paths[name] = Path(
+                hf_hub_download(
+                    repo_id=TORTOISE_ID,
+                    revision=TORTOISE_REVISION,
+                    filename=f".models/{name}",
+                    **local_only,
+                )
             )
-        except LocalEntryNotFoundError:
-            resolved = hf_hub_download(
-                repo_id=TORTOISE_ID,
-                revision=TORTOISE_REVISION,
-                filename=f".models/{name}",
-            )
-        paths[name] = Path(resolved)
     return paths
 
 

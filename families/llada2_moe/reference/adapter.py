@@ -11,19 +11,13 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
-def _checkpoint_dir(spec: Any) -> Path:
-    path = Path(spec.model)
-    if path.is_dir():
-        return path
-    from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
+_MASK_TOKEN_ID = 156895
 
-    try:
-        return Path(
-            snapshot_download(repo_id=spec.model, revision=spec.revision, local_files_only=True)
-        )
-    except LocalEntryNotFoundError:
-        return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
+
+def _checkpoint_dir(spec: Any) -> Path:
+    from tensorrt_model_connect.model_support import resolve_model
+
+    return resolve_model(spec.model, spec.revision)
 
 
 class Adapter:
@@ -110,21 +104,37 @@ class Adapter:
                 f"max_new_tokens must be an integer in [1, 2048], got {raw_tokens!r}"
             )
         mode = str(request.get("generation_mode") or "quality").lower()
+        if mode == "auto":
+            mode = "quality"
         if mode not in ("quality", "speed"):
-            raise self.host.Error(f"generation_mode must be 'quality' or 'speed', got {mode!r}")
-        raw_threshold = request.get("threshold", 0.7 if mode == "quality" else 0.95)
-        if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, (int, float)):
             raise self.host.Error(
-                f"threshold must be a finite float in (0, 1], got {raw_threshold!r}"
+                f"generation_mode must be 'quality', 'speed', or 'auto', got {mode!r}"
             )
-        threshold = float(raw_threshold)
-        if not math.isfinite(threshold) or not (0.0 < threshold <= 1.0):
+        default_threshold = 0.5 if mode == "speed" else 0.7
+        raw_threshold = request.get("threshold")
+        if raw_threshold is None:
+            threshold = default_threshold
+        elif isinstance(raw_threshold, bool) or not isinstance(raw_threshold, (int, float)):
             raise self.host.Error(
-                f"threshold must be a finite float in (0, 1], got {raw_threshold!r}"
+                f"threshold must be -1 or a finite float in [0, 1], got {raw_threshold!r}"
             )
+        else:
+            parsed = float(raw_threshold)
+            if parsed == -1.0:
+                threshold = default_threshold
+            elif not math.isfinite(parsed) or not (0.0 <= parsed <= 1.0):
+                raise self.host.Error(
+                    f"threshold must be -1 or a finite float in [0, 1], got {raw_threshold!r}"
+                )
+            else:
+                threshold = parsed
         editing_threshold = 0.0 if mode == "speed" else 0.5
 
         ids = self._prefix_ids(request)
+        if _MASK_TOKEN_ID in ids[0].tolist():
+            raise self.host.Error(
+                f"LLaDA continuation prefix must not contain reserved diffusion mask token {_MASK_TOKEN_ID}"
+            )
         prompt_tokens = int(ids.shape[1])
 
         def run():

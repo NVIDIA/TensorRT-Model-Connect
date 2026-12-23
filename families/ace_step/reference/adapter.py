@@ -16,12 +16,9 @@ SAMPLE_RATE = 48000
 
 
 def _checkpoint_dir(spec: Any) -> Path:
-    path = Path(spec.model)
-    if path.is_dir():
-        return path
-    from huggingface_hub import snapshot_download
+    from tensorrt_model_connect.model_support import resolve_model
 
-    return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
+    return resolve_model(spec.model, spec.revision)
 
 
 def _noise(seed: int) -> np.ndarray:

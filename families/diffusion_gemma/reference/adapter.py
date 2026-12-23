@@ -9,22 +9,13 @@ import re
 from pathlib import Path
 from typing import Any, Mapping
 
-_THOUGHT_CHANNEL_RE = re.compile(r"<\|channel>thought.*?<channel\|>", re.DOTALL)
+_THOUGHT_CHANNEL_RE = re.compile(r"<\|channel>thought(?:.*?<channel\|>|.*$)", re.DOTALL)
 
 
 def _checkpoint_dir(spec: Any) -> Path:
-    path = Path(spec.model)
-    if path.is_dir():
-        return path
-    from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
+    from tensorrt_model_connect.model_support import resolve_model
 
-    try:
-        return Path(
-            snapshot_download(repo_id=spec.model, revision=spec.revision, local_files_only=True)
-        )
-    except LocalEntryNotFoundError:
-        return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
+    return resolve_model(spec.model, spec.revision)
 
 
 def _visible_text(tokenizer: Any, token_ids: list[int]) -> str:
