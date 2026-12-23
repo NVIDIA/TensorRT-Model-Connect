@@ -11,5 +11,5 @@ def test_unconditional_ddpm_owner():
     family, support = resolve_family(metadata)
     assert family == "ddpm"
     assert support.default_task == "image_generation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={}, model_index={"_class_name": "DDIMPipeline"})) is None
