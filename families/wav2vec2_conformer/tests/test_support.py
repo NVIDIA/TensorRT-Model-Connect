@@ -11,4 +11,5 @@ def test_conformer_owner():
     family, support = resolve_family(metadata)
     assert family == "wav2vec2_conformer"
     assert support.default_task == "transcription"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "wav2vec2"}, model_index={})) is None
