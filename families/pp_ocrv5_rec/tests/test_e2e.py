@@ -14,10 +14,12 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/pp-ocrv5-server-rec-fp32.json").read_text())
+MANIFESTS = {manifest["name"]: manifest for manifest in (
+    json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json")))}
+CASES = [(name, case["name"]) for name, manifest in MANIFESTS.items() for case in manifest["testcases"]]
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     models = {
         value.strip()
         for raw in config.getoption("--e2e-model") or []
@@ -40,7 +42,7 @@ def selected(config, case):
     if not models and not cases:
         return os.environ.get("TRTMC_E2E") == "1"
     return (
-        (not models or bool(models & {MANIFEST["family"], MANIFEST["name"], case["name"]}))
+        (not models or bool(models & {manifest["family"], manifest["name"], case["name"]}))
         and (not cases or case["name"] in cases)
     )
 
@@ -50,16 +52,24 @@ def checkpoint():
     if explicit:
         return Path(explicit)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True))
+    (source,) = {(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS.values()}
+    return Path(snapshot_download(source[0], revision=source[1], local_files_only=True))
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("ppocr") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(BuildRequest(model_dir=checkpoint, output_path=target, family=MANIFEST["family"],
-            task=MANIFEST["task"], precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("ppocr") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(BuildRequest(model_dir=checkpoint, output_path=target, family=manifest["family"],
+                    task=manifest["task"], precision=manifest["precision"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"]))
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+    return bundle
 
 
 @pytest.fixture(scope="module")
@@ -83,17 +93,18 @@ def invoke(bundle, data, tmp_path, *, check=True):
     return json.loads(destination.read_text()) if check else result
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
-def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+@pytest.mark.parametrize(("manifest_name", "case_name"), CASES, ids=[case for _, case in CASES])
+def test_official_checkpoint_e2e(manifest_name, case_name, request, tmp_path):
+    manifest = MANIFESTS[manifest_name]
+    case = next(case for case in manifest["testcases"] if case["name"] == case_name)
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest)
     model, processor = request.getfixturevalue("reference")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"model_dir": str(directory), "hf_id": MANIFEST["hf_id"],
-        "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"model_dir": str(directory), "hf_id": manifest["hf_id"],
+        "hf_revision": manifest["hf_revision"]})
     image = Image.open(ROOT / case["image"]).convert("RGB")
     pixels = np.asarray(image, dtype=np.uint8)
     data = {"height": image.height, "width": image.width, "pixels": pixels.ravel().tolist()}

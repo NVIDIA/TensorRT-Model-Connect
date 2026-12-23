@@ -1,23 +1,34 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Export the reference's mathematical graph; TensorRT owns lowering."""
+"""Export the reference's mathematical graph; TensorRT owns lowering.
+
+The engine computes in fp16 (the default) or fp32. Its input pixels and output
+probabilities are fp32 in both cases; the fp16 engine casts at both ends.
+"""
 import torch
 import tensorrt as trt
 
 
+_DTYPES = {"fp16": torch.float16, "fp32": torch.float32}
+
+
 class RecognitionGraph(torch.nn.Module):
-    def __init__(self, model):
+    def __init__(self, model, dtype):
         super().__init__()
-        self.model = model
+        self.model = model.to(dtype)
+        self.dtype = dtype
 
     def forward(self, pixel_values):
-        return self.model(pixel_values=pixel_values).last_hidden_state
+        probabilities = self.model(pixel_values=pixel_values.to(self.dtype)).last_hidden_state
+        return probabilities.float()
 
 
-def export_plan(model, directory, *, verbose=False):
+def export_plan(model, directory, *, precision="fp16", verbose=False):
+    if precision not in _DTYPES:
+        raise ValueError(f"pp_ocrv5_rec builds in fp16 or fp32, not {precision!r}")
     path = directory / "recognition.onnx"
-    graph = RecognitionGraph(model.cpu().eval())
+    graph = RecognitionGraph(model.cpu().eval(), _DTYPES[precision])
     example = torch.zeros(1, 3, 48, 320)
     with torch.inference_mode():
         sequence_length = graph(example).shape[1]
