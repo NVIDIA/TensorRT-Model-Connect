@@ -5,7 +5,8 @@ backbone (`shi-labs/oneformer_cityscapes_swin_large`, 219 M parameters, FP32
 weights, 19 Cityscapes classes) for `image_to_semantic_segmentation` as one
 TensorRT engine: batch 1, dynamic image height and width (32 to 2048 pixels per
 side, optimized for 1024 x 2048), fp16 by default or fp32 with TF32 disabled
-(see "Precision" below). The family has no quantized build.
+(see "Precision" below). The family has no quantized build (see "FP8
+quantization study" below).
 
 ## What runs where
 
@@ -78,6 +79,47 @@ backbone in float32 and the rest in float16 still changes 0.24% of the COCO
 pixels at 3.2x the FP16 time, and a float32 residual stream or float32 window
 attention changes nothing measurable. The FP16 build takes about 5 minutes
 instead of 2.
+
+## FP8 quantization study (not shipped)
+
+`--quantization fp8` is not offered. FP8 builds were measured against the FP16
+default with real TensorRT engines (the study code is not in the family): they
+are at most 1.08x faster and change ten times more pixels than FP16. No FP8 or
+NVFP4 OneFormer checkpoint exists on the Hub, so the study self-quantized the
+original checkpoint: per-tensor weight scales for linears and
+per-output-channel weight scales for convolutions (`max(abs) / 448`), static
+activation scales from the max input over 128 COCO val2017 images,
+`input -> Quantize -> Dequantize(fp16) -> MatMul or Convolution`, on top of the
+FP16 graph. The Swin attention output projections and both deformable-attention
+sampling projections stayed FP16. NVFP4 was not tried: FP8 already loses too
+much.
+
+TensorRT 11.5, batch 1, latency at 1024 x 2048. Quality: 30 other COCO val2017
+images, stride-4 argmax label maps against Transformers FP32 (B200 / B300).
+
+| Variant (FP8 layers) | B200 | B300 | Plan (B300) | Pixels equal (worst image) | Mean IoU |
+|---|---|---|---|---|---|
+| FP16 (default) | 27.1 ms | 28.0 ms | 454 MiB | 99.68% / 99.70% (98.1%) | 0.984 / 0.986 |
+| Swin q/k/v, MLP and patch merging (123) | 26.7 ms (1.02x) | 25.9 ms (1.08x) | 285 MiB | 96.65% / 96.62% (58.9%) | 0.880 / 0.887 |
+| Swin MLP only (48) | 26.9 ms (1.01x) | 26.1 ms (1.07x) | 335 MiB | 98.33% / 98.22% (92.4%) | 0.919 / 0.915 |
+| Swin stages 1 and 2 only (22) | 27.0 ms (1.00x) | 27.7 ms (1.01x) | 448 MiB | 97.18% / 97.22% (58.8%) | 0.916 / 0.916 |
+| Pixel-decoder linears and convolutions (30) | 27.2 ms (0.99x) | 28.0 ms (1.00x) | 449 MiB | 97.73% / 97.95% (86.9%) | 0.830 / 0.874 |
+| Pixel-decoder convolutions only (6) | 27.2 ms (1.00x) | 28.0 ms (1.00x) | 452 MiB | 98.65% / 98.68% (92.5%) | 0.928 / 0.926 |
+| Swin and pixel decoder (153) | 26.9 ms (1.00x) | 26.0 ms (1.08x) | 279 MiB | 96.18% / 96.34% (63.5%) | 0.837 / 0.823 |
+| Same and the transformer-decoder linears (202), B300 only | - | 26.0 ms (1.08x) | 268 MiB | 96.34% (62.8%) | 0.853 |
+
+Reasons:
+
+- Quality: every variant, even six convolutions or the 22 linears of the first
+  two Swin stages, changes 1.3% to 3.8% of the pixels against 0.3% for FP16,
+  drops the mean IoU against Transformers from about 0.985 to 0.82 to 0.93, and
+  flips whole regions on some images (worst image 59% equal pixels); differing
+  pixels reach a reference score margin of 0.86 (FP16: 0.11). No activation
+  scale is an outlier (largest ratio to the median of its kind: 8.0, the Swin
+  stage-3 MLP), so no exclusion list fixes this.
+- Speed: at most 1.02x on B200 and 1.08x on B300.
+- No output was non-finite. The plans hold real FP8 kernels (12 to 251 layers
+  with FP8 tensors).
 
 ## Validation
 
