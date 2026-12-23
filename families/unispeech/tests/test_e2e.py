@@ -52,12 +52,13 @@ def _selection(config, option):
 
 
 def _assert_bounded(case, name, values, expected):
-    """Bounds for builds that do not promise fp32 values (fp16).
+    """Bounds for builds that do not promise fp32 values (fp16, FP8).
 
     On speech the relative error ``|engine - reference| / |reference|`` over all frames
     and the mean per-frame cosine similarity against the Transformers frames stay
     inside the case's bounds. The silent input has near-degenerate frames, so only its
-    relative error is bounded, by ``silence_max_relative_error``.
+    relative error is bounded, by ``silence_max_relative_error`` when the case sets it;
+    FP8 cases only check that its frames are finite.
     """
     values = values.astype(np.float64)
     relative = float(np.linalg.norm(values - expected) / np.linalg.norm(expected))
@@ -75,9 +76,10 @@ def _assert_bounded(case, name, values, expected):
         {"relative_error": round(relative, 6), "mean_cosine": round(cosine, 6)},
     )
     if name == "silence":
-        assert relative <= case["silence_max_relative_error"], (
-            f"silence relative error {relative:.6f}"
-        )
+        if "silence_max_relative_error" in case:
+            assert relative <= case["silence_max_relative_error"], (
+                f"silence relative error {relative:.6f}"
+            )
         return
     assert relative <= case["max_relative_error"], (
         f"relative error {relative:.6f} above {case['max_relative_error']}"
@@ -90,6 +92,7 @@ def _assert_bounded(case, name, values, expected):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 @pytest.mark.parametrize("case_name", CASES)
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     manifest, case = CASES[case_name]

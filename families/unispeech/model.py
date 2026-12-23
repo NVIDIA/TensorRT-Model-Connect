@@ -59,8 +59,9 @@ def _check_checkpoint(model_dir):
 
 
 class _Graph:
-    def __init__(self, network, weights, precision="fp32"):
+    def __init__(self, network, weights, precision="fp32", quant=None):
         self.network = network
+        self.quant = quant
         self.weights = weights
         self.work_type, self.numpy_type = PRECISIONS[precision]
         # TensorRT references these arrays until the engine build completes.
@@ -87,13 +88,16 @@ class _Graph:
     def gelu(self, x):
         return self.network.add_activation(x, trt.ActivationType.GELU_ERF).get_output(0)
 
-    def linear(self, x, name):
+    def linear(self, x, name, short=None):
         weight = self.weight(name + ".weight")
         bias = self.weight(name + ".bias")
-        matrix = self.constant(weight, weight.shape)
-        result = self.network.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, matrix, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if self.quant is not None and self.quant.should_quantize(short):
+            result = self.quant.matmul(self.network, x, weight, short)
+        else:
+            matrix = self.constant(weight, weight.shape)
+            result = self.network.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, matrix, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         return self.add(result, self.constant(bias, (1, bias.size)))
 
     def norm(self, x, name, axis, output_type=None):
@@ -165,11 +169,13 @@ class _Graph:
         trim.set_input(2, self.network.add_shape(source).get_output(0))
         return self.add(x, self.rows(self.gelu(trim.get_output(0)), WIDTH))
 
-    def attention(self, x, name):
+    def attention(self, x, name, short):
         head_dim = WIDTH // HEADS
 
         def project(stem):
-            layer = self.network.add_shuffle(self.linear(x, name + "." + stem))
+            layer = self.network.add_shuffle(
+                self.linear(x, name + "." + stem, f"{short}.{stem[0]}")
+            )
             layer.reshape_dims = (-1, HEADS, head_dim)
             layer.second_transpose = (1, 0, 2)
             return layer.get_output(0)
@@ -194,17 +200,23 @@ class _Graph:
         layer = self.network.add_shuffle(value)
         layer.first_transpose = (1, 0, 2)
         layer.reshape_dims = (-1, WIDTH)
-        return self.linear(layer.get_output(0), name + ".out_proj")
+        return self.linear(layer.get_output(0), name + ".out_proj", f"{short}.o")
 
     def encoder(self, x):
         x = self.positional(x)
         for i in range(LAYERS):
             name = f"encoder.layers.{i}"
-            attended = self.attention(self.norm(x, name + ".layer_norm", 1), name + ".attention")
+            short = f"layer.{i}"
+            attended = self.attention(
+                self.norm(x, name + ".layer_norm", 1), name + ".attention", short
+            )
             x = self.add(x, attended)
             hidden = self.norm(x, name + ".final_layer_norm", 1)
-            hidden = self.gelu(self.linear(hidden, name + ".feed_forward.intermediate_dense"))
-            x = self.add(x, self.linear(hidden, name + ".feed_forward.output_dense"))
+            hidden = self.linear(hidden, name + ".feed_forward.intermediate_dense", short + ".fc1")
+            hidden = self.linear(
+                self.gelu(hidden), name + ".feed_forward.output_dense", short + ".fc2"
+            )
+            x = self.add(x, hidden)
         return self.norm(x, "encoder.layer_norm", 1, trt.float32)
 
 
@@ -219,19 +231,21 @@ def load_weights(model_dir):
     }
 
 
-def build_engine(weights, precision="fp32", verbose=False):
+def build_engine(weights, precision="fp32", verbose=False, quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(config)
     audio = network.add_input("waveform", trt.float32, (1, 1, 1, -1))
     profile = builder.create_optimization_profile()
     profile.set_shape("waveform", (1, 1, 1, MIN_SAMPLES), (1, 1, 1, 16000), (1, 1, 1, MAX_SAMPLES))
     config.add_optimization_profile(profile)
 
-    graph = _Graph(network, weights, precision)
+    graph = _Graph(network, weights, precision, quant)
     features = graph.encoder(graph.frontend(audio))
     features.name = "features"
     network.mark_output(features)
@@ -250,7 +264,6 @@ def build(request, writer):
         or precision not in PRECISIONS
         or (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size)
         != (1, 1, 1)
-        or request.quantization is not None
         or request.fp32_layers
         or request.max_sequence_length is not None
         or request.image_height is not None
@@ -259,7 +272,22 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("UniSpeech supports single-GPU, batch-one fp16 or fp32 audio features")
+    quantization = None if request.quantization in (None, "none") else str(request.quantization)
+    if quantization not in (None, "fp8"):
+        raise NotImplementedError(
+            f"unispeech supports quantization fp8 or none, not {quantization}"
+        )
+    if quantization is not None and precision != "fp16":
+        # FP8 is measured and tested on the fp16 graph only (see the README).
+        raise NotImplementedError("unispeech quantization=fp8 builds on the fp16 graph")
     _check_checkpoint(request.model_dir)
-    plan = build_engine(load_weights(request.model_dir), precision, bool(request.verbose))
+    weights = load_weights(request.model_dir)
+    quant = None
+    if quantization is not None:
+        from . import quantization as quantization_module
+
+        quantization_module.refuse_quantized_checkpoint(request.model_dir)
+        quant = quantization_module.quant_context(weights, quantization, LAYERS)
+    plan = build_engine(weights, precision, bool(request.verbose), quant)
     writer.set_header(family="unispeech", task=request.task, backend=request.backend)
     writer.add_bytes("features.plan", memoryview(plan))
