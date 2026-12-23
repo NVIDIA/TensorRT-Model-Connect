@@ -28,8 +28,14 @@ def _checkpoint_dir(spec: Any) -> Path:
     if path.is_dir():
         return path
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
-    return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
+    try:
+        return Path(
+            snapshot_download(repo_id=spec.model, revision=spec.revision, local_files_only=True)
+        )
+    except LocalEntryNotFoundError:
+        return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
 
 
 def _resolve_auxiliary_weights(root: Path) -> dict[str, Path]:
@@ -38,17 +44,25 @@ def _resolve_auxiliary_weights(root: Path) -> dict[str, Path]:
     if all((root / ".models" / name).is_file() for name in _TORTOISE_WEIGHTS):
         return {name: root / ".models" / name for name in _TORTOISE_WEIGHTS}
     from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
-    return {
-        name: Path(
-            hf_hub_download(
+    paths: dict[str, Path] = {}
+    for name in _TORTOISE_WEIGHTS:
+        try:
+            resolved = hf_hub_download(
+                repo_id=TORTOISE_ID,
+                revision=TORTOISE_REVISION,
+                filename=f".models/{name}",
+                local_files_only=True,
+            )
+        except LocalEntryNotFoundError:
+            resolved = hf_hub_download(
                 repo_id=TORTOISE_ID,
                 revision=TORTOISE_REVISION,
                 filename=f".models/{name}",
             )
-        )
-        for name in _TORTOISE_WEIGHTS
-    }
+        paths[name] = Path(resolved)
+    return paths
 
 
 class Adapter:
@@ -138,6 +152,17 @@ class Adapter:
         def run() -> np.ndarray:
             with torch.inference_mode():
                 ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+                max_enc = int(
+                    getattr(self.model.config.text_config, "max_position_embeddings", 404) or 404
+                )
+                max_dec = int(
+                    getattr(self.model.config.decoder_config, "max_text_tokens", 404) or 404
+                )
+                max_allowed = min(max_enc - 1, max_dec - 3)
+                if len(ids) > max_allowed:
+                    raise self.host.Error(
+                        f"CLVP prompt has {len(ids)} tokens; maximum supported is {max_allowed}"
+                    )
                 encoder_text = torch.tensor([ids + [0]], device=device)
                 decoder_text = torch.tensor([[255, *ids, 0, 0]], device=device)
                 text_features = self.model.get_text_features(

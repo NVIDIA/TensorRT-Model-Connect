@@ -16,8 +16,14 @@ def _checkpoint_dir(spec: Any) -> Path:
     if path.is_dir():
         return path
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
-    return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
+    try:
+        return Path(
+            snapshot_download(repo_id=spec.model, revision=spec.revision, local_files_only=True)
+        )
+    except LocalEntryNotFoundError:
+        return Path(snapshot_download(repo_id=spec.model, revision=spec.revision))
 
 
 class Adapter:
@@ -53,14 +59,28 @@ class Adapter:
 
     def _prefix_ids(self, request: Mapping[str, Any]):
         torch = self.torch
+        vocab_size = int(
+            getattr(self.model.get_input_embeddings(), "num_embeddings", 0)
+            or getattr(self.model.config, "vocab_size", 0)
+        )
+        max_ctx = int(getattr(self.model.config, "max_position_embeddings", 4096) or 4096)
         if request.get("token_ids") is not None:
             raw_ids = request["token_ids"]
             if (
                 not isinstance(raw_ids, list)
                 or not raw_ids
-                or any(isinstance(x, bool) or not isinstance(x, int) for x in raw_ids)
+                or len(raw_ids) > max_ctx
+                or any(
+                    isinstance(x, bool)
+                    or not isinstance(x, int)
+                    or x < 0
+                    or (vocab_size > 0 and x >= vocab_size)
+                    for x in raw_ids
+                )
             ):
-                raise self.host.Error("token_ids must be a non-empty list of integers")
+                raise self.host.Error(
+                    f"token_ids must be 1..{max_ctx} integers in [0, {vocab_size})"
+                )
             return torch.tensor([raw_ids], dtype=torch.long, device=self.spec.device)
         prompt = str(self.host.required(request, "prompt"))
         if request.get("use_chat_template"):
@@ -132,4 +152,5 @@ class Adapter:
                 "output_tokens": len(token_ids),
             },
             model_ms,
+            prompt_tokens=prompt_tokens,
         )

@@ -11,25 +11,47 @@ from typing import Any, Mapping
 import numpy as np
 
 
+def _resolve_contained(raw_path: str, directory: Any) -> tuple[Path | None, str | None]:
+    path = Path(raw_path)
+    if directory:
+        root = Path(str(directory)).resolve()
+        if path.is_absolute():
+            candidate = path.resolve()
+        else:
+            candidate = (root / path).resolve()
+        if not candidate.is_relative_to(root):
+            return None, f"artifact path escapes artifact_directory: {raw_path}"
+        return candidate, None
+    return path.resolve(), None
+
+
 def _load_stereo_waveform(observation: Mapping[str, Any]) -> tuple[np.ndarray | None, str | None]:
+    directory = observation.get("artifact_directory")
     audio_path = observation.get("audio_artifact")
     if isinstance(audio_path, str) and audio_path:
-        path = Path(audio_path)
-        directory = observation.get("artifact_directory")
-        if not path.is_absolute() and directory:
-            path = Path(str(directory)) / path
+        path, path_err = _resolve_contained(audio_path, directory)
+        if path is None:
+            return None, path_err
         if not path.is_file():
             return None, f"audio artifact not found: {path}"
-        import soundfile as sf
+        try:
+            import soundfile as sf
 
-        data, _ = sf.read(str(path), dtype="float32", always_2d=True)
+            data, _ = sf.read(str(path), dtype="float32", always_2d=True)
+        except (OSError, ValueError) as error:
+            return None, f"unreadable audio artifact: {error}"
         return np.asarray(data, dtype=np.float64), None
     artifact = observation.get("artifact")
     if isinstance(artifact, str) and artifact:
-        path = Path(artifact)
+        path, path_err = _resolve_contained(artifact, directory)
+        if path is None:
+            return None, path_err
         if not path.is_file():
             return None, f"array artifact not found: {path}"
-        arr = np.asarray(np.load(path), dtype=np.float64)
+        try:
+            arr = np.asarray(np.load(path, allow_pickle=False), dtype=np.float64)
+        except (OSError, ValueError) as error:
+            return None, f"unreadable array artifact: {error}"
         if arr.ndim == 2 and arr.shape[0] == 2 and arr.shape[1] > 2:
             arr = arr.T
         return arr, None
