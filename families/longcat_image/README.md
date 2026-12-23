@@ -21,6 +21,13 @@ trtmc generate-image longcat-edit.bundle --image cat.png \
   --prompt "Turn the cat into a dog." --output dog.png
 ```
 
+The denoiser runs twice per sampling step and takes almost all of the request
+time, so its plan builds at TensorRT builder optimization level 3; the other
+plans build at level 1. With TensorRT 11.5 and a 1024 × 1024 edit (50 steps,
+guidance 4.5) level 3 makes the denoiser 1.08x faster on B200 (137.8 to
+127.2 ms per call) and 1.05x on B300 (100.4 to 95.6 ms), with the same images
+as level 1. Building the denoiser plan takes longer (about 2 to 6.5 minutes).
+
 For instructions that contain literal image text, enclose the target text in
 quotes. The family tokenizes quoted spans character by character, matching the
 checkpoint's prompt encoder.
