@@ -15,14 +15,26 @@ from tools.e2e_evidence import record_evidence
 from tools.variant_coverage import covers_variant
 
 _ROOT = Path(__file__).resolve().parent
-_CASE_NAME = "marigold-iid-appearance-v1-1"
-_MANIFEST = json.loads((_ROOT / "manifests" / f"{_CASE_NAME}.json").read_text(encoding="utf-8"))
-_CASE = _MANIFEST["testcases"][0]
+_FAMILY = "marigold"
 _APPEARANCE = ("albedo", "roughness", "metallicity")
-# On two B300A runs (one 640x384 image and three maps per run), healthy
-# FP32 results were 95.0–97.2 dB. Replayed wrong native maps and a spatial
-# misalignment must fail the same bound below.
+# A case may set its own bound ("min_psnr_db"); this is the FP32 default. On two B300A
+# runs (one 640x384 image and three maps per run), healthy FP32 results were 95.0–97.2 dB.
+# Replayed wrong native maps and a spatial misalignment must fail every case bound.
 _MIN_PSNR_DB = 40.0
+
+
+def _cases():
+    cases = {}
+    for path in sorted((_ROOT / "manifests").glob("*.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        assert manifest["family"] == _FAMILY
+        for case in manifest["testcases"]:
+            assert case["name"] not in cases, f"duplicate Marigold E2E case {case['name']}"
+            cases[case["name"]] = (manifest, case)
+    return cases
+
+
+_CASES = _cases()
 
 
 def _selectors(config, option):
@@ -40,20 +52,26 @@ def pytest_generate_tests(metafunc):
             if (item := line.strip()) and not item.startswith("#")
         )
     cases = _selectors(metafunc.config, "--e2e-testcase")
-    model_matches = bool(models & {"marigold", _CASE_NAME})
-    case_matches = not cases or _CASE_NAME in cases
+    unknown = {name for name in models | cases if name.startswith(f"{_FAMILY}-") and name not in _CASES}
+    if unknown:
+        raise pytest.UsageError(f"unknown Marigold E2E case: {', '.join(sorted(unknown))}")
     if not models and not cases:
-        parameter = pytest.param(_CASE_NAME, marks=pytest.mark.skip(reason="select Marigold E2E explicitly"))
-    elif model_matches and not case_matches:
-        raise pytest.UsageError("No Marigold case matches both E2E selectors")
-    elif (not models or model_matches) and case_matches:
-        parameter = _CASE_NAME
-    elif not models:
-        parameter = None
-    else:
-        metafunc.parametrize("case_name", [])
+        params = [
+            pytest.param(name, id=name, marks=pytest.mark.skip(reason="select Marigold E2E explicitly"))
+            for name in _CASES
+        ]
+        metafunc.parametrize("case_name", params)
         return
-    metafunc.parametrize("case_name", [parameter])
+    params = [
+        pytest.param(name, id=name)
+        for name, (manifest, _) in _CASES.items()
+        if (not models or models & {_FAMILY, manifest["name"], name}) and (not cases or name in cases)
+    ]
+    if not params and (_FAMILY in models or cases & set(_CASES)):
+        raise pytest.UsageError("No Marigold case matches both E2E selectors")
+    if not params and not models:
+        params = [None]
+    metafunc.parametrize("case_name", params)
 
 
 def _skip_other_family(request):
@@ -87,10 +105,10 @@ def _sdk_consumer():
     return consumer
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(_MANIFEST["hf_id"], revision=_MANIFEST["hf_revision"], local_files_only=True))
+    return Path(snapshot_download(manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True))
 
 
 def _reference(checkpoint, path, latents, steps):
@@ -139,7 +157,8 @@ def _save_image(array, path):
 def test_e2e(tmp_path, request, case_name):
     if case_name is None:
         _skip_other_family(request)
-    assert case_name == _CASE_NAME
+    manifest, case = _CASES[case_name]
+    min_psnr_db = float(case.get("min_psnr_db", _MIN_PSNR_DB))
     import numpy as np
     from PIL import Image
     import torch
@@ -147,26 +166,26 @@ def test_e2e(tmp_path, request, case_name):
     assert torch.cuda.is_available(), "Marigold E2E needs a CUDA GPU"
     root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
     sdk = _sdk_consumer()
-    height, width = (_MANIFEST[key] for key in ("image_height", "image_width"))
-    assert _MANIFEST["trust_remote_code"] is False
-    checkpoint = _checkpoint()
-    bundle = tmp_path / _MANIFEST["bundle"]
+    height, width = (manifest[key] for key in ("image_height", "image_width"))
+    assert manifest["trust_remote_code"] is False
+    checkpoint = _checkpoint(manifest)
+    bundle = tmp_path / manifest["bundle"]
     build(BuildRequest(
         model_dir=checkpoint, output_path=bundle, family="marigold",
-        task=_MANIFEST["task"], precision=_MANIFEST["precision"], image_height=height, image_width=width,
-        tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
+        task=manifest["task"], precision=manifest["precision"], image_height=height, image_width=width,
+        tensor_parallel_size=manifest["tensor_parallel_size"], quantization=manifest.get("quantization"),
     ))
 
     input_path = tmp_path / "vehicle-input.png"
-    with Image.open(_ROOT / _CASE["image"]) as image:
+    with Image.open(_ROOT / case["image"]) as image:
         image.convert("RGB").resize((width, height), Image.Resampling.BILINEAR).save(input_path)
-    steps = _CASE["num_steps"]
-    seed = _CASE["seed"]
+    steps = case["num_steps"]
+    seed = case["seed"]
     latents = np.random.default_rng(seed).standard_normal((1, 8, height // 8, width // 8), dtype=np.float32)
     replay = tmp_path / "initial.f32"
     latents.tofile(replay)
     record_evidence("inputs", {
-        "manifest": _MANIFEST, "case": _CASE, "image": input_path, "num_steps": steps,
+        "manifest": manifest, "case": case, "image": input_path, "num_steps": steps,
         "replay": {"latents": replay, "shape": list(latents.shape), "numpy_default_rng_seed": seed},
     })
     prefix = tmp_path / "native-"
@@ -196,14 +215,14 @@ def test_e2e(tmp_path, request, case_name):
             "label": name, "scope": "independent_reference", "enforced": True,
             "native": native_file, "reference": reference_file,
             "checks": [{"name": "psnr", "label": f"{name} PSNR (dB)", "scope": "independent_reference",
-                        "actual": score, "operator": ">=", "expected": _MIN_PSNR_DB,
-                        "passed": score >= _MIN_PSNR_DB}],
+                        "actual": score, "operator": ">=", "expected": min_psnr_db,
+                        "passed": score >= min_psnr_db}],
         })
-        assert score >= _MIN_PSNR_DB, f"{name} PSNR: {score:.2f} dB"
+        assert score >= min_psnr_db, f"{name} PSNR: {score:.2f} dB"
         wrong_name = "metallicity" if name == "roughness" else "roughness"
         wrong_map = float(_psnr(native, references[wrong_name]))
         shifted = float(_psnr(np.roll(native, width // 4, axis=1), reference))
         record_evidence("negative_control", {"map": name, "wrong_map_psnr": wrong_map, "shifted_psnr": shifted})
-        assert wrong_map < _MIN_PSNR_DB
-        assert shifted < _MIN_PSNR_DB
+        assert wrong_map < min_psnr_db
+        assert shifted < min_psnr_db
     record_evidence("views", views)

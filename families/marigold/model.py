@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the three FP32 engines used by the Marigold appearance Task."""
+"""Build the three engines used by the Marigold appearance Task.
+
+The VAE encoder, the UNet and the VAE decoder compute in fp16 (the default) or FP32. Their
+inputs and outputs are FP32 in both cases, so the runtime and the DDIM update do not change.
+"""
 
 import json
 from pathlib import Path
@@ -199,7 +203,10 @@ def _compile(populate, inputs, outputs, verbose):
     return bytes(plan)
 
 
-def _write_vae(writer, model_dir, geometry, shapes, verbose):
+_WORK_TYPES = ("fp16", "fp32")
+
+
+def _write_vae(writer, model_dir, geometry, shapes, work_type, verbose):
     from . import vae
 
     height, width = geometry
@@ -208,21 +215,27 @@ def _write_vae(writer, model_dir, geometry, shapes, verbose):
     vae_weights = _weights(model_dir / "vae" / "diffusion_pytorch_model.safetensors", shapes)
     writer.add_bytes(
         "encoder.plan",
-        _compile(lambda n: vae.encode(n, vae_weights, height, width), {"image": image}, {"latent": latent}, verbose),
+        _compile(
+            lambda n: vae.encode(n, vae_weights, height, width, work_type),
+            {"image": image}, {"latent": latent}, verbose,
+        ),
     )
     writer.add_bytes(
         "decoder.plan",
-        _compile(lambda n: vae.decode(n, vae_weights, height, width), {"latent": latent}, {"image": image}, verbose),
+        _compile(
+            lambda n: vae.decode(n, vae_weights, height, width, work_type),
+            {"latent": latent}, {"image": image}, verbose,
+        ),
     )
 
 
 def build(request, writer):
     if request.task != "images_text_to_image_edit":
         raise ValueError("Marigold supports only images_text_to_image_edit")
-    if request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("Marigold requires fp32 and the TensorRT backend")
+    if request.precision not in _WORK_TYPES or request.backend != "trt":
+        raise ValueError("Marigold requires fp16 or fp32 and the TensorRT backend")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("Marigold supports only unquantized FP32")
+        raise ValueError("Marigold supports only unquantized engines")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("Marigold requires a batch of one on one GPU")
     if request.dynamic_kv_cache:
@@ -253,8 +266,11 @@ def build(request, writer):
     _check_config(model_dir / "scheduler" / "scheduler_config.json", _DDIM_CONFIG)
     from diffusers import AutoencoderKL, DDIMScheduler, UNet2DConditionModel
 
+    import tensorrt as trt
+
     from . import unet
 
+    work_type = trt.float16 if request.precision == "fp16" else trt.float32
     ddim = DDIMScheduler.from_pretrained(model_dir, subfolder="scheduler", local_files_only=True)
     alphas = ddim.alphas_cumprod.tolist()
     schedules = []
@@ -265,14 +281,14 @@ def build(request, writer):
     writer.set_header(family="marigold", task=request.task, backend=request.backend)
     writer.add_json("runtime.json", {"height": height, "width": width, "alphas": alphas, "timesteps": schedules})
     vae_shapes = _weight_shapes(AutoencoderKL, vae_config, legacy_vae=True)
-    _write_vae(writer, model_dir, (height, width), vae_shapes, request.verbose)
+    _write_vae(writer, model_dir, (height, width), vae_shapes, work_type, request.verbose)
     context = _empty_conditioning(model_dir)
     unet_shapes = _weight_shapes(UNet2DConditionModel, unet_config)
     unet_weights = _weights(model_dir / "unet" / "diffusion_pytorch_model.safetensors", unet_shapes)
     writer.add_bytes(
         "unet.plan",
         _compile(
-            lambda n: unet.populate(n, unet_weights, latent_h, latent_w, context),
+            lambda n: unet.populate(n, unet_weights, latent_h, latent_w, context, work_type),
             {"sample": (1, 12, latent_h, latent_w), "timestep": (1, 1)},
             {"velocity": (1, 8, latent_h, latent_w)},
             request.verbose,

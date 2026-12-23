@@ -8,8 +8,8 @@ from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, V
 _SUPPORT = FamilySupport(
     tasks=("images_text_to_image_edit",),
     default_task="images_text_to_image_edit",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )
 
 _APPEARANCE = {
