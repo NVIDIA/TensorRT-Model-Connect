@@ -29,10 +29,14 @@ def layer_tensor_name(stem: str, layer: int) -> str:
 class _Graph:
     """Network plus the host arrays its raw-pointer constants reference."""
 
-    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType = trt.float32) -> None:
+    def __init__(
+        self, network: trt.INetworkDefinition, work: trt.DataType = trt.float32, quant=None
+    ) -> None:
         self.net = network
         # Storage and GEMM precision of the checkpoint weights; everything else stays FP32.
         self.work = work
+        # ``quantization.QuantContext`` of an FP8 build, else None.
+        self.quant = quant
         self._keep: list[np.ndarray] = []
 
     def const(self, array: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -76,6 +80,15 @@ class _Graph:
         rank = len(x.shape)
         shape = (1,) * (rank - weight.ndim) + tuple(weight.shape)
         return self.weight_matmul(x, self.const(weight, shape))
+
+    def weight_product(self, x: trt.ITensor, weights, key: str) -> trt.ITensor:
+        """``x @ weights[key].T``, as an FP8 GEMM when the recipe quantizes ``key``."""
+        from .quantization import quantized_name
+
+        name = quantized_name(key)
+        if self.quant is not None and self.quant.quantized(name):
+            return self.quant.matmul(self, x, weights[key], name)
+        return self.project(x, weights[key])
 
     def weight_matmul(self, x: trt.ITensor, weight: trt.ITensor) -> trt.ITensor:
         """``x`` times a transposed checkpoint weight constant, with a float32 result.
@@ -182,7 +195,8 @@ def _attention(g, cfg, weights, prefix, normed, caches, mask, positions, tables)
     kv_heads = cfg.num_key_value_heads
     width = cfg.head_dim
     q, k, v = (
-        g.project(normed, weights[f"{prefix}.{name}"]) for name in ("q_proj", "k_proj", "v_proj")
+        g.weight_product(normed, weights, f"{prefix}.{name}")
+        for name in ("q_proj", "k_proj", "v_proj")
     )
     q = _rope(g, q, heads, width, tables, positions, width)
     k = _rope(g, k, kv_heads, width, tables, positions, width)
@@ -213,7 +227,7 @@ def _attention(g, cfg, weights, prefix, normed, caches, mask, positions, tables)
     probabilities.axes = 1 << 3
     context = g.matmul(probabilities.get_output(0), values, _NONE)
     context = _heads_to_rows(g, g.reshape(context, (1, heads, -1, width)), cfg.hidden_size)
-    return g.project(context, weights[f"{prefix}.o_proj"]), k, v
+    return g.weight_product(context, weights, f"{prefix}.o_proj"), k, v
 
 
 def _moe(g, cfg, weights, prefix, x):
@@ -232,14 +246,16 @@ def _moe(g, cfg, weights, prefix, x):
 
     # Packed checkpoint projection order is [gate, up]. The expert dimension
     # broadcasts over the input rather than replicating activations or weights.
-    packed = g.project(g.reshape(x, (1, -1, cfg.hidden_size)), weights[f"{prefix}.expert_in"])
+    packed = g.weight_product(
+        g.reshape(x, (1, -1, cfg.hidden_size)), weights, f"{prefix}.expert_in"
+    )
     projected = g.reshape(packed, (experts, -1, 2, inner))
     pick_gate = g.const(np.array(0, dtype=np.int32), ())
     pick_up = g.const(np.array(1, dtype=np.int32), ())
     gate = g.net.add_gather(projected, pick_gate, 2).get_output(0)
     up = g.net.add_gather(projected, pick_up, 2).get_output(0)
     expert_hidden = g.ew(g.silu(gate), up, _EW.PROD)
-    expert_out = g.project(expert_hidden, weights[f"{prefix}.expert_out"])
+    expert_out = g.weight_product(expert_hidden, weights, f"{prefix}.expert_out")
     routing = g.net.add_shuffle(dense)
     routing.first_transpose = trt.Permutation([1, 0])
     routing.reshape_dims = (0, 0, 1)
@@ -252,13 +268,13 @@ def _moe(g, cfg, weights, prefix, x):
 
 
 def _shared_mlp(g, cfg, weights, prefix, x):
-    packed = g.project(x, weights[f"{prefix}.shared_in"])
+    packed = g.weight_product(x, weights, f"{prefix}.shared_in")
     projected = g.reshape(packed, (0, 2, cfg.shared_intermediate_size))
     gate_index = g.const(np.array(0, dtype=np.int32), ())
     up_index = g.const(np.array(1, dtype=np.int32), ())
     gate = g.net.add_gather(projected, gate_index, 1).get_output(0)
     up = g.net.add_gather(projected, up_index, 1).get_output(0)
-    return g.project(g.ew(g.silu(gate), up, _EW.PROD), weights[f"{prefix}.shared_out"])
+    return g.weight_product(g.ew(g.silu(gate), up, _EW.PROD), weights, f"{prefix}.shared_out")
 
 
 def _feed_forward(g, cfg, weights, prefix, x):
@@ -277,6 +293,7 @@ def define_network(
     cfg: GraniteMoeSharedConfig,
     weights: GraniteMoeSharedWeights,
     max_cache: int,
+    quant=None,
 ) -> _Graph:
     """Populate the network and retain its weights until serialization.
 
@@ -284,7 +301,7 @@ def define_network(
     products as BF16 GEMMs; the residual stream, the norms, RoPE, the router,
     the attention core, the KV cache and the expert mix stay FP32.
     """
-    g = _Graph(network, trt.bfloat16 if weights.storage == BF16 else trt.float32)
+    g = _Graph(network, trt.bfloat16 if weights.storage == BF16 else trt.float32, quant)
     w = weights.tensors
     token_ids = network.add_input("token_id", trt.int32, (-1,))
     positions = g.reshape(network.add_input("position_id", trt.int32, (-1,)), (1, -1))
