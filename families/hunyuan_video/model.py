@@ -20,6 +20,7 @@ def compile_engine(
     capacity=111,
     crop=95,
     precision="fp32",
+    quant=None,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -27,11 +28,14 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Kernel names in the plan show that the FP8 products really run in FP8.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     # bf16 builds run the linear layers and convolutions of the text encoders, the
     # transformer and the VAE in bf16; norms, attention, positional math and the
     # flow step stay fp32.
     bf16 = precision == "bf16" and mode in ("llama", "clip", "transformer", "vae")
-    g = Graph(network, weights, trt.bfloat16 if bf16 else trt.float32)
+    g = Graph(network, weights, trt.bfloat16 if bf16 else trt.float32, quant)
     if mode == "vae":
         vae(g, c, height, frames, debug)
     elif mode == "llama":
@@ -149,14 +153,17 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("hunyuan_video supports one video without parallel sharding")
+    quantization = (request.quantization or "none").lower()
     if (
-        request.quantization not in (None, "none")
+        quantization not in ("none", "fp8")
         or request.fp32_layers
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "hunyuan_video does not support quantization, precision overrides or MTP"
+            "hunyuan_video supports quantization none or fp8, and no precision overrides or MTP"
         )
+    if quantization == "fp8" and precision != "bf16":
+        raise ValueError("hunyuan_video FP8 builds require bf16 precision")
     if request.max_sequence_length not in (None, 16):
         raise ValueError(
             "hunyuan_video requires 16 conditioning positions after the prompt template"
@@ -250,6 +257,11 @@ def build(request, writer):
     ):
         weights = component_weights(root, name)
         capacity = 111 if mode == "llama" else 77 if mode == "clip" else 16
+        quant = None
+        if quantization == "fp8" and mode == "transformer":
+            from .quantization import make_quant_context
+
+            quant = make_quant_context(weights, configs[name])
         plan = compile_engine(
             weights,
             configs[name],
@@ -257,6 +269,7 @@ def build(request, writer):
             capacity=capacity,
             verbose=request.verbose,
             precision=precision,
+            quant=quant,
         )
         with writer.open_section(mode + ".plan") as section:
             section.write(memoryview(plan))

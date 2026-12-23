@@ -10,12 +10,16 @@ import tensorrt as trt
 class Graph:
     """Graph helpers; ``gemm`` is the weight and product type of every linear layer."""
 
-    def __init__(self, network, weights, gemm=trt.float32):
+    def __init__(self, network, weights, gemm=trt.float32, quant=None):
         if gemm not in (trt.float32, trt.bfloat16):
             raise ValueError("Hunyuan Video linear layers run in fp32 or bf16")
+        if quant is not None and gemm != trt.bfloat16:
+            raise ValueError("Hunyuan Video FP8 projections need a bf16 build")
         self.n = network
         self.w = weights
         self.gemm = gemm
+        # Optional QuantContext: the projections it names become FP8 products.
+        self.quant = quant
         self.storage = []
 
     def weight(self, name, keep=True):
@@ -105,13 +109,16 @@ class Graph:
         # In bf16 builds the weights and the product are bf16; the result and
         # everything around it stay fp32.
         bf16 = self.gemm == trt.bfloat16
-        # A bf16 constant keeps its own copy, so the fp32 one can go.
+        # A bf16 or FP8 constant keeps its own copy, so the fp32 one can go.
         weight = self.weight(name + ".weight", keep=not bf16)
-        dtype = ml_dtypes.bfloat16 if bf16 else np.float32
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape), dtype)
-        y = self.n.add_matrix_multiply(
-            self.cast(x, self.gemm), trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if self.quant is not None and name in self.quant.input_scales:
+            y = self.quant.matmul(self.n, self.cast(x, trt.bfloat16), name, weight)
+        else:
+            dtype = ml_dtypes.bfloat16 if bf16 else np.float32
+            w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape), dtype)
+            y = self.n.add_matrix_multiply(
+                self.cast(x, self.gemm), trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         y = self.cast(y, trt.float32)
         if bias:
             y = self.add(
