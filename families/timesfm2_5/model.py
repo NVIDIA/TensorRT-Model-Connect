@@ -9,7 +9,8 @@ unchanged, so its independent quantile head is outside this point-forecast graph
 
 The projections run in the build precision (fp16 or bf16, or FP32). The input
 normalization, the residual stream, the RMS normalization statistics and the
-de-normalization of the forecast stay FP32 in every precision.
+de-normalization of the forecast stay FP32 in every precision. ``--quantization fp8``
+routes the transformer projections through FP8 Q/DQ (see quantization.py).
 """
 
 import json
@@ -18,6 +19,8 @@ from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
+
+from .quantization import make_quant_context
 
 PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
 # Additive attention mask of the 16-bit engines: finite, so that a fully masked
@@ -87,8 +90,9 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity, dtype=trt.float32):
+    def __init__(self, network, config, weights, capacity, dtype=trt.float32, quant_ctx=None):
         self.n, self.c, self.w, self.capacity, self.dtype = network, config, weights, capacity, dtype
+        self.quant = quant_ctx
         self.width = geometry(config)
         self.patch = config["patch_length"]
         self.patches = capacity // self.patch
@@ -128,6 +132,8 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
+        if self.quant is not None and self.quant.should_quantize(name):
+            return self.quant.matmul(self.n, self.cast(x, self.dtype), name, self.w[name + ".weight"])
         if name not in self.weight_tensors:
             self.weight_tensors[name] = self.weight(self.w[name + ".weight"].T)
         output = self.n.add_matrix_multiply(self.cast(x, self.dtype), trt.MatrixOperation.NONE,
@@ -278,14 +284,17 @@ class Graph:
         self.n.mark_output(forecast)
 
 
-def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32", quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity, PRECISIONS[precision])
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, capacity, PRECISIONS[precision], quant_ctx)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -309,8 +318,10 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"timesfm2_5 does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("timesfm2_5 does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(f"timesfm2_5 supports quantization fp8 or none; got {request.quantization!r}")
+    if request.quantization == "fp8" and request.precision == "fp32":
+        raise NotImplementedError("timesfm2_5 fp8 builds need precision fp16 or bf16")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
@@ -318,7 +329,10 @@ def build(request, writer):
     if capacity < config["patch_length"] or capacity > config["context_length"] or capacity % config["patch_length"]:
         raise ValueError("timesfm2_5 context capacity must contain complete patches within the checkpoint context")
     weights = load_weights(root, config)
+    # fp8: the transformer projections are quantized from the original checkpoint while the
+    # graph is built, with the stored activation scales. FP8 weights are never stored.
+    quant_ctx = make_quant_context(weights, config, "fp8") if request.quantization == "fp8" else None
     writer.set_header(family="timesfm2_5", task=request.task, backend=request.backend)
-    writer.add_bytes("forecast.plan", compile_engine(config, weights, capacity, request.verbose, request.precision))
+    writer.add_bytes("forecast.plan", compile_engine(config, weights, capacity, request.verbose, request.precision, quant_ctx))
     writer.add_json("runtime.json", {"schema_version": 1, "context_length": capacity,
         "horizon_length": config["horizon_length"]})
