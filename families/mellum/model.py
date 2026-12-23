@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+from .plan_stream import PlanWriter
+
 
 def _shard_path(directory: Path, name: str) -> Path:
     if not isinstance(name, str) or not name or "\\" in name:
@@ -36,12 +38,35 @@ def _shard_path(directory: Path, name: str) -> Path:
     raise ValueError("Mellum shard resolves outside its snapshot and repository cache")
 
 
-def load_weights(directory, cfg):
+# Projection weights stored as bf16 in a bf16 build. The router and the norms stay fp32.
+_BF16_SUFFIXES = (
+    ".self_attn.q_proj.weight",
+    ".self_attn.k_proj.weight",
+    ".self_attn.v_proj.weight",
+    ".self_attn.o_proj.weight",
+)
+PRECISIONS = ("bf16", "fp32")
+
+
+def _is_bf16_weight(key):
+    return key in ("model.embed_tokens.weight", "lm_head.weight") or key.endswith(_BF16_SUFFIXES)
+
+
+def load_weights(directory, cfg, precision="fp32"):
+    """Checkpoint tensors in the graph layout.
+
+    In a bf16 build the attention projections, the embedding, ``lm_head`` and the expert
+    stacks are ``np.uint16`` arrays holding the bf16 bits of the checkpoint; the rest is fp32.
+    """
+    import torch
     from safetensors import safe_open
 
+    if precision not in PRECISIONS:
+        raise ValueError(f"Mellum precision must be one of {PRECISIONS}, not {precision!r}")
+    bf16 = precision == "bf16"
     index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
     # Pack original expert tensors directly into their graph layout. Avoid a
-    # second complete fp32 checkpoint while retaining every original tensor.
+    # second complete copy of the experts while retaining every original tensor.
     with ExitStack() as stack:
         files = {
             name: stack.enter_context(
@@ -50,23 +75,31 @@ def load_weights(directory, cfg):
             for name in set(index.values())
         }
 
-        def read(key):
-            return files[index[key]].get_tensor(key).float().numpy()
+        def read(key, sixteen=False):
+            tensor = files[index[key]].get_tensor(key)
+            if sixteen:
+                return tensor.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+            return tensor.float().numpy()
 
-        weights = {key: read(key) for key in index if ".mlp.experts." not in key}
+        weights = {
+            key: read(key, bf16 and _is_bf16_weight(key))
+            for key in index
+            if ".mlp.experts." not in key
+        }
         experts, middle, width = (
             cfg["num_experts"],
             cfg["moe_intermediate_size"],
             cfg["hidden_size"],
         )
+        dtype = np.uint16 if bf16 else np.float32
         for layer in range(cfg["num_hidden_layers"]):
             prefix = f"model.layers.{layer}.mlp.experts"
-            up = np.empty((experts, 2 * middle, width), dtype=np.float32)
-            down = np.empty((experts, width, middle), dtype=np.float32)
+            up = np.empty((experts, 2 * middle, width), dtype=dtype)
+            down = np.empty((experts, width, middle), dtype=dtype)
             for expert in range(experts):
-                up[expert, :middle] = read(f"{prefix}.{expert}.gate_proj.weight")
-                up[expert, middle:] = read(f"{prefix}.{expert}.up_proj.weight")
-                down[expert] = read(f"{prefix}.{expert}.down_proj.weight")
+                up[expert, :middle] = read(f"{prefix}.{expert}.gate_proj.weight", bf16)
+                up[expert, middle:] = read(f"{prefix}.{expert}.up_proj.weight", bf16)
+                down[expert] = read(f"{prefix}.{expert}.down_proj.weight", bf16)
             weights[prefix + ".gate_up"] = up
             weights[prefix + ".down"] = down
     return weights
@@ -87,8 +120,15 @@ def _rope_tables(cfg, length, width):
         }
 
 
-def build_engine(weights, cfg, length, verbose=False):
+def build_engine(weights, cfg, length, stream, verbose=False, *, precision="fp32"):
+    """Build the one-token decode engine and write the plan to ``stream``.
 
+    ``precision`` ``bf16`` runs the attention projections, the experts and ``lm_head`` as bf16
+    GEMMs (``weights`` from ``load_weights(..., "bf16")``); the residual stream, the norms, the
+    router, the attention scores and the KV cache stay fp32 in both precisions.
+    """
+    if precision not in PRECISIONS:
+        raise ValueError(f"Mellum precision must be one of {PRECISIONS}, not {precision!r}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -101,9 +141,18 @@ def build_engine(weights, cfg, length, verbose=False):
     top = cfg["num_experts_per_tok"]
     middle = cfg["moe_intermediate_size"]
 
+    # TensorRT reads constant weights when the engine is built; keep them alive until then.
+    keep_alive = []
+
     def const(value):
+        if isinstance(value, np.ndarray) and value.dtype == np.uint16:
+            value = np.ascontiguousarray(value)
+            keep_alive.append(value)
+            data = trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+            return net.add_constant(value.shape, data).get_output(0)
         value = np.ascontiguousarray(value, dtype=np.float32)
-        return net.add_constant(value.shape, value).get_output(0)
+        keep_alive.append(value)
+        return net.add_constant(value.shape, trt.Weights(value)).get_output(0)
 
     def op(a, b, kind):
         return net.add_elementwise(a, b, kind).get_output(0)
@@ -119,13 +168,18 @@ def build_engine(weights, cfg, length, verbose=False):
         layer.reshape_dims = shape
         return layer.get_output(0)
 
-    def linear(x, key):
-        return net.add_matrix_multiply(
-            x,
-            trt.MatrixOperation.NONE,
-            const(weights[key + ".weight"]),
-            trt.MatrixOperation.TRANSPOSE,
+    def cast(x, dtype):
+        return x if x.dtype == dtype else net.add_cast(x, dtype).get_output(0)
+
+    def matmul(x, w):
+        """``x @ w^T`` in the type of ``w`` (fp32 or bf16), returned as fp32."""
+        product = net.add_matrix_multiply(
+            cast(x, w.dtype), trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+        return cast(product, trt.float32)
+
+    def linear(x, key):
+        return matmul(x, const(weights[key + ".weight"]))
 
     def norm(x, key):
         axis = len(x.shape) - 1
@@ -153,7 +207,10 @@ def build_engine(weights, cfg, length, verbose=False):
         mul(net.add_cast(future, trt.float32).get_output(0), const(np.array([-1e9]))),
         (1, 1, 1, 1, length),
     )
-    hidden = net.add_gather(const(weights["model.embed_tokens.weight"]), token, 0).get_output(0)
+    hidden = cast(
+        net.add_gather(const(weights["model.embed_tokens.weight"]), token, 0).get_output(0),
+        trt.float32,
+    )
     tables = {
         kind: tuple(
             reshape(net.add_gather(const(x), position, 0).get_output(0), (1, 1, 1, dim))
@@ -225,23 +282,18 @@ def build_engine(weights, cfg, length, verbose=False):
         total = net.add_reduce(scores, trt.ReduceOperation.SUM, 2, True).get_output(0)
         scores = reshape(op(scores, total, trt.ElementWiseOperation.DIV), (top, 1, 1))
         expert_ids = reshape(selection.get_output(1), (top,))
-        up = net.add_gather(
-            const(weights[prefix + ".mlp.experts.gate_up"]), expert_ids, 0
-        ).get_output(0)
-        down = net.add_gather(
-            const(weights[prefix + ".mlp.experts.down"]), expert_ids, 0
-        ).get_output(0)
-        projected = net.add_matrix_multiply(
-            reshape(normal, (1, 1, width)),
-            trt.MatrixOperation.NONE,
-            up,
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
+        # A Gather of the selected experts is faster here than one dynamic slice per expert
+        # (bf16, B200 and B300): the experts are small and slices add a kernel per expert.
+        up, down = (
+            net.add_gather(
+                const(weights[f"{prefix}.mlp.experts.{name}"]), expert_ids, 0
+            ).get_output(0)
+            for name in ("gate_up", "down")
+        )
+        projected = matmul(reshape(normal, (1, 1, width)), up)
         gate = net.add_slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1)).get_output(0)
         value = net.add_slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1)).get_output(0)
-        result = net.add_matrix_multiply(
-            mul(silu(gate), value), trt.MatrixOperation.NONE, down, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        result = matmul(mul(silu(gate), value), down)
         merged = net.add_reduce(mul(result, scores), trt.ReduceOperation.SUM, 1, False).get_output(
             0
         )
@@ -249,10 +301,9 @@ def build_engine(weights, cfg, length, verbose=False):
     logits = linear(norm(hidden, "model.norm"), "lm_head")
     logits.name = "logits"
     net.mark_output(logits)
-    plan = builder.build_serialized_network(net, options)
-    if plan is None:
+    if not builder.build_serialized_network_to_stream(net, options, PlanWriter(stream)):
         raise RuntimeError("Mellum engine build failed")
-    return plan
+    keep_alive.clear()
 
 
 def build(request, writer):
@@ -261,7 +312,7 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("mellum does not support dynamic_kv_cache")
     if (
-        request.precision != "fp32"
+        request.precision not in PRECISIONS
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -273,7 +324,9 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("Mellum supports one fp32 sequence with a fixed KV profile")
+        raise NotImplementedError(
+            "Mellum supports one bf16 or fp32 sequence with a fixed KV profile"
+        )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("mellum does not support max_prefill_tokens")
     directory = Path(request.model_dir)
@@ -296,10 +349,15 @@ def build(request, writer):
 
     tokenizer = AutoTokenizer.from_pretrained(directory)
     writer.set_header(family="mellum", task=request.task, backend=request.backend)
-    plan = build_engine(load_weights(directory, cfg), cfg, length, request.verbose)
     with writer.open_section("model.plan") as section:
-        section.write(plan)
-    del plan
+        build_engine(
+            load_weights(directory, cfg, request.precision),
+            cfg,
+            length,
+            section,
+            request.verbose,
+            precision=request.precision,
+        )
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",

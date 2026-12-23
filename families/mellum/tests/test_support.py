@@ -8,6 +8,7 @@ def test_mellum_checkpoint_has_one_owner():
     assert family == "mellum"
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
+    assert support.default_precision == "bf16"
 
 
 def _request(tmp_path, length):
