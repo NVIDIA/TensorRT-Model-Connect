@@ -17,9 +17,16 @@ from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 TESTS = Path(__file__).resolve().parent
 REPOSITORY = TESTS.parents[2]
-MANIFEST = json.loads((TESTS / "manifests/pp-ocrv6-medium-det.json").read_text(encoding="utf-8"))
-FAMILY = MANIFEST["family"]
-CASES = [case["name"] for case in MANIFEST["testcases"]]
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((TESTS / "manifests").glob("*.json"))
+]
+FAMILY = MANIFESTS[0]["family"]
+CASE_MANIFESTS = {
+    case["name"]: manifest for manifest in MANIFESTS for case in manifest["testcases"]
+}
+CASES = list(CASE_MANIFESTS)
+MANIFEST_NAMES = {manifest["name"] for manifest in MANIFESTS}
 
 
 def _selection(cfg):
@@ -51,10 +58,10 @@ def pytest_generate_tests(metafunc):
     selected = [
         name
         for name in CASES
-        if (not models or models.intersection((name, FAMILY, MANIFEST["name"])))
+        if (not models or models.intersection((name, FAMILY, CASE_MANIFESTS[name]["name"])))
         and (not cases or name in cases)
     ]
-    if not selected and (models | cases).intersection({FAMILY, MANIFEST["name"], *CASES}):
+    if not selected and (models | cases).intersection({FAMILY, *MANIFEST_NAMES, *CASES}):
         raise pytest.UsageError(f"explicit E2E selection matches no {FAMILY} case: {sorted(cases)}")
     if not models and not cases:
         selected = [
@@ -68,29 +75,42 @@ def pytest_generate_tests(metafunc):
 def checkpoint():
     from huggingface_hub import snapshot_download
 
-    location = snapshot_download(
-        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-    )
+    ((repo_id, revision),) = {
+        (manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS
+    }
+    location = snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True)
     return Path(location)
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
+def bundles(checkpoint, tmp_path_factory):
     from tensorrt_model_connect import BuildRequest, build
 
-    target = tmp_path_factory.mktemp("detector-bundle") / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=checkpoint,
-            output_path=target,
-            family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
-    )
-    assert target.is_file()
-    return target
+    built = {}
+
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("detector-bundle") / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=checkpoint,
+                    output_path=target,
+                    family=FAMILY,
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            assert target.is_file()
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return bundle
+
+
+@pytest.fixture
+def bundle(case_name, bundles):
+    return bundles(CASE_MANIFESTS[case_name])
 
 
 def _draw_input(path, case):
@@ -155,7 +175,9 @@ def _run_json(binary, runtime_root, bundle_path, image):
 
 
 def _reference(checkpoint_path, image, output):
-    assert MANIFEST["reference_environment"] == "isolated", "expected an isolated reference"
+    assert all(manifest["reference_environment"] == "isolated" for manifest in MANIFESTS), (
+        "expected an isolated reference"
+    )
     python = prepared_python(REPOSITORY, FAMILY, dict(os.environ))
     env = os.environ.copy()
     env.pop("PYTHONHOME", None)
@@ -293,9 +315,14 @@ def test_e2e(case_name, checkpoint, bundle, tmp_path):
     image = tmp_path / "input.png"
     size, lines = _draw_input(image, case_name.rsplit("-", 1)[1])
     record_evidence("inputs", {"image": image, "visible_text": list(lines)})
+    manifest = CASE_MANIFESTS[case_name]
     record_evidence(
         "checkpoint",
-        {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"], "precision": "fp32"},
+        {
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+        },
     )
     binary = _required_path(os.getenv("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.getenv("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
@@ -333,7 +360,7 @@ def test_e2e(case_name, checkpoint, bundle, tmp_path):
 
 def test_explicit_testcase_matches_a_collected_case(request):
     models, requested = _selection(request.config)
-    own_names = {FAMILY, MANIFEST["name"], *CASES}
+    own_names = {FAMILY, *MANIFEST_NAMES, *CASES}
     if not requested or (models and not models.intersection(own_names)):
         return
     collected = {
