@@ -11,4 +11,5 @@ describe = family_support(
     architectures=("OneFormerForUniversalSegmentation",),
     tasks=("image_to_semantic_segmentation",),
     default_task="image_to_semantic_segmentation",
+    default_precision="fp16",
 )

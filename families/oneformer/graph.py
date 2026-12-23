@@ -3,8 +3,10 @@
 
 """TensorRT network helpers owned by the OneFormer family.
 
-The network is strongly typed and float32 throughout (the builder disables
-TF32). Every spatial size is dynamic: image height and width are runtime
+The network is strongly typed. Activations run in the graph's work type
+(float16 or float32; the builder disables TF32); weights and constants take the
+type of the activation they meet, and positions, sampling locations and norm
+statistics stay float32. Every spatial size is dynamic: image height and width are runtime
 dimensions, so padding, window partitions, pyramid splits and positions are
 computed from int32 shape tensors in the graph.
 """
@@ -17,11 +19,17 @@ import tensorrt as trt
 E = trt.ElementWiseOperation
 
 
-class Graph:
-    """One float32 network under construction and the constants it references."""
+_NUMPY_TYPES = {trt.float32: np.float32, trt.float16: np.float16}
 
-    def __init__(self, network):
+
+class Graph:
+    """One network under construction, its work type and the constants it references."""
+
+    def __init__(self, network, dtype=trt.float32):
+        if dtype not in _NUMPY_TYPES:
+            raise ValueError(f"oneformer graph work type must be float32 or float16, got {dtype}")
         self.network = network
+        self.dtype = dtype
         self._keep: list[np.ndarray] = []
 
     # Constants and shape arithmetic -------------------------------------------------
@@ -38,6 +46,14 @@ class Graph:
 
     def f32(self, values, shape=None):
         return self.constant(values, np.float32, shape)
+
+    def like(self, values, tensor, shape=None):
+        """A constant of ``tensor``'s float type."""
+        return self.constant(values, _NUMPY_TYPES[tensor.dtype], shape)
+
+    def work(self, values, shape=None):
+        """A constant of the graph's work type."""
+        return self.constant(values, _NUMPY_TYPES[self.dtype], shape)
 
     def i32(self, values):
         return self.constant(np.asarray(values, dtype=np.int32).reshape(-1), np.int32)
@@ -69,6 +85,9 @@ class Graph:
         """((value + multiple - 1) // multiple) * multiple on an int32 shape tensor."""
         bumped = self.iop(value, multiple - 1, E.SUM)
         return self.iop(self.iop(bumped, multiple, E.FLOOR_DIV), multiple, E.PROD)
+
+    def to_work(self, tensor):
+        return self.cast(tensor, self.dtype)
 
     def as_float(self, value):
         return self.network.add_cast(value, trt.float32).get_output(0)
@@ -146,8 +165,8 @@ class Graph:
         ).get_output(0)
 
     def scalar(self, tensor, value):
-        """A broadcastable float32 constant of ``tensor``'s rank."""
-        return self.constant([value], np.float32, (1,) * len(tensor.shape))
+        """A broadcastable constant of ``tensor``'s rank and float type."""
+        return self.like([value], tensor, (1,) * len(tensor.shape))
 
     # Layers ---------------------------------------------------------------------------
 
@@ -156,24 +175,29 @@ class Graph:
         rank = len(tensor.shape)
         out_features, in_features = weight.shape
         lead = (1,) * (rank - 2)
-        matrix = self.constant(weight, shape=lead + (out_features, in_features))
+        matrix = self.like(weight, tensor, lead + (out_features, in_features))
         out = self.matmul(tensor, matrix, transpose_right=True)
         if bias is None:
             return out
-        return self.add(out, self.constant(bias, shape=(1,) * (rank - 1) + (out_features,)))
+        return self.add(out, self.like(bias, tensor, (1,) * (rank - 1) + (out_features,)))
 
     def layer_norm(self, tensor, gamma, beta, eps: float):
-        """torch.nn.LayerNorm over the last axis."""
+        """torch.nn.LayerNorm over the last axis (TensorRT computes the statistics in float32)."""
         rank = len(tensor.shape)
         shape = (1,) * (rank - 1) + (int(gamma.shape[0]),)
         layer = self.network.add_normalization(
-            tensor, self.f32(gamma, shape), self.f32(beta, shape), 1 << (rank - 1)
+            tensor, self.like(gamma, tensor, shape), self.like(beta, tensor, shape), 1 << (rank - 1)
         )
         layer.epsilon = float(eps)
         return layer.get_output(0)
 
     def group_norm(self, tensor, gamma, beta, groups: int, eps: float):
-        """torch.nn.GroupNorm on NCHW: statistics over each group's channels and pixels."""
+        """torch.nn.GroupNorm on NCHW: statistics over each group's channels and pixels.
+
+        Computed in float32 and cast back: a float16 sum of squares over a stride-4 map can overflow.
+        """
+        dtype = tensor.dtype
+        tensor = self.cast(tensor, trt.float32)
         channels = int(tensor.shape[1])
         grouped = self.reshape(tensor, (1, groups, -1))
         mean = self.network.add_reduce(grouped, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
@@ -189,16 +213,17 @@ class Graph:
         layer.set_input(1, self.shape(tensor))
         restored = layer.get_output(0)
         scaled = self.ew(restored, self.f32(gamma, (1, channels, 1, 1)), E.PROD)
-        return self.add(scaled, self.f32(beta, (1, channels, 1, 1)))
+        return self.cast(self.add(scaled, self.f32(beta, (1, channels, 1, 1))), dtype)
 
     def conv(self, tensor, weight, bias=None, stride=1, padding=0):
-        weight = np.asarray(weight, dtype=np.float32)
+        numpy_type = _NUMPY_TYPES[tensor.dtype]
+        weight = np.asarray(weight, dtype=numpy_type)
         if not weight.flags.c_contiguous:
             weight = weight.copy()
         self._keep.append(weight)
         out_channels, _, kernel_h, kernel_w = weight.shape
         if bias is not None:
-            bias = np.asarray(bias, dtype=np.float32).copy()
+            bias = np.asarray(bias, dtype=numpy_type).copy()
             self._keep.append(bias)
         layer = self.network.add_convolution_nd(
             tensor,
