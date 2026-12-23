@@ -12,7 +12,7 @@ from families.pp_ocrv6_medium_det.support import (
     describe,
     validate_processor,
 )
-from tensorrt_model_connect.model_support import ModelMetadata
+from tensorrt_model_connect.model_support import ModelMetadata, Variant
 
 
 def metadata(config):
@@ -24,6 +24,8 @@ def test_support():
     support = describe(metadata(config))
     assert support.tasks == ("image_to_boxes",)
     assert support.default_task == "image_to_boxes"
+    assert support.default_precision == "fp16"
+    assert support.variants == (Variant("fp16"), Variant("fp32"))
 
 
 @pytest.mark.parametrize(
