@@ -1,0 +1,26 @@
+{
+  "name": "stable-diffusion-3.5-medium-fp8",
+  "hf_id": "stabilityai/stable-diffusion-3.5-medium",
+  "hf_revision": "b940f670f0eda2d07fbb75229e779da1ad11eb80",
+  "bundle": "stable-diffusion-3.5-medium-fp8.bundle",
+  "family": "stable_diffusion_3",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "trust_remote_code": false,
+  "image_height": 1024,
+  "image_width": 1024,
+  "max_sequence_length": 256,
+  "testcases": [
+    {
+      "name": "stable-diffusion-3.5-medium-fp8",
+      "premerge": true,
+      "prompt": "distant cyberpunk wildlife fighting on the ice of antarctica, ice bergs, snowy cliffs, sparkling water, glistening, clear blue sky, midday sun, harsh light, hyper realistic, hyper detailed, digital art",
+      "negative_prompt": "blurry, low quality",
+      "num_steps": 40,
+      "guidance_scale": 4.5,
+      "seed": 1000
+    }
+  ],
+  "tensor_parallel_size": 1
+}

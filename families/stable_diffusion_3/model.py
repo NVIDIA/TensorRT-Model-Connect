@@ -29,6 +29,8 @@ _DEFAULT_GUIDANCE = 7.0
 # Classifier-free guidance denoises the unconditional and the conditional
 # sample in one transformer call.
 _GUIDED_BATCH = 2
+# "none" builds as stored; "fp8" quantizes the MMDiT of a BF16 build (quantization.py).
+QUANTIZATIONS = ("none", "fp8")
 
 
 def _write_plan(writer, name: str, plan) -> None:
@@ -53,8 +55,10 @@ def build(request, writer) -> None:
         raise NotImplementedError("stable_diffusion_3 does not support context parallelism")
     if request.video_num_frames is not None:
         raise NotImplementedError("stable_diffusion_3 does not support video_num_frames")
-    if request.quantization is not None:
-        raise NotImplementedError("stable_diffusion_3 does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in QUANTIZATIONS:
+        raise NotImplementedError(
+            f"stable_diffusion_3 supports quantization none or fp8, not {quantization}")
     if request.fp32_layers:
         raise NotImplementedError("stable_diffusion_3 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -69,6 +73,14 @@ def build(request, writer) -> None:
     width = int(default_size if request.image_width is None else request.image_width)
     t5_length = int(config_module.DEFAULT_T5_LENGTH if request.max_sequence_length is None
                     else request.max_sequence_length)
+    if quantization != "none":
+        from .quantization import MAX_IMAGE_SIZE as QUANTIZED_MAX, MIN_IMAGE_SIZE as QUANTIZED_MIN
+
+        if precision != "bf16":
+            raise ValueError(f"stable_diffusion_3 quantization={quantization} needs precision bf16")
+        if not (QUANTIZED_MIN <= height <= QUANTIZED_MAX and QUANTIZED_MIN <= width <= QUANTIZED_MAX):
+            raise ValueError(f"stable_diffusion_3 quantization={quantization} supports image sides from "
+                             f"{QUANTIZED_MIN} to {QUANTIZED_MAX} (the calibrated range)")
     cfg = config_module.resolve(model_dir, height=height, width=width,
                                 max_sequence_length=t5_length)
     verbose = bool(request.verbose)
@@ -79,6 +91,13 @@ def build(request, writer) -> None:
     clip_l_json, clip_l_ids = prompt_tokenizers.clip_tokenizer(model_dir, "tokenizer")
     clip_g_json, clip_g_ids = prompt_tokenizers.clip_tokenizer(model_dir, "tokenizer_2")
     t5_json = prompt_tokenizers.t5_tokenizer(model_dir, cfg["t5"])
+    transformer_weights = load_component(model_dir, "transformer")
+    quantized = None
+    if quantization != "none":
+        from .quantization import quantized_projections
+
+        # Refuses a quantized checkpoint and checkpoints without packaged scales before any build.
+        quantized = quantized_projections(quantization, cfg["transformer"], transformer_weights)
 
     writer.set_header(family="stable_diffusion_3", task=request.task, backend=request.backend)
     _write_plan(writer, "clip_l.plan", build_clip_engine(
@@ -91,9 +110,10 @@ def build(request, writer) -> None:
         load_component(model_dir, "text_encoder_3"), cfg["t5"], t5_length,
         precision=precision, verbose=verbose))
     _write_plan(writer, "transformer.plan", build_transformer_engine(
-        load_component(model_dir, "transformer"), cfg["transformer"], latent_h=latent_h,
+        transformer_weights, cfg["transformer"], latent_h=latent_h,
         latent_w=latent_w, text_tokens=text_tokens, max_batch=_GUIDED_BATCH,
-        precision=precision, verbose=verbose))
+        precision=precision, verbose=verbose, quantized=quantized))
+    del transformer_weights
     _write_plan(writer, "vae.plan", build_vae_engine(
         load_component(model_dir, "vae", prefix="decoder."), cfg["vae"], latent_h=latent_h,
         latent_w=latent_w, precision=precision, verbose=verbose))
