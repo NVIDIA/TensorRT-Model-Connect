@@ -1,0 +1,28 @@
+{
+  "voice-isolator-w512-tmtmtmt-w4.6148e+04": {
+    "blocks.1.freq_mamba.backward_blocks.in_proj": 0.08130413293838501,
+    "blocks.1.freq_mamba.backward_blocks.out_proj": 8.55835941859654,
+    "blocks.1.freq_mamba.forward_blocks.in_proj": 0.08130413293838501,
+    "blocks.1.freq_mamba.forward_blocks.out_proj": 50.99280221121652,
+    "blocks.1.time_mamba.backward_blocks.in_proj": 0.05033622469220843,
+    "blocks.1.time_mamba.backward_blocks.out_proj": 4.251946857997349,
+    "blocks.1.time_mamba.forward_blocks.in_proj": 0.05033622469220843,
+    "blocks.1.time_mamba.forward_blocks.out_proj": 15.116015842982701,
+    "blocks.3.freq_mamba.backward_blocks.in_proj": 0.14548642294747488,
+    "blocks.3.freq_mamba.backward_blocks.out_proj": 17.99051230294364,
+    "blocks.3.freq_mamba.forward_blocks.in_proj": 0.14548642294747488,
+    "blocks.3.freq_mamba.forward_blocks.out_proj": 26.243584769112722,
+    "blocks.3.time_mamba.backward_blocks.in_proj": 0.13948571681976318,
+    "blocks.3.time_mamba.backward_blocks.out_proj": 344.37486049107144,
+    "blocks.3.time_mamba.forward_blocks.in_proj": 0.13948571681976318,
+    "blocks.3.time_mamba.forward_blocks.out_proj": 331.27657645089283,
+    "blocks.5.freq_mamba.backward_blocks.in_proj": 0.16939784799303328,
+    "blocks.5.freq_mamba.backward_blocks.out_proj": 34.23171779087612,
+    "blocks.5.freq_mamba.forward_blocks.in_proj": 0.16939784799303328,
+    "blocks.5.freq_mamba.forward_blocks.out_proj": 36.27056230817522,
+    "blocks.5.time_mamba.backward_blocks.in_proj": 0.16797755445752824,
+    "blocks.5.time_mamba.backward_blocks.out_proj": 563.9823869977679,
+    "blocks.5.time_mamba.forward_blocks.in_proj": 0.16797755445752824,
+    "blocks.5.time_mamba.forward_blocks.out_proj": 418.168701171875
+  }
+}

@@ -88,4 +88,23 @@ def test_build_passes_the_precision_to_the_engine(monkeypatch, tmp_path, precisi
         verbose=False,
     )
     model.build(request, Mock())
-    compile_engine.assert_called_once_with({}, OFFLINE_CONFIG, 801, False, precision.lower())
+    compile_engine.assert_called_once_with({}, OFFLINE_CONFIG, 801, False, precision.lower(), None)
+
+
+@pytest.mark.parametrize(
+    ("precision", "quantization", "message"),
+    [("fp32", "fp8", "FP8 needs precision fp16"), ("fp16", "int8", "fp8 or none")],
+)
+def test_build_rejects_unsupported_quantization(precision, quantization, message):
+    request = Mock(
+        dynamic_kv_cache=False,
+        task="audio_to_audio",
+        backend="trt",
+        precision=precision,
+        max_batch_size=1,
+        tensor_parallel_size=1,
+        context_parallel_size=1,
+        quantization=quantization,
+    )
+    with pytest.raises(ValueError, match=message):
+        model.build(request, Mock())
