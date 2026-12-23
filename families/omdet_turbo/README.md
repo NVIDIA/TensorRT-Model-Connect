@@ -12,11 +12,31 @@ Self-contained TensorRT-Model-Connect family for
 
 ## Bundle Layout
 
-- `text_encoder.plan`: FP32 CLIP text encoder and `text_projection` (dynamic batch).
-- `detector.plan`: FP32 Swin-Tiny vision backbone, hybrid AIFI/FPN/PAN encoder,
+- `text_encoder.plan`: CLIP text encoder and `text_projection` (dynamic batch).
+- `detector.plan`: Swin-Tiny vision backbone, hybrid AIFI/FPN/PAN encoder,
   and 6-layer deformable transformer decoder (dynamic class count).
 - `tokenizer.json`: validated CLIP BPE vocabulary and merges.
 - `runtime.json`: preprocessing, tensor dimensions, and default postprocessing thresholds.
+
+## Precision
+
+Both engines build in FP16 by default; `--precision fp32` keeps the FP32
+engines. The engine inputs and outputs stay FP32. LayerNorm statistics, the
+anchor and box coordinates and their inverse sigmoid run in FP32, because
+squared deviations and the invalid-anchor sentinel exceed the FP16 range.
+
+Measured with TensorRT 11.5 at 640x640 with a 20-class prompt (GPU time of one
+request: task prompt, class prompts and detector):
+
+| GPU | FP32 | FP16 | Speedup |
+|---|---|---|---|
+| B200 | 12.96 ms | 3.09 ms | 4.2x |
+| B300 | 12.37 ms | 3.00 ms | 4.1x |
+
+The bundle shrinks from 503 to 248 MiB. On 100 COCO validation images with the
+same prompt, the FP16 engine matches 605 to 608 of the 617 Transformers FP32
+detections (same label, IoU at least 0.5; the FP32 engine matches 607) with a
+mean IoU of 0.991 to 0.992 (FP32 engine 0.993); no output is non-finite.
 
 ## Runtime Options
 

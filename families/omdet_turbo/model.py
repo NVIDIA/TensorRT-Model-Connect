@@ -8,6 +8,10 @@ Two TensorRT engines are packaged in each bundle:
   for both task prompt encoding and class label encoding;
 * ``detector.plan``: timm Swin-Tiny vision backbone + hybrid FPN/PAN encoder +
   6-layer deformable transformer decoder with dynamic class count.
+
+Both engines run in FP16 by default (``precision="fp32"`` keeps the FP32
+engines). Engine inputs and outputs stay FP32, LayerNorm statistics and the box
+coordinates run in FP32.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from . import config as config_module
 from .tokenizer import build_clip_tokenizer_json
 
 _SUPPORTED_TASK = "image_text_to_boxes"
+_DTYPES = {"fp32": np.float32, "fp16": np.float16}
 
 
 def _expected_tensor_specs(cfg: dict) -> dict[str, tuple[np.dtype, tuple[int, ...]]]:
@@ -191,7 +196,9 @@ def _load_and_validate_weights(model_dir: Path, cfg: dict) -> dict[str, np.ndarr
     return weights
 
 
-def build_text_engine(weights: dict[str, np.ndarray], cfg: dict, *, verbose: bool = False) -> bytes:
+def build_text_engine(
+    weights: dict[str, np.ndarray], cfg: dict, *, verbose: bool = False, dtype=np.float32
+) -> bytes:
     """Build the CLIP text encoder TensorRT engine."""
     import tensorrt as trt
 
@@ -201,7 +208,7 @@ def build_text_engine(weights: dict[str, np.ndarray], cfg: dict, *, verbose: boo
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    g = Graph(network)
+    g = Graph(network, dtype)
 
     seq_len = cfg["text"]["max_position_embeddings"]
     max_batch = cfg["max_text_batch"]
@@ -209,6 +216,8 @@ def build_text_engine(weights: dict[str, np.ndarray], cfg: dict, *, verbose: boo
     eos_flat = network.add_input("eos_flat_indices", trt.int32, (-1,))
 
     last_hidden, class_emb = build_text_encoder(g, input_ids, eos_flat, weights, cfg)
+    last_hidden = g.cast(last_hidden, np.float32)
+    class_emb = g.cast(class_emb, np.float32)
     last_hidden.name = "last_hidden_state"
     class_emb.name = "class_embeddings"
     network.mark_output(last_hidden)
@@ -229,19 +238,21 @@ def build_text_engine(weights: dict[str, np.ndarray], cfg: dict, *, verbose: boo
     return bytes(plan)
 
 
-def build_detector_engine(weights: dict[str, np.ndarray], cfg: dict, *, verbose: bool = False) -> bytes:
+def build_detector_engine(
+    weights: dict[str, np.ndarray], cfg: dict, *, verbose: bool = False, dtype=np.float32
+) -> bytes:
     """Build the Swin + HybridEncoder + DeformableDecoder TensorRT engine."""
     import tensorrt as trt
 
     from .decoder_builder import build_decoder
     from .encoder_builder import build_hybrid_encoder
-    from .graph import Graph
+    from .graph import FP16_MAX, Graph
     from .swin_builder import build_vision_backbone
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    g = Graph(network)
+    g = Graph(network, dtype)
 
     size = cfg["image_size"]
     cls_dim = cfg["class_embed_dim"]
@@ -254,11 +265,24 @@ def build_detector_engine(weights: dict[str, np.ndarray], cfg: dict, *, verbose:
     task_features = network.add_input("task_features", trt.float32, (1, task_len, cfg["text"]["hidden_size"]))
     task_attn_bias = network.add_input("task_attn_bias", trt.float32, (1, 1, 1, num_queries + task_len))
 
-    vision_feats = build_vision_backbone(g, pixel_values, weights, cfg)
+    # The runtime masks padded task tokens with a large negative bias: saturate
+    # it to the FP16 range before the cast.
+    attn_bias = task_attn_bias
+    if g.dtype == np.float16:
+        attn_bias = g.maximum(attn_bias, g.scalar(-FP16_MAX, 4, np.float32))
+    vision_feats = build_vision_backbone(g, g.to_compute(pixel_values), weights, cfg)
     encoder_feats = build_hybrid_encoder(g, vision_feats, weights, cfg)
     class_logits, coord_logits = build_decoder(
-        g, encoder_feats, class_features, task_features, task_attn_bias, weights, cfg
+        g,
+        encoder_feats,
+        g.to_compute(class_features),
+        g.to_compute(task_features),
+        g.to_compute(attn_bias),
+        weights,
+        cfg,
     )
+    class_logits = g.cast(class_logits, np.float32)
+    coord_logits = g.cast(coord_logits, np.float32)
 
     class_logits.name = "decoder_class_logits"
     coord_logits.name = "decoder_coord_logits"
@@ -305,8 +329,9 @@ def build(request, writer) -> None:
         raise NotImplementedError("omdet_turbo does not support max_prefill_tokens")
 
     precision = str(request.precision).lower()
-    if precision != "fp32":
+    if precision not in _DTYPES:
         raise ValueError(f"Unsupported omdet_turbo precision: {precision}")
+    dtype = _DTYPES[precision]
 
     if request.image_height is None:
         height = config_module.DEFAULT_IMAGE_SIZE
@@ -345,8 +370,9 @@ def build(request, writer) -> None:
     )
 
     writer.set_header(family="omdet_turbo", task=request.task, backend=request.backend)
-    writer.add_bytes("text_encoder.plan", build_text_engine(weights, cfg, verbose=bool(request.verbose)))
-    writer.add_bytes("detector.plan", build_detector_engine(weights, cfg, verbose=bool(request.verbose)))
+    verbose = bool(request.verbose)
+    writer.add_bytes("text_encoder.plan", build_text_engine(weights, cfg, verbose=verbose, dtype=dtype))
+    writer.add_bytes("detector.plan", build_detector_engine(weights, cfg, verbose=verbose, dtype=dtype))
     writer.add_bytes("tokenizer.json", tokenizer_json)
     writer.add_json(
         "runtime.json",

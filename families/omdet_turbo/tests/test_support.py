@@ -15,6 +15,7 @@ def test_omdet_turbo_matches_exact_model_type() -> None:
     assert support is not None
     assert support.tasks == ("image_text_to_boxes",)
     assert support.default_task == "image_text_to_boxes"
+    assert support.default_precision == "fp16"
 
 
 def test_omdet_turbo_matches_exact_architecture() -> None:

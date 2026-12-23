@@ -182,7 +182,6 @@ def test_resolve_rejects_duplicate_json_keys(tmp_path: Path) -> None:
     [
         ({"task": "object_detection"}, ValueError),
         ({"backend": "trt_rtx"}, ValueError),
-        ({"precision": "fp16"}, ValueError),
         ({"precision": "bf16"}, ValueError),
         ({"dynamic_kv_cache": True}, NotImplementedError),
         ({"max_batch_size": 2}, NotImplementedError),
