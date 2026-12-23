@@ -64,8 +64,10 @@ RENDERED_MARGIN = 8
 
 
 def _int(environ: Mapping[str, str], name: str) -> int | None:
-    value = environ.get(name)
-    return int(value) if value else None
+    value = (environ.get(name) or "").strip()
+    if not value or value.lower() == "none":
+        return None
+    return int(value)
 
 
 def _token_counter(environ: Mapping[str, str]) -> Callable[[BenchmarkProblem], int] | None:
@@ -75,19 +77,26 @@ def _token_counter(environ: Mapping[str, str]) -> Callable[[BenchmarkProblem], i
         return None
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(environ["TRTMC_ACCURACY_TOKENIZER"],
-                                              revision=environ.get("TRTMC_ACCURACY_TOKENIZER_REVISION") or None,
-                                              trust_remote_code=environ.get("TRTMC_ACCURACY_TRUST_REMOTE_CODE") == "1")
+    tokenizer = AutoTokenizer.from_pretrained(
+        environ["TRTMC_ACCURACY_TOKENIZER"],
+        revision=environ.get("TRTMC_ACCURACY_TOKENIZER_REVISION") or None,
+        trust_remote_code=environ.get("TRTMC_ACCURACY_TRUST_REMOTE_CODE") == "1",
+    )
     margin = _int(environ, "TRTMC_ACCURACY_TEMPLATE_MARGIN")
     margin = TEMPLATE_MARGIN if margin is None else margin
     if environ.get("TRTMC_ACCURACY_CHAT") == "1" and getattr(tokenizer, "chat_template", None):
+
         def rendered(problem: BenchmarkProblem) -> int:
             messages = problem.raw_messages or [{"role": "user", "content": problem.prompt}]
-            text = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
-                                                 enable_thinking=False)
+            text = tokenizer.apply_chat_template(
+                messages, add_generation_prompt=True, tokenize=False, enable_thinking=False
+            )
             return len(tokenizer(text, add_special_tokens=False)["input_ids"]) + RENDERED_MARGIN
+
         return rendered
-    return lambda problem: len(tokenizer(_prompt_text(problem), add_special_tokens=True)["input_ids"]) + margin
+    return lambda problem: (
+        len(tokenizer(_prompt_text(problem), add_special_tokens=True)["input_ids"]) + margin
+    )
 
 
 def _prompt_text(problem: BenchmarkProblem) -> str:
@@ -109,15 +118,27 @@ def _shuffled(problems: Sequence[BenchmarkProblem], seed: int | None) -> list[Be
     return [problem for members in groups.values() for problem in members]
 
 
-def select(problems: Sequence[BenchmarkProblem], environ: Mapping[str, str] | None = None,
-           count_tokens: Callable[[str], int] | None = None) -> list[BenchmarkProblem]:
+def select(
+    problems: Sequence[BenchmarkProblem],
+    environ: Mapping[str, str] | None = None,
+    count_tokens: Callable[[str], int] | None = None,
+) -> list[BenchmarkProblem]:
     """The configured subset: each task's problems in seeded random order (or dataset order), per-task and
     overall limits, capped generation, and only problems that fit the sequence limit (the same problems
     for every side). ``count_tokens`` (tests) counts a plain prompt; the margin is added to it."""
     environ = os.environ if environ is None else environ
-    frame, answer_tokens = environ.get("TRTMC_ACCURACY_PROMPT_FRAME"), _int(environ, "TRTMC_ACCURACY_ANSWER_TOKENS")
-    per_task, limit = _int(environ, "TRTMC_ACCURACY_PER_TASK"), _int(environ, "TRTMC_ACCURACY_LIMIT")
-    max_new, token_limit = _int(environ, "TRTMC_ACCURACY_MAX_NEW_TOKENS"), _int(environ, "TRTMC_ACCURACY_TOKEN_LIMIT")
+    frame, answer_tokens = (
+        environ.get("TRTMC_ACCURACY_PROMPT_FRAME"),
+        _int(environ, "TRTMC_ACCURACY_ANSWER_TOKENS"),
+    )
+    per_task, limit = (
+        _int(environ, "TRTMC_ACCURACY_PER_TASK"),
+        _int(environ, "TRTMC_ACCURACY_LIMIT"),
+    )
+    max_new, token_limit = (
+        _int(environ, "TRTMC_ACCURACY_MAX_NEW_TOKENS"),
+        _int(environ, "TRTMC_ACCURACY_TOKEN_LIMIT"),
+    )
     measure = None
     if token_limit and count_tokens is not None:
         margin = _int(environ, "TRTMC_ACCURACY_TEMPLATE_MARGIN")
@@ -137,7 +158,9 @@ def select(problems: Sequence[BenchmarkProblem], environ: Mapping[str, str] | No
             framed = frame.replace("{prompt}", problem.prompt)
             problem = problem.model_copy(update={"prompt": framed, "raw_messages": None})
         if max_new:
-            metadata["generation_size"] = min(int(metadata.get("generation_size", max_new)), max_new)
+            metadata["generation_size"] = min(
+                int(metadata.get("generation_size", max_new)), max_new
+            )
         if token_limit and measure is not None:
             if measure(problem) + int(metadata.get("generation_size", 0)) > token_limit:
                 continue
@@ -159,18 +182,33 @@ class _Configured:
 
 
 class PinnedMMLU(_Configured, mmlu.MMLUBenchmark):
-    async def load_problems(self, tasks: list[str] | None, n_shots: int, enable_cot: bool) -> list[BenchmarkProblem]:
+    async def load_problems(
+        self, tasks: list[str] | None, n_shots: int, enable_cot: bool
+    ) -> list[BenchmarkProblem]:
         from datasets import DatasetDict
 
         problems: list[BenchmarkProblem] = []
         for subject in self._resolve_subjects(tasks):
             # Only the few-shot (dev) and evaluation (test) splits: the full subject config also
             # prepares a ~100k-row auxiliary_train split.
-            dev, test = await asyncio.to_thread(load_dataset, mmlu.DATASET_NAME, subject, split=["dev", "test"],
-                                                revision=MMLU_REVISION, **self._cache())
-            problems += await asyncio.to_thread(self._build_subject_problems, DatasetDict({"dev": dev, "test": test}),
-                                                subject, n_shots, enable_cot)
-        return select([problem if enable_cot else instructed(problem) for problem in problems], self.environ)
+            dev, test = await asyncio.to_thread(
+                load_dataset,
+                mmlu.DATASET_NAME,
+                subject,
+                split=["dev", "test"],
+                revision=MMLU_REVISION,
+                **self._cache(),
+            )
+            problems += await asyncio.to_thread(
+                self._build_subject_problems,
+                DatasetDict({"dev": dev, "test": test}),
+                subject,
+                n_shots,
+                enable_cot,
+            )
+        return select(
+            [problem if enable_cot else instructed(problem) for problem in problems], self.environ
+        )
 
 
 def instructed(problem: BenchmarkProblem) -> BenchmarkProblem:
@@ -181,26 +219,48 @@ def instructed(problem: BenchmarkProblem) -> BenchmarkProblem:
     def add(text: str) -> str:
         if marker not in text:
             raise ValueError(f"MMLU prompt without lighteval's instruction for {problem.task!r}")
-        return text.replace(marker, f"about {problem.task.replace('_', ' ')}.{MMLU_ANSWER_INSTRUCTION}\n\n", 1)
+        return text.replace(
+            marker, f"about {problem.task.replace('_', ' ')}.{MMLU_ANSWER_INSTRUCTION}\n\n", 1
+        )
 
     messages = [dict(message) for message in problem.raw_messages or []]
     if messages:
         messages[0]["content"] = add(messages[0]["content"])
-    return problem.model_copy(update={"prompt": add(problem.prompt), "raw_messages": messages or problem.raw_messages,
-                                      "metadata": {**(problem.metadata or {}), "generation_size": MMLU_GENERATION_SIZE}})
+    return problem.model_copy(
+        update={
+            "prompt": add(problem.prompt),
+            "raw_messages": messages or problem.raw_messages,
+            "metadata": {**(problem.metadata or {}), "generation_size": MMLU_GENERATION_SIZE},
+        }
+    )
 
 
 class PinnedGSM8K(_Configured, gsm8k.GSM8KBenchmark):
-    async def load_problems(self, tasks: list[str] | None, n_shots: int, enable_cot: bool) -> list[BenchmarkProblem]:
-        dataset = await asyncio.to_thread(load_dataset, gsm8k.DATASET_NAME, gsm8k.DATASET_CONFIG, split="test",
-                                          revision=GSM8K_REVISION, **self._cache())
+    async def load_problems(
+        self, tasks: list[str] | None, n_shots: int, enable_cot: bool
+    ) -> list[BenchmarkProblem]:
+        dataset = await asyncio.to_thread(
+            load_dataset,
+            gsm8k.DATASET_NAME,
+            gsm8k.DATASET_CONFIG,
+            split="test",
+            revision=GSM8K_REVISION,
+            **self._cache(),
+        )
         return select(await asyncio.to_thread(self._build_problems, dataset), self.environ)
 
 
 class PinnedMath500(_Configured, math_500.Math500Benchmark):
-    async def load_problems(self, tasks: list[str] | None, n_shots: int, enable_cot: bool) -> list[BenchmarkProblem]:
-        dataset = await asyncio.to_thread(load_dataset, math_500.DATASET_NAME, split="test", revision=MATH500_REVISION,
-                                          **self._cache())
+    async def load_problems(
+        self, tasks: list[str] | None, n_shots: int, enable_cot: bool
+    ) -> list[BenchmarkProblem]:
+        dataset = await asyncio.to_thread(
+            load_dataset,
+            math_500.DATASET_NAME,
+            split="test",
+            revision=MATH500_REVISION,
+            **self._cache(),
+        )
         return select(await asyncio.to_thread(self._build_problems, dataset), self.environ)
 
 
@@ -211,15 +271,29 @@ class Lambada(_Configured):
     def __init__(self, run: Any = None, **kwargs: Any) -> None:
         self.run = run
 
-    async def load_problems(self, tasks: list[str] | None, n_shots: int, enable_cot: bool) -> list[BenchmarkProblem]:
-        dataset = await asyncio.to_thread(load_dataset, "EleutherAI/lambada_openai", "default", split="test",
-                                          revision=LAMBADA_REVISION, **self._cache())
+    async def load_problems(
+        self, tasks: list[str] | None, n_shots: int, enable_cot: bool
+    ) -> list[BenchmarkProblem]:
+        dataset = await asyncio.to_thread(
+            load_dataset,
+            "EleutherAI/lambada_openai",
+            "default",
+            split="test",
+            revision=LAMBADA_REVISION,
+            **self._cache(),
+        )
         problems = []
         for row in dataset:
             context, word = row["text"].rsplit(" ", 1)
-            problems.append(BenchmarkProblem(prompt=context, ground_truth=word, task="lambada",
-                                             metadata={"generation_size": LAMBADA_GENERATION_SIZE},
-                                             raw_messages=[{"role": "user", "content": context}]))
+            problems.append(
+                BenchmarkProblem(
+                    prompt=context,
+                    ground_truth=word,
+                    task="lambada",
+                    metadata={"generation_size": LAMBADA_GENERATION_SIZE},
+                    raw_messages=[{"role": "user", "content": context}],
+                )
+            )
         return select(problems, self.environ)
 
 
@@ -234,9 +308,16 @@ class TinyStories(_Configured):
     def __init__(self, run: Any = None, **kwargs: Any) -> None:
         self.run = run
 
-    async def load_problems(self, tasks: list[str] | None, n_shots: int, enable_cot: bool) -> list[BenchmarkProblem]:
-        dataset = await asyncio.to_thread(load_dataset, "roneneldan/TinyStories", split="validation",
-                                          revision=TINYSTORIES_REVISION, **self._cache())
+    async def load_problems(
+        self, tasks: list[str] | None, n_shots: int, enable_cot: bool
+    ) -> list[BenchmarkProblem]:
+        dataset = await asyncio.to_thread(
+            load_dataset,
+            "roneneldan/TinyStories",
+            split="validation",
+            revision=TINYSTORIES_REVISION,
+            **self._cache(),
+        )
         problems = []
         for row in dataset:
             text = row["text"].strip()
@@ -245,9 +326,15 @@ class TinyStories(_Configured):
             context, word = text.rsplit(" ", 1)
             word = word.rstrip(PUNCTUATION)
             if word.isalpha():
-                problems.append(BenchmarkProblem(prompt=context, ground_truth=word, task="tinystories",
-                                                 metadata={"generation_size": LAMBADA_GENERATION_SIZE},
-                                                 raw_messages=[{"role": "user", "content": context}]))
+                problems.append(
+                    BenchmarkProblem(
+                        prompt=context,
+                        ground_truth=word,
+                        task="tinystories",
+                        metadata={"generation_size": LAMBADA_GENERATION_SIZE},
+                        raw_messages=[{"role": "user", "content": context}],
+                    )
+                )
         return select(problems, self.environ)
 
 
@@ -258,23 +345,42 @@ class BartDenoise(_Configured):
     def __init__(self, run: Any = None, **kwargs: Any) -> None:
         self.run = run
 
-    async def load_problems(self, tasks: list[str] | None, n_shots: int, enable_cot: bool) -> list[BenchmarkProblem]:
-        dataset = await asyncio.to_thread(load_dataset, "Salesforce/wikitext", "wikitext-103-raw-v1", split="test",
-                                          revision=WIKITEXT_REVISION, **self._cache())
+    async def load_problems(
+        self, tasks: list[str] | None, n_shots: int, enable_cot: bool
+    ) -> list[BenchmarkProblem]:
+        dataset = await asyncio.to_thread(
+            load_dataset,
+            "Salesforce/wikitext",
+            "wikitext-103-raw-v1",
+            split="test",
+            revision=WIKITEXT_REVISION,
+            **self._cache(),
+        )
         problems = []
         for row in dataset:
             line = row["text"].strip()
             if not line or line.startswith("="):
                 continue
             for sentence in line.split(" . "):
-                words = sentence.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".").split()
+                words = (
+                    sentence.replace(" @-@ ", "-")
+                    .replace(" @,@ ", ",")
+                    .replace(" @.@ ", ".")
+                    .split()
+                )
                 if 10 <= len(words) <= 40 and len(problems) < BART_SENTENCES:
                     middle = len(words) // 2 - 1
-                    masked = " ".join(words[:middle] + ["<mask>"] + words[middle + 3:]) + " ."
+                    masked = " ".join(words[:middle] + ["<mask>"] + words[middle + 3 :]) + " ."
                     original = " ".join(words) + " ."
-                    problems.append(BenchmarkProblem(prompt=masked, ground_truth=original, task="bart-denoise",
-                                                     metadata={"generation_size": 96},
-                                                     raw_messages=[{"role": "user", "content": masked}]))
+                    problems.append(
+                        BenchmarkProblem(
+                            prompt=masked,
+                            ground_truth=original,
+                            task="bart-denoise",
+                            metadata={"generation_size": 96},
+                            raw_messages=[{"role": "user", "content": masked}],
+                        )
+                    )
         return select(problems, self.environ)
 
 
@@ -293,9 +399,14 @@ class SentenceExactGrader(BaseGrader):
 
     async def grade(self, response_text: str, ground_truth: str, **kwargs: Any) -> GradingResult:
         answer, gold = self.extract_answer(response_text), _sentence(ground_truth)
-        return GradingResult(correct=bool(answer) and answer == gold, unparsed=not answer, confidence=1.0,
-                             reasoning="whitespace-normalized sentence", extracted_answer=answer,
-                             ground_truth=gold)
+        return GradingResult(
+            correct=bool(answer) and answer == gold,
+            unparsed=not answer,
+            confidence=1.0,
+            reasoning="whitespace-normalized sentence",
+            extracted_answer=answer,
+            ground_truth=gold,
+        )
 
 
 class FinalChoiceGrader(BaseGrader):
@@ -330,13 +441,24 @@ class FirstWordGrader(BaseGrader):
 
     async def grade(self, response_text: str, ground_truth: str, **kwargs: Any) -> GradingResult:
         answer, gold = self.extract_answer(response_text), (ground_truth or "").strip()
-        return GradingResult(correct=bool(answer) and answer == gold, unparsed=not answer, confidence=1.0,
-                             reasoning="first word of the continuation", extracted_answer=answer, ground_truth=gold)
+        return GradingResult(
+            correct=bool(answer) and answer == gold,
+            unparsed=not answer,
+            confidence=1.0,
+            reasoning="first word of the continuation",
+            extracted_answer=answer,
+            ground_truth=gold,
+        )
 
 
-BENCHMARKS: dict[str, type] = {"trtmc_mmlu": PinnedMMLU, "trtmc_gsm8k": PinnedGSM8K, "trtmc_math500": PinnedMath500,
-                               "trtmc_lambada": Lambada, "trtmc_tinystories": TinyStories,
-                               "trtmc_bart_denoise": BartDenoise}
+BENCHMARKS: dict[str, type] = {
+    "trtmc_mmlu": PinnedMMLU,
+    "trtmc_gsm8k": PinnedGSM8K,
+    "trtmc_math500": PinnedMath500,
+    "trtmc_lambada": Lambada,
+    "trtmc_tinystories": TinyStories,
+    "trtmc_bart_denoise": BartDenoise,
+}
 
 
 def _tokenizer_identity(environ: Mapping[str, str]) -> str | None:
@@ -360,7 +482,12 @@ def _tokenizer_identity(environ: Mapping[str, str]) -> str | None:
     revision = environ.get("TRTMC_ACCURACY_TOKENIZER_REVISION") or None
     if revision and re.fullmatch(r"[0-9a-f]{40}", revision):
         return revision
-    offline = str(environ.get("HF_HUB_OFFLINE", os.environ.get("HF_HUB_OFFLINE", ""))).lower() in ("1", "true", "yes", "on")
+    offline = str(environ.get("HF_HUB_OFFLINE", os.environ.get("HF_HUB_OFFLINE", ""))).lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     if not offline:
         return None
     try:
@@ -369,11 +496,16 @@ def _tokenizer_identity(environ: Mapping[str, str]) -> str | None:
         found = try_to_load_from_cache(name, "tokenizer_config.json", revision=revision)
     except Exception:  # noqa: BLE001 - an unknown identity disables the cache
         return None
-    return Path(found).parent.name if isinstance(found, str) and Path(found).parent.parent.name == "snapshots" else None
+    return (
+        Path(found).parent.name
+        if isinstance(found, str) and Path(found).parent.parent.name == "snapshots"
+        else None
+    )
 
 
-def _selection_key(loader: Any, tasks: list[str] | None, n_shots: int, enable_cot: bool,
-                   environ: Mapping[str, str]) -> str | None:
+def _selection_key(
+    loader: Any, tasks: list[str] | None, n_shots: int, enable_cot: bool, environ: Mapping[str, str]
+) -> str | None:
     """Everything a selection depends on: the benchmark and its arguments, every TRTMC_ACCURACY_* setting, the
     tokenizer's immutable identity, this module's source, and the AIPerf and Transformers versions (prompt format,
     tokenization); None when the tokenizer's identity is unknown."""
@@ -390,12 +522,25 @@ def _selection_key(loader: Any, tasks: list[str] | None, n_shots: int, enable_co
     tokenizer = _tokenizer_identity(environ)
     if tokenizer is None:
         return None
-    settings = {key: value for key, value in environ.items()
-                if key.startswith("TRTMC_ACCURACY_") and key != "TRTMC_ACCURACY_CACHE"}
-    text = json.dumps({"benchmark": type(loader).__qualname__, "tasks": tasks, "n_shots": n_shots, "cot": enable_cot,
-                       "settings": settings, "tokenizer": tokenizer,
-                       "source": hashlib.sha256(open(__file__, "rb").read()).hexdigest(),
-                       "aiperf": version("aiperf"), "transformers": version("transformers")}, sort_keys=True)
+    settings = {
+        key: value
+        for key, value in environ.items()
+        if key.startswith("TRTMC_ACCURACY_") and key != "TRTMC_ACCURACY_CACHE"
+    }
+    text = json.dumps(
+        {
+            "benchmark": type(loader).__qualname__,
+            "tasks": tasks,
+            "n_shots": n_shots,
+            "cot": enable_cot,
+            "settings": settings,
+            "tokenizer": tokenizer,
+            "source": hashlib.sha256(open(__file__, "rb").read()).hexdigest(),
+            "aiperf": version("aiperf"),
+            "transformers": version("transformers"),
+        },
+        sort_keys=True,
+    )
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -407,7 +552,9 @@ def _cached(load: Callable) -> Callable:
     from pathlib import Path
 
     @functools.wraps(load)
-    async def cached(self: Any, tasks: list[str] | None, n_shots: int, enable_cot: bool) -> list[BenchmarkProblem]:
+    async def cached(
+        self: Any, tasks: list[str] | None, n_shots: int, enable_cot: bool
+    ) -> list[BenchmarkProblem]:
         import tempfile
 
         environ = os.environ if getattr(self, "environ", None) is None else self.environ
@@ -416,9 +563,14 @@ def _cached(load: Callable) -> Callable:
         directory = Path(environ["TRTMC_ACCURACY_CACHE"])
         key = _selection_key(self, tasks, n_shots, enable_cot, environ)
         if key and (directory / f"{key}.json").is_file():
-            return [BenchmarkProblem.model_validate(item) for item in json.loads((directory / f"{key}.json").read_text())]
+            return [
+                BenchmarkProblem.model_validate(item)
+                for item in json.loads((directory / f"{key}.json").read_text())
+            ]
         chosen = await load(self, tasks, n_shots, enable_cot)
-        key = _selection_key(self, tasks, n_shots, enable_cot, environ)  # the tokenizer the load resolved
+        key = _selection_key(
+            self, tasks, n_shots, enable_cot, environ
+        )  # the tokenizer the load resolved
         if key:
             directory.mkdir(parents=True, exist_ok=True)
             handle, partial = tempfile.mkstemp(dir=directory, prefix=f"{key}.", suffix=".partial")
@@ -434,7 +586,9 @@ for _benchmark in BENCHMARKS.values():
     _benchmark.load_problems = _cached(_benchmark.load_problems)
 
 
-def problems(benchmark: str, tasks: list[str] | None, n_shots: int, environ: Mapping[str, str]) -> list[Any]:
+def problems(
+    benchmark: str, tasks: list[str] | None, n_shots: int, environ: Mapping[str, str]
+) -> list[Any]:
     """The problems a run of ``benchmark`` sends under ``environ`` (the harness counts and labels them)."""
     loader = BENCHMARKS[benchmark](run=None)
     loader.environ = dict(environ)

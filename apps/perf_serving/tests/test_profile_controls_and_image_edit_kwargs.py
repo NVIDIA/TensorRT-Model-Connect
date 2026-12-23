@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for serving profile build-setting filtering and image-edit pipeline parameter routing."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from PIL import Image
+import pytest
+
+from trtmc_perf_serving.backends.reference.media import ImageGeneration
+from trtmc_perf_serving.profiles import _testcase_control_defaults
+
+
+def test_testcase_control_defaults_limits_build_geometry_to_generate_image() -> None:
+    model = SimpleNamespace(
+        build_settings={"image_height": 512, "image_width": 512, "max_sequence_length": 128},
+        testcases=({"name": "default", "seed": 7},),
+    )
+    non_gen = _testcase_control_defaults(model, "default", operation="matte")
+    assert "height" not in non_gen and "width" not in non_gen
+    assert non_gen["seed"] == 7
+
+    gen = _testcase_control_defaults(model, "default", operation="generate_image")
+    assert gen["height"] == 512 and gen["width"] == 512 and gen["seed"] == 7
+
+
+def test_image_generation_gates_unsupported_geometry_and_routes_input_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img_path = tmp_path / "src.png"
+    Image.new("RGB", (16, 16), color=(128, 64, 32)).save(img_path)
+
+    captured: list[dict] = []
+
+    def _run_case(parameters: set[str]) -> dict:
+        captured.clear()
+        backend = object.__new__(ImageGeneration)
+        backend.spec = SimpleNamespace(device="cpu", dtype=None)
+        backend.parameters = parameters
+
+        def _fake_pipe(**kwargs):
+            captured.append(kwargs)
+            return SimpleNamespace(images=np.zeros((1, 16, 16, 3), dtype=np.float32))
+
+        backend.pipe = _fake_pipe
+        backend.invoke(
+            {
+                "prompt": "make the ball blue",
+                "height": 512,
+                "width": 512,
+                "num_steps": 4,
+                "guidance_scale": 3.5,
+                "image_path": str(img_path),
+                "seed": 1,
+            },
+            tmp_path / "out",
+        )
+        return captured[0]
+
+    # LongCatImageEditPipeline-style signature: accepts image but not height/width.
+    longcat_kwargs = _run_case(
+        {"prompt", "image", "num_inference_steps", "guidance_scale", "generator", "output_type"}
+    )
+    assert "height" not in longcat_kwargs and "width" not in longcat_kwargs
+    assert isinstance(longcat_kwargs["image"], Image.Image)
+
+    # OmniGenPipeline-style signature: accepts input_images list instead of image.
+    omnigen_kwargs = _run_case(
+        {
+            "prompt",
+            "input_images",
+            "height",
+            "width",
+            "num_inference_steps",
+            "guidance_scale",
+            "generator",
+            "output_type",
+        }
+    )
+    assert "image" not in omnigen_kwargs
+    assert (
+        isinstance(omnigen_kwargs["input_images"], list)
+        and len(omnigen_kwargs["input_images"]) == 1
+    )
+    assert omnigen_kwargs["height"] == 512 and omnigen_kwargs["width"] == 512

@@ -6,10 +6,10 @@ reference:
   requirements: families/pika_h3_flex/tests/requirements.txt
   options: {height: 480, width: 832, num_frames: 120}
 
-# Pika-H3-Flex runs a fixed 6-step distilled schedule at 480x832x120 with no guidance control.
+# Pika-H3-Flex runs a fixed 6-step distilled schedule at 480x832x120; its Task declares no height/width/steps/guidance.
 request:
-  height: 480
-  width: 832
+  height: null
+  width: null
   num_frames: 120
   num_steps: null
   guidance_scale: null

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-FRAMES = 50
+FRAMES = 246
 CODEBOOK_SIZE = 65536
 SEEDS = (11, 23, 37, 53, 71, 89)
 
@@ -22,11 +22,18 @@ def records(count: int) -> list[dict]:
     for seed in SEEDS[:count]:
         rng = np.random.default_rng(seed)
         codes = rng.integers(0, CODEBOOK_SIZE, size=(1, 1, FRAMES), dtype=np.int32)
-        payload = {"$file": {"suffix": ".i32", "b64": base64.b64encode(codes.astype("<i4").tobytes()).decode()}}
-        result.append({
-            "id": f"xcodec2-seed{seed}",
-            "request": {"codes_path": payload, "frames": FRAMES, "codebooks": 1},
-        })
+        payload = {
+            "$file": {
+                "suffix": ".i32",
+                "b64": base64.b64encode(codes.astype("<i4").tobytes()).decode(),
+            }
+        }
+        result.append(
+            {
+                "id": f"xcodec2-seed{seed}",
+                "request": {"codes_path": payload, "frames": FRAMES, "codebooks": 1},
+            }
+        )
     return result
 
 

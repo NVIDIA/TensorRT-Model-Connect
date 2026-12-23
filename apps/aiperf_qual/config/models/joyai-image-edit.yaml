@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# State JoyAI-Image-Edit's published guidance scale explicitly for MagicBrush edit checks.
+request:
+  guidance_scale: 4.0

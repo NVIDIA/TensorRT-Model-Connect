@@ -46,7 +46,7 @@ def test_final_tail_profiles_resolve_cleanly(tmp_path):
     assert qwen4["reference"]["adapter"] == "families/qwen4_moe_fp8/reference/adapter.py"
     assert qwen4["reference"]["requirements"] == "families/qwen4_moe_fp8/tests/requirements.txt"
     assert qwen4["reference"]["trust_remote_code"] is True
-    assert qwen4["absolute"][0]["suite_definition"]["letterbox"] == [320, 320]
+    assert qwen4["absolute"][0]["suite_definition"]["letterbox"] == {"image": [320, 320]}
 
     chart = resolve_model("pp-chart2table-fp32", env)
     assert chart["reference"]["adapter"] == "families/got_ocr2/reference/chart2table_adapter.py"

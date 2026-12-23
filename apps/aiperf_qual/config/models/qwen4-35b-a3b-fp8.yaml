@@ -10,7 +10,7 @@ reference:
 # Bound image visual tokens so OCRBench requests fit within the bundle's 256-token sequence capacity.
 absolute:
   - name: ocrbench
-    letterbox: [320, 320]
+    letterbox: {image: [320, 320]}
     request:
       enable_thinking: false
       max_new_tokens: 32

@@ -32,13 +32,13 @@ class Adapter:
         self.model = load_model(self.model_dir, spec.device)
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
-        image_path = Path(str(self.host.required(request, "image_path")))
+        image = self.host.load_image(str(self.host.required(request, "image_path"))).convert("RGB")
         prompt = str(self.host.required(request, "prompt"))
         limit = int(request.get("max_new_tokens", 64))
         result, model_ms = self.host.timed(
             lambda: self._generate(
                 self.model_dir,
-                [image_path],
+                [image],
                 prompt,
                 video=False,
                 tokens=limit,

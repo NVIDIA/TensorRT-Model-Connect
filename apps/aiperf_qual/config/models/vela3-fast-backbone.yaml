@@ -3,3 +3,7 @@
 
 reference:
   trust_remote_code: true
+
+absolute:
+  - name: encoder_parity
+    pretokenize: true

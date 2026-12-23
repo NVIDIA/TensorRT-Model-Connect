@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Emu3's compiled vision profile requires 512x512 RGB images.
+absolute:
+  - name: ocrbench
+    letterbox: {image: [512, 512]}
+    request: {enable_thinking: null}

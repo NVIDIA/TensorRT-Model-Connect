@@ -3,3 +3,8 @@
 
 reference:
   requirements: families/granite4_vision/requirements.txt
+
+# Granite 4 Vision requires its greedy generation settings.
+absolute:
+  - name: ocrbench
+    request: {enable_thinking: null, temperature: 0.0, top_p: null, top_k: null}

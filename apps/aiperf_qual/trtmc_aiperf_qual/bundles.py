@@ -55,88 +55,109 @@ _CMAKE_OUTPUT_NAME_RE = re.compile(
 )
 
 _PHASE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("reference_prepare", (
-        "[reference_prepare]",
+    (
         "reference_prepare",
-        "prepared model directory is missing",
-        "preparation script not found",
-        "preparation input not found",
-    )),
-    ("ref_env_install", (
-        "[ref_env_install]",
+        (
+            "[reference_prepare]",
+            "reference_prepare",
+            "prepared model directory is missing",
+            "preparation script not found",
+            "preparation input not found",
+        ),
+    ),
+    (
         "ref_env_install",
-        "reference environment for ",
-        "requirements file not found",
-        "resolutionimpossible",
-        "no matching distribution found",
-        "failed building wheel for",
-        "subprocess-exited-with-error",
-        "-m pip install",
-    )),
-    ("family_dso_build", (
+        (
+            "[ref_env_install]",
+            "ref_env_install",
+            "reference environment for ",
+            "requirements file not found",
+            "resolutionimpossible",
+            "no matching distribution found",
+            "failed building wheel for",
+            "subprocess-exited-with-error",
+            "-m pip install",
+        ),
+    ),
+    (
         "family_dso_build",
-        "missing family runtime dso",
-        "libtrtmc_model_",
-        "cannot open shared object file",
-        "dlopen",
-        "undefined symbol:",
-        "cmake error",
-        "ninja: build stopped",
-    )),
-    ("bundle_inspect", (
+        (
+            "family_dso_build",
+            "missing family runtime dso",
+            "libtrtmc_model_",
+            "cannot open shared object file",
+            "dlopen",
+            "undefined symbol:",
+            "cmake error",
+            "ninja: build stopped",
+        ),
+    ),
+    (
         "bundle_inspect",
-        "cannot inspect bundle",
-        "invalid bundle inspection result",
-        "bundle identity mismatch",
-        "bundle checkpoint mismatch",
-        "trtmc inspect",
-    )),
-    ("worker_load", (
+        (
+            "bundle_inspect",
+            "cannot inspect bundle",
+            "invalid bundle inspection result",
+            "bundle identity mismatch",
+            "bundle checkpoint mismatch",
+            "trtmc inspect",
+        ),
+    ),
+    (
         "worker_load",
-        "trtmc_benchmark_worker",
-        "worker startup timed out",
-        "worker startup",
-        "worker exited",
-        "worker failed",
-        "worker timed out",
-        "worker emitted a non-protocol line",
-        "worker returned an unsupported",
-        "load_task",
-        "family factory task mismatch",
-    )),
-    ("asset_fetch", (
+        (
+            "worker_load",
+            "trtmc_benchmark_worker",
+            "worker startup timed out",
+            "worker startup",
+            "worker exited",
+            "worker failed",
+            "worker timed out",
+            "worker emitted a non-protocol line",
+            "worker returned an unsupported",
+            "load_task",
+            "family factory task mismatch",
+        ),
+    ),
+    (
         "asset_fetch",
-        "cannot download external file",
-        "cannot materialize checkpoint",
-        "gatedrepoerror",
-        "repositorynotfounderror",
-        "localentrynotfounderror",
-        "entrynotfounderror",
-        "hfhubhttperror",
-        "401 client error",
-        "403 client error",
-        "404 client error",
-        "snapshot_download",
-        "connectionerror",
-        "readtimeout",
-    )),
-    ("support_resolution", (
+        (
+            "asset_fetch",
+            "cannot download external file",
+            "cannot materialize checkpoint",
+            "gatedrepoerror",
+            "repositorynotfounderror",
+            "localentrynotfounderror",
+            "entrynotfounderror",
+            "hfhubhttperror",
+            "401 client error",
+            "403 client error",
+            "404 client error",
+            "snapshot_download",
+            "connectionerror",
+            "readtimeout",
+        ),
+    ),
+    (
         "support_resolution",
-        "benchmark capacity planning",
-        "model_support",
-        "resolve_model",
-        "no matching family",
-        "no family supports model",
-        "multiple families support this model",
-        "does not support this model",
-        "unknown family ",
-        "unsupported model",
-        "unrecognized configuration class",
-        "does not recognize this architecture",
-        "trust_remote_code",
-        "has no hf_id",
-        "model directory does not exist",
-    )),
+        (
+            "support_resolution",
+            "benchmark capacity planning",
+            "model_support",
+            "resolve_model",
+            "no matching family",
+            "no family supports model",
+            "multiple families support this model",
+            "does not support this model",
+            "unknown family ",
+            "unsupported model",
+            "unrecognized configuration class",
+            "does not recognize this architecture",
+            "trust_remote_code",
+            "has no hf_id",
+            "model directory does not exist",
+        ),
+    ),
 )
 
 _EXPLICIT_PHASE_RE = re.compile(r"\[([a-z_]+)\]")
@@ -148,7 +169,9 @@ def _extract_explicit_phase(text: str) -> str | None:
     return matches[-1] if matches else None
 
 
-def classify_build_phase(reason: str, log_text: str = "", *, default: str | None = "engine_build") -> str | None:
+def classify_build_phase(
+    reason: str, log_text: str = "", *, default: str | None = "engine_build"
+) -> str | None:
     """Classify a build/setup failure into one of the 8 canonical ``BUILD_PHASES``.
 
     Structured ``[<phase>]`` markers emitted at failure sources take precedence over heuristic log matching.
@@ -180,7 +203,11 @@ def expected_family_dsos(repo: Path, family: str) -> list[str]:
     dsos: list[str] = []
     for target in targets:
         stem = output_names.get(target, target)
-        filename = stem if stem.endswith(".so") else (f"{stem}.so" if stem.startswith("lib") else f"lib{stem}.so")
+        filename = (
+            stem
+            if stem.endswith(".so")
+            else (f"{stem}.so" if stem.startswith("lib") else f"lib{stem}.so")
+        )
         if filename not in dsos:
             dsos.append(filename)
     return dsos
@@ -218,7 +245,13 @@ def _absolute_assets(value: Any, root: Path) -> Any:
         return {key: _absolute_assets(item, root) for key, item in value.items()}
     if isinstance(value, list):
         return [_absolute_assets(item, root) for item in value]
-    if isinstance(value, str) and value and not value.startswith("/") and len(value) < 256 and "\n" not in value:
+    if (
+        isinstance(value, str)
+        and value
+        and not value.startswith("/")
+        and len(value) < 256
+        and "\n" not in value
+    ):
         try:
             if (root / value).exists():
                 return str((root / value).resolve())
@@ -236,16 +269,23 @@ def _descriptor(model: Mapping[str, Any], work: Path, python: str | None) -> Pat
         return None
     manifest_path = Path(candidate["manifest"])
     manifest = {**json.loads(manifest_path.read_text()), **(candidate.get("build") or {})}
-    manifest["testcases"] = _absolute_assets(manifest.get("testcases", []), manifest_path.parent.parent)
+    manifest["testcases"] = _absolute_assets(
+        manifest.get("testcases", []), manifest_path.parent.parent
+    )
     if candidate.get("model_directory"):
         if not python:
-            raise RuntimeError("[reference_prepare] a model_directory build needs the model's reference environment")
+            raise RuntimeError(
+                "[reference_prepare] a model_directory build needs the model's reference environment"
+            )
         env_root = Path(python).parent.parent
         directory = (env_root / candidate["model_directory"]).resolve()
         if not directory.is_dir():
-            raise RuntimeError(f"[reference_prepare] prepared model directory is missing: {directory}")
+            raise RuntimeError(
+                f"[reference_prepare] prepared model directory is missing: {directory}"
+            )
         missing_files = [
-            rel for rel in (candidate.get("required_files") or ())
+            rel
+            for rel in (candidate.get("required_files") or ())
             if isinstance(rel, str) and rel and not (directory / rel).is_file()
         ]
         if missing_files:
@@ -260,7 +300,9 @@ def _descriptor(model: Mapping[str, Any], work: Path, python: str | None) -> Pat
     return path
 
 
-def _benchmark_sequence_length(environment: Environment, model: Mapping[str, Any], work: Path) -> None:
+def _benchmark_sequence_length(
+    environment: Environment, model: Mapping[str, Any], work: Path
+) -> None:
     """Size an opted-in bundle from the actual prepared gold requests, without changing those requests.
 
     The model configuration supplies extra tokens added by its runtime. All family semantics stay in
@@ -286,11 +328,16 @@ def _benchmark_sequence_length(environment: Environment, model: Mapping[str, Any
             for problem in problems:
                 prompt = problem["request"].get("prompt")
                 if not isinstance(prompt, str):
-                    raise ValueError("benchmark_sequence_length requires a text prompt in every request")
+                    raise ValueError(
+                        "benchmark_sequence_length requires a text prompt in every request"
+                    )
                 lengths.append(len(tokenizer(prompt, add_special_tokens=True)["input_ids"]) + extra)
             if not lengths:
                 raise ValueError(f"{item['suite']}: no benchmark requests")
-            suites[item["suite"]] = {"requests": len(lengths), "required_sequence_length": max(lengths)}
+            suites[item["suite"]] = {
+                "requests": len(lengths),
+                "required_sequence_length": max(lengths),
+            }
         if not suites:
             raise ValueError("benchmark_sequence_length needs at least one gold suite")
         required = max(suite["required_sequence_length"] for suite in suites.values())
@@ -300,20 +347,52 @@ def _benchmark_sequence_length(environment: Environment, model: Mapping[str, Any
     candidate["build"] = {**candidate.get("build", {}), "max_sequence_length": length}
     candidate["max_sequence_length"] = length
     work.mkdir(parents=True, exist_ok=True)
-    (work / "benchmark-capacity.json").write_text(json.dumps({
-        "tokenizer": absolute.tokenizer_source(model), "extra_tokens": extra, "suites": suites,
-        "required_sequence_length": required, "build_sequence_length": length,
-    }, indent=2) + "\n")
+    (work / "benchmark-capacity.json").write_text(
+        json.dumps(
+            {
+                "tokenizer": absolute.tokenizer_source(model),
+                "extra_tokens": extra,
+                "suites": suites,
+                "required_sequence_length": required,
+                "build_sequence_length": length,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
 
 
-def build_command(environment: Environment, model: Mapping[str, Any], work: Path, python: str | None = None) -> list[str]:
+def build_command(
+    environment: Environment, model: Mapping[str, Any], work: Path, python: str | None = None
+) -> list[str]:
     _benchmark_sequence_length(environment, model, work)
     descriptor = _descriptor(model, work, python)
-    target = (["--model", str(descriptor)] if descriptor else
-              ["--manifest-root", str(environment.path("repo") / "families"), "--model", model["catalog_profile"]])
-    return [python or str(environment["serve_python"]), "-m", "trtmc_benchmark", "run", *target, "--bundle-cache", str(environment["bundle_root"]),
-            "--prepare-only", "--runtime-root", str(environment["runtime_root"]),
-            "--worker", str(environment["worker"]), "-o", str(work / "prepare")]
+    target = (
+        ["--model", str(descriptor)]
+        if descriptor
+        else [
+            "--manifest-root",
+            str(environment.path("repo") / "families"),
+            "--model",
+            model["catalog_profile"],
+        ]
+    )
+    return [
+        python or str(environment["serve_python"]),
+        "-m",
+        "trtmc_benchmark",
+        "run",
+        *target,
+        "--bundle-cache",
+        str(environment["bundle_root"]),
+        "--prepare-only",
+        "--runtime-root",
+        str(environment["runtime_root"]),
+        "--worker",
+        str(environment["worker"]),
+        "-o",
+        str(work / "prepare"),
+    ]
 
 
 _DIAGNOSTIC_PREFIX = "TRTMC_DIAGNOSTIC_JSON="
@@ -338,7 +417,7 @@ def _parse_benchmark_diagnostic(log_text: str) -> dict[str, Any] | None:
         idx = line.find(_DIAGNOSTIC_PREFIX)
         if idx < 0:
             continue
-        raw = line[idx + len(_DIAGNOSTIC_PREFIX):].strip()
+        raw = line[idx + len(_DIAGNOSTIC_PREFIX) :].strip()
         try:
             parsed = json.loads(raw)
         except ValueError:
@@ -348,7 +427,9 @@ def _parse_benchmark_diagnostic(log_text: str) -> dict[str, Any] | None:
     return None
 
 
-def _diagnostic_artifact_tails(diagnostic: Mapping[str, Any] | None, *, allowed_roots: Sequence[Path]) -> str:
+def _diagnostic_artifact_tails(
+    diagnostic: Mapping[str, Any] | None, *, allowed_roots: Sequence[Path]
+) -> str:
     """Read bounded tails from child stdout/stderr artifacts referenced by the current build invocation."""
     if not isinstance(diagnostic, Mapping):
         return ""
@@ -362,8 +443,12 @@ def _diagnostic_artifact_tails(diagnostic: Mapping[str, Any] | None, *, allowed_
     elif isinstance(artifacts, list):
         # BenchmarkError.command_diagnostic() emits [{"label": ..., "path": ...}, ...].
         ordered = sorted(
-            (item for item in artifacts if isinstance(item, Mapping) and isinstance(item.get("path"), str)),
-            key=lambda item: (0 if "stderr" in str(item.get("label") or "").lower() else 1),
+            (
+                item
+                for item in artifacts
+                if isinstance(item, Mapping) and isinstance(item.get("path"), str)
+            ),
+            key=lambda item: 0 if "stderr" in str(item.get("label") or "").lower() else 1,
         )
         for item in ordered:
             raw = str(item.get("path") or "")
@@ -382,7 +467,11 @@ def _diagnostic_artifact_tails(diagnostic: Mapping[str, Any] | None, *, allowed_
             resolved = candidate.resolve()
         except OSError:
             continue
-        if resolved in seen or not resolved.is_file() or not any(resolved.is_relative_to(root) for root in roots):
+        if (
+            resolved in seen
+            or not resolved.is_file()
+            or not any(resolved.is_relative_to(root) for root in roots)
+        ):
             continue
         seen.add(resolved)
         tail = _read_tail(resolved, 16384)
@@ -394,21 +483,34 @@ def _diagnostic_artifact_tails(diagnostic: Mapping[str, Any] | None, *, allowed_
 def _failure_reason(log: Path, child_text: str = "") -> str:
     if child_text:
         child_lines = [line.strip() for line in child_text.splitlines() if line.strip()]
-        child_errors = [line for line in child_lines if "rror" in line or "Exception" in line or "failed" in line.lower()]
+        child_errors = [
+            line
+            for line in child_lines
+            if "rror" in line or "Exception" in line or "failed" in line.lower()
+        ]
         if child_errors:
             return child_errors[-1][:300]
     lines = log.read_text(errors="replace").splitlines() if log.is_file() else []
-    errors = [line for line in lines if "rror" in line and not line.lstrip().startswith(_DIAGNOSTIC_PREFIX)]
+    errors = [
+        line
+        for line in lines
+        if "rror" in line and not line.lstrip().startswith(_DIAGNOSTIC_PREFIX)
+    ]
     return (errors or lines[-3:] or [""])[-1][:300]
 
 
 def _state(path: Path) -> tuple[str | None, int | None]:
     """The bundle's trtmc-bench build receipt and modification time (None when absent)."""
     receipt = path.with_suffix(path.suffix + ".benchmark.json")
-    return (receipt.read_text() if receipt.is_file() else None, path.stat().st_mtime_ns if path.is_file() else None)
+    return (
+        receipt.read_text() if receipt.is_file() else None,
+        path.stat().st_mtime_ns if path.is_file() else None,
+    )
 
 
-def ensure_bundle(environment: Environment, model: Mapping[str, Any], out: Path, python: str | None = None) -> dict[str, Any]:
+def ensure_bundle(
+    environment: Environment, model: Mapping[str, Any], out: Path, python: str | None = None
+) -> dict[str, Any]:
     """Prepare the candidate bundle (trtmc-bench reuses it when its build receipt matches, else rebuilds):
     {"status": reused | built | failed, ...}."""
     path = bundle_path(environment, model)
@@ -435,28 +537,54 @@ def ensure_bundle(environment: Environment, model: Mapping[str, Any], out: Path,
     # trtmc-bench stops a build after its own limit (1 h by default): the qualification's limit applies instead,
     # unless the environment's build_env states one.
     env.setdefault("TRTMC_BENCH_BUILD_TIMEOUT_S", str(BUILD_TIMEOUT_S))
-    if cached(environment, model):  # the build reads the cache; gated repositories refuse anonymous checks
+    if cached(
+        environment, model
+    ):  # the build reads the cache; gated repositories refuse anonymous checks
         env["HF_HUB_OFFLINE"] = "1"
     with gpu_exclusive(environment), open(log, "w") as handle:
         try:  # the margin covers checkpoint staging before trtmc-bench starts its build clock
-            code = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, env=env,
-                                  cwd=environment.path("repo"), timeout=BUILD_TIMEOUT_S + 600).returncode
+            code = subprocess.run(
+                command,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                env=env,
+                cwd=environment.path("repo"),
+                timeout=BUILD_TIMEOUT_S + 600,
+            ).returncode
         except subprocess.TimeoutExpired:
             code = None
     seconds = round(time.time() - started)
     if code == 0 and path.is_file():
         reused = preexisting and _state(path) == before
-        return {"status": "reused" if reused else "built", "bundle": str(path), "seconds": seconds,
-                "preexisting": preexisting, **identity(path)}
+        return {
+            "status": "reused" if reused else "built",
+            "bundle": str(path),
+            "seconds": seconds,
+            "preexisting": preexisting,
+            **identity(path),
+        }
     log_text = _read_tail(log, 32768) if log.is_file() else ""
     diagnostic = _parse_benchmark_diagnostic(log_text)
     child_text = _diagnostic_artifact_tails(diagnostic, allowed_roots=(out, path.parent))
-    diag_meta = " ".join(str((diagnostic or {}).get(k) or "") for k in ("stage", "domain", "code", "message"))
-    reason = _failure_reason(log, child_text) if code is not None else f"build timed out after {BUILD_TIMEOUT_S} s"
+    diag_meta = " ".join(
+        str((diagnostic or {}).get(k) or "") for k in ("stage", "domain", "code", "message")
+    )
+    reason = (
+        _failure_reason(log, child_text)
+        if code is not None
+        else f"build timed out after {BUILD_TIMEOUT_S} s"
+    )
     combined_logs = "\n".join(part for part in (diag_meta, child_text, log_text) if part)
     phase = classify_build_phase(reason, combined_logs, default="engine_build")
-    return {"status": "failed", "build_phase": phase, "exit": code, "reason": reason, "log": str(log),
-            "seconds": seconds, "preexisting": preexisting}
+    return {
+        "status": "failed",
+        "build_phase": phase,
+        "exit": code,
+        "reason": reason,
+        "log": str(log),
+        "seconds": seconds,
+        "preexisting": preexisting,
+    }
 
 
 def file_sha256(path: Path) -> str:
@@ -471,17 +599,23 @@ def identity(path: Path) -> dict[str, Any]:
     """The bundle that received the verdict: TensorRT builds are not bit-reproducible, so the build inputs alone
     do not identify it. sha256 of the bundle file and of its trtmc-bench receipt."""
     receipt = path.with_suffix(path.suffix + ".benchmark.json")
-    return {"bundle_bytes": path.stat().st_size, "bundle_sha256": file_sha256(path),
-            "receipt_sha256": file_sha256(receipt) if receipt.is_file() else None}
+    return {
+        "bundle_bytes": path.stat().st_size,
+        "bundle_sha256": file_sha256(path),
+        "receipt_sha256": file_sha256(receipt) if receipt.is_file() else None,
+    }
 
 
 def cached(environment: Environment, model: Mapping[str, Any]) -> bool:
     """Every checkpoint the model's run reads is in the hub cache (at its pinned revision)."""
     if not environment.values.get("serve_python") or not _downloads(model):
         return False
-    command = [str(environment["serve_python"]), "-c",
-               "import sys; from huggingface_hub import snapshot_download; "
-               "[snapshot_download(r, revision=v or None, local_files_only=True) for r, v in zip(sys.argv[1::2], sys.argv[2::2])]"]
+    command = [
+        str(environment["serve_python"]),
+        "-c",
+        "import sys; from huggingface_hub import snapshot_download; "
+        "[snapshot_download(r, revision=v or None, local_files_only=True) for r, v in zip(sys.argv[1::2], sys.argv[2::2])]",
+    ]
     for repo in _downloads(model):
         command += [repo, str(_revision(model, repo) or "")]
     env = {**build_env(environment), "HF_HUB_OFFLINE": "1"}
@@ -525,16 +659,23 @@ def prefetch(environment: Environment, model: Mapping[str, Any]) -> None:
     with _PREFETCH_LOCK:
         gen = _PREFETCH_GENERATION
     touched_sink = _PREFETCH_TOUCHED.get()
-    for repo in _downloads(model):
+    for repo, revision in _download_targets(model):
         with _PREFETCH_LOCK:
             if _PREFETCH_GENERATION != gen:
                 return
         proc = subprocess.Popen(
-            [str(environment["serve_python"]), "-c",
-             "import sys; from tensorrt_model_connect.model_support import resolve_model; "
-             "resolve_model(sys.argv[1], sys.argv[2] or None)", repo, str(_revision(model, repo) or "")],
-            env=build_env(environment), cwd=environment.path("repo"),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            [
+                str(environment["serve_python"]),
+                "-c",
+                "import sys; from tensorrt_model_connect.model_support import resolve_model; "
+                "resolve_model(sys.argv[1], sys.argv[2] or None)",
+                repo,
+                str(revision or ""),
+            ],
+            env=build_env(environment),
+            cwd=environment.path("repo"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
         if touched_sink is not None:
@@ -569,14 +710,55 @@ def prefetch(environment: Environment, model: Mapping[str, Any]) -> None:
                 _ACTIVE_PREFETCH_PROCS.discard(proc)
 
 
-def _downloads(model: Mapping[str, Any]) -> list[str]:
+def _manifest_hf_dependencies(model: Mapping[str, Any]) -> list[tuple[str, str | None]]:
+    manifest_path = (model.get("candidate") or {}).get("manifest")
+    if not manifest_path:
+        return []
+    try:
+        raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    dependencies: list[tuple[str, str | None]] = []
+    for entry in raw.get("hf_dependencies") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        repo_id = entry.get("repo_id")
+        if isinstance(repo_id, str) and repo_id.strip():
+            revision = entry.get("revision")
+            dependencies.append((repo_id.strip(), str(revision).strip() if revision else None))
+    return dependencies
+
+
+def _download_targets(model: Mapping[str, Any]) -> list[tuple[str, str | None]]:
+    if model["candidate"].get("model_directory"):
+        return []
     from .models import checkpoints
 
-    return [] if model["candidate"].get("model_directory") else sorted(checkpoints(model))
+    seen: set[tuple[str, str | None]] = set()
+    targets: list[tuple[str, str | None]] = []
+    for repo in sorted(checkpoints(model)):
+        pair = (repo, _revision(model, repo))
+        if pair not in seen:
+            seen.add(pair)
+            targets.append(pair)
+    for pair in _manifest_hf_dependencies(model):
+        if pair not in seen:
+            seen.add(pair)
+            targets.append(pair)
+    return targets
+
+
+def _downloads(model: Mapping[str, Any]) -> list[str]:
+    return sorted({repo for repo, _ in _download_targets(model)})
 
 
 def _revision(model: Mapping[str, Any], repo: str) -> str | None:
     if repo == model["candidate"].get("checkpoint"):
         return model["candidate"].get("revision")
     reference = model.get("reference") or {}
-    return reference.get("revision") if repo == reference.get("model") else None
+    if repo == reference.get("model"):
+        return reference.get("revision")
+    for dep_repo, dep_rev in _manifest_hf_dependencies(model):
+        if dep_repo == repo:
+            return dep_rev
+    return None
