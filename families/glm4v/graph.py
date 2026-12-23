@@ -13,11 +13,13 @@ class Graph:
     """Graph helpers. Floating-point constants use the work type of ``precision``; the RMS and
     layer-norm statistics, the attention Softmax and every engine input and output stay FP32."""
 
-    def __init__(self, network, weights, precision="fp32"):
+    def __init__(self, network, weights, precision="fp32", quant=None):
         self.n = network
         self.w = weights
         self.storage = []
         self.work = WORK_TYPES[precision]
+        # Quantized projections of the text decoder (``quantization.QuantContext``) or None.
+        self.quant = quant
 
     def weight(self, name):
         if name not in self.w:
@@ -105,12 +107,16 @@ class Graph:
     def slice(self, x, start, size):
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
-    def linear(self, x, name, bias=True):
+    def linear(self, x, name, bias=True, key=None):
+        """``x @ W.T (+ b)``; FP8 when ``key`` names a quantized projection."""
         weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if self.quant is not None and key is not None and self.quant.quantized(key):
+            y = self.quant.project(self.n, x, weight, key)
+        else:
+            w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         if bias:
             y = self.add(
                 y,

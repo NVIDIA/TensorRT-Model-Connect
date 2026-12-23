@@ -161,3 +161,26 @@ def test_tiny_bf16_engines(tiny):
     assert torch.isfinite(logits).all()
     assert cosine(features, tiny["features"]) > 0.999
     assert cosine(logits, tiny["logits"]) > 0.999
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16", quantization="fp8")
+def test_tiny_fp8_engines(tiny):
+    import json
+
+    import tensorrt as trt
+    import torch
+
+    from families.glm4v.quantization import FP8_E4M3_MAX, QuantContext
+
+    scales = {name: value / FP8_E4M3_MAX for name, value in tiny["amax"].items()}
+    assert len(scales) == 12
+    features, logits, plan = run_variant(tiny, "bf16", quant=QuantContext(scales))
+    assert torch.isfinite(logits).all()
+    assert cosine(features, tiny["features"]) > 0.999
+    assert cosine(logits, tiny["logits"]) > 0.99
+    engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
+    layers = json.loads(
+        engine.create_engine_inspector().get_engine_information(trt.LayerInformationFormat.JSON)
+    )["Layers"]
+    assert any("fp8" in json.dumps(layer).lower() for layer in layers)

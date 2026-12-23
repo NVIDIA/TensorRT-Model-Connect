@@ -3,7 +3,7 @@
 """Pinned GLM-4.1V checkpoint through the native abstract multimodal Task.
 
 Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
-Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 and quantized
 bundles, whose rounding can flip a near tie) passes when every native token is within that margin
 of the FP32 model's largest logit given the same image and the bundle's own earlier tokens, the
 image features keep ``vision_cosine_min`` cosine similarity, and the text engine's
@@ -527,7 +527,7 @@ def _check_case(case_name, tmp_path):
 
 
 def _near_greedy(tmp_path, processor, actual, requests, gaps, metrics, case):
-    """A bf16 bundle: every native token near the FP32 greedy choice, image
+    """A bf16 or quantized bundle: every native token near the FP32 greedy choice, image
     features and teacher-forced logits close to the FP32 model."""
     eos = {151329, 151336, 151338, 151348}
     largest = max(max(values) for values in gaps)
@@ -587,4 +587,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 @pytest.mark.gpu
 @covers_variant(precision="bf16")
 def test_official_checkpoint_bf16_e2e(case_name, tmp_path):
+    _check_case(case_name, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16", quantization="fp8")
+def test_official_checkpoint_fp8_e2e(case_name, tmp_path):
     _check_case(case_name, tmp_path)
