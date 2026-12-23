@@ -19,8 +19,8 @@ def test_only_plbart_conditional_generation_resolves():
     assert support is not None
     assert support.default_task == "conditional_text_generation"
     assert support.tasks == ("conditional_text_generation",)
-    assert support.default_precision == "fp32"
-    assert support.variants == (Variant("fp32"),)
+    assert support.default_precision == "fp16"
+    assert support.variants == (Variant("fp16"), Variant("fp32"))
 
     for rejected in (
         {"model_type": "bart", "architectures": ["BartForConditionalGeneration"]},
