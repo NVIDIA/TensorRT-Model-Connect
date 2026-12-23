@@ -1,12 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned BLIP-2 native image/question generation and processor parity."""
+"""Pinned BLIP-2 native image/question generation and processor parity.
+
+Unquantized bundles must reproduce the Transformers FP32 greedy tokens exactly.
+A quantized bundle (``quantization`` in its manifest) is checked against the
+FP32 model with the bounds of ``thresholds/<case>.json``: the FP32 model, forced
+through the native tokens, must rank each native token within
+``near_tie_logit_tolerance`` of its top logit, and the bundle's engines, run on
+the reference answer, must give a mean KL divergence and a lowest logit cosine
+within ``teacher_forced_kl_mean`` and ``teacher_forced_cosine_min``.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 from functools import cache
 from pathlib import Path
@@ -20,6 +30,7 @@ FAMILY = "blip2"
 TASKS = frozenset({"images_text_to_text"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
+THRESHOLD_ROOT = TEST_ROOT / "thresholds"
 
 
 def _case_index() -> dict[str, tuple[Path, dict, dict]]:
@@ -255,6 +266,107 @@ def _run_json(
         return payloads[0]
 
 
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_logits(bundle: Path, pixel_values, ids: list[int], positions: range):
+    """Logits of the bundle's engines at ``positions``, with inputs laid out like the runtime."""
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    length, width = config["sequence_length"], config["hidden_size"]
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    stream = torch.cuda.current_stream().cuda_stream
+    engines = []
+
+    def run(plan, tensors):
+        engines.append(runtime.deserialize_cuda_engine(_read_section(bundle, plan)))
+        context = engines[-1].create_execution_context()
+        for name, tensor in tensors.items():
+            context.set_tensor_address(name, tensor.data_ptr())
+        return context
+
+    features = torch.empty(config["image_sequence"], width, device="cuda")
+    pixels = pixel_values.float().contiguous()
+    vision = run("vision.plan", {"pixel_values": pixels, "image_features": features})
+    assert vision.execute_async_v3(stream)
+    assert len(ids) <= length
+    token_ids = torch.full((length,), config["pad_id"], dtype=torch.int32, device="cuda")
+    token_ids[: len(ids)] = torch.tensor(ids, dtype=torch.int32)
+    valid = torch.zeros(length, dtype=torch.int32, device="cuda")
+    valid[: len(ids)] = 1
+    image_mask = (token_ids == config["image_id"]).float()[:, None].contiguous()
+    rows = torch.zeros(length, width, device="cuda")
+    rows[image_mask[:, 0] > 0] = features
+    last = torch.zeros(1, dtype=torch.int32, device="cuda")
+    logits = torch.empty(1, config["vocab_size"], device="cuda")
+    decoder = run(
+        "decoder.plan",
+        {
+            "input_ids": token_ids,
+            "attention_mask": valid,
+            "image_rows": rows,
+            "image_mask": image_mask,
+            "last_index": last,
+            "logits": logits,
+        },
+    )
+    result = []
+    for position in positions:
+        last.fill_(position)
+        assert decoder.execute_async_v3(stream)
+        result.append(logits[0].clone())
+    torch.cuda.synchronize()
+    return torch.stack(result)
+
+
+def _quantized_comparison(reference, inputs, bundle, native_ids, expected_ids, thresholds):
+    """Near-tie gaps of the native tokens and teacher-forced engine metrics, against FP32."""
+    import torch
+
+    prompt = inputs.input_ids[0].tolist()
+
+    def reference_logits(ids):
+        tokens = torch.tensor([ids], device="cuda")
+        with torch.no_grad():
+            return (
+                reference(
+                    pixel_values=inputs.pixel_values,
+                    input_ids=tokens,
+                    attention_mask=torch.ones_like(tokens),
+                )
+                .logits[0]
+                .float()
+            )
+
+    forced = reference_logits(prompt + native_ids[:-1])[len(prompt) - 1 :]
+    chosen = forced[torch.arange(len(native_ids)), torch.tensor(native_ids)]
+    gaps = (forced.max(-1).values - chosen).tolist()
+    sequence = prompt + expected_ids
+    # From the BOS row (after the image rows) to the row that predicts the last answer token.
+    positions = range(prompt.index(reference.config.text_config.bos_token_id), len(sequence) - 1)
+    expected = reference_logits(sequence)[positions.start : positions.stop]
+    actual = _engine_logits(bundle, inputs.pixel_values, sequence, positions)
+    assert torch.isfinite(actual).all(), "quantized engine logits are nonfinite"
+    log_expected = torch.log_softmax(expected.double(), -1)
+    log_actual = torch.log_softmax(actual.double(), -1)
+    kl = float((log_expected.exp() * (log_expected - log_actual)).sum(-1).mean())
+    cosine = float(torch.nn.functional.cosine_similarity(actual, expected, dim=-1).min())
+    return [
+        ("largest_gap", max(gaps), "<=", thresholds["near_tie_logit_tolerance"]),
+        ("teacher_forced_kl_mean", kl, "<=", thresholds["teacher_forced_kl_mean"]),
+        ("teacher_forced_cosine_min", cosine, ">=", thresholds["teacher_forced_cosine_min"]),
+    ]
+
+
 @pytest.fixture
 def strict_reference_math():
     import torch
@@ -400,6 +512,38 @@ def test_official_checkpoint_e2e(case_name, tmp_path, strict_reference_math):
             str(case["max_new_tokens"]),
         )
         record_evidence("inputs", {"question": question, "image": path})
+        if manifest.get("quantization") not in (None, "none"):
+            thresholds = json.loads((THRESHOLD_ROOT / f"{case_name}.json").read_text())[
+                "threshold_overrides"
+            ]
+            record_evidence("thresholds", thresholds)
+            record_evidence("native", payload)
+            with evidence_stage("comparison"):
+                checks = _quantized_comparison(
+                    reference, inputs, bundle, payload["token_ids"], expected_ids, thresholds
+                )
+            results = [
+                {
+                    "name": name,
+                    "actual": actual,
+                    "operator": operator,
+                    "expected": bound,
+                    "passed": actual <= bound if operator == "<=" else actual >= bound,
+                }
+                for name, actual, operator, bound in checks
+            ]
+            _record_comparison(
+                tmp_path,
+                f"quantized-{len(expected_ids)}-{len(payload['token_ids'])}",
+                payload,
+                {"token_ids": expected_ids, "text": expected_text},
+                results,
+            )
+            print(f"BLIP-2 {question!r}: {payload['text']!r} vs {expected_text!r}, {results}")
+            with evidence_stage("comparison"):
+                assert payload["text"].strip()
+                assert all(result["passed"] for result in results), results
+            continue
         record_evidence("thresholds", {"token_ids": "exact equality", "text": "exact equality"})
         record_evidence("native", payload)
         record_evidence(
