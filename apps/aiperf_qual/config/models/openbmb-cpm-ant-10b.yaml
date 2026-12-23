@@ -1,9 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# CpmAntTokenizer requires rjieba declared in families/cpmant/requirements.txt.
+# CpmAntTokenizer requires rjieba and Transformers 5.x's causal wrapper misties lm_head;
+# use the family reference adapter matching families/cpmant/tests/test_e2e.py.
 reference:
+  adapter: families/cpmant/reference/adapter.py
   requirements: families/cpmant/requirements.txt
+  precision: fp32
+  mode: eager
 
 # The CPM-Ant 10B bundle compiles with max_sequence_length=128 and its native Task declares only
 # max_new_tokens and requires pretokenized token_ids rather than raw prompt strings.
