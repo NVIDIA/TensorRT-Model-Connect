@@ -16,6 +16,10 @@ def _numpy_type(tensor):
 def _conv(network, x, weights, key, *, stride=1, padding=0, groups=1, transpose=False):
     kernel = weights[key + ".weight"]
     bias = weights.get(key + ".bias")
+    # FP8 builds pass ``quantization.QuantizedWeights``, which carries the FP8 convolutions.
+    quant = getattr(weights, "quant", None)
+    if quant is not None and quant.should_quantize(key):
+        return quant.convolution(network, x, key, bias, stride=stride, padding=padding)
     output_channels = kernel.shape[1 if transpose else 0]
     add = network.add_deconvolution_nd if transpose else network.add_convolution_nd
     layer = add(

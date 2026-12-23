@@ -35,6 +35,17 @@ def test_reference_checks_detect_geometry_score_and_count_errors():
     } == {"detection_count"}
 
 
+def test_fp8_bounds_allow_fp8_rounding_but_not_broken_scales():
+    boxes = [
+        {"box": [20, 10 + i * 30, 100, 30 + i * 30], "label": 0, "score": 0.9} for i in range(3)
+    ]
+    rounded = [{**boxes[0], "score": 0.87}, *boxes[1:]]
+    assert not all(check["passed"] for check in _comparison(rounded, boxes))
+    assert all(check["passed"] for check in _comparison(rounded, boxes, "fp8"))
+    broken = [{**boxes[0], "score": 0.85}, *boxes[1:]]
+    assert not all(check["passed"] for check in _comparison(broken, boxes, "fp8"))
+
+
 def test_ambiguous_boxes_match_in_either_detection_order():
     def box(start, score=0.9):
         return {"box": [start, 10, start + 100, 30], "label": 0, "score": score}
