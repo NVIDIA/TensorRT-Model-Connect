@@ -20,8 +20,24 @@ from tools.variant_coverage import covers_variant
 
 FAMILY = "longcat_image"
 TEST_ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((TEST_ROOT / "manifests/longcat-image-edit.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [json.loads(path.read_text(encoding="utf-8")) for path in sorted((TEST_ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+assert len(CASES) == sum(len(manifest["testcases"]) for manifest in MANIFESTS)
+MANIFEST_NAMES = {name: manifest["name"] for name, (manifest, _) in CASES.items()}
+# One pinned cat-to-dog replay: BF16 native scored 28.38 dB against Diffusers.
+# Returning the source scored 15.62 dB and had zero gain over itself.
+# Quantized cases: the same replay against the unquantized build on the same GPU (B200 / B300).
+CALIBRATION = {
+    "longcat-image-edit-cat-to-dog": "1 pinned replay; measured 28.38 dB native and 15.62 dB unchanged-input control",
+    "longcat-image-edit-fp8-cat-to-dog": (
+        "1 pinned replay; FP8 measured 29.98 / 31.80 dB against the unquantized build; activation scales"
+        " x0.3 measured 24.03 / 23.02 dB, x0.1 failed the Diffusers bound (12.23 / 11.83 dB)"
+    ),
+    "longcat-image-edit-nvfp4-cat-to-dog": (
+        "1 pinned replay; NVFP4 measured 29.21 / 30.54 dB against the unquantized build; activation"
+        " scales x0.3 measured 22.42 and 24.36 dB (B300, two builds), x0.1 failed the Diffusers bound (11.60 dB)"
+    ),
+}
 
 
 def _terms(config, name):
@@ -37,8 +53,10 @@ def _require_selection(case_name, request):
     cases = _terms(request.config, "--e2e-testcase")
     if not models and not cases:
         pytest.skip("direct E2E requires an explicit selector")
-    broad_selection = not models or bool(models & {FAMILY, MANIFEST["name"]})
-    model_cases = set(CASES) if broad_selection else models & CASES.keys()
+    broad_selection = not models or FAMILY in models
+    model_cases = set(CASES) if broad_selection else {
+        name for name in CASES if name in models or MANIFEST_NAMES.get(name) in models
+    }
     if models and not model_cases:
         pytest.skip("not selected")
     if cases:
@@ -64,11 +82,11 @@ def _required_path(value: str | None, label: str) -> Path:
     return path
 
 
-def _model_dir():
+def _model_dir(manifest):
     from huggingface_hub import snapshot_download
 
     return Path(snapshot_download(
-        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True,
+        repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True,
     ))
 
 
@@ -78,6 +96,22 @@ def _pixels(path):
     with Image.open(path) as image:
         assert image.mode == "RGB"
         return np.array(image)
+
+
+def _build(model, bundle, manifest, quantization):
+    h, w = manifest["image_height"], manifest["image_width"]
+    build(BuildRequest(model_dir=model, output_path=bundle, family=FAMILY, task=manifest["task"],
+                       precision=manifest["precision"], tensor_parallel_size=manifest["tensor_parallel_size"],
+                       image_height=h, image_width=w, quantization=quantization))
+
+
+def _generate(binary, runtime, bundle, source, case, replay, output):
+    command = [
+        str(binary), "generate-image", str(bundle), "--runtime-root", str(runtime), "--image", str(source),
+        "--prompt", case["prompt"], "--output", str(output), "--initial-latents-raw", str(replay),
+        "--set", f"num_steps={case['num_inference_steps']}", "--set", f"guidance_scale={case['guidance_scale']}",
+    ]
+    subprocess.run(command, check=True, timeout=1800)
 
 
 def _psnr(actual, expected):
@@ -110,18 +144,17 @@ def test_e2e(case_name, request, tmp_path):
     _require_selection(case_name, request)
     import torch
 
-    case = CASES[case_name]
+    manifest, case = CASES[case_name]
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
-    model = _model_dir()
+    model = _model_dir(manifest)
     source = tmp_path / "model-input.png"
     shutil.copyfile(model / case["image"], source)
-    h, w = MANIFEST["image_height"], MANIFEST["image_width"]
+    h, w = manifest["image_height"], manifest["image_width"]
     assert _pixels(source).shape == (h, w, 3)
-    bundle = tmp_path / MANIFEST["bundle"]
-    build(BuildRequest(model_dir=model, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
-                       precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                       image_height=h, image_width=w))
+    bundle = tmp_path / manifest["bundle"]
+    quantization = manifest.get("quantization")
+    _build(model, bundle, manifest, quantization)
     generator = torch.Generator("cpu").manual_seed(case["seed"])
     # Identical packed replay values reach the TensorRT Task and Diffusers.
     noise = torch.randn((1, (h // 16) * (w // 16), 64), generator=generator, dtype=torch.bfloat16).float().numpy()
@@ -135,12 +168,16 @@ def test_e2e(case_name, request, tmp_path):
     })
 
     native = tmp_path / "native.png"
-    command = [
-        str(binary), "generate-image", str(bundle), "--runtime-root", str(runtime), "--image", str(source),
-        "--prompt", case["prompt"], "--output", str(native), "--initial-latents-raw", str(replay),
-        "--set", f"num_steps={case['num_inference_steps']}", "--set", f"guidance_scale={case['guidance_scale']}",
-    ]
-    subprocess.run(command, check=True, timeout=1800)
+    _generate(binary, runtime, bundle, source, case, replay, native)
+    unquantized = None
+    if quantization is not None:
+        # The quantization error alone: the same replay through the unquantized build on this GPU.
+        bundle.unlink()
+        baseline = tmp_path / "unquantized.bundle"
+        _build(model, baseline, manifest, None)
+        unquantized = tmp_path / "unquantized.png"
+        _generate(binary, runtime, baseline, source, case, replay, unquantized)
+        baseline.unlink()
     reference = tmp_path / "reference.png"
     _reference(model, source, case, reference, noise)
     native_rgb, reference_rgb = _pixels(native), _pixels(reference)
@@ -149,24 +186,27 @@ def test_e2e(case_name, request, tmp_path):
     no_edit_psnr = _psnr(_pixels(source), reference_rgb)
     path = TEST_ROOT / "thresholds" / f"{case_name}.json"
     thresholds = json.loads(path.read_text(encoding="utf-8"))["threshold_overrides"]
-    # One pinned cat-to-dog replay: native scored 28.38 dB against Diffusers.
-    # Returning the source scored 15.62 dB and had zero gain over itself.
-    calibration = "1 pinned replay; measured 28.38 dB native and 15.62 dB unchanged-input control"
+    calibration = CALIBRATION[case_name]
     checks = [
-        ("psnr_db", "Native vs Diffusers PSNR (dB)", native_psnr, thresholds["min_psnr_db"]),
+        ("psnr_db", "Native vs Diffusers PSNR (dB)", native_psnr, thresholds["min_psnr_db"],
+         "independent_reference"),
         ("no_edit_margin_db", "PSNR gain over returning the unchanged input (dB)",
-         native_psnr - no_edit_psnr, thresholds["min_no_edit_margin_db"]),
+         native_psnr - no_edit_psnr, thresholds["min_no_edit_margin_db"], "independent_reference"),
     ]
+    if unquantized is not None:
+        checks.append(("unquantized_psnr_db", "Native vs the unquantized native build PSNR (dB)",
+                       _psnr(native_rgb, _pixels(unquantized)), thresholds["min_unquantized_psnr_db"], "contract"))
+        record_evidence("unquantized", {"image": unquantized})
     record_evidence("native", {"image": native})
     record_evidence("reference", {"image": reference, "implementation": "Diffusers LongCatImageEditPipeline"})
     record_evidence("reference_comparison", {
         "label": "Image edit from the same source and replay", "calibration": calibration,
         "scope": "independent_reference", "enforced": True, "native": native, "reference": reference,
         "checks": [
-            {"name": name, "label": label, "scope": "independent_reference",
+            {"name": name, "label": label, "scope": scope,
              "actual": actual, "operator": ">=", "expected": threshold, "passed": actual >= threshold}
-            for name, label, actual, threshold in checks
+            for name, label, actual, threshold, scope in checks
         ],
     })
-    for _, label, actual, threshold in checks:
+    for _, label, actual, threshold, _ in checks:
         assert actual >= threshold, f"{label}: {actual:.3f} < {threshold:.3f} ({calibration})"

@@ -76,7 +76,8 @@ def _single(graph, hidden, time, cos, sin, index):
     x = _modulate(graph, hidden, shift, scale)
     attention = _attention(graph, _project_qkv(graph, x, block + ".attn"), cos, sin)
     mlp = graph.gelu(graph.linear(x, block + ".proj_mlp", 4 * WIDTH), approximate=True)
-    projected = graph.linear(graph.concat([attention, mlp], -1), block + ".proj_out", WIDTH)
+    # FP8 builds keep the attention columns of proj_out in BF16 (no FP8 Quantize right after attention).
+    projected = graph.split_linear(attention, mlp, block + ".proj_out", WIDTH)
     return _residual(graph, hidden, projected, gate)
 
 
