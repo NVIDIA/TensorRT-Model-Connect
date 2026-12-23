@@ -14,4 +14,5 @@ def test_pipeline_has_one_owner():
     assert [(variant.precision, variant.quantization) for variant in support.variants] == [
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     ]
