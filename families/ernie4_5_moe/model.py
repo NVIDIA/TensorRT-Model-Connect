@@ -90,12 +90,13 @@ def load_weights(directory, cfg, precision="fp32"):
     return weights
 
 
-def build_engine(weights, cfg, length, stream, verbose=False, *, precision="fp32"):
+def build_engine(weights, cfg, length, stream, verbose=False, quant=None, *, precision="fp32"):
     """Build the one-token decode engine.
 
     ``precision`` ``bf16`` runs the projections, the experts and ``lm_head`` as bf16 GEMMs
     (``weights`` from ``load_weights(..., "bf16")``); the residual stream, the norms, the
-    router, attention and the KV cache stay fp32 in both precisions.
+    router, attention and the KV cache stay fp32 in both precisions. ``quant`` is the FP8
+    expert context of a quantized build; its Dequantize and expert matmuls run in ``precision``.
     """
     import torch
     from transformers import Ernie4_5_MoeConfig
@@ -109,6 +110,9 @@ def build_engine(weights, cfg, length, stream, verbose=False, *, precision="fp32
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keeps per-layer tactic names in the plan so the FP8 GEMMs can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     width, heads, kv, dim = (
         cfg[k] for k in ("hidden_size", "num_attention_heads", "num_key_value_heads", "head_dim")
     )
@@ -309,12 +313,35 @@ def build_engine(weights, cfg, length, stream, verbose=False, *, precision="fp32
         total = op(total, const(np.array([[cfg["moe_norm_min"]]])), trt.ElementWiseOperation.MAX)
         scores = reshape(op(scores, total, trt.ElementWiseOperation.DIV), (top, 1, 1))
         starts = expert_starts(expert_ids)
-        up = selected(weight(prefix + ".mlp.experts.gate_up"), starts)
-        down = selected(weight(prefix + ".mlp.experts.down"), starts)
-        projected = matmul(reshape(normal, (1, 1, width)), up)
+        fp8 = None if quant is None else quant.experts.get(layer)
+        compute = trt.bfloat16 if precision == "bf16" else trt.float32
+        if fp8 is None:
+            up = selected(weight(prefix + ".mlp.experts.gate_up"), starts)
+        else:
+            up = quant.dequantize_weight(
+                net,
+                selected(quant.weight_grid(net, fp8["gate_up"]), starts),
+                fp8["gate_up"],
+                compute,
+            )
+        if fp8 is None or fp8["down"] is None:
+            down = selected(weight(prefix + ".mlp.experts.down"), starts)
+        else:
+            down = quant.dequantize_weight(
+                net, selected(quant.weight_grid(net, fp8["down"]), starts), fp8["down"], compute
+            )
+        inner_input = reshape(normal, (1, 1, width))
+        if fp8 is not None:
+            inner_input = quant.activation(
+                net, cast(inner_input, compute), fp8["gate_up"].input_scale
+            )
+        projected = matmul(inner_input, up)
         gate = net.add_slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1)).get_output(0)
         value = net.add_slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1)).get_output(0)
-        result = matmul(mul(silu(gate), value), down)
+        inner = mul(silu(gate), value)
+        if fp8 is not None and fp8["down"] is not None:
+            inner = quant.activation(net, cast(inner, compute), fp8["down"].input_scale)
+        result = matmul(inner, down)
         merged = net.add_reduce(mul(result, scores), trt.ReduceOperation.SUM, 1, False).get_output(
             0
         )
@@ -339,7 +366,6 @@ def build(request, writer):
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.dynamic_kv_cache
         or request.image_height is not None
@@ -352,11 +378,18 @@ def build(request, writer):
         )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("ernie4_5_moe does not support max_prefill_tokens")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(
+            f"Ernie4_5_Moe supports quantization none or fp8, not {quantization!r}"
+        )
     directory = Path(request.model_dir)
     from transformers import Ernie4_5_MoeConfig
 
     reference_config = Ernie4_5_MoeConfig.from_pretrained(directory)
     cfg = reference_config.to_dict()
+    if cfg.get("quantization_config") is not None:
+        raise ValueError("ERNIE MoE prequantized checkpoints are not supported")
     cfg["num_experts"] = reference_config.num_experts
     cfg["num_experts_per_tok"] = reference_config.num_experts_per_tok
     cfg["head_dim"] = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
@@ -379,13 +412,14 @@ def build(request, writer):
     tokenizer = AutoTokenizer.from_pretrained(directory)
     writer.set_header(family="ernie4_5_moe", task=request.task, backend=request.backend)
     with writer.open_section("model.plan") as section:
+        weights = load_weights(directory, cfg, request.precision)
+        quant = None
+        if quantization == "fp8":
+            from .quantization import quantize_ernie4_5_moe_fp8
+
+            quant = quantize_ernie4_5_moe_fp8(cfg, weights)
         build_engine(
-            load_weights(directory, cfg, request.precision),
-            cfg,
-            length,
-            section,
-            request.verbose,
-            precision=request.precision,
+            weights, cfg, length, section, request.verbose, quant, precision=request.precision
         )
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
