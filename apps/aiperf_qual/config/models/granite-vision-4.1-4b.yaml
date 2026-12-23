@@ -4,7 +4,8 @@
 reference:
   requirements: families/granite4_vision/requirements.txt
 
-# Granite 4 Vision's runtime accepts temperature=1.0 with top_k=1 as its greedy setting.
+# Granite 4 Vision's runtime accepts 384x384 RGB images with temperature=1.0 and top_k=1 (greedy).
 absolute:
   - name: ocrbench
+    letterbox: {image: [384, 384]}
     request: {enable_thinking: null, temperature: 1.0, top_k: 1, top_p: 1.0}

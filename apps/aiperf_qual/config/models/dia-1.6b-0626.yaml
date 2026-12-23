@@ -6,3 +6,35 @@ reference:
   requirements: families/dia/requirements.txt
   precision: fp32
   mode: eager
+
+# Dia requires explicit [S1]/[S2] speaker tags on both TRTMC and the native reference; plain untagged
+# SeedTTS prompts produce silence on both sides.
+supplementary: []
+absolute: [dia_audio_parity]
+benchmarks:
+  dia_audio_parity:
+    suite: dia-dialogue-audio-parity
+    metric: audio_parity
+    gate:
+      min_duration_ratio: 0.95
+      max_duration_ratio: 1.05
+      min_rms_ratio: 0.85
+      max_rms_ratio: 1.15
+      max_log_spectral_distance: 2.0
+    suite_definition:
+      suite: dia-dialogue-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: hello
+            request: {prompt: "[S1] Hello! It is great to see you today.", max_new_tokens: 128}
+          - id: weather
+            request: {prompt: "[S1] The weather is clear and bright this morning. [S2] Yes, let us go for a walk.", max_new_tokens: 128}
+          - id: train
+            request: {prompt: "[S1] The express train arrives at platform seven in five minutes.", max_new_tokens: 128}
+          - id: music
+            request: {prompt: "[S1] She played a short melody on the acoustic piano.", max_new_tokens: 128}
+      selection: {method: first, count: 4}
+performance:
+  suite: {from_benchmark: dia-dialogue-audio-parity}

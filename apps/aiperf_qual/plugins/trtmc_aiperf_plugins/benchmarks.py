@@ -87,7 +87,9 @@ def _token_counter(environ: Mapping[str, str]) -> Callable[[BenchmarkProblem], i
             revision=revision,
             trust_remote_code=environ.get("TRTMC_ACCURACY_TRUST_REMOTE_CODE") == "1",
         )
-    except (ValueError, TypeError, ImportError, ModuleNotFoundError, RuntimeError):
+    except Exception as error:
+        if isinstance(error, OSError):
+            raise
         # Orchestrator environments may lack family-specific slow/remote tokenizer packages
         # (sentencepiece, xlstm, custom modules). On non-chat plain completion routes, fall back
         # deterministically to cached raw tokenizer.json or a strict 1-token-per-byte upper bound

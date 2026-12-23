@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Fuyu's native Task runs greedy decoding and declares no temperature config.
+# Fuyu's native Task runs greedy decoding and declares neither temperature nor top_k.
 absolute:
   - name: ocrbench
-    request: {enable_thinking: null, temperature: null}
+    request: {enable_thinking: null, temperature: null, top_k: null}

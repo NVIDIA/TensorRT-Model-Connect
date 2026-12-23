@@ -26,7 +26,6 @@ _PRETOKENIZED_PROFILES = (
 
 _TRUST_REMOTE_CODE_PROFILES = {
     "chinese-babylm-nanochat-d22-step10000": None,
-    "hyperclovax-seed-think-14b": "families/hyperclovax/requirements.txt",
     "llada2.1-mini": "families/llada2_moe/requirements.txt",
     "minicpm3-4b": "families/minicpm3/tests/requirements.txt",
     "vela3-fast-backbone": None,

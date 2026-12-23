@@ -70,8 +70,10 @@ def _testcase_control_defaults(
     testcase = _select_testcase(model, case_name)
     raw: dict[str, Any] = {}
     sources: list[Mapping[str, Any]] = []
-    if operation == "generate_image" and isinstance(
-        getattr(model, "build_settings", None), Mapping
+    if (
+        operation == "generate_image"
+        and getattr(model, "task", None) != "images_text_to_image_edit"
+        and isinstance(getattr(model, "build_settings", None), Mapping)
     ):
         sources.append(model.build_settings)
     sources.append(testcase)

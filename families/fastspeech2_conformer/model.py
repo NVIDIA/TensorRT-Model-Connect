@@ -113,11 +113,24 @@ def build(request, writer):
                 )
             elif tagger_zip.is_file():
                 with zipfile.ZipFile(tagger_zip) as archive:
+                    names = [m.filename for m in archive.infolist() if m.filename]
+                    has_prefix = all(
+                        n == "averaged_perceptron_tagger_eng"
+                        or n.startswith("averaged_perceptron_tagger_eng/")
+                        for n in names
+                    )
+                    extract_root = (
+                        tagger_root
+                        if has_prefix
+                        else (tagger_root / "averaged_perceptron_tagger_eng")
+                    )
+                    extract_root.mkdir(parents=True, exist_ok=True)
+                    resolved_extract = extract_root.resolve()
                     for member in archive.infolist():
-                        target = (tagger_root / member.filename).resolve()
-                        if not target.is_relative_to(tagger_root):
+                        target = (resolved_extract / member.filename).resolve()
+                        if not target.is_relative_to(resolved_extract):
                             raise ValueError(f"unsafe NLTK archive entry: {member.filename}")
-                    archive.extractall(tagger_root)
+                    archive.extractall(resolved_extract)
             nltk.data.path.insert(0, str(tmp_root))
             added_nltk_path = True
         try:

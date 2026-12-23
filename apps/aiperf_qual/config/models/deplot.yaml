@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/deplot/reference/adapter.py
+  precision: fp32
+  mode: eager
+
+# DePlot's compiled header raster is fixed to the published chart-to-table question.
+absolute:
+  - name: ocrbench_text
+    request:
+      prompt: "Generate underlying data table of the figure below:"
+      max_new_tokens: 128
+      temperature: 0.0

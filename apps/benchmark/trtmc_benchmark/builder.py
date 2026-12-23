@@ -645,8 +645,9 @@ def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path
         target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(target.name + ".partial")
         try:
+            request = urllib.request.Request(url, headers={"User-Agent": "trtmc-benchmark/1.0"})
             with (
-                urllib.request.urlopen(url, timeout=600) as response,
+                urllib.request.urlopen(request, timeout=600) as response,
                 open(partial, "wb") as handle,
             ):
                 content_length_hdr = (
