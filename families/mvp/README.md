@@ -48,3 +48,39 @@ one row is above 10%. Mean token cosine is 0.99999, lowest 0.985. The largest
 activation (the `fc2` output, about 3,300) stays far below the fp16 range, and
 no output is non-finite on random, repeated and single-token inputs. The fp16
 E2E case measured at most 0.018 (bound 0.05).
+
+## FP8 study (not shipped)
+
+`--quantization fp8` is not offered. No FP8 or NVFP4 checkpoint of MVP exists,
+so an FP8 (W8A8) build self-quantized from the checkpoint was measured on
+TensorRT 11.5: q/k/v (one shared input scale), the attention output projection,
+`fc1` and `fc2` of all 12 encoder layers; FP8 e4m3 weights with one scale per
+output channel; static per-tensor input scales (`max(abs(input)) / 448` over 160
+cnn_dailymail articles cut to 64 tokens and 32 cut to 512 tokens, no scale above
+20 times the median of its kind); fp16 Dequantize. All 48 GEMMs of the plan take
+FP8 inputs and FP8 weights.
+
+Engine time against the fp16 default (16 / 64 tokens, default profile):
+
+| GPU | fp16 (default) | FP8 | speed |
+|---|---|---|---|
+| B200 | 0.37 / 0.38 ms | 0.32 / 0.33 ms | 1.14x / 1.16x |
+| B300 | 0.37 / 0.37 ms | 0.39 / 0.39 ms | 0.93x / 0.95x |
+
+With a 512-token profile FP8 is 1.21x / 1.30x faster at 128 / 512 tokens on
+B200 and 1.14x / 1.27x on B300. The plan is 247 MiB instead of 391 MiB.
+
+Quality against the float32 Transformers encoder on the same 128 paragraphs
+(7,367 token rows; same on both GPUs):
+
+| Build | typical row (median relative L2) | rows above 0.1 | rows above 1.0 | mean cosine | lowest cosine |
+|---|---|---|---|---|---|
+| fp16 (default) | 0.002 to 0.003 | 0 to 1 | 0 | 0.99999 | 0.985 |
+| FP8 | 0.062 | 344 | 7 | 0.9964 | 0.27 |
+
+The worst rows are punctuation tokens. Leaving q/k/v, the attention output,
+`fc1` or `fc2` (or both `fc2` and the attention output) in fp16, or the first or
+last layers, keeps the worst row between 1.19 and 1.29. FP8 is not shipped: it
+turns a few token features into different vectors and is not faster on B300 at
+the default profile; the smaller plan does not make up for that. NVFP4 was not
+measured.
