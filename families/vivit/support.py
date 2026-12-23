@@ -9,5 +9,9 @@ describe = family_support(
     tasks=("video_classification",),
     default_task="video_classification",
     default_precision="fp16",
-    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+        Variant(precision="fp16", quantization="fp8"),
+    ),
 )
