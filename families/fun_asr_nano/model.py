@@ -20,12 +20,22 @@ WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
 
 class Graph:
     def __init__(
-        self, network, config, weights, frames=67, capacity=512, debug=False, precision="fp32"
+        self,
+        network,
+        config,
+        weights,
+        frames=67,
+        capacity=512,
+        debug=False,
+        precision="fp32",
+        quant=None,
     ):
         self.n, self.c, self.w = network, config, weights
         self.frames, self.capacity, self.debug = frames, capacity, debug
         self.storage = []
         self.work = WORK_TYPES[precision]
+        # FP8 projections (quantization.FunAsrNanoQuantContext) or None.
+        self.quant = quant
 
     def weight(self, name):
         if name not in self.w:
@@ -97,10 +107,13 @@ class Graph:
     def linear(self, x, name, *, require_bias=False):
         w = self.weight(name + ".weight")
         rank = len(x.shape)
-        rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
-        ).get_output(0)
+        if self.quant is not None and self.quant.should_quantize(name):
+            y = self.quant.matmul(self.n, x, name, w)
+        else:
+            rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
+            ).get_output(0)
         if require_bias or name + ".bias" in self.w:
             y = self.add(
                 y, self.constant(self.weight(name + ".bias").reshape((1,) * (rank - 1) + (-1,)))
@@ -315,7 +328,15 @@ class Graph:
 
 
 def compile_engine(
-    weights, config, mode, verbose=False, frames=67, capacity=512, debug=False, precision="fp32"
+    weights,
+    config,
+    mode,
+    verbose=False,
+    frames=67,
+    capacity=512,
+    debug=False,
+    precision="fp32",
+    quant=None,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -323,7 +344,10 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, frames, capacity, debug, precision)
+    if quant is not None:
+        # Kernel names in the plan show that the projections run as FP8 GEMMs.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, frames, capacity, debug, precision, quant)
     if mode == "audio":
         graph.audio()
     elif mode == "text":
@@ -397,8 +421,10 @@ def build(request, writer):
             raise NotImplementedError(f"fun_asr_nano does not support {field}")
     if request.max_sequence_length not in (None, 512):
         raise ValueError("fun_asr_nano supports 512 text positions")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("fun_asr_nano does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("fun_asr_nano supports quantization none or fp8")
+    if request.quantization == "fp8" and request.precision != "bf16":
+        raise ValueError("fun_asr_nano FP8 builds require bf16 precision")
     root = Path(request.model_dir)
     from transformers import FunAsrNanoConfig
 
@@ -430,9 +456,22 @@ def build(request, writer):
         weights = {name: source.get_tensor(name).astype(np.float32) for name in source.keys()}
     if "lm_head.weight" not in weights:
         weights["lm_head.weight"] = weights["model.language_model.embed_tokens.weight"]
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context
+
+        quant = make_quant_context(weights.keys(), config, request.quantization)
     writer.set_header(family="fun_asr_nano", task=request.task, backend=request.backend)
     for mode in ("audio", "text"):
-        plan = compile_engine(weights, config, mode, request.verbose, precision=request.precision)
+        plan = compile_engine(
+            weights,
+            config,
+            mode,
+            request.verbose,
+            precision=request.precision,
+            # Only the decoder projections are quantized.
+            quant=quant if mode == "text" else None,
+        )
         writer.add_bytes(mode + ".plan", plan)
     from .fbank import hamming_window, mel_filters
 

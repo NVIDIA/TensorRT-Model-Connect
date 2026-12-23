@@ -13,7 +13,7 @@ _describe = family_support(
     tasks=("transcription",),
     default_task="transcription",
     default_precision="bf16",
-    variants=(Variant("bf16"), Variant("fp32")),
+    variants=(Variant("bf16"), Variant("bf16", "fp8"), Variant("fp32")),
 )
 
 
