@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 AutoencoderKL encoder and decoder for Marigold."""
+"""AutoencoderKL encoder and decoder for Marigold; the engine inputs and outputs stay FP32."""
 
 import math
 
@@ -76,9 +76,13 @@ def _finish(network, h, weights, prefix):
     return _conv(network, g.add_silu(network, h), weights, f"{prefix}.conv_out")
 
 
-def encode(network, weights, height, width):
+def _to(network, tensor, target):
+    return tensor if tensor.dtype == target else network.add_cast(tensor, target).get_output(0)
+
+
+def encode(network, weights, height, width, work_type=trt.float32):
     image = network.add_input("image", trt.float32, (1, 3, height, width))
-    h = _conv(network, image, weights, "encoder.conv_in")
+    h = _conv(network, _to(network, image, work_type), weights, "encoder.conv_in")
     for i in range(_BLOCKS):
         block = f"encoder.down_blocks.{i}"
         for j in range(2):
@@ -93,14 +97,14 @@ def encode(network, weights, height, width):
     moments = _conv(network, h, weights, "quant_conv", padding=(0, 0))
     # DiagonalGaussianDistribution.mode() takes the mean half of the moments.
     mean = network.add_slice(moments, (0, 0, 0, 0), (1, 4, height // 8, width // 8), (1, 1, 1, 1))
-    latent = mean.get_output(0)
+    latent = _to(network, mean.get_output(0), trt.float32)
     latent.name = "latent"
     network.mark_output(latent)
 
 
-def decode(network, weights, height, width):
+def decode(network, weights, height, width, work_type=trt.float32):
     latent = network.add_input("latent", trt.float32, (1, 4, height // 8, width // 8))
-    h = _conv(network, latent, weights, "post_quant_conv", padding=(0, 0))
+    h = _conv(network, _to(network, latent, work_type), weights, "post_quant_conv", padding=(0, 0))
     h = _conv(network, h, weights, "decoder.conv_in")
     h = _mid_block(network, h, weights, "decoder")
     for i in range(_BLOCKS):
@@ -110,6 +114,6 @@ def decode(network, weights, height, width):
         if i < _BLOCKS - 1:
             h = g.add_resize_nearest(network, h, (h.shape[2] * 2, h.shape[3] * 2))
             h = _conv(network, h, weights, f"{block}.upsamplers.0.conv")
-    image = _finish(network, h, weights, "decoder")
+    image = _to(network, _finish(network, h, weights, "decoder"), trt.float32)
     image.name = "image"
     network.mark_output(image)

@@ -28,14 +28,18 @@ def _norm(network, x, weights, name, *, eps=1e-5):
     return g.add_group_norm(network, x, weights[f"{name}.weight"], weights[f"{name}.bias"], 32, eps)
 
 
-def _embedding(network, timestep, weights):
+def _embedding(network, timestep, weights, work_type):
     half = _CHANNELS[0] // 2
     frequencies = np.exp(-math.log(10000) * np.arange(half, dtype=np.float32) / half)
     table = g.add_constant(network, (1, half), frequencies)
     angle = network.add_elementwise(timestep, table, trt.ElementWiseOperation.PROD).get_output(0)
     cos = network.add_unary(angle, trt.UnaryOperation.COS).get_output(0)
     sin = network.add_unary(angle, trt.UnaryOperation.SIN).get_output(0)
-    h = _linear(network, g.concat(network, [cos, sin], axis=1), weights, "time_embedding.linear_1")
+    # The sinusoid stays FP32; the projections run in the work type.
+    frequency = g.concat(network, [cos, sin], axis=1)
+    if work_type != trt.float32:
+        frequency = network.add_cast(frequency, work_type).get_output(0)
+    h = _linear(network, frequency, weights, "time_embedding.linear_1")
     return _linear(network, g.add_silu(network, h), weights, "time_embedding.linear_2")
 
 
@@ -86,11 +90,14 @@ def _transformer(network, x, context, weights, prefix, heads):
     return g.add_sum(network, x, g.tokens_to_spatial(network, h, height, width))
 
 
-def populate(network, weights, height, width, conditioning):
+def populate(network, weights, height, width, conditioning, work_type=trt.float32):
+    """The UNet in ``work_type`` (fp16 or FP32); the engine input and output stay FP32."""
     h = network.add_input("sample", trt.float32, (1, 12, height, width))
     timestep = network.add_input("timestep", trt.float32, (1, 1))
-    context = g.add_constant(network, (1, 2, 1024), conditioning)
-    embedding = _embedding(network, timestep, weights)
+    if work_type != trt.float32:
+        h = network.add_cast(h, work_type).get_output(0)
+    context = g.add_constant(network, (1, 2, 1024), conditioning, dtype=g.weight_type(h))
+    embedding = _embedding(network, timestep, weights, work_type)
     h = _conv(network, h, weights, "conv_in", padding=(1, 1))
     skips = [h]
     for i, (channels, heads) in enumerate(zip(_CHANNELS, _HEADS, strict=True)):
@@ -119,5 +126,7 @@ def populate(network, weights, height, width, conditioning):
             h = _conv(network, h, weights, f"{block}.upsamplers.0.conv", padding=(1, 1))
     h = g.add_silu(network, _norm(network, h, weights, "conv_norm_out"))
     result = _conv(network, h, weights, "conv_out", padding=(1, 1))
+    if result.dtype != trt.float32:
+        result = network.add_cast(result, trt.float32).get_output(0)
     result.name = "velocity"
     network.mark_output(result)
