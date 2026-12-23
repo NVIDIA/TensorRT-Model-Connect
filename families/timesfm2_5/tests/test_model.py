@@ -47,7 +47,14 @@ def test_checkpoint_ff_names_and_required_query_norm(tmp_path):
 
 def test_unsupported_profiles_fail_before_weights(tmp_path):
     request = BuildRequest(tmp_path, tmp_path / "out.bundle", "timesfm2_5", "time_series_forecast", "fp32")
-    for update in ({"precision": "bf16"}, {"task": "encoding"}, {"tensor_parallel_size": 2},
+    for update in ({"precision": "int8"}, {"task": "encoding"}, {"tensor_parallel_size": 2},
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **update), None)
+
+
+@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+def test_half_precision_forecast_graph(precision):
+    from families.timesfm2_5.tests.math_check import check_forecast_graph
+
+    check_forecast_graph(precision)
