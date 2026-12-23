@@ -38,6 +38,35 @@ same prompt, the FP16 engine matches 605 to 608 of the 617 Transformers FP32
 detections (same label, IoU at least 0.5; the FP32 engine matches 607) with a
 mean IoU of 0.991 to 0.992 (FP32 engine 0.993); no output is non-finite.
 
+## FP8 quantization study (not shipped)
+
+FP8 on top of the FP16 default was measured with TensorRT 11.5 on B200 and B300
+and is not shipped: the detector gets at most 1.05x faster, a request no more
+than 1.03x, and FP8 loses 2x to 3x more detections than FP16 against the
+Transformers FP32 model.
+
+Setup: self-quantized from the checkpoint weights (per-tensor FP8 weights for
+linears, per-output-channel for convolutions), static per-tensor activation
+scales (`amax / 448`, max over 64 COCO images with the 20-class prompt), FP8
+Quantize and Dequantize in front of the layer, FP16 Dequantize. The Swin patch
+embedding, the deformable sampling offsets and attention weights, the heads and
+the text encoder stay FP16. Speed is the GPU time of a 640x640 request with a
+20-class prompt; quality is on 100 other COCO validation images against 617
+Transformers FP32 detections (same label, IoU at least 0.5).
+
+| Quantized layers | Detector B200 / B300 | Request B200 / B300 | Bundle | Matched B200 / B300 | Mean IoU | Mean score error |
+|---|---|---|---|---|---|---|
+| none (FP16) | 1.86 / 1.81 ms | 3.09 / 3.00 ms | 248 MiB | 605-607 / 606-608 | 0.991-0.992 | 0.005 |
+| Swin linears (51) | 1.82 / 1.72 ms | 3.07 / 2.92 ms | 222 MiB | 591 / 590 | 0.985 | 0.012 |
+| AIFI linears and FPN/PAN convolutions (45) | 1.87 / 1.81 ms | 3.01 / 3.00 ms | 237 MiB | 592 / 595 | 0.987-0.989 | 0.010 |
+| Swin, AIFI and FPN/PAN (96) | 1.86 / 1.72 ms | 3.13 / 2.98 ms | 211 MiB | 588 / 589 | 0.983 | 0.014 |
+| Decoder linears (48) | 1.86 / 1.80 ms | 3.11 / 2.99 ms | 241 MiB | 597 / 598 | 0.989 | 0.012 |
+
+The FP8 plans run FP8 GEMMs and convolutions (plan inspector), and no output is
+non-finite. The FP16 GEMMs are already small at 640x640 (the detector takes
+under 2 ms), so the FP8 Quantize kernels cancel most of the gain; only the
+bundle gets up to 15% smaller.
+
 ## Runtime Options
 
 - `score_threshold` (`float`, `[0, 1]`, default `0.3`): minimum sigmoid score.
