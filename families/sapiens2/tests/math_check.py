@@ -3,22 +3,10 @@
 """Upstream register tokens, 2D rotary GQA and pose-head stage comparisons."""
 
 
-def check_stages(precision="fp32", residual_offset=0.0):
-    """Compare every stage of a tiny engine with Transformers FP32.
+def tiny_config():
+    """A 4-layer Sapiens2 pose config with GQA, register tokens and the instance-norm head."""
+    from transformers import Sapiens2Config
 
-    FP32 engines must match each stage to 5e-5. Other precisions return the largest relative
-    L2 error of each stage over the inputs, for the caller to bound. ``residual_offset`` is
-    added to one channel of the class token, so the residual stream holds that value.
-    """
-    import torch
-    import tensorrt as trt
-    from transformers import Sapiens2Config, Sapiens2ForPoseEstimation
-    from families.sapiens2.model import compile_engine
-
-    torch.set_num_threads(8)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.manual_seed(381)
     config = Sapiens2Config(
         image_size=[32, 24],
         patch_size=8,
@@ -43,6 +31,26 @@ def check_stages(precision="fp32", residual_offset=0.0):
         ),
     )
     config._attn_implementation = "eager"
+    return config
+
+
+def check_stages(precision="fp32", residual_offset=0.0):
+    """Compare every stage of a tiny engine with Transformers FP32.
+
+    FP32 engines must match each stage to 5e-5. Other precisions return the largest relative
+    L2 error of each stage over the inputs, for the caller to bound. ``residual_offset`` is
+    added to one channel of the class token, so the residual stream holds that value.
+    """
+    import torch
+    import tensorrt as trt
+    from transformers import Sapiens2ForPoseEstimation
+    from families.sapiens2.model import compile_engine
+
+    torch.set_num_threads(8)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(381)
+    config = tiny_config()
     model = Sapiens2ForPoseEstimation(config).cuda().eval()
     with torch.no_grad():
         model.model.embeddings.cls_token[..., 0] += residual_offset

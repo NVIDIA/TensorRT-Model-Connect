@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from safetensors.numpy import load_file
 import tensorrt as trt
+from .quantization import FORMATS, graph_input_scales, load_activation_scales, quantize_fp8_weight
 
 
 def normalize_weights(raw):
@@ -78,9 +79,12 @@ _NUMPY = {trt.float32: np.float32, trt.float16: np.float16}
 
 
 class Graph:
-    def __init__(self, network, config, weights, debug=False, precision="fp32"):
+    def __init__(self, network, config, weights, debug=False, precision="fp32", fp8=None):
         self.n, self.c, self.w, self.debug = network, config, weights, debug
         self.storage = []
+        # Static FP8 input scale per projection (graph name); the others stay unquantized.
+        self.fp8 = dict(fp8 or {})
+        self.quantized = {}
         # Compute type of the patch embedding, projections, attention and head convolutions.
         # The residual stream and the normalization statistics stay FP32: the stream reaches
         # about 5e3 on real images, where fp16 keeps only two to three significant digits.
@@ -139,14 +143,43 @@ class Graph:
             self.output(x, name)
         return x
 
+    def fp8_input(self, x, scale):
+        """``x`` through one static FP8 Quantize/Dequantize, shared by the GEMMs reading it."""
+        key = (x.name, scale)
+        if key not in self.quantized:
+            factor = self.constant(np.array([scale], np.float32))
+            q = self.n.add_quantize(x, factor, trt.DataType.FP8).get_output(0)
+            self.quantized[key] = self.n.add_dequantize(q, factor, x.dtype).get_output(0)
+        return self.quantized[key]
+
+    def fp8_weight(self, w, dtype):
+        """FP8 e4m3 constant of ``w [out, in]`` with one scale per output channel, dequantized."""
+        packed, scale = quantize_fp8_weight(w)
+        self.storage += [packed, scale]
+        stored = self.n.add_constant(
+            packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+        ).get_output(0)
+        layer = self.n.add_dequantize(stored, self.constant(scale), dtype)
+        layer.axis = 0
+        return layer.get_output(0)
+
     def linear(self, x, name):
         w = self.weight(name + ".weight")
         rank = len(x.shape)
         kind = _NUMPY[x.dtype]
-        rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape), kind)
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
-        ).get_output(0)
+        if name in self.fp8:
+            rhs = self.reshape(self.fp8_weight(w, x.dtype), (1,) * (rank - 2) + w.shape)
+            y = self.n.add_matrix_multiply(
+                self.fp8_input(x, self.fp8[name]),
+                trt.MatrixOperation.NONE,
+                rhs,
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
+        else:
+            rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape), kind)
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
+            ).get_output(0)
         if name + ".bias" in self.w:
             y = self.add(
                 y,
@@ -315,14 +348,20 @@ class Graph:
         self.output(self.conv(x, "decode_head.predictor"), "heatmaps")
 
 
-def compile_engine(config, weights, verbose=False, debug=False, precision="fp32"):
+def compile_engine(config, weights, verbose=False, debug=False, precision="fp32", fp8=None):
+    """Serialize the pose engine; ``fp8`` maps projection names to static FP8 input scales."""
+    if fp8 and precision != "fp16":
+        raise ValueError("sapiens2 FP8 quantization requires precision fp16")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, debug, precision)
+    if fp8:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, debug, precision, fp8)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -351,8 +390,13 @@ def build(request, writer):
             raise NotImplementedError(f"sapiens2 does not support {field}")
     if request.image_height not in (None, 1024) or request.image_width not in (None, 768):
         raise ValueError("sapiens2 requires 1024x768 crops")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("sapiens2 does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"sapiens2 quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
+    if quantization is not None and precision != "fp16":
+        raise ValueError(f"sapiens2 quantization={quantization} requires precision fp16")
     root = Path(request.model_dir)
     from transformers import Sapiens2Config
 
@@ -373,7 +417,12 @@ def build(request, writer):
         or c["head_config"]["conv_kernel_sizes"] != [1, 1, 1]
     ):
         raise ValueError("sapiens2 unsupported patch, attention or head profile")
+    if raw.get("quantization_config") or (root / "hf_quant_config.json").exists():
+        raise ValueError("sapiens2 needs the original checkpoint, not a quantized export")
     weights = normalize_weights(load_file(str(root / "model.safetensors")))
+    fp8 = None
+    if quantization is not None:
+        fp8 = graph_input_scales(c, load_activation_scales(c))
     head = {f"upsample_layers.{i}.convolution": 4 for i in range(2)}
     head.update({f"conv_layers.{i}.convolution": 1 for i in range(3)})
     head["predictor"] = 1
@@ -402,7 +451,9 @@ def build(request, writer):
         ):
             raise ValueError(f"sapiens2 invalid crop normalization {field}")
     writer.set_header(family="sapiens2", task=request.task, backend=request.backend)
-    writer.add_bytes("pose.plan", compile_engine(c, weights, request.verbose, precision=precision))
+    writer.add_bytes(
+        "pose.plan", compile_engine(c, weights, request.verbose, precision=precision, fp8=fp8)
+    )
 
     writer.add_bytes("postprocess.plan", compile_postprocess(verbose=request.verbose))
     writer.add_json(

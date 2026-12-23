@@ -255,6 +255,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 manifest["task"],
                 manifest["precision"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     inputs = tmp_path / "requests.json"

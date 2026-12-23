@@ -1,0 +1,24 @@
+{
+  "name": "sapiens2-pose-1b-fp8",
+  "hf_id": "facebook/sapiens2-pose-1b",
+  "hf_revision": "f5fed8b97b99698d5eea1d14ff0855d0b4c3f000",
+  "family": "sapiens2",
+  "task": "keypoint_detection",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "sapiens2-pose-1b-fp8.bundle",
+  "testcases": [{
+    "name": "sapiens2-pose-1b-fp8",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "score_threshold": 0.0,
+    "preprocess_atol": 0.00005,
+    "keypoint_min_score": 0.3,
+    "keypoint_min_count": 100,
+    "keypoint_atol": 2.0,
+    "score_atol": 0.06,
+    "score_rtol": 0.0001
+  }]
+}
