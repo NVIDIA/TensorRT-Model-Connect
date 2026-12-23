@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a dynamic-shape FP32 TensorRT detector from safetensors."""
+"""Build a dynamic-shape fp16 (default) or FP32 TensorRT detector from safetensors."""
 
 import json
 from pathlib import Path
 
 from .support import validate_model, validate_processor
-from .weights import validate_weight_shapes
+from .weights import rescale_neck, validate_weight_shapes
 
 
 def _read_config(path):
@@ -22,7 +22,21 @@ def _read_config(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
 
 
-def _build_engine(weights, verbose):
+def _engine_weights(weights, precision):
+    """Rescale the neck and cast convolution parameters; batch norms stay FP32 until folded."""
+    import numpy as np
+
+    weights = rescale_neck(weights)
+    if precision == "fp32":
+        return weights
+    norms = {key.rsplit(".", 1)[0] for key in weights if key.endswith(".running_mean")}
+    return {
+        key: value if key.rsplit(".", 1)[0] in norms else value.astype(np.float16)
+        for key, value in weights.items()
+    }
+
+
+def _build_engine(weights, verbose, precision="fp16"):
     import tensorrt as trt
 
     from .graph import build_probability_map
@@ -32,7 +46,13 @@ def _build_engine(weights, verbose):
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, -1, -1))
     constants = []
-    probability = build_probability_map(network, pixels, weights, constants)
+    # Input pixels and the output probability map stay FP32; an fp16 engine casts at both ends.
+    hidden = pixels if precision == "fp32" else network.add_cast(pixels, trt.float16).get_output(0)
+    probability = build_probability_map(
+        network, hidden, _engine_weights(weights, precision), constants
+    )
+    if precision != "fp32":
+        probability = network.add_cast(probability, trt.float32).get_output(0)
     probability.name = "probability"
     network.mark_output(probability)
     profile = builder.create_optimization_profile()
@@ -54,8 +74,9 @@ def build(request, writer):
         raise ValueError("pp_ocrv5_server_det supports image_to_boxes on the trt backend")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pp_ocrv5_server_det does not support dynamic_kv_cache")
-    if request.precision != "fp32":
-        raise ValueError("pp_ocrv5_server_det supports only fp32")
+    precision = request.precision.lower()
+    if precision not in ("fp16", "fp32"):
+        raise ValueError("pp_ocrv5_server_det supports fp16 and fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -91,6 +112,6 @@ def build(request, writer):
             raise ValueError(f"expected finite weights for {key}")
         if key.endswith(".running_var") and np.any(value < 0):
             raise ValueError(f"expected nonnegative variance for {key}")
-    plan = _build_engine(weights, request.verbose)
+    plan = _build_engine(weights, request.verbose, precision)
     writer.set_header(family="pp_ocrv5_server_det", task=request.task, backend=request.backend)
     writer.add_bytes("detector.plan", plan)
