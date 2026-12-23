@@ -121,8 +121,9 @@ def build(request, writer):
         raise ValueError("LCM requires image_generation with backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lcm does not support dynamic_kv_cache")
+    precision = str(request.precision).lower()
     if (
-        request.precision != "fp32"
+        precision not in ("fp16", "fp32")
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -133,7 +134,7 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("LCM supports one fp32 text-to-image request")
+        raise NotImplementedError("LCM supports one fp16 or fp32 text-to-image request")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("lcm does not support max_prefill_tokens")
     height = request.image_height or 512
@@ -185,7 +186,7 @@ def build(request, writer):
         build_text_encoder_engine(
             _load_component(directory, "text_encoder", "model.safetensors"),
             cfg["text_encoder"],
-            precision="fp32",
+            precision=precision,
             verbose=request.verbose,
         ),
     )
@@ -194,7 +195,7 @@ def build(request, writer):
         build_unet_engine(
             _load_component(directory, "unet", "diffusion_pytorch_model.safetensors"),
             cfg["unet"],
-            precision="fp32",
+            precision=precision,
             verbose=request.verbose,
         ),
     )
@@ -204,7 +205,7 @@ def build(request, writer):
             _load_component(directory, "vae", "diffusion_pytorch_model.safetensors"),
             cfg["vae"],
             height // 8,
-            precision="fp32",
+            precision=precision,
             verbose=request.verbose,
         ),
     )
