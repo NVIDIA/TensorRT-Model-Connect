@@ -16,5 +16,6 @@ def test_unispeech_large_pretraining_resolves_to_frame_features():
     family, support = resolve_family(ModelMetadata(config, {}))
     assert family == "unispeech"
     assert support.tasks == ("audio_features",)
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata({**config, "architectures": ["UniSpeechForCTC"]}, {})) is None
     assert describe(ModelMetadata({**config, "model_type": "unispeech-sat"}, {})) is None
