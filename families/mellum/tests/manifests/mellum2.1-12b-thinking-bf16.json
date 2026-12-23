@@ -1,0 +1,31 @@
+{
+  "name": "mellum2.1-12b-thinking-bf16",
+  "hf_id": "JetBrains/Mellum2.1-12B-A2.5B-Thinking",
+  "hf_revision": "92ddae9fc7665e9f801d141d2e5a6b2caf2460c4",
+  "bundle": "mellum2.1-12b-thinking-bf16.bundle",
+  "family": "mellum",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "mellum2.1-12b-thinking-bf16",
+      "premerge": true,
+      "max_new_tokens": 64,
+      "prompts": [
+        "def add(a, b):\n    \"\"\"Return the sum of a and b.\"\"\"\n    return",
+        "def square(x):\n    \"\"\"Return x squared.\"\"\"\n    return"
+      ],
+      "teacher_forced_prompts": [
+        "def fibonacci(n):\n    ",
+        "import numpy as np\n\n",
+        "class Stack:\n    \"\"\"A last-in, first-out stack.\"\"\"\n\n    def __init__(self):\n",
+        "The capital of France is",
+        "The main causes of the First World War were"
+      ],
+      "teacher_forced_top1_min": 0.95,
+      "teacher_forced_kl_mean": 0.005
+    }
+  ]
+}
