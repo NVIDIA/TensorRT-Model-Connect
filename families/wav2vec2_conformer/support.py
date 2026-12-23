@@ -6,5 +6,5 @@ from tensorrt_model_connect.model_support import Variant, family_support
 describe = family_support(
     model_types=("wav2vec2-conformer",), tasks=("transcription",),
     default_task="transcription", default_precision="fp16",
-    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+    variants=(Variant(precision="fp16"), Variant(precision="fp32"), Variant(precision="fp16", quantization="fp8")),
 )
