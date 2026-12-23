@@ -60,3 +60,34 @@ engine, outputs to the host):
 The fp16 detector build takes about 2 to 3.5 minutes (FP32: under 1 minute). The fp16
 E2E cases (`pp-doclayout-v2-boxes-fp16`, `pp-doclayout-v2-layout-fp16`) use the FP32
 bounds (equal region count and classes, box IoU at least 0.90, score error at most 0.02).
+
+## FP8 study (not shipped)
+
+FP8 is not used: quantizing the backbone loses regions and is slower on B200; quantizing
+only the encoder convolutions keeps the speed but changes about a quarter of the
+documents. No FP8 or NVFP4 checkpoint of this model exists on the Hub (searched
+2026-12-21) and there is no official quantization config. NVFP4 does not apply to the
+convolutions (TensorRT has no FP4 convolution); the linear layers were not studied.
+
+Recipe tried (the CNN row of the team guidelines), on the fp16 detector: one-group
+convolutions with 16n input and output channels, FP8 weights with a per-output-channel
+scale `amax / 448`, a static per-tensor input scale from max calibration over 16 other
+synthetic documents, fp16 Dequantize. The first stem convolution, the depthwise
+convolutions, the encoder transformer layer and the decoder stay as in the fp16 build.
+TensorRT 11.5, optimization level 2, the same 48 documents as above:
+
+| Item | fp16 (default) | FP8 all (94 convolutions) | FP8 backbone (52) | FP8 encoder (42) |
+|---|---|---|---|---|
+| B200 detector request | 2.80 ms | 3.17 ms (0.88x) | 3.03 ms (0.93x) | 2.80 ms (1.00x) |
+| B300 detector request | 2.86 ms | 2.92 ms (0.98x) | 2.85 ms (1.00x) | 2.81 ms (1.02x) |
+| B200 / B300 detector CUDA graph | 2.50 / 2.52 ms | 2.73 / 2.56 ms | 2.72 / 2.56 ms | 2.49 / 2.52 ms |
+| Detector plan size | 82.1 to 82.3 MiB | 60.0 to 60.3 MiB | 70.5 to 70.8 MiB | 71.8 MiB |
+| Regions found (same class, IoU >= 0.5) / extra, of 760 | 760 / 0 | 755 to 756 / 6 to 7 | 756 / 6 | 757 / 1 to 3 |
+| Largest score error of the found regions | 0.004 | 0.19 to 0.23 | 0.14 | 0.04 to 0.05 |
+| Documents with identical ordered regions, of 48 | 46 to 47 | 18 to 20 | 20 | 35 to 38 |
+
+Speed ratios are against the fp16 engine of the same job (request: one synchronous
+detector call). The encoder-only build is the only candidate: same speed and a 13%
+smaller detector plan, but it changes 10 to 13 of 48 documents (fp16: 1 to 2) with score
+errors up to 0.05, which the E2E bound (0.02) would not accept; that was not judged
+worth a quantized build path.
