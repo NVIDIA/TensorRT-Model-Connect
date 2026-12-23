@@ -1,6 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""FunASR SAN-M audio encoder, adaptor and Qwen3 transcription decoder."""
+"""FunASR SAN-M audio encoder, adaptor and Qwen3 transcription decoder.
+
+The engines run in FP32 or BF16 work tensors. In BF16 the LayerNorm and RMS-norm statistics,
+the audio position encoding and every engine input and output stay FP32, so the runtime and
+``runtime.json`` do not depend on the precision.
+"""
 
 import json
 from pathlib import Path
@@ -9,12 +14,18 @@ import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
 
+# Build precision -> TensorRT type of the work tensors.
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+
 
 class Graph:
-    def __init__(self, network, config, weights, frames=67, capacity=512, debug=False):
+    def __init__(
+        self, network, config, weights, frames=67, capacity=512, debug=False, precision="fp32"
+    ):
         self.n, self.c, self.w = network, config, weights
         self.frames, self.capacity, self.debug = frames, capacity, debug
         self.storage = []
+        self.work = WORK_TYPES[precision]
 
     def weight(self, name):
         if name not in self.w:
@@ -25,10 +36,29 @@ class Graph:
         self.storage.append(value)
         return value
 
+    def weights(self, value):
+        """``trt.Weights`` of FP32 values in the work type."""
+        if self.work == trt.bfloat16:
+            value = np.ascontiguousarray(value, dtype=ml_dtypes.bfloat16)
+            self.storage.append(value)
+            return trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+        value = np.ascontiguousarray(value, dtype=np.float32)
+        self.storage.append(value)
+        return trt.Weights(value)
+
     def constant(self, value, dtype=np.float32):
-        value = np.ascontiguousarray(value, dtype=dtype)
+        """A constant; FP32 values use the work type unless ``dtype`` is ``None`` (FP32)."""
+        if dtype is np.float32:
+            value = np.asarray(value, dtype=np.float32)
+            return self.n.add_constant(value.shape, self.weights(value)).get_output(0)
+        value = np.ascontiguousarray(value, dtype=np.float32 if dtype is None else dtype)
         self.storage.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape, transpose=None):
         layer = self.n.add_shuffle(x)
@@ -39,7 +69,10 @@ class Graph:
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, np.float32))
+            fp32 = x.dtype == trt.float32
+            y = self.constant(
+                np.full((1,) * len(x.shape), y, np.float32), None if fp32 else np.float32
+            )
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -52,7 +85,7 @@ class Graph:
         return self.binary(x, y, trt.ElementWiseOperation.SUB)
 
     def output(self, x, name):
-        x = self.n.add_identity(x).get_output(0)
+        x = self.n.add_identity(self.cast(x, trt.float32)).get_output(0)
         x.name = name
         self.n.mark_output(x)
 
@@ -78,31 +111,31 @@ class Graph:
         rank = len(x.shape)
         shape = (1,) * (rank - 1) + (-1,)
         layer = self.n.add_normalization(
-            x,
-            self.constant(self.weight(name + ".weight").reshape(shape)),
-            self.constant(self.weight(name + ".bias").reshape(shape)),
+            self.cast(x, trt.float32),
+            self.constant(self.weight(name + ".weight").reshape(shape), None),
+            self.constant(self.weight(name + ".bias").reshape(shape), None),
             1 << (rank - 1),
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.work)
 
     def rms(self, x, name, eps):
         rank = len(x.shape)
+        x = self.cast(x, trt.float32)
         mean = self.n.add_reduce(
             self.mul(x, x), trt.ReduceOperation.AVG, 1 << (rank - 1), True
         ).get_output(0)
         root = self.n.add_unary(self.add(mean, eps), trt.UnaryOperation.SQRT).get_output(0)
         normalized = self.binary(x, root, trt.ElementWiseOperation.DIV)
-        return self.mul(
-            normalized,
-            self.constant(self.weight(name + ".weight").reshape((1,) * (rank - 1) + (-1,))),
-        )
+        weight = self.weight(name + ".weight").reshape((1,) * (rank - 1) + (-1,))
+        return self.cast(self.mul(normalized, self.constant(weight, None)), self.work)
 
     def attention(self, q, k, v, mask, dim):
         scores = self.n.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = self.add(self.mul(scores, dim**-0.5), mask)
+        # The FP32 mask is added in the work type (BF16 keeps the FP32 range).
+        scores = self.add(self.mul(scores, dim**-0.5), self.cast(mask, self.work))
         probs = self.n.add_softmax(scores)
         probs.axes = 1 << 3
         context = self.n.add_matrix_multiply(
@@ -127,13 +160,17 @@ class Graph:
                 values,
             )
         ]
-        y = self.linear(self.attention(q, k, v, mask, dim), p + ".self_attn.o_proj", require_bias=True)
+        y = self.linear(
+            self.attention(q, k, v, mask, dim), p + ".self_attn.o_proj", require_bias=True
+        )
         if use_fsmn:
-            source = self.mul(values, self.reshape(valid, (1, self.frames, 1)))
+            source = self.mul(
+                values, self.reshape(self.cast(valid, self.work), (1, self.frames, 1))
+            )
             source = self.reshape(source, (1, self.frames, hidden, 1), (0, 2, 1, 3))
             w = self.weight(p + ".self_attn.fsmn.conv.weight")
             conv = self.n.add_convolution_nd(
-                source, hidden, (w.shape[-1], 1), trt.Weights(w[..., None]), trt.Weights()
+                source, hidden, (w.shape[-1], 1), self.weights(w[..., None]), trt.Weights()
             )
             conv.num_groups = hidden
             conv.pre_padding = ((w.shape[-1] - 1) // 2, 0)
@@ -159,7 +196,7 @@ class Graph:
         x = self.n.add_input("input_features", trt.float32, (1, self.frames, width))
         valid = self.n.add_input("input_features_mask", trt.float32, (1, self.frames))
         mask = self.mul(
-            self.sub(self.constant(np.ones((1, self.frames), np.float32)), valid),
+            self.sub(self.constant(np.ones((1, self.frames), np.float32), None), valid),
             -np.finfo(np.float32).max,
         )
         mask = self.reshape(mask, (1, 1, 1, self.frames))
@@ -167,15 +204,24 @@ class Graph:
         inverse = np.exp(-step * np.arange(width // 2, dtype=np.float32))
         angles = np.arange(1, self.frames + 1, dtype=np.float32)[:, None] * inverse[None]
         position = np.concatenate((np.sin(angles), np.cos(angles)), -1)[None]
+        position = self.constant(position, None)
         x = self.emit(
-            self.add(self.mul(x, c["hidden_size"] ** 0.5), self.constant(position)),
+            self.cast(self.add(self.mul(x, c["hidden_size"] ** 0.5), position), self.work),
             "audio_positions",
         )
         layer_count = c["num_hidden_layers"]
         norm_layers = (layer_count - c["num_timestamp_prediction_layers"] - 1, layer_count - 1)
         for i in range(layer_count):
             x = self.emit(
-                self.sanm(x, c, f"model.audio_tower.layers.{i}", mask, valid, True, add_norm=i in norm_layers),
+                self.sanm(
+                    x,
+                    c,
+                    f"model.audio_tower.layers.{i}",
+                    mask,
+                    valid,
+                    True,
+                    add_norm=i in norm_layers,
+                ),
                 f"encoder_{i}",
             )
         a = self.c["adaptor_config"]
@@ -217,7 +263,9 @@ class Graph:
         dim = c["head_dim"]
         ids = self.n.add_input("input_ids", trt.int32, (1, cap))
         indices = self.n.add_input("audio_indices", trt.int32, (1, cap))
-        audio = self.n.add_input("audio_embeddings", trt.float32, (self.frames, h))
+        audio = self.cast(
+            self.n.add_input("audio_embeddings", trt.float32, (self.frames, h)), self.work
+        )
         mask = self.n.add_input("attention_mask", trt.float32, (1, 1, cap, cap))
         last = self.n.add_input("last_position", trt.int32, (1,))
         x = self.n.add_gather(
@@ -266,14 +314,16 @@ class Graph:
         self.output(self.linear(x, "lm_head"), "logits")
 
 
-def compile_engine(weights, config, mode, verbose=False, frames=67, capacity=512, debug=False):
+def compile_engine(
+    weights, config, mode, verbose=False, frames=67, capacity=512, debug=False, precision="fp32"
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, frames, capacity, debug)
+    graph = Graph(network, config, weights, frames, capacity, debug, precision)
     if mode == "audio":
         graph.audio()
     elif mode == "text":
@@ -329,8 +379,10 @@ def build(request, writer):
         raise NotImplementedError("fun_asr_nano does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("fun_asr_nano does not support max_prefill_tokens")
-    if request.task != "transcription" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("fun_asr_nano requires transcription, FP32 and backend=trt")
+    if request.task != "transcription" or request.backend != "trt":
+        raise ValueError("fun_asr_nano requires transcription and backend=trt")
+    if request.precision not in WORK_TYPES:
+        raise ValueError("fun_asr_nano supports bf16 and fp32")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -380,7 +432,8 @@ def build(request, writer):
         weights["lm_head.weight"] = weights["model.language_model.embed_tokens.weight"]
     writer.set_header(family="fun_asr_nano", task=request.task, backend=request.backend)
     for mode in ("audio", "text"):
-        writer.add_bytes(mode + ".plan", compile_engine(weights, config, mode, request.verbose))
+        plan = compile_engine(weights, config, mode, request.verbose, precision=request.precision)
+        writer.add_bytes(mode + ".plan", plan)
     from .fbank import hamming_window, mel_filters
 
     writer.add_json(

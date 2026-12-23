@@ -6,7 +6,7 @@ from families.fun_asr_nano.model import Graph, build
 
 
 def test_profile_rejections(tmp_path):
-    with pytest.raises(ValueError, match="FP32"):
+    with pytest.raises(ValueError, match="bf16 and fp32"):
         build(
             BuildRequest(
                 tmp_path, tmp_path / "test.bundle", "fun_asr_nano", "transcription", "fp16"

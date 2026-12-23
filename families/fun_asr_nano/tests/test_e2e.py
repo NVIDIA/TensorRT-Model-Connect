@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned FunASR Nano through native PCM preprocessing, transcription and CLI."""
+"""Pinned FunASR Nano through native PCM preprocessing, transcription and CLI.
+
+Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 bundle, whose
+rounding can flip a near tie) passes when every generated token is within that margin of the
+FP32 model's largest logit given the same audio and the bundle's own earlier tokens, and
+generation stops at the token cap or at EOS.
+"""
 
 import gc
 import json
@@ -14,7 +21,18 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/fun-asr-nano-2512.json").read_text())
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text())
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+}
+# Every manifest builds the same pinned checkpoint, at its own precision.
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS.values()}) == 1
+MANIFEST = MANIFESTS["fun-asr-nano-2512"]
+OWNER = {case["name"]: m for m in MANIFESTS.values() for case in m["testcases"]}
+EOS = 151645
 
 
 def pytest_generate_tests(metafunc):
@@ -30,8 +48,9 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"fun_asr_nano", MANIFEST["name"], case["name"]}):
+    for name, manifest in OWNER.items():
+        case = next(c for c in manifest["testcases"] if c["name"] == name)
+        if models and not models.intersection({"fun_asr_nano", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -134,17 +153,59 @@ def reference(root, audio, languages, case, tmp_path):
     return results
 
 
+def greedy_gaps(root, tmp_path, outputs):
+    """Per request, the FP32 model's largest logit minus the logit of each native token, with
+    the same audio and the native tokens before it (one teacher-forced pass per request)."""
+    import torch
+    from transformers import FunAsrNanoForConditionalGeneration
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    model = FunAsrNanoForConditionalGeneration.from_pretrained(
+        root,
+        dtype=torch.float32,
+        attn_implementation="eager",
+        trust_remote_code=MANIFEST["trust_remote_code"],
+    )
+    model = model.cuda().eval()
+    gaps = []
+    with torch.inference_mode():
+        for i, output in enumerate(outputs):
+            saved = np.load(tmp_path / f"reference-{i}.npz")
+            prompt = saved["prompt"][0].tolist()
+            ids = output["token_ids"]
+            logits = model(
+                input_ids=torch.tensor([prompt + ids[:-1]]).cuda(),
+                input_features=torch.from_numpy(saved["features"]).cuda(),
+                input_features_mask=torch.from_numpy(saved["mask"]).cuda(),
+            ).logits[0, len(prompt) - 1 :]
+            chosen = logits[torch.arange(len(ids)), torch.tensor(ids)]
+            gaps.append((logits.max(-1).values - chosen).cpu().tolist())
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+    return gaps
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.fun_asr_nano.tests.math_check import check_stages
     from families.fun_asr_nano.fbank import hamming_window, mel_filters
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest = OWNER[case_name]
+    case = next(c for c in manifest["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     check_stages()
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "fun_asr_nano_e2e", "fun_asr_nano_frontend"]
+    helper_build = [
+        "cmake",
+        "--build",
+        str(native_build),
+        "--target",
+        "fun_asr_nano_e2e",
+        "fun_asr_nano_frontend",
+    ]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
@@ -154,7 +215,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     record_evidence(
         "inputs",
         dict(
-            manifest=MANIFEST,
+            manifest=manifest,
             case=case,
             sample_lengths=[len(a) for a in audio],
             languages=languages,
@@ -200,16 +261,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 max_new_tokens=case["max_new_tokens"],
             )
         )
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     inputs = tmp_path / "requests.json"
@@ -219,7 +280,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
-    assert actual == expected
+    if "logit_margin" in case:
+        check_near_greedy(root, tmp_path, case, actual, expected)
+        expected = actual
+    else:
+        assert actual == expected
     wav = tmp_path / "input.wav"
     with wave.open(str(wav), "wb") as f:
         f.setnchannels(1)
@@ -248,3 +313,32 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             and actual_cli["text"] == expected[0]["text"]
         )
     record_evidence("native", actual)
+
+
+def check_near_greedy(root, tmp_path, case, actual, expected):
+    """A bf16 bundle: every native token near the FP32 reference's greedy choice."""
+    from transformers import FunAsrNanoProcessor
+
+    processor = FunAsrNanoProcessor.from_pretrained(root, local_files_only=True)
+    assert len(actual) == len(expected)
+    assert actual[0] == actual[-1] and actual[0] != actual[3]
+    with evidence_stage("reference_gaps"):
+        gaps = greedy_gaps(root, tmp_path, actual)
+    largest = max(max(g) for g in gaps)
+    same = sum(a == e for a, e in zip(actual, expected))
+    print(
+        f"largest greedy logit gap {largest:.4g} (bound {case['logit_margin']}), "
+        f"{same}/{len(actual)} outputs equal to the FP32 reference",
+        flush=True,
+    )
+    record_evidence(
+        "reference_comparison",
+        dict(largest_greedy_logit_gap=largest, bound=case["logit_margin"], equal_outputs=same),
+    )
+    assert largest <= case["logit_margin"], (
+        f"greedy logit gap {largest:.4g} > {case['logit_margin']}"
+    )
+    for output in actual:
+        ids = output["token_ids"]
+        assert len(ids) == case["max_new_tokens"] or ids[-1] == EOS
+        assert output["text"] == processor.decode(ids, skip_special_tokens=True)
