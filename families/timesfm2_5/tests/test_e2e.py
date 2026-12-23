@@ -115,7 +115,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("build"):
         build(BuildRequest(model_dir, bundle, manifest["family"], manifest["task"],
                            manifest["precision"], max_sequence_length=manifest["max_sequence_length"],
-                           tensor_parallel_size=manifest["tensor_parallel_size"]))
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           quantization=manifest.get("quantization")))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps([{"values": values.tolist(), "explicit_observed": i == 1}
                                    for i, values in enumerate(series)]))
