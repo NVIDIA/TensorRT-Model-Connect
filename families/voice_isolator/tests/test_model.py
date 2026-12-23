@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from families.voice_isolator import model
 from families.voice_isolator.config import OFFLINE_CONFIG
@@ -50,3 +51,41 @@ def test_checkpoint_metadata_and_weights_share_one_reader(monkeypatch):
     assert weights["weight"] is tensor
     assert reader.calls == ["metadata", "keys", "get_tensor:weight"]
     safe_open.assert_called_once_with(Path("checkpoint.safetensors"), framework="np")
+
+
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
+def test_build_rejects_unsupported_precision(precision):
+    request = Mock(
+        dynamic_kv_cache=False, task="audio_to_audio", backend="trt", precision=precision
+    )
+    with pytest.raises(ValueError, match="fp16 or FP32"):
+        model.build(request, Mock())
+
+
+@pytest.mark.parametrize("precision", ["fp16", "FP16", "fp32"])
+def test_build_passes_the_precision_to_the_engine(monkeypatch, tmp_path, precision):
+    from families.voice_isolator import graph
+
+    compile_engine = Mock(return_value=b"plan")
+    monkeypatch.setattr(graph, "compile_engine", compile_engine)
+    monkeypatch.setattr(model, "_load_checkpoint", Mock(return_value=(OFFLINE_CONFIG, {})))
+    request = Mock(
+        model_dir=tmp_path,
+        dynamic_kv_cache=False,
+        task="audio_to_audio",
+        backend="trt",
+        precision=precision,
+        max_batch_size=1,
+        tensor_parallel_size=1,
+        context_parallel_size=1,
+        quantization=None,
+        fp32_layers=None,
+        mtp_seq_len=None,
+        max_sequence_length=None,
+        image_height=None,
+        image_width=None,
+        video_num_frames=None,
+        verbose=False,
+    )
+    model.build(request, Mock())
+    compile_engine.assert_called_once_with({}, OFFLINE_CONFIG, 801, False, precision.lower())

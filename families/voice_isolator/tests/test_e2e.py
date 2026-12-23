@@ -14,9 +14,16 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.variant_coverage import covers_variant
 from families.voice_isolator.tests.checkpoint import resolve_checkpoint
 
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests/voice-isolator-v1-offline.json").read_text()
-)
+MANIFESTS = {
+    path.stem: json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+}
+MANIFEST = MANIFESTS["voice-isolator-v1-offline"]
+# Case name -> manifest.
+CASES = {
+    case["name"]: manifest for manifest in MANIFESTS.values() for case in manifest["testcases"]
+}
+
 
 def test_checkpoint_config_has_expected_family_input():
     assert MANIFEST["checkpoint_config"] == {
@@ -36,17 +43,21 @@ def pytest_generate_tests(metafunc):
     for value in metafunc.config.getoption("--e2e-testcase"):
         cases.update(value.split(","))
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({MANIFEST["family"], MANIFEST["name"], case["name"]}):
+    # Each E2E test covers the cases of the manifests of its precision.
+    precision = metafunc.function.trtmc_variant[0]
+    for case_name, manifest in CASES.items():
+        if manifest["precision"] != precision:
             continue
-        if cases and case["name"] not in cases:
+        if models and not models.intersection({manifest["family"], manifest["name"], case_name}):
+            continue
+        if cases and case_name not in cases:
             continue
         marks = (
             []
             if models or cases
             else [pytest.mark.skip(reason="select voice_isolator E2E explicitly")]
         )
-        parameters.append(pytest.param(case["name"], id=case["name"], marks=marks))
+        parameters.append(pytest.param(case_name, id=case_name, marks=marks))
     metafunc.parametrize("case_name", parameters)
 
 
@@ -80,25 +91,49 @@ def fixtures(case):
     return [values, np.zeros_like(values), values.copy()]
 
 
+def test_every_manifest_shares_the_checkpoint():
+    assert {(m["hf_id"], m["hf_revision"], m["family"]) for m in MANIFESTS.values()} == {
+        (MANIFEST["hf_id"], MANIFEST["hf_revision"], MANIFEST["family"])
+    }
+    assert {m["precision"] for m in MANIFESTS.values()} == {"fp16", "fp32"}
+
+
 @covers_variant(precision="fp32")
 @pytest.mark.gpu
 @pytest.mark.trt
 def test_checkpoint_e2e(case_name, tmp_path):
+    _check_case(case_name, tmp_path)
+
+
+# fp16 keeps norm statistics, the selective scans, the Mamba output path and the
+# bidirectional output projection in FP32; the other parts run in fp16. With TensorRT 11.5
+# on 24 noisy LibriSpeech test-clean mixtures the SNR against the FP32 reference was at least
+# 55 dB; the synthetic E2E input measured 41.9 dB (B200) and 40.9 dB (B300) and at most
+# 5.2e-4 absolute error.
+@covers_variant(precision="fp16")
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_fp16_checkpoint_e2e(case_name, tmp_path):
+    _check_case(case_name, tmp_path)
+
+
+def _check_case(case_name, tmp_path):
     from tools.e2e_evidence import evidence_stage, record_evidence
 
     import torch
     from safetensors.torch import load_file
     from inworld.voice_isolation.model import VoiceIsolatorConfig, VoiceIsolatorNetwork
 
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    manifest = CASES[case_name]
+    case = next(item for item in manifest["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
-    assert MANIFEST["trust_remote_code"] is False
+    assert manifest["trust_remote_code"] is False
     root, resolved_revision = checkpoint(tmp_path / "checkpoint-overlay")
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
     audio = fixtures(case)
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
@@ -131,16 +166,16 @@ def test_checkpoint_e2e(case_name, tmp_path):
         )
         for i, values in enumerate(expected):
             np.save(tmp_path / f"reference-{i}.npy", values)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     with evidence_stage("native_helpers"):
@@ -186,5 +221,6 @@ def test_checkpoint_e2e(case_name, tmp_path):
         if power == 0:
             metrics["snr_status"] = "skipped_reference_power_zero"
         record_evidence("metrics", metrics)
+        print(f"{case_name}: max abs error {metrics['max_abs_error']:.3g}, SNR {snr}", flush=True)
         outputs.append(observed)
     np.testing.assert_array_equal(outputs[0], outputs[-1])
