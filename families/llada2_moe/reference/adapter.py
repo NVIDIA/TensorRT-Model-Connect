@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -50,9 +51,35 @@ class Adapter:
             root, trust_remote_code=False, local_files_only=True
         )
 
+    def _prefix_ids(self, request: Mapping[str, Any]):
+        torch = self.torch
+        if request.get("token_ids") is not None:
+            raw_ids = request["token_ids"]
+            if (
+                not isinstance(raw_ids, list)
+                or not raw_ids
+                or any(isinstance(x, bool) or not isinstance(x, int) for x in raw_ids)
+            ):
+                raise self.host.Error("token_ids must be a non-empty list of integers")
+            return torch.tensor([raw_ids], dtype=torch.long, device=self.spec.device)
+        prompt = str(self.host.required(request, "prompt"))
+        if request.get("use_chat_template"):
+            messages: list[dict[str, str]] = []
+            if request.get("system_prompt"):
+                messages.append({"role": "system", "content": str(request["system_prompt"])})
+            messages.append({"role": "user", "content": prompt})
+            encoded = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                return_tensors="pt",
+                return_dict=True,
+            )
+            return encoded.input_ids.to(self.spec.device)
+        return self.tokenizer(prompt, return_tensors="pt").input_ids.to(self.spec.device)
+
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
         torch = self.torch
-        prompt = str(self.host.required(request, "prompt"))
         raw_tokens = request.get("max_new_tokens", 32)
         if (
             isinstance(raw_tokens, bool)
@@ -62,8 +89,22 @@ class Adapter:
             raise self.host.Error(
                 f"max_new_tokens must be an integer in [1, 2048], got {raw_tokens!r}"
             )
-        max_new_tokens = raw_tokens
-        ids = self.tokenizer(prompt, return_tensors="pt").input_ids.to(self.spec.device)
+        mode = str(request.get("generation_mode") or "quality").lower()
+        if mode not in ("quality", "speed"):
+            raise self.host.Error(f"generation_mode must be 'quality' or 'speed', got {mode!r}")
+        raw_threshold = request.get("threshold", 0.7 if mode == "quality" else 0.95)
+        if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, (int, float)):
+            raise self.host.Error(
+                f"threshold must be a finite float in (0, 1], got {raw_threshold!r}"
+            )
+        threshold = float(raw_threshold)
+        if not math.isfinite(threshold) or not (0.0 < threshold <= 1.0):
+            raise self.host.Error(
+                f"threshold must be a finite float in (0, 1], got {raw_threshold!r}"
+            )
+        editing_threshold = 0.0 if mode == "speed" else 0.5
+
+        ids = self._prefix_ids(request)
         prompt_tokens = int(ids.shape[1])
 
         def run():
@@ -73,9 +114,9 @@ class Adapter:
                     temperature=0.0,
                     block_length=8,
                     steps=8,
-                    gen_length=max_new_tokens,
-                    threshold=0.95,
-                    editing_threshold=0.0,
+                    gen_length=raw_tokens,
+                    threshold=threshold,
+                    editing_threshold=editing_threshold,
                     max_post_steps=16,
                     eos_early_stop=True,
                 )[0]
