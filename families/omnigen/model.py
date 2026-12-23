@@ -124,7 +124,7 @@ def _build_component(writer, name, filename, define, verbose, *, bf16):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
-    config.builder_optimization_level = 1
+    config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 2**30)
     with Weights(filename, bf16=bf16) as weights:
