@@ -19,6 +19,8 @@ def test_pp_doclayout_v2_resolves_to_both_tasks(config):
     assert family == "pp_doclayout_v2"
     assert support.tasks == ("document_layout", "image_to_boxes")
     assert support.default_task == "document_layout"
+    assert support.default_precision == "fp16"
+    assert {variant.precision for variant in support.variants} == {"fp16", "fp32"}
 
 
 @pytest.mark.parametrize(

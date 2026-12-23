@@ -74,22 +74,22 @@ def bundles(checkpoint, tmp_path_factory):
     paths = {}
 
     def obtain(manifest):
-        task = manifest["task"]
-        if task not in paths:
+        name = manifest["name"]
+        if name not in paths:
             target = base / manifest["bundle"]
             build(
                 BuildRequest(
                     model_dir=checkpoint,
                     output_path=target,
                     family=FAMILY,
-                    task=task,
+                    task=manifest["task"],
                     precision=manifest["precision"],
                     tensor_parallel_size=manifest["tensor_parallel_size"],
                 )
             )
             assert target.is_file()
-            paths[task] = target
-        return paths[task]
+            paths[name] = target
+        return paths[name]
 
     return obtain
 
@@ -187,7 +187,12 @@ def test_e2e(case_name, checkpoint, bundles, tmp_path):
         make_document(image, two_columns=case_name.endswith("two-column"))
     record_evidence("inputs", {"document": image, "task": manifest["task"]})
     record_evidence(
-        "checkpoint", {"repo_id": manifest["hf_id"], "revision": manifest["hf_revision"]}
+        "checkpoint",
+        {
+            "repo_id": manifest["hf_id"],
+            "revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+        },
     )
     with evidence_stage("build"):
         bundle = bundles(manifest)

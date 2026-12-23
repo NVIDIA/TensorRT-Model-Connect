@@ -15,6 +15,8 @@ def conv(network, x, weights, prefix, *, stride=1, groups=1, activation="relu"):
         weights[f"{prefix}.normalization.running_var"],
         1e-5,
     )
+    dtype = g.numpy_type(x)
+    weight, bias = weight.astype(dtype), bias.astype(dtype)
     layer = network.add_convolution_nd(x, weight.shape[0], weight.shape[2:], weight, bias)
     layer.stride_nd = (stride, stride)
     layer.padding_nd = tuple((size - 1) // 2 for size in weight.shape[2:])
