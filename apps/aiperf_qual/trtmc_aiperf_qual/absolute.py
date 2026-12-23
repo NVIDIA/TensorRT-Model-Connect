@@ -480,8 +480,12 @@ def _pretokenize_via_reference_python(
         "import json, sys\n"
         "from transformers import AutoTokenizer\n"
         "cfg = json.loads(sys.stdin.read())\n"
-        "tok = AutoTokenizer.from_pretrained("
+        "try:\n"
+        "    tok = AutoTokenizer.from_pretrained("
         "cfg['source'], revision=cfg['revision'], trust_remote_code=cfg['trust_remote_code'])\n"
+        "except Exception:\n"
+        "    tok = AutoTokenizer.from_pretrained("
+        "cfg['source'], revision=cfg['revision'], trust_remote_code=cfg['trust_remote_code'], use_fast=False)\n"
         "kw = {'add_special_tokens': True}\n"
         "if cfg['max_length'] is not None:\n"
         "    kw.update(truncation=True, max_length=int(cfg['max_length']))\n"
@@ -499,8 +503,12 @@ def _pretokenize_via_reference_python(
         cwd=environment.path("repo"),
         env=env,
         timeout=300,
-        check=True,
+        check=False,
     )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"reference pretokenization failed ({completed.returncode}): {completed.stderr[-500:]}"
+        )
     return json.loads(completed.stdout)
 
 

@@ -7,7 +7,31 @@ reference:
   mode: eager
   options: {height: 512, width: 512}
 
-# OmniGen's Task bakes output geometry and declares negative_prompt/num_steps/guidance_scale/image_guidance_scale/seed.
+# OmniGen's Task bakes 512x512 output geometry and requires 512x512 RGB input images.
 request:
   height: null
   width: null
+
+supplementary:
+  - check: edit_similarity
+    suite:
+      suite: magicbrush-dev-100-512
+      version: 1
+      base: catalog
+      source:
+        kind: hf_dataset
+        dataset: osunlp/MagicBrush
+        split: dev
+        revision: 1d8d4629150d18ca50afab66391866f2085be989
+        data_files: {dev: data/dev-*.parquet}
+        image_column: source_img
+        prompt_column: instruction
+        label_column: target_img
+        label_image: true
+        where: {turn_index: 1}
+      selection: {method: stride, count: 100}
+      letterbox: {image: [512, 512]}
+      fields: {image: image_path, prompt: prompt}
+    clip_margin: 1.0
+    dino_margin: 1.0
+    min_changed_ratio: 0.9

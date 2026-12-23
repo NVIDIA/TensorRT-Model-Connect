@@ -2,4 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 reference:
+  adapter: families/fastspeech2_conformer/reference/adapter.py
   requirements: families/fastspeech2_conformer/requirements.txt
+  precision: fp32
+  mode: eager
