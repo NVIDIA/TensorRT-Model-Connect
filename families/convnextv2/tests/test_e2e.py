@@ -15,19 +15,32 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import resolve_model
 from tools.e2e_evidence import record_evidence
+from tools.variant_coverage import covers_variant
 
+FAMILY = "convnextv2"
 TEST_ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads(
-    (TEST_ROOT / "manifests" / "convnextv2-base-22k-384.json").read_text(encoding="utf-8")
-)
-CASE = MANIFEST["testcases"][0]
 # One vehicle PNG and 1,000 logits at the pinned checkpoint: changing the
 # Transformers GRN channel mean to a spatial mean gives max abs 7.9733 and
 # cosine -0.00185 against the unmodified CPU reference. On one B300 run
-# with TensorRT 11.4, the healthy engine gives max abs 2.862e-6 and cosine
-# above 0.99999999 on the same case.
+# with TensorRT 11.4, the healthy FP32 engine gives max abs 2.862e-6 and cosine
+# above 0.99999999 on the same case. A testcase may set its own bounds
+# ("max_absolute_error", "min_cosine"), as the fp16 case does.
 MAX_ABSOLUTE_ERROR = 1e-3
 MIN_COSINE = 0.99999
+
+
+def _case_index():
+    result = {}
+    for path in sorted((TEST_ROOT / "manifests").glob("*.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        assert manifest["family"] == FAMILY
+        for case in manifest["testcases"]:
+            assert case["name"] not in result
+            result[case["name"]] = (manifest, case)
+    return result
+
+
+CASES = _case_index()
 
 
 def _values(config, option):
@@ -40,14 +53,18 @@ def _values(config, option):
 
 
 def _selected_case_names(selected_models, selected_cases):
-    name = CASE["name"]
-    if selected_models and not {MANIFEST["family"], MANIFEST["name"]} & selected_models:
-        return []
-    if selected_cases and name not in selected_cases:
-        if selected_models:
-            raise pytest.UsageError("ConvNeXt V2 selection matches none of its testcases")
-        return []
-    return [name]
+    owned = {FAMILY}
+    names = []
+    for name, (manifest, _) in CASES.items():
+        owned.update((manifest["name"], name))
+        if selected_models and not {FAMILY, manifest["name"], name} & selected_models:
+            continue
+        if selected_cases and name not in selected_cases:
+            continue
+        names.append(name)
+    if not names and selected_cases and selected_models & owned:
+        raise pytest.UsageError("ConvNeXt V2 selection matches none of its testcases")
+    return names
 
 
 def pytest_generate_tests(metafunc):
@@ -146,6 +163,8 @@ def _record_comparison(tmp_path, scores, expected, labels, top, checks):
 
 
 @pytest.mark.gpu
+@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 def test_e2e(case_name, request, tmp_path):
     requested = _values(request.config, "--e2e-testcase")
     if requested:
@@ -154,22 +173,24 @@ def test_e2e(case_name, request, tmp_path):
             pytest.fail(f"--e2e-testcase names no E2E case of this session: {', '.join(missing)}")
     if case_name is None:
         pytest.skip("the E2E selection matches a different family")
-    assert case_name == CASE["name"]
+    manifest, case = CASES[case_name]
+    max_absolute_error = case.get("max_absolute_error", MAX_ABSOLUTE_ERROR)
+    min_cosine = case.get("min_cosine", MIN_COSINE)
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime_root = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    model_dir = resolve_model(MANIFEST["hf_id"], MANIFEST["hf_revision"])
-    bundle = tmp_path / MANIFEST["bundle"]
-    path = TEST_ROOT / CASE["test_image"]
+    model_dir = resolve_model(manifest["hf_id"], manifest["hf_revision"])
+    bundle = tmp_path / manifest["bundle"]
+    path = TEST_ROOT / case["test_image"]
     record_evidence("inputs", {"image": path})
     expected, labels = _reference(model_dir, path)
     build(
         BuildRequest(
             model_dir=model_dir,
             output_path=bundle,
-            family=MANIFEST["family"],
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            family=manifest["family"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     result = subprocess.run(
@@ -180,7 +201,7 @@ def test_e2e(case_name, request, tmp_path):
             "--runtime-root",
             str(runtime_root),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             "--image",
             str(path),
         ],
@@ -200,7 +221,7 @@ def test_e2e(case_name, request, tmp_path):
     payload = json.loads(result.stdout)
     assert payload["score_kind"] == "logit"
     assert payload["labels"] == labels
-    assert payload["vocabulary_id"] == MANIFEST["hf_id"]
+    assert payload["vocabulary_id"] == manifest["hf_id"]
     scores = np.asarray(payload["scores"], dtype=np.float32)
     assert scores.shape == expected.shape == (1000,)
     assert np.isfinite(scores).all() and np.isfinite(expected).all()
@@ -208,13 +229,13 @@ def test_e2e(case_name, request, tmp_path):
     cosine = _logit_cosine(scores, expected)
     top, ref_top = int(scores.argmax()), int(expected.argmax())
     checks = [
-        ("max_absolute_logit_error", error, "<=", MAX_ABSOLUTE_ERROR, error <= MAX_ABSOLUTE_ERROR),
-        ("logit_cosine", cosine, ">=", MIN_COSINE, cosine >= MIN_COSINE),
+        ("max_absolute_logit_error", error, "<=", max_absolute_error, error <= max_absolute_error),
+        ("logit_cosine", cosine, ">=", min_cosine, cosine >= min_cosine),
         ("top_class", top, "==", ref_top, top == ref_top),
     ]
     _record_comparison(tmp_path, scores, expected, labels, top, checks)
     assert all(check[-1] for check in checks), checks
     print(
-        f"ConvNeXt V2 FP32: max absolute logit error {error:.6g}, cosine {cosine:.8f}, "
+        f"ConvNeXt V2 {case_name}: max absolute logit error {error:.6g}, cosine {cosine:.8f}, "
         f"top class {top} ({labels[top]})"
     )
