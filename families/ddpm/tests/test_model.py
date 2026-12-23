@@ -24,7 +24,7 @@ def test_linear_alphas_match_diffusers():
 
 def test_unsupported_requests_fail_before_checkpoint_access(tmp_path):
     request = BuildRequest(tmp_path, tmp_path / "out.bundle", "ddpm", "image_generation", "fp32")
-    for update in ({"precision": "fp16"}, {"task": "text_generation"}, {"max_batch_size": 2},
+    for update in ({"precision": "bf16"}, {"task": "text_generation"}, {"max_batch_size": 2},
                    {"tensor_parallel_size": 2}, {"dynamic_kv_cache": True},
                    {"max_sequence_length": 32}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):

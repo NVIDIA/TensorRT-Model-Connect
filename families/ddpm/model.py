@@ -68,15 +68,24 @@ def validate_config(config):
     return config
 
 
+PRECISIONS = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
+
 class Graph:
-    def __init__(self, network, weights, config):
+    """UNet layers in the work type of ``precision``; engine I/O and GroupNorm statistics in FP32."""
+
+    def __init__(self, network, weights, config, precision="fp32"):
         self.n, self.w, self.c = network, weights, config
+        self.dtype, self.trt_dtype = PRECISIONS[precision]
         self.constants = []
 
-    def constant(self, values, dtype=np.float32):
-        values = np.ascontiguousarray(values, dtype=dtype)
+    def constant(self, values, dtype=None):
+        values = np.ascontiguousarray(values, dtype=self.dtype if dtype is None else dtype)
         self.constants.append(values)
         return self.n.add_constant(values.shape, trt.Weights(values)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape, transpose=None):
         layer = self.n.add_shuffle(x)
@@ -101,9 +110,11 @@ class Graph:
         return self.binary(product, self.constant(self.w[name + ".bias"].reshape((1,) * (rank - 1) + (-1,))))
 
     def conv(self, x, name, stride=1, padding=0, asymmetric=False):
-        weight = self.w[name + ".weight"]
+        weight = np.ascontiguousarray(self.w[name + ".weight"], dtype=self.dtype)
+        bias = np.ascontiguousarray(self.w[name + ".bias"], dtype=self.dtype)
+        self.constants += [weight, bias]
         layer = self.n.add_convolution_nd(x, weight.shape[0], tuple(weight.shape[-2:]),
-                    trt.Weights(weight), trt.Weights(self.w[name + ".bias"]))
+                    trt.Weights(weight), trt.Weights(bias))
         layer.stride_nd = (stride, stride)
         if asymmetric:
             layer.pre_padding = (0, 0)
@@ -115,11 +126,13 @@ class Graph:
     def norm(self, x, name):
         batch, channels, height, width = x.shape
         groups = self.c["norm_num_groups"]
-        grouped = self.reshape(x, (batch, groups, channels // groups, height, width))
-        norm = self.n.add_normalization(grouped, self.constant(np.ones((1, groups, 1, 1, 1))),
-                    self.constant(np.zeros((1, groups, 1, 1, 1))), (1 << 2) | (1 << 3) | (1 << 4))
+        # Mean and variance in FP32 for both precisions. In the fp16 engine this measured
+        # faster than fp16 statistics, with the same image error.
+        grouped = self.reshape(self.cast(x, trt.float32), (batch, groups, channels // groups, height, width))
+        norm = self.n.add_normalization(grouped, self.constant(np.ones((1, groups, 1, 1, 1)), np.float32),
+                    self.constant(np.zeros((1, groups, 1, 1, 1)), np.float32), (1 << 2) | (1 << 3) | (1 << 4))
         norm.epsilon = self.c["norm_eps"]
-        normalized = self.reshape(norm.get_output(0), tuple(x.shape))
+        normalized = self.cast(self.reshape(norm.get_output(0), tuple(x.shape)), self.trt_dtype)
         scaled = self.binary(normalized, self.constant(self.w[name + ".weight"].reshape(1, -1, 1, 1)),
                               trt.ElementWiseOperation.PROD)
         return self.binary(scaled, self.constant(self.w[name + ".bias"].reshape(1, -1, 1, 1)))
@@ -172,7 +185,7 @@ class Graph:
 
     def build(self, training_steps):
         size = self.c["sample_size"]
-        sample = self.n.add_input("sample", trt.float32, (1, 3, size, size))
+        sample = self.cast(self.n.add_input("sample", trt.float32, (1, 3, size, size)), self.trt_dtype)
         timestep = self.n.add_input("timestep", trt.int32, (1,))
         time = self.time_embedding(timestep, training_steps)
         hidden = self.conv(sample, "conv_in", padding=1)
@@ -205,19 +218,20 @@ class Graph:
                 hidden = self.conv(resize.get_output(0), f"up_blocks.{level}.upsamplers.0.conv", padding=1)
         if skips:
             raise ValueError("ddpm UNet skip stack is unbalanced")
-        out = self.conv(self.silu(self.norm(hidden, "conv_norm_out")), "conv_out", padding=1)
+        out = self.cast(self.conv(self.silu(self.norm(hidden, "conv_norm_out")), "conv_out", padding=1),
+                        trt.float32)
         out.name = "noise"
         self.n.mark_output(out)
 
 
-def compile_engine(config, weights, training_steps, verbose=False):
+def compile_engine(config, weights, training_steps, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights, config)
+    graph = Graph(network, weights, config, precision)
     graph.build(training_steps)
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -230,8 +244,9 @@ def build(request, writer):
         raise NotImplementedError("ddpm does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("ddpm does not support max_prefill_tokens")
-    if request.task != "image_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("ddpm requires image_generation, precision=fp32, backend=trt")
+    if (request.task != "image_generation" or request.precision not in PRECISIONS
+            or request.backend != "trt"):
+        raise ValueError("ddpm requires image_generation, precision fp16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -251,6 +266,7 @@ def build(request, writer):
     alphas = scheduler_alphas(scheduler)
     weights = load_file(str(root / "diffusion_pytorch_model.safetensors"))
     writer.set_header(family="ddpm", task=request.task, backend=request.backend)
-    writer.add_bytes("unet.plan", compile_engine(config, weights, len(alphas), request.verbose))
+    writer.add_bytes("unet.plan", compile_engine(config, weights, len(alphas), request.verbose,
+                                                 request.precision))
     writer.add_json("runtime.json", {"schema_version": 1, "image_size": config["sample_size"],
         "num_train_timesteps": len(alphas), "alphas_cumprod": alphas.tolist()})
