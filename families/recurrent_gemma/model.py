@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a BF16 batch-one RecurrentGemma bundle with fixed per-layer state."""
+"""Build a BF16 batch-one RecurrentGemma bundle with fixed per-layer state (FP8 optional)."""
 
 from pathlib import Path
 
@@ -55,8 +55,9 @@ def build(request, writer):
     ):
         if actual != expected:
             raise ValueError(f"recurrent_gemma does not support overriding {key}")
-    if request.quantization not in (None, "none"):
-        raise ValueError("recurrent_gemma does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"recurrent_gemma quantization must be none or fp8, not {quantization!r}")
     if request.graph_transform is not None:
         raise ValueError("recurrent_gemma does not support graph transforms")
 
@@ -75,6 +76,13 @@ def build(request, writer):
         if type(value) is not int or value != expected:
             raise ValueError(f"generation configuration has an inconsistent {key}")
     weights = read_weights(root, model)
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(
+            model, weights["model.final_norm.weight"].float(), quantization
+        )
 
     import tensorrt as trt
 
@@ -87,9 +95,12 @@ def build(request, writer):
     options.builder_optimization_level = 3
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = StepGraph(network, model, weights, capacity)
+    if quant is not None:
+        quant.configure(options)
+    graph = StepGraph(network, model, weights, capacity, quant)
     graph.build()
     serialized = builder.build_serialized_network(network, options)
+    del graph, quant
     if serialized is None:
         raise RuntimeError("failed to serialize the RecurrentGemma step engine")
     writer.set_header(family="recurrent_gemma", task=request.task, backend=request.backend)
