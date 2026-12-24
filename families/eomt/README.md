@@ -95,9 +95,47 @@ The pixels that change are where two class scores are close. bf16 was measured o
 on B200) with 3x the score error of fp16 and is not offered. The fp16 E2E cases check pixel
 accuracy and mIoU against the Transformers model (see the thresholds files).
 
+## FP8 quantization study (not shipped)
+
+FP8 was measured on both checkpoints and is not shipped: it is up to 1.3x faster than the fp16
+default, but the segmentation changes much more than with fp16 (some images lose most of their
+confident pixels).
+
+Recipe measured (code kept out of the tree): build-time weight quantization (per-tensor scale
+`amax / 448`), static per-tensor activation scales from ModelOpt `FP8_DEFAULT_CFG` (max
+calibration) on 200 ImageNet validation images, and `activation -> Quantize -> Dequantize (fp16)
+-> MatMul` on the encoder linears (q, k, v, out and both MLP projections of all 24 layers);
+everything else as in the fp16 build. On DINOv3 the layer-0 MLP projections are outliers (input
+amax more than 20x the median of their kind) and stay unquantized.
+
+TensorRT 11.5, batch 1. Quality on 200 other ImageNet validation images against the PyTorch fp32
+model on B200 ("confident" = reference score >= 0.5; B300 gives the same within a few points), no
+non-finite output in any FP8 build:
+
+| Checkpoint, encoder linears in FP8 | B200 ms (vs fp16) | B300 ms (vs fp16) | Plan MiB | Confident pixels same class, mean / worst image | All pixels, worst image | Max score error per image, mean |
+|---|---|---|---|---|---|---|
+| COCO, none (fp16 default) | 3.51 | 3.93 | 613 | 99.93% / 92.0% | 93.9% | 0.03 |
+| COCO, all six | 3.16 (1.11x) | 2.95 (1.33x) | 329 | 98.5% / 9.7% | 22% | 0.29 |
+| COCO, all six, layers 0 to 17 | 3.27 (1.07x) | 3.21 (1.22x) | 400 | 98.1% / 10% | 21% | 0.27 |
+| COCO, all six, layers 2 to 21 | 3.22 (1.09x) | 3.13 (1.26x) | 376 | 99.1% / 44% | 48% | 0.25 |
+| COCO, q, k, v, out, fc1 | 3.32 (1.06x) | 3.09 (1.27x) | 423 | 99.0% / 45% | 52% | 0.26 |
+| COCO, q, k, v, out | 3.39 (1.03x) | 3.81 (1.03x) | 517 | 99.2% / 45% | 50% | 0.23 |
+| DINOv3 ADE, none (fp16 default) | 2.37 | 2.61 | 607 | 99.95% / 93.4% | 94.1% | 0.014 |
+| DINOv3 ADE, all six (layer-0 MLP fp32) | 2.55 (0.93x) | 2.35 (1.11x) | 348 | 99.4% / 80% | 45% | 0.27 |
+
+- Broken-scale check (COCO, all six, activation scales x0.1 / x0.3): confident pixels 6% / 76%,
+  so the loss above is not a wiring error.
+- The DINOv3 FP8 row was measured on a build that keeps the layer-0 MLP in fp32 instead of the
+  shrunk fp16 projection; its speed is compared with the shipped fp16 build.
+
+Ship rule: speed passes (>= 0.8x of the default on both GPUs), quality does not (the worst image
+keeps 10% to 45% of its confident pixels on COCO and 80% on DINOv3, score error about 10x fp16).
+
 ## Not supported
 
-- BF16 builds, quantization, SwiGLU FFN variants, and batch sizes above 1.
+- BF16 builds, quantization (FP8 was measured and is not shipped, see
+  [FP8 quantization study](#fp8-quantization-study-not-shipped)), SwiGLU FFN variants, and batch
+  sizes above 1.
 - Sliding-window patch splitting (`do_split_image=true`) and stochastic inference masking
   (`0 < attn_mask_probs[i] < 1`).
 - Panoptic and instance segmentation post-processing (requires a panoptic/instance Task API).
