@@ -17,9 +17,17 @@ from tensorrt_model_connect.model_support import resolve_model
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 _ROOT = Path(__file__).parent
-_NAME = "acestep-xl-turbo-bf16"
-_MANIFEST = json.loads((_ROOT / "manifests" / f"{_NAME}.json").read_text(encoding="utf-8"))
-_CASES = {case["name"]: case for case in _MANIFEST["testcases"]}
+_MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((_ROOT / "manifests").glob("*.json"))
+    )
+}
+_CASES = {case["name"]: case for manifest in _MANIFESTS.values() for case in manifest["testcases"]}
+_CASE_MANIFEST = {
+    case["name"]: name for name, manifest in _MANIFESTS.items() for case in manifest["testcases"]
+}
 
 
 def pytest_generate_tests(metafunc):
@@ -44,14 +52,14 @@ def pytest_generate_tests(metafunc):
             if (value := line.strip()) and not value.startswith("#")
         )
     cases = selections("--e2e-testcase")
-    named_family = bool(families & {"ace_step", _NAME, *_CASES})
+    named_family = bool(families & {"ace_step", *_MANIFESTS, *_CASES})
     direct_test_path = any(
         Path(argument.split("::", 1)[0]).resolve() in {Path(__file__).resolve(), _ROOT.resolve()}
         for argument in cfg.args
     )
     params = []
     for name in _CASES:
-        selected = (not families or bool(families & {"ace_step", _NAME, name})) and (
+        selected = (not families or bool(families & {"ace_step", _CASE_MANIFEST[name], name})) and (
             not cases or name in cases
         )
         if selected and (families or cases or os.environ.get("TRTMC_E2E") == "1"):
@@ -87,21 +95,31 @@ def _noise(seed: int) -> np.ndarray:
 
 
 @pytest.fixture(scope="module")
-def checkpoint_and_bundle(tmp_path_factory):
-    root = resolve_model(_MANIFEST["hf_id"], _MANIFEST["hf_revision"])
-    bundle = tmp_path_factory.mktemp("ace-step-bundle") / _MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=root,
-            output_path=bundle,
-            family="ace_step",
-            task=_MANIFEST["task"],
-            precision=_MANIFEST["precision"],
-            tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
-            max_sequence_length=_MANIFEST["max_sequence_length"],
+def bundle_cache(tmp_path_factory):
+    return {"tmp_path_factory": tmp_path_factory, "built": {}}
+
+
+def _checkpoint_and_bundle(cache, manifest):
+    if manifest["name"] not in cache["built"]:
+        # One bundle on disk at a time: the BF16 and quantized bundles are 8 to 11 GB each.
+        for _, previous in cache["built"].values():
+            previous.unlink(missing_ok=True)
+        root = resolve_model(manifest["hf_id"], manifest["hf_revision"])
+        bundle = cache["tmp_path_factory"].mktemp("ace-step-bundle") / manifest["bundle"]
+        build(
+            BuildRequest(
+                model_dir=root,
+                output_path=bundle,
+                family="ace_step",
+                task=manifest["task"],
+                precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+            )
         )
-    )
-    return root, bundle
+        cache["built"][manifest["name"]] = (root, bundle)
+    return cache["built"][manifest["name"]]
 
 
 def _tokenizer_helper():
@@ -145,12 +163,13 @@ def _reference(checkpoint, prompt, seed, source):
     return waveform, token_differences
 
 
-def test_e2e(case_name, checkpoint_and_bundle, tmp_path, monkeypatch):
+def test_e2e(case_name, bundle_cache, tmp_path, monkeypatch):
     import soundfile as sf
     import torch
 
-    checkpoint, bundle = checkpoint_and_bundle
+    manifest = _MANIFESTS[_CASE_MANIFEST[case_name]]
     case = _CASES[case_name]
+    checkpoint, bundle = _checkpoint_and_bundle(bundle_cache, manifest)
     source = _ROOT / "data" / case["prompt_file"]
     prompt = source.read_text(encoding="utf-8").removesuffix("\n")
     seed = case["seed"]
@@ -159,7 +178,7 @@ def test_e2e(case_name, checkpoint_and_bundle, tmp_path, monkeypatch):
     record_evidence(
         "inputs", {"caption_file": source, "prompt": prompt, "seed": seed, "seconds": 30}
     )
-    record_evidence("manifest", _MANIFEST)
+    record_evidence("manifest", manifest)
     record_evidence("thresholds", limits)
 
     native_path = tmp_path / "native.wav"
@@ -196,6 +215,8 @@ def test_e2e(case_name, checkpoint_and_bundle, tmp_path, monkeypatch):
     # Calibration on GB300 with TensorRT 11.5 covered two healthy caption pairs
     # (cosine 0.9815–0.9936, relative L2 0.1136–0.1925) and two crossed-caption
     # negative controls (cosine 0.2071–0.2087, relative L2 1.2460–1.2642).
+    # The FP8 synthwave case measured cosine 0.981 and relative L2 0.20 on B200 and B300;
+    # FP8 input scales x0.3 give 0.887 and 0.46, so its limits are 0.95 and 0.30.
     with evidence_stage("compare"):
         assert native.shape == reference.shape == (30 * 48000, 2)
         assert np.isfinite(native).all() and np.isfinite(reference).all()

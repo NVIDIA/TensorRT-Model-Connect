@@ -105,11 +105,11 @@ def _modulate(g, h, scale, shift):
     return g.add(g.mul(h, g.add(g.scalar(scale, 1), scale)), shift)
 
 
-def build_flow(root, section, lyric_length, verbose):
+def build_flow(root, section, lyric_length, verbose, fp8_scales=None):
     weights = read_weights(*transformer_shards(root))
     condition_weights = read_weights(root / "condition_encoder/diffusion_pytorch_model.safetensors")
     silence = _silence_latent(condition_weights)
-    g = Graph(weights, verbose)
+    g = Graph(weights, verbose, fp8_scales)
     # The FP32 attention matmuls run as TF32: the DiT step is about 1.2x faster, and the
     # reference itself computes attention in BF16.
     g.config.set_flag(trt.BuilderFlag.TF32)

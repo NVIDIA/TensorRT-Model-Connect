@@ -143,8 +143,10 @@ def build(request, writer) -> None:
         raise ValueError("ACE-Step XL Turbo supports single-device, single-request execution")
     if request.max_sequence_length not in (None, 256):
         raise ValueError("ACE-Step XL Turbo uses a 256-token caption profile")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("ACE-Step XL Turbo has no quantized or per-layer precision variants")
+    if request.quantization not in (None, "none", "fp8") or request.fp32_layers:
+        raise ValueError(
+            "ACE-Step XL Turbo supports quantization fp8 or none, no per-layer precision"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("ace_step does not support dynamic_kv_cache")
     if any(
@@ -164,6 +166,7 @@ def build(request, writer) -> None:
     from tokenizers import Tokenizer
 
     from .engines import build_conditioner, build_decoder, build_flow
+    from .quantization import flow_fp8_scales
 
     tokenizer_path = root / "tokenizer/tokenizer.json"
     tokenizer_text = tokenizer_path.read_text(encoding="utf-8")
@@ -174,11 +177,13 @@ def build(request, writer) -> None:
     pad = tokenizer.token_to_id("<|endoftext|>")
     if len(lyrics) != 11 or pad != 151643 or tokenizer.get_vocab_size() != 151669:
         raise ValueError("ACE-Step tokenizer does not match the native text profile")
+    # read_weights accepts only BF16 tensors, so an already quantized checkpoint is refused.
+    fp8_scales = flow_fp8_scales(request.quantization)
     writer.set_header(family="ace_step", task=request.task, backend=request.backend)
     writer.add_bytes("tokenizer.json", tokenizer_text.encode("utf-8"))
     with writer.open_section("conditioner.plan") as section:
         build_conditioner(root, section, lyrics, request.verbose)
     with writer.open_section("flow.plan") as section:
-        build_flow(root, section, len(lyrics), request.verbose)
+        build_flow(root, section, len(lyrics), request.verbose, fp8_scales)
     with writer.open_section("decoder.plan") as section:
         build_decoder(root, section, request.verbose)

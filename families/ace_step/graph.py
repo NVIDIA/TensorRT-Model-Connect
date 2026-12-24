@@ -13,6 +13,8 @@ import numpy as np
 import tensorrt as trt
 from safetensors import safe_open
 
+from .quantization import fp8_linear
+
 BF16 = trt.bfloat16
 FP32 = trt.float32
 EW = trt.ElementWiseOperation
@@ -35,8 +37,15 @@ def read_weights(*paths: Path) -> dict[str, np.ndarray]:
 
 
 class Graph:
-    def __init__(self, weights: dict[str, np.ndarray], verbose: bool):
+    def __init__(
+        self,
+        weights: dict[str, np.ndarray],
+        verbose: bool,
+        fp8_scales: dict[str, float] | None = None,
+    ):
         self.weights = weights
+        # Static FP8 input scale of each quantized projection; other projections stay BF16.
+        self.fp8_scales = dict(fp8_scales or {})
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -47,6 +56,9 @@ class Graph:
         self.config.clear_flag(trt.BuilderFlag.TF32)
         self.config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 24 << 30)
         self.anchors: list[np.ndarray] = []
+        if self.fp8_scales:
+            # Keep layer and kernel names in the plan to check the FP8 GEMMs.
+            self.config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
 
     def write(self, tensor, name: str, section) -> None:
         tensor = self.cast(tensor, FP32)
@@ -111,6 +123,10 @@ class Graph:
         if weight.ndim != 2 or weight.shape[1] != x.shape[-1]:
             raise ValueError(f"invalid ACE-Step linear weight shape: {name}")
         width = weight.shape[0]
+        if name in self.fp8_scales:
+            if bias:
+                raise ValueError(f"ACE-Step FP8 projection must not have a bias: {name}")
+            return fp8_linear(self, x, weight, self.fp8_scales[name])
         weight = self.const(weight.reshape((1,) * (rank - 2) + weight.shape), x.dtype)
         y = self.mm(x, weight, transpose_b=True)
         if bias:
