@@ -16,7 +16,11 @@ from tools.e2e_evidence import record_allclose_comparison, record_evidence
 
 FAMILY = "flava"
 TASKS = frozenset({"image_to_embedding"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/flava.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _selected(config, case_name):
@@ -40,11 +44,12 @@ def _selected(config, case_name):
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    manifest, case = CASES[case_name]
     if not _selected(pytestconfig, case_name):
         pytest.skip("select flava with an explicit E2E selector")
-    record_evidence("inputs", {"manifest": MANIFEST})
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     import torch
     from PIL import Image
     from transformers import FlavaImageProcessor, FlavaModel
@@ -54,20 +59,20 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_flava.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=Path(model_dir),
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=int(manifest["tensor_parallel_size"]),
         )
     )
     processor = FlavaImageProcessor.from_pretrained(model_dir)
@@ -93,7 +98,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(path),
             ],
@@ -112,10 +117,19 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("reference", {"values": expected})
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.0001, rtol=0.0001)
-        record_allclose_comparison(
-            f"Embedding for image {index}", native, expected, atol=0.0001, rtol=0.0001
-        )
+        if "min_cosine" in case:
+            # 16-bit engines: bound the direction and the largest component error.
+            cosine = float(native @ expected) / float(
+                np.linalg.norm(native) * np.linalg.norm(expected)
+            )
+            error = float(np.abs(native - expected).max())
+            assert cosine >= case["min_cosine"], (index, cosine)
+            assert error <= case["max_abs_error"], (index, error)
+        else:
+            np.testing.assert_allclose(native, expected, atol=0.0001, rtol=0.0001)
+            record_allclose_comparison(
+                f"Embedding for image {index}", native, expected, atol=0.0001, rtol=0.0001
+            )
         assert actual["pooling"] == "cls"
         assert actual["normalization"] == "l2"
 

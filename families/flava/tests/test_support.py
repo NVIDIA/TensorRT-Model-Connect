@@ -11,7 +11,7 @@ def test_contrastive_checkpoint_resolves_to_image_embeddings():
     )
     assert family == "flava"
     assert support.default_task == "image_to_embedding"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert (
         describe(ModelMetadata({"model_type": "flava", "architectures": ["FlavaTextModel"]}, {}))
         is None

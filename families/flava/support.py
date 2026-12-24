@@ -6,5 +6,5 @@ from tensorrt_model_connect.model_support import FamilySupport
 
 def describe(metadata):
     if metadata.model_type == "flava" and metadata.architectures == ("FlavaForPreTraining",):
-        return FamilySupport(("image_to_embedding",), "image_to_embedding", "fp32")
+        return FamilySupport(("image_to_embedding",), "image_to_embedding", "fp16")
     return None

@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FLAVA vision transformer and normalized visual projection."""
+"""FLAVA vision transformer and normalized visual projection.
+
+Precision: fp16 (the default) runs the 12 encoder blocks in float16: projections,
+attention, GELU and the residual stream. The patch convolution, the class and position
+embeddings, the layer-norm statistics, the final layer norm, the image projection and the
+L2 normalization stay float32. ``--precision fp32`` builds the float32 graph (TF32 off).
+The engine reads float32 pixels and writes float32 embeddings at both precisions.
+"""
 
 import json
 import math
@@ -91,7 +98,14 @@ def resolve(root):
     }
 
 
-def build_engine(weights, cfg, *, verbose=False):
+_WORK_TYPES = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
+
+
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    """Serialize the image-embedding engine with encoder blocks in ``precision``."""
+    if precision not in _WORK_TYPES:
+        raise ValueError(f"flava builds fp16 or fp32, not {precision!r}")
+    work, work_np = _WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -113,10 +127,15 @@ def build_engine(weights, cfg, *, verbose=False):
             cfg["layer_norm_eps"],
         )
 
-    def linear(source, prefix):
+    def linear(source, prefix, dtype=work_np):
         return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias")
+            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias"), dtype
         )
+
+    def cast(source, dtype):
+        if source.dtype == dtype:
+            return source
+        return network.add_cast(source, dtype).get_output(0)
 
     def shuffle(source, shape, transpose=None):
         layer = network.add_shuffle(source)
@@ -156,6 +175,8 @@ def build_engine(weights, cfg, *, verbose=False):
     hidden = g.add_sum(
         network, combined.get_output(0), g.add_constant(network, (1, length, width), positions)
     )
+    # The embeddings stay float32; the encoder blocks run in the work type.
+    hidden = cast(hidden, work)
     depth = {
         int(k.split(".")[4]) for k in weights if k.startswith("flava.image_model.encoder.layer.")
     }
@@ -175,7 +196,9 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = multiply(scores, g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)))
+        scores = multiply(
+            scores, g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5), work_np)
+        )
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
         context = network.add_matrix_multiply(
@@ -189,11 +212,13 @@ def build_engine(weights, cfg, *, verbose=False):
         )
         inner = linear(norm(hidden, prefix + ".layernorm_after"), prefix + ".intermediate.dense")
         hidden = g.add_sum(
-            network, hidden, linear(g.add_gelu(network, inner), prefix + ".output.dense")
+            network, hidden, linear(g.add_gelu(network, inner, work_np), prefix + ".output.dense")
         )
+    # The class row, its layer norm, the projection and the L2 norm run in float32.
+    hidden = cast(hidden, trt.float32)
     cls = network.add_slice(hidden, (0, 0, 0), (1, 1, width), (1, 1, 1)).get_output(0)
     pooled = norm(shuffle(cls, (1, width)), "flava.image_model.layernorm")
-    projected = linear(pooled, "flava.image_projection")
+    projected = linear(pooled, "flava.image_projection", np.float32)
     if tuple(projected.shape) != (1, cfg["projection_dim"]):
         raise ValueError("flava projection shape disagrees with checkpoint metadata")
     squared = multiply(projected, projected)
@@ -213,8 +238,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_embedding" or request.backend != "trt":
         raise ValueError("flava supports image_to_embedding on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("flava supports unquantized fp32")
+    if request.precision not in _WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("flava supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -244,5 +269,6 @@ def build(request, writer):
     )
     weights = {key: value.float().numpy() for key, value in tensors.items()}
     writer.set_header(family="flava", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)
