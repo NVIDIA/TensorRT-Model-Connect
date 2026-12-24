@@ -1,0 +1,28 @@
+{
+  "name": "data2vec-audio-base-960h-fp8",
+  "hf_id": "facebook/data2vec-audio-base-960h",
+  "hf_revision": "32331f3123e703528918aa688a9a38232d58c872",
+  "bundle": "data2vec-audio-base-960h-fp8.bundle",
+  "family": "data2vec_audio",
+  "task": "speech_transcription",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "data2vec-audio-base-960h-fp8-librispeech",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "max_word_error_rate": 0.25,
+      "max_frame_kl": 0.2
+    },
+    {
+      "name": "data2vec-audio-base-960h-fp8-max",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "input_samples": 480000,
+      "max_word_error_rate": 0.25,
+      "max_frame_kl": 0.2
+    }
+  ]
+}

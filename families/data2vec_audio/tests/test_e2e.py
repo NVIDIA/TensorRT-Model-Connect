@@ -285,6 +285,7 @@ def _assert_bounded(case, bundle, values, reference_text, reference_logits, nati
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 @pytest.mark.parametrize("case_name", CASES)
 def test_e2e(tmp_path, case_name, selected_case, request):
     manifest, case = selected_case
