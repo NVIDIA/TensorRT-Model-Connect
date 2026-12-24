@@ -1,16 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Family-private TensorRT graph primitives."""
+"""Family-private TensorRT graph primitives.
 
+Work tensors are FP32 or BF16. In BF16 the norm statistics, the conformer attention scores
+and Softmax (with the relative positions and the padding mask), the CTC Softmax and the engine
+inputs and outputs stay FP32.
+"""
+
+import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
+# Build precision -> TensorRT type of the work tensors.
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, precision="fp32"):
         self.n = network
         self.w = weights
         self.storage = []
+        self.work = WORK_TYPES[precision]
 
     def weight(self, name):
         if name not in self.w:
@@ -21,17 +31,38 @@ class Graph:
         self.storage.append(value)
         return value
 
+    def weights(self, value):
+        """``trt.Weights`` of FP32 values in the work type."""
+        if self.work == trt.bfloat16:
+            value = np.ascontiguousarray(value, dtype=ml_dtypes.bfloat16)
+            self.storage.append(value)
+            return trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+        value = np.ascontiguousarray(value, dtype=np.float32)
+        self.storage.append(value)
+        return trt.Weights(value)
+
     def constant(self, value, dtype=np.float32):
-        value = np.asarray(value, dtype=dtype)
+        """A constant; FP32 values use the work type unless ``dtype`` is ``None`` (FP32)."""
+        value = np.asarray(value, dtype=np.float32 if dtype is None else dtype)
         if not value.ndim:
             value = value.reshape(1)
+        if dtype is np.float32:
+            return self.n.add_constant(value.shape, self.weights(value)).get_output(0)
         value = np.ascontiguousarray(value)
         self.storage.append(value)
         return self.n.add_constant(value.shape, value).get_output(0)
 
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
+
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            fp32 = x.dtype == trt.float32
+            y = self.constant(
+                np.full((1,) * len(x.shape), y, np.float32), None if fp32 else np.float32
+            )
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -96,23 +127,23 @@ class Graph:
     def norm(self, x, name, eps):
         shape = (1,) * (len(x.shape) - 1) + (-1,)
         layer = self.n.add_normalization(
-            x,
-            self.constant(self.weight(name + ".weight").reshape(shape)),
-            self.constant(self.weight(name + ".bias").reshape(shape)),
+            self.cast(x, trt.float32),
+            self.constant(self.weight(name + ".weight").reshape(shape), None),
+            self.constant(self.weight(name + ".bias").reshape(shape), None),
             1 << (len(x.shape) - 1),
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.work)
 
     def rms(self, x, name, eps):
+        x = self.cast(x, trt.float32)
         mean = self.n.add_reduce(
             self.mul(x, x), trt.ReduceOperation.AVG, 1 << (len(x.shape) - 1), True
         ).get_output(0)
         root = self.unary(self.add(mean, eps), trt.UnaryOperation.SQRT)
         shape = (1,) * (len(x.shape) - 1) + (-1,)
-        return self.mul(
-            self.div(x, root), self.constant(self.weight(name + ".weight").reshape(shape))
-        )
+        weight = self.constant(self.weight(name + ".weight").reshape(shape), None)
+        return self.cast(self.mul(self.div(x, root), weight), self.work)
 
     def silu(self, x):
         return self.mul(x, self.activate(x, trt.ActivationType.SIGMOID))
@@ -126,7 +157,7 @@ class Graph:
         )
 
     def output(self, x, name):
-        x = self.n.add_identity(x).get_output(0)
+        x = self.n.add_identity(self.cast(x, trt.float32)).get_output(0)
         x.name = name
         self.n.mark_output(x)
 
@@ -152,13 +183,22 @@ class Graph:
         ).get_output(0)
         score = self.mul(score, head_dim**-0.5 if scale is None else scale)
         if mask is not None:
-            score = self.add(score, mask)
+            # The FP32 mask is added in the work type (BF16 keeps the FP32 range).
+            score = self.add(score, self.cast(mask, self.work))
+        return self.reshape(
+            self.transpose(self.attend(score, v), (0, 2, 1, 3)), (batch, qn, heads * head_dim)
+        )
+
+    def attend(self, score, v):
+        """Softmax over the last axis of ``score``, then the product with ``v``."""
         softmax = self.n.add_softmax(score)
-        softmax.axes = 8
-        out = self.n.add_matrix_multiply(
-            softmax.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+        softmax.axes = 1 << (len(score.shape) - 1)
+        return self.n.add_matrix_multiply(
+            self.cast(softmax.get_output(0), self.work),
+            trt.MatrixOperation.NONE,
+            v,
+            trt.MatrixOperation.NONE,
         ).get_output(0)
-        return self.reshape(self.transpose(out, (0, 2, 1, 3)), (batch, qn, heads * head_dim))
 
     def mlp(self, x, p):
         return self.linear(

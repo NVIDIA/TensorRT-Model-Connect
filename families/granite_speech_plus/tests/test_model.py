@@ -8,7 +8,7 @@ from families.granite_speech_plus.graph import Graph
 
 def test_unsupported_profiles(tmp_path):
     for extra, message in (
-        ({"precision": "fp16"}, "FP32"),
+        ({"precision": "fp16"}, "bf16 and fp32"),
         ({"image_width": 224}, "image_width"),
         ({"max_sequence_length": 64}, "256-token"),
     ):
