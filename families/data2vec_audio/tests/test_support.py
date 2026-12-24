@@ -13,7 +13,7 @@ def test_ctc_checkpoint_defaults_to_transcription():
     assert support is not None
     assert support.tasks == ("speech_transcription",)
     assert support.default_task == "speech_transcription"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_encoder_and_other_heads_do_not_offer_transcription():

@@ -19,12 +19,15 @@ from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
 
 from families.data2vec_audio.config import MIN_SAMPLES, VOCAB_SIZE
 from tools.e2e_evidence import evidence_enabled, mark_loaded, record_evidence
+from tools.variant_coverage import covers_variant
 
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((ROOT / "manifests/data2vec-audio-base-960h.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
-FAMILY = MANIFEST["family"]
-MODEL_NAMES = {FAMILY, MANIFEST["name"], *CASES}
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8")) for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+FAMILY = "data2vec_audio"
+MODEL_NAMES = {FAMILY, *(manifest["name"] for manifest in MANIFESTS), *CASES}
 
 
 def _selection(config, option):
@@ -44,7 +47,9 @@ def selected_case(request, case_name):
         pytest.skip("direct E2E requires an explicit selection")
     if models and not (models & MODEL_NAMES):
         pytest.skip("selected a different model family")
-    eligible = set(CASES) if not models or models & {FAMILY, MANIFEST["name"]} else models & set(CASES)
+    eligible = set(CASES) if not models or FAMILY in models else {
+        name for name, (manifest, _) in CASES.items() if {manifest["name"], name} & models
+    }
     if cases:
         eligible &= cases
     if case_name not in eligible:
@@ -61,11 +66,11 @@ def selected_case(request, case_name):
     return CASES[case_name]
 
 
-def model_dir():
+def model_dir(manifest):
     from huggingface_hub import hf_hub_download
 
     snapshot = Path(hf_hub_download(
-        MANIFEST["hf_id"], "config.json", revision=MANIFEST["hf_revision"], local_files_only=True,
+        manifest["hf_id"], "config.json", revision=manifest["hf_revision"], local_files_only=True,
     )).parent
     for name in ("pytorch_model.bin", "preprocessor_config.json", "vocab.json",
                  "tokenizer_config.json", "special_tokens_map.json"):
@@ -130,13 +135,22 @@ def _run(command, runtime_root):
 
 @pytest.fixture(scope="module")
 def prepared_bundle(tmp_path_factory):
-    snapshot = model_dir()
-    bundle = tmp_path_factory.mktemp(FAMILY) / MANIFEST["bundle"]
-    build(BuildRequest(
-        model_dir=snapshot, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
-        precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-    ))
-    return snapshot, bundle
+    """Build each selected manifest's bundle once."""
+    bundles = {}
+
+    def bundle_for(manifest):
+        if manifest["name"] not in bundles:
+            snapshot = model_dir(manifest)
+            bundle = tmp_path_factory.mktemp(manifest["name"]) / manifest["bundle"]
+            build(BuildRequest(
+                model_dir=snapshot, output_path=bundle, family=FAMILY, task=manifest["task"],
+                precision=manifest["precision"], tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
+            ))
+            bundles[manifest["name"]] = snapshot, bundle
+        return bundles[manifest["name"]]
+
+    return bundle_for
 
 
 @pytest.fixture(scope="module")
@@ -185,10 +199,11 @@ def _engine_logits(bundle, values):
     assert engine is not None
     context = engine.create_execution_context()
     assert context is not None
-    audio = values.reshape(1, 1, 1, MIN_SAMPLES).cuda().contiguous()
+    audio = values.reshape(1, 1, 1, -1).float().cuda().contiguous()
     assert context.set_input_shape("audio", tuple(audio.shape))
-    assert tuple(context.get_tensor_shape("logits")) == (1, VOCAB_SIZE)
-    logits = torch.empty((1, VOCAB_SIZE), dtype=torch.float32, device=audio.device)
+    shape = tuple(context.get_tensor_shape("logits"))
+    assert shape[1:] == (VOCAB_SIZE,)
+    logits = torch.empty(shape, dtype=torch.float32, device=audio.device)
     assert context.set_tensor_address("audio", audio.data_ptr())
     assert context.set_tensor_address("logits", logits.data_ptr())
     stream = torch.cuda.current_stream()
@@ -197,7 +212,7 @@ def _engine_logits(bundle, values):
     return logits.cpu()
 
 
-def _check_minimum_profile(tmp_path, bundle, values, expected_logits):
+def _check_minimum_profile(tmp_path, bundle, values, expected_logits, limit=0.005):
     import numpy as np
 
     actual_logits = _engine_logits(bundle, values)
@@ -205,7 +220,7 @@ def _check_minimum_profile(tmp_path, bundle, values, expected_logits):
     max_abs_error = float((actual_logits - expected_logits).abs().max())
     # Across all 32 FP32 logits, B300/TensorRT 11.4 differed by 2.9e-5.
     # Omitting the final positional convolution in the reference changed them by 1.49.
-    limit = 0.005
+    # Cases of other precisions set their own bound (``max_logit_error``).
     if evidence_enabled():
         actual = tmp_path / "engine-logits.npy"
         expected = tmp_path / "reference-logits.npy"
@@ -224,13 +239,59 @@ def _check_minimum_profile(tmp_path, bundle, values, expected_logits):
     assert max_abs_error <= limit
 
 
+def _frame_kl(actual, expected):
+    """Mean over frames of KL(reference || engine) of the CTC distributions."""
+    import torch
+
+    reference = torch.log_softmax(expected.double(), -1)
+    engine = torch.log_softmax(actual.double(), -1)
+    return float((reference.exp() * (reference - engine)).sum(-1).mean())
+
+
+def _word_error_rate(actual, expected):
+    left, right = actual.split(), expected.split()
+    row = list(range(len(right) + 1))
+    for i, item in enumerate(left, 1):
+        diagonal, row[0] = row[0], i
+        for j, other in enumerate(right, 1):
+            diagonal, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, diagonal + (item != other))
+    return row[-1] / max(1, len(right))
+
+
+def _assert_bounded(case, bundle, values, reference_text, reference_logits, native, sdk):
+    """Bounds for builds that do not promise the exact fp32 CTC labels (fp16, FP8).
+
+    The CLI and SDK transcripts agree, their word error rate against the Transformers
+    transcript and the mean per-frame KL of the engine's CTC distributions against the
+    Transformers logits stay under the case's bounds.
+    """
+    assert native["text"] == sdk["text"] and native["token_ids"] == sdk["token_ids"]
+    actual_logits = _engine_logits(bundle, values)
+    assert tuple(actual_logits.shape) == tuple(reference_logits.shape)
+    import torch
+
+    assert torch.isfinite(actual_logits).all()
+    checks = {
+        "word_error_rate": (_word_error_rate(native["text"], reference_text), case["max_word_error_rate"]),
+        "frame_kl": (_frame_kl(actual_logits, reference_logits), case["max_frame_kl"]),
+    }
+    record_evidence("thresholds", {name: limit for name, (_, limit) in checks.items()})
+    record_evidence("bounded_comparison", {name: value for name, (value, _) in checks.items()})
+    print("data2vec_audio", case["name"], {name: round(value, 6) for name, (value, _) in checks.items()})
+    for name, (value, limit) in checks.items():
+        assert value <= limit, f"{name} {value:.6f} above {limit}"
+
+
 @pytest.mark.gpu
+@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 @pytest.mark.parametrize("case_name", CASES)
 def test_e2e(tmp_path, case_name, selected_case, request):
-    audio = audio_for_case(selected_case, tmp_path)
+    manifest, case = selected_case
+    audio = audio_for_case(case, tmp_path)
     waveform = read_audio(audio)
     record_evidence("inputs", {"audio": audio, "sample_count": len(waveform)})
-    snapshot, bundle = request.getfixturevalue("prepared_bundle")
+    snapshot, bundle = request.getfixturevalue("prepared_bundle")(manifest)
 
     runtime_root = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     binary = Path(os.environ["TRTMC_BINARY"])
@@ -243,7 +304,8 @@ def test_e2e(tmp_path, case_name, selected_case, request):
     reference_text, reference_ids, values, reference_logits = reference(snapshot, waveform)
     record_evidence("native", {"text": native["text"], "token_ids": native["token_ids"], "sdk": sdk})
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
-    if evidence_enabled():
+    exact = "max_frame_kl" not in case and "max_logit_error" not in case
+    if evidence_enabled() and exact:
         expected = {"text": reference_text, "token_ids": reference_ids}
         expected_path = tmp_path / "reference.json"
         expected_path.write_text(json.dumps(expected), encoding="utf-8")
@@ -252,9 +314,15 @@ def test_e2e(tmp_path, case_name, selected_case, request):
 
     if len(waveform) == MIN_SAMPLES:
         # One CTC frame can decode to blank on both sides despite a bad graph.
-        _check_minimum_profile(tmp_path, bundle, values, reference_logits)
+        _check_minimum_profile(tmp_path, bundle, values, reference_logits, case.get("max_logit_error", 0.005))
+        if "max_logit_error" in case:
+            assert native["token_ids"] == sdk["token_ids"]
+            return
     else:
         assert reference_text and reference_ids
+    if "max_frame_kl" in case:
+        _assert_bounded(case, bundle, values, reference_text, reference_logits, native, sdk)
+        return
     assert native["text"] == reference_text
     assert native["token_ids"] == reference_ids
     assert sdk["text"] == reference_text

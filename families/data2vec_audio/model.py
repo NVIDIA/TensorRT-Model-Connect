@@ -33,7 +33,7 @@ def load_weights(model_dir):
     return weights
 
 
-def build_engine(weights, max_samples, verbose):
+def build_engine(weights, max_samples, verbose, precision="fp32"):
     import ml_dtypes  # noqa: F401
     import tensorrt as trt
 
@@ -47,7 +47,7 @@ def build_engine(weights, max_samples, verbose):
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     audio = network.add_input("audio", trt.float32, (1, 1, 1, -1))
-    logits = graph.forward(network, audio, weights)
+    logits = graph.forward(network, audio, weights, precision)
     logits.name = "logits"
     network.mark_output(logits)
 
@@ -66,8 +66,9 @@ def build_engine(weights, max_samples, verbose):
 
 def build(request, writer):
     """Build one Data2Vec Audio Base CTC bundle for the public transcription task."""
-    if (request.task, request.backend, request.precision) != ("speech_transcription", "trt", "fp32"):
-        raise ValueError("Data2Vec Audio Base requires speech_transcription with TensorRT and FP32")
+    precision = str(request.precision).lower()
+    if (request.task, request.backend) != ("speech_transcription", "trt") or precision not in ("fp16", "fp32"):
+        raise ValueError("Data2Vec Audio Base requires speech_transcription with TensorRT and fp16 or fp32")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise ValueError("Data2Vec Audio Base supports one waveform on one GPU")
     if request.dynamic_kv_cache:
@@ -88,7 +89,7 @@ def build(request, writer):
         raise ValueError(f"max_sequence_length must be a sample count in [{c.MIN_SAMPLES}, {c.MAX_SAMPLES}]")
     root = Path(request.model_dir)
     tokens = c.load_config(root)
-    plan = build_engine(load_weights(root), max_samples, request.verbose)
+    plan = build_engine(load_weights(root), max_samples, request.verbose, precision)
     writer.set_header(family="data2vec_audio", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", {"max_samples": max_samples, "tokens": tokens})
