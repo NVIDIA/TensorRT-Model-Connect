@@ -12,5 +12,5 @@ def test_granitemoe_swa_resolves_to_dense_backbone_features():
     family, support = resolve_family(metadata)
     assert family == "granitemoe_swa"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
     assert describe(ModelMetadata(dict(metadata.config, model_type="granite"), {})) is None

@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact token IDs -> bundle -> native dynamic encoder -> reference features."""
+"""Exact token IDs -> bundle -> native dynamic encoder -> reference features.
+
+Oracles: an FP32 case must match the FP32 Transformers backbone within ``atol=0.001``,
+``rtol=0.0001``. A case with ``min_row_cosine`` (bf16 and quantized bundles) bounds the
+cosine of every feature row against the FP32 backbone, and on the tokens of its
+``prompt`` it bounds the mean KL divergence and the top-1 agreement of the next-token
+distributions of the tied output head against those of the FP32 backbone.
+"""
 
 import json
 import os
@@ -16,7 +23,14 @@ from tools.e2e_evidence import record_allclose_comparison, record_evidence
 
 FAMILY = "granitemoe_swa"
 TASKS = frozenset({"text_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/granitemoe_swa.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Every manifest builds the same pinned checkpoint, at its own precision.
+assert len({(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS}) == 1
+MANIFEST = MANIFESTS[0]
 
 
 def _selected(config, case_name):
@@ -35,16 +49,28 @@ def _selected(config, case_name):
         cases.update(item.strip() for item in value.split(",") if item.strip())
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, CASES[case_name][0]["name"], case_name}))
         and (not cases or case_name in cases)
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def _next_token_agreement(native, expected, table, scaling):
+    """Mean KL divergence and top-1 agreement of the tied head's next-token distributions."""
+    import torch
+
+    reference = torch.log_softmax(torch.from_numpy(expected) @ table.T / scaling, -1)
+    candidate = torch.log_softmax(torch.from_numpy(native) @ table.T / scaling, -1)
+    divergence = (reference.exp() * (reference - candidate)).sum(-1).mean()
+    agreement = (reference.argmax(-1) == candidate.argmax(-1)).double().mean()
+    return float(divergence), float(agreement)
+
+
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select granitemoe_swa with an explicit E2E selector")
-    record_evidence("inputs", {"manifest": MANIFEST})
+    manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest})
     import torch
     from transformers import GraniteMoeSWAModel
 
@@ -58,16 +84,17 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_granitemoe_swa.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             Path(model_dir),
             bundle,
             FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            manifest["task"],
+            manifest["precision"],
+            quantization=manifest.get("quantization"),
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
         )
     )
     torch.set_num_threads(4)
@@ -86,16 +113,27 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
+    requests = []
     for length in (1, 5, 128, 129, 192, 5):
         ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
         if length > 1:
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
             ids[2] = 100256  # All supplied IDs are valid; zero is not implicitly masked.
+        requests.append(ids)
+    prompt = None
+    if "prompt" in case:
+        from transformers import AutoTokenizer
+
+        prompt = AutoTokenizer.from_pretrained(model_dir)(case["prompt"]).input_ids
+        assert 1 < len(prompt) <= manifest["max_sequence_length"]
+        requests.append(prompt)
+    for ids in requests:
+        length = len(ids)
         record_evidence("inputs", {"input_values": ids, "operation": "encode token IDs"})
         record_evidence("native", None)
         record_evidence("reference", None)
@@ -117,10 +155,37 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert actual["shape"] == list(expected.shape)
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
-        record_allclose_comparison(
-            f"Token features for {len(ids)} input IDs", native, expected, atol=0.001, rtol=0.0001
-        )
+        if "min_row_cosine" in case:
+            cosine = (native * expected).sum(-1) / (
+                np.linalg.norm(native, axis=-1) * np.linalg.norm(expected, axis=-1)
+            )
+            record_evidence(
+                "comparison",
+                {"input_ids": len(ids), "min_row_cosine": float(cosine.min())},
+            )
+            assert cosine.min() >= case["min_row_cosine"]
+            if ids == prompt:
+                divergence, agreement = _next_token_agreement(
+                    native,
+                    expected,
+                    reference.embed_tokens.weight.detach().float(),
+                    reference.config.logits_scaling,
+                )
+                record_evidence(
+                    "comparison",
+                    {"prompt_tokens": len(ids), "mean_kl": divergence, "top1": agreement},
+                )
+                assert divergence <= case["max_mean_kl"]
+                assert agreement >= case["min_top1"]
+        else:
+            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+            record_allclose_comparison(
+                f"Token features for {len(ids)} input IDs",
+                native,
+                expected,
+                atol=0.001,
+                rtol=0.0001,
+            )
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
@@ -135,7 +200,12 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         ["--text", "pretokenized IDs are required"],
     ):
         rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
-        record_evidence("negative_control", {
-            "arguments": arguments, "returncode": rejected.returncode, "stderr": rejected.stderr,
-        })
+        record_evidence(
+            "negative_control",
+            {
+                "arguments": arguments,
+                "returncode": rejected.returncode,
+                "stderr": rejected.stderr,
+            },
+        )
         assert rejected.returncode != 0
