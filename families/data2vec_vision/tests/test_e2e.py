@@ -13,13 +13,18 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import record_evidence
+from tools.variant_coverage import covers_variant
 
 FAMILY = "data2vec_vision"
 TASKS = frozenset({"image_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/data2vec-vision-base.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
-def _selected(config, case_name):
+def _selected(config, case_name, manifest_name):
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(value.split(","))
@@ -35,14 +40,39 @@ def _selected(config, case_name):
         cases.update(value.split(","))
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, manifest_name, case_name}))
         and (not cases or case_name in cases)
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def _check_bounded(case, native, expected):
+    """Bounds for builds that do not promise the fp32 features (fp16, FP8)."""
+    error = float(np.abs(native - expected).max())
+    product = (native * expected).sum(-1)
+    cosine = float(
+        (product / np.linalg.norm(native, axis=-1) / np.linalg.norm(expected, axis=-1)).min()
+    )
+    record_evidence("bounded_comparison", {"max_abs_error": error, "min_token_cosine": cosine})
+    print(
+        FAMILY,
+        case["name"],
+        {"max_abs_error": round(error, 5), "min_token_cosine": round(cosine, 6)},
+    )
+    assert error <= case["max_abs_error"], (
+        f"max_abs_error {error:.5f} above {case['max_abs_error']}"
+    )
+    assert cosine >= case["min_token_cosine"], (
+        f"min_token_cosine {cosine:.6f} below {case['min_token_cosine']}"
+    )
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
-    if not _selected(pytestconfig, case_name):
+    MANIFEST, case = CASES[case_name]
+    if not _selected(pytestconfig, case_name, MANIFEST["name"]):
         pytest.skip("select data2vec_vision with an explicit E2E selector")
     record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     import torch
@@ -67,6 +97,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             family=FAMILY,
             task=MANIFEST["task"],
             precision=MANIFEST["precision"],
+            quantization=MANIFEST.get("quantization"),
             tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
         )
     )
@@ -109,7 +140,10 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         native = np.asarray(actual["last_hidden_state"], dtype=np.float32).reshape(expected.shape)
         record_evidence("native", native)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        if "max_abs_error" in case:
+            _check_bounded(case, native[0], expected[0])
+        else:
+            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
         tokens = actual["tokens"]
         assert len(tokens) == 197 and tokens[0]["role"] == "class"
         for position, token in enumerate(tokens[1:]):

@@ -13,4 +13,4 @@ def test_backbone_resolves_to_its_own_feature_task():
     assert family == "data2vec_vision"
     assert support.default_task == "image_to_token_features"
     assert support.tasks == ("image_to_token_features",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"

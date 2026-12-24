@@ -3,7 +3,7 @@
 
 """Unmasked Data2Vec Vision backbone features."""
 
-from tensorrt_model_connect.model_support import FamilySupport
+from tensorrt_model_connect.model_support import FamilySupport, Variant
 
 
 def describe(metadata):
@@ -14,5 +14,6 @@ def describe(metadata):
     return FamilySupport(
         tasks=("image_to_token_features",),
         default_task="image_to_token_features",
-        default_precision="fp32",
+        default_precision="fp16",
+        variants=(Variant(precision="fp16"), Variant(precision="fp32")),
     )
