@@ -20,8 +20,13 @@ def build(request, writer) -> None:
         raise ValueError("BEiT requires task=image_to_class_scores")
     if request.backend != "trt":
         raise ValueError("BEiT requires backend=trt")
-    if request.precision not in _WORK_DTYPES or request.quantization not in (None, "none"):
-        raise ValueError("BEiT supports unquantized fp16 or fp32")
+    if request.precision not in _WORK_DTYPES:
+        raise ValueError("BEiT supports fp16 or fp32")
+    if request.quantization not in (None, "none", "fp8"):
+        raise ValueError(f"BEiT supports quantization fp8 or none, got {request.quantization!r}")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        # FP8 inside the fp32 graph is slower than plain fp16, so FP8 uses the fp16 graph.
+        raise ValueError("BEiT quantization=fp8 requires precision=fp16")
     if request.fp32_layers or request.graph_transform is not None:
         raise ValueError("BEiT has a fixed graph per precision")
     if request.max_batch_size != 1:
@@ -49,10 +54,19 @@ def build(request, writer) -> None:
     from .graph import build_engine
 
     directory = Path(request.model_dir)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import check_not_quantized
+
+        check_not_quantized(directory)
     config = load_config(directory)
     weights = load_weights(directory, config)
+    if request.quantization == "fp8":
+        from .quantization import quantize
+
+        quant = quantize(weights, "fp8")
     dtype = np.float16 if _WORK_DTYPES[request.precision] == "float16" else np.float32
-    plan = build_engine(config, weights, request.verbose, dtype)
+    plan = build_engine(config, weights, request.verbose, dtype, quant)
     writer.set_header(family="beit", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json(

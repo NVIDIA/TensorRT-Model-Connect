@@ -41,3 +41,30 @@ convolution raised the largest logit error from 0.04 to 0.35, so the
 convolution stays float32 (about 4% of the call).
 
 The fixture licenses are listed in [ASSET_LICENSES.md](../../ASSET_LICENSES.md).
+
+## FP8 quantization
+
+`--quantization fp8` (with the default fp16 precision) quantizes the original
+checkpoint at build time. Query, key, value, the attention output,
+`intermediate.dense` and `output.dense` of all 12 layers (72 projections) get
+per-tensor FP8 weights (amax / 448) and static activation scales from
+`fp8_activation_scales.json`. The scales were calibrated once with
+`calibrate_fp8_scales.py` (largest input of each projection over the 400
+documents of the `validation` split, divided by 448); FP8 weights are never
+stored. Dequantize and the GEMMs run in fp16; the patch convolution,
+embeddings, layer norms, attention matmuls, LayerScale, pooler and classifier
+are not quantized. FP8 with `--precision fp32` raises, and so does a checkpoint
+without calibrated scales.
+
+TensorRT 11.5, batch 1, CUDA graph (the family builds one image per request):
+
+| Build | B200 | B300 | Plan |
+|---|---|---|---|
+| fp16 (default) | 0.418 ms | 0.473 ms | 166 MiB |
+| fp16 + FP8 | 0.428 ms (0.98x) | 0.406 ms (1.16x) | 87 MiB |
+
+On the 400 RVL-CDIP `test` documents (not used for calibration) the FP8 engine
+predicts the same class as the Transformers FP32 model on 397 of 400 (accuracy
+95.25% against 95.5%), mean KL 0.0023, mean largest logit error 0.085 (at most
+0.90), and no non-finite output. Leaving the attention output projection in
+fp16 was not better (395 of 400, 0.96x and 1.15x, 93 MiB).
