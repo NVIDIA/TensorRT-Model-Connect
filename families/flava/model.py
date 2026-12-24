@@ -8,6 +8,8 @@ attention, GELU and the residual stream. The patch convolution, the class and po
 embeddings, the layer-norm statistics, the final layer norm, the image projection and the
 L2 normalization stay float32. ``--precision fp32`` builds the float32 graph (TF32 off).
 The engine reads float32 pixels and writes float32 embeddings at both precisions.
+``--quantization fp8`` (fp16 only) routes the encoder projections through FP8 Q/DQ
+(see quantization.py).
 """
 
 import json
@@ -99,12 +101,18 @@ def resolve(root):
 
 
 _WORK_TYPES = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
-    """Serialize the image-embedding engine with encoder blocks in ``precision``."""
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
+    """Serialize the image-embedding engine with encoder blocks in ``precision``.
+
+    ``quant`` (a ``FlavaQuantContext``, fp16 only) routes its projections through FP8 Q/DQ.
+    """
     if precision not in _WORK_TYPES:
         raise ValueError(f"flava builds fp16 or fp32, not {precision!r}")
+    if quant is not None and precision != "fp16":
+        raise ValueError("flava FP8 builds the fp16 graph only")
     work, work_np = _WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -112,6 +120,12 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if _DUAL_GEMM_KNOB in getattr(settings, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            settings.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     width, heads, size, patch = (
         cfg[k] for k in ("hidden_size", "num_attention_heads", "image_size", "patch_size")
     )
@@ -128,8 +142,19 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         )
 
     def linear(source, prefix, dtype=work_np):
+        matmul = None
+        if quant is not None and prefix in quant.projections:
+
+            def matmul(net, activation):
+                return quant.matmul(net, activation, prefix)
+
         return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias"), dtype
+            network,
+            source,
+            weights[prefix + ".weight"],
+            weights.get(prefix + ".bias"),
+            dtype,
+            matmul=matmul,
         )
 
     def cast(source, dtype):
@@ -238,8 +263,15 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
 def build(request, writer):
     if request.task != "image_to_embedding" or request.backend != "trt":
         raise ValueError("flava supports image_to_embedding on TensorRT")
-    if request.precision not in _WORK_TYPES or request.quantization not in (None, "none"):
-        raise NotImplementedError("flava supports unquantized fp16 or fp32")
+    if request.precision not in _WORK_TYPES:
+        raise NotImplementedError("flava supports fp16 or fp32")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"flava supports quantization fp8 or none, got {request.quantization!r}"
+        )
+    if request.quantization == "fp8" and request.precision != "fp16":
+        # FP8 inside the fp32 graph is slower than plain fp16, so FP8 uses the fp16 graph.
+        raise NotImplementedError("flava quantization=fp8 requires precision=fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -262,6 +294,10 @@ def build(request, writer):
     ):
         raise NotImplementedError("flava image embeddings use the checkpoint image resolution")
     cfg, runtime = resolve(request.model_dir)
+    if request.quantization == "fp8":
+        from .quantization import check_not_quantized
+
+        check_not_quantized(request.model_dir)
     import torch
 
     tensors = torch.load(
@@ -269,6 +305,13 @@ def build(request, writer):
     )
     weights = {key: value.float().numpy() for key, value in tensors.items()}
     writer.set_header(family="flava", task=request.task, backend=request.backend)
-    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import quantize
+
+        quant = quantize(weights, cfg, "fp8")
+    plan = build_engine(
+        weights, cfg, verbose=request.verbose, precision=request.precision, quant=quant
+    )
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)
