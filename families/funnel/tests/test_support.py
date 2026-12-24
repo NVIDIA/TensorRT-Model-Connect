@@ -10,7 +10,7 @@ def test_full_encoder_and_decoder_resolve_to_token_features():
     family, support = resolve_family(metadata)
     assert family == "funnel"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert (
         describe(
             ModelMetadata({"model_type": "funnel", "architectures": ["FunnelForPreTraining"]}, {})

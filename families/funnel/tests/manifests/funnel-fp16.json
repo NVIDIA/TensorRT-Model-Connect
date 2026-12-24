@@ -1,0 +1,19 @@
+{
+  "name": "funnel-small-fp16",
+  "hf_id": "funnel-transformer/small",
+  "hf_revision": "81e9124473a26bd4ff7244e1c1c544ef8e22ed08",
+  "family": "funnel",
+  "task": "text_to_token_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "funnel-small-fp16.bundle",
+  "testcases": [
+    {
+      "name": "funnel-small-fp16",
+      "premerge": true,
+      "max_relative_l2": 0.03,
+      "min_cosine": 0.9995
+    }
+  ]
+}

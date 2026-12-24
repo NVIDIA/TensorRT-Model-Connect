@@ -1,7 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Funnel relative-shift attention, query pooling, and decoder upsampling."""
+"""Funnel relative-shift attention, query pooling, and decoder upsampling.
+
+Precision: fp16 (the default) runs the encoder and decoder layers in float16: projections,
+the attention score terms, the attention-weighted sum, GELU-new and the residual stream.
+The embedding table and its layer norm, the layer-norm statistics, the attention mask, the
+softmax and the pooled mask stay float32. ``--precision fp32`` builds the float32 graph
+(TF32 off). The engine reads int32 IDs and a float32 mask and writes float32 features at
+both precisions.
+"""
 
 import json
 import math
@@ -100,7 +108,14 @@ def relative_positions(length, width):
     return result
 
 
-def build_engine(weights, cfg, *, verbose=False):
+_WORK_TYPES = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
+
+
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    """Serialize the token-feature engine with the transformer layers in ``precision``."""
+    if precision not in _WORK_TYPES:
+        raise ValueError(f"funnel builds fp16 or fp32, not {precision!r}")
+    work, work_np = _WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -116,8 +131,13 @@ def build_engine(weights, cfg, *, verbose=False):
         values = np.ascontiguousarray(values, dtype=dtype)
         return network.add_constant(values.shape, values).get_output(0)
 
-    def scalar(value, rank):
-        return constant(np.full((1,) * rank, value, dtype=np.float32))
+    def scalar(value, rank, dtype=np.float32):
+        return constant(np.full((1,) * rank, value), dtype)
+
+    def cast(source, dtype):
+        if source.dtype == dtype:
+            return source
+        return network.add_cast(source, dtype).get_output(0)
 
     def operation(a, b, op):
         return network.add_elementwise(a, b, op).get_output(0)
@@ -130,7 +150,7 @@ def build_engine(weights, cfg, *, verbose=False):
 
     def linear(source, prefix):
         return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias")
+            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias"), work_np
         )
 
     def norm(source, prefix):
@@ -163,20 +183,22 @@ def build_engine(weights, cfg, *, verbose=False):
     def layer(query, key, mask, prefix, positions):
         qlen, klen = int(query.shape[1]), int(key.shape[1])
         q = multiply(
-            heads_layout(linear(query, prefix + ".attention.q_head")), scalar(head_dim**-0.5, 4)
+            heads_layout(linear(query, prefix + ".attention.q_head")),
+            scalar(head_dim**-0.5, 4, work_np),
         )
         k = heads_layout(linear(key, prefix + ".attention.k_head"))
         v = heads_layout(linear(key, prefix + ".attention.v_head"))
 
         def biased(name):
             bias = weights[prefix + ".attention." + name] * np.float32(head_dim**-0.5)
-            return add(q, constant(bias[None, :, None]))
+            return add(q, constant(bias[None, :, None], work_np))
 
         content = network.add_matrix_multiply(
             biased("r_w_bias"), trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         relative_kernel = weights[prefix + ".attention.r_kernel"].reshape(width, heads * head_dim)
-        projected = g.add_linear(network, constant(positions), relative_kernel.T)
+        # Positions and kernel are both constants: project them once in float32.
+        projected = constant(np.matmul(positions, relative_kernel), work_np)
         projected = shuffle(projected, (len(positions), heads, head_dim), (1, 0, 2))
         projected = shuffle(projected, (1, heads, len(positions), head_dim))
         position_score = network.add_matrix_multiply(
@@ -195,14 +217,16 @@ def build_engine(weights, cfg, *, verbose=False):
         segment = network.add_matrix_multiply(
             biased("r_s_bias"),
             trt.MatrixOperation.NONE,
-            constant(same_segment[None, :, None]),
+            constant(same_segment[None, :, None], work_np),
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
         cls_mask = np.ones((1, 1, qlen, klen), np.float32)
         cls_mask[:, :, 0, :] = 0
         cls_mask[:, :, :, 0] = 0
-        scores = add(content, multiply(position_score, constant(cls_mask)))
-        scores = add(scores, multiply(segment, constant(cls_mask)))
+        scores = add(content, multiply(position_score, constant(cls_mask, work_np)))
+        scores = add(scores, multiply(segment, constant(cls_mask, work_np)))
+        # The padding mask (a -1e6 offset) and the softmax run in float32.
+        scores = cast(scores, trt.float32)
         blocked = operation(
             scalar(1, 4), shuffle(mask, (1, 1, 1, klen)), trt.ElementWiseOperation.SUB
         )
@@ -210,7 +234,10 @@ def build_engine(weights, cfg, *, verbose=False):
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
         attended = network.add_matrix_multiply(
-            probability.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+            cast(probability.get_output(0), work),
+            trt.MatrixOperation.NONE,
+            v,
+            trt.MatrixOperation.NONE,
         ).get_output(0)
         attended = shuffle(attended, (1, heads, qlen, head_dim), (0, 2, 1, 3))
         attended = linear(
@@ -220,12 +247,13 @@ def build_engine(weights, cfg, *, verbose=False):
         inner = linear(hidden, prefix + ".ffn.linear_1")
         cubic = multiply(multiply(inner, inner), inner)
         argument = multiply(
-            add(inner, multiply(cubic, scalar(0.044715, 3))), scalar(math.sqrt(2 / math.pi), 3)
+            add(inner, multiply(cubic, scalar(0.044715, 3, work_np))),
+            scalar(math.sqrt(2 / math.pi), 3, work_np),
         )
         activated = multiply(
-            multiply(inner, scalar(0.5, 3)),
+            multiply(inner, scalar(0.5, 3, work_np)),
             add(
-                scalar(1, 3),
+                scalar(1, 3, work_np),
                 network.add_activation(argument, trt.ActivationType.TANH).get_output(0),
             ),
         )
@@ -238,7 +266,8 @@ def build_engine(weights, cfg, *, verbose=False):
     if table.shape != (cfg["vocab_size"], width):
         raise ValueError("funnel embedding table disagrees with checkpoint metadata")
     hidden = network.add_gather(constant(table), ids, 0).get_output(0)
-    hidden = norm(hidden, "embeddings.layer_norm")
+    # The embedding layer norm stays float32; the layers run in the work type.
+    hidden = cast(norm(hidden, "embeddings.layer_norm"), work)
     mask = original_mask
     first_block = None
     for block, depth in enumerate(cfg["block_sizes"]):
@@ -261,7 +290,7 @@ def build_engine(weights, cfg, *, verbose=False):
                 mask = pool(mask, trt.ReduceOperation.MIN)
         if block == 0:
             first_block = hidden
-    zero = constant(np.zeros((1, 1, width), np.float32))
+    zero = constant(np.zeros((1, 1, width)), work_np)
     extended = network.add_concatenation([hidden, zero])
     extended.axis = 1
     gather = upsampling_indices(capacity)
@@ -272,6 +301,7 @@ def build_engine(weights, cfg, *, verbose=False):
     hidden = add(upsampled, first_block)
     for index in range(cfg["num_decoder_layers"]):
         hidden = layer(hidden, hidden, original_mask, f"decoder.layers.{index}", relative[0][0])
+    hidden = cast(hidden, trt.float32)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
@@ -283,8 +313,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("funnel supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("funnel supports unquantized fp32")
+    if request.precision not in _WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("funnel supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -311,7 +341,8 @@ def build(request, writer):
     )
     weights = {key: value.float().numpy() for key, value in tensors.items()}
     writer.set_header(family="funnel", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    writer.add_bytes("model.plan", plan)
     writer.add_json(
         "runtime.json",
         {k: cfg[k] for k in ("hidden_size", "vocab_size", "max_sequence_length", "pad_token_id")},
