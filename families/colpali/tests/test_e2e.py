@@ -70,6 +70,7 @@ def bundles(checkpoint,tmp_path_factory):
                         task=manifest["task"],
                         precision=manifest["precision"],
                         tensor_parallel_size=manifest["tensor_parallel_size"],
+                        quantization=manifest.get("quantization"),
                     )
                 )
             built[manifest["name"]]=target

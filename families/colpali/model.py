@@ -19,8 +19,12 @@ def build(request, writer):
         raise NotImplementedError("colpali does not support dynamic_kv_cache")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1 or request.max_batch_size != 1:
         raise NotImplementedError("colpali builds one document on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("colpali builds unquantized engines")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("colpali supports quantization fp8 or none")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("colpali FP8 builds with precision fp16")
+    if request.fp32_layers:
+        raise NotImplementedError("colpali does not support mixed-precision layers")
     if (request.video_num_frames is not None or request.mtp_seq_len is not None
             or request.image_height is not None or request.image_width is not None):
         raise NotImplementedError("colpali accepts document relevance requests")
@@ -34,9 +38,15 @@ def build(request, writer):
     from PIL import Image
     from transformers import ColPaliForRetrieval, ColPaliProcessor
     from . import graph
+    from .quantization import quantize_model
     model = ColPaliForRetrieval.from_pretrained(directory, local_files_only=True,
         dtype=torch.float32, attn_implementation="eager").eval()
     model = model.to(getattr(torch, _WORK_TYPES[request.precision]))
+    quantized = request.quantization == "fp8"
+    if quantized:
+        # The language-model projections are quantized from the original checkpoint with the
+        # stored activation scales; FP8 weights are never stored.
+        quantize_model(model)
     processor = ColPaliProcessor.from_pretrained(directory, local_files_only=True)
     cfg = model.config
     vlm = cfg.vlm_config
@@ -55,11 +65,11 @@ def build(request, writer):
         root = Path(temporary)
         writer.add_bytes("vision.plan", graph.export_plan(graph.VisionGraph(model.vlm.model),
             (torch.zeros((1, 3, 448, 448)),), ("pixel_values",), "image_features", root / "vision",
-            verbose=bool(request.verbose)))
+            verbose=bool(request.verbose), detailed=quantized))
         writer.add_bytes("embedding.plan", graph.export_plan(graph.EmbeddingGraph(model),
             (torch.ones((1, 32), dtype=torch.int32), torch.zeros((1, 1024, 2048))),
             ("input_ids", "image_features"), "features", root / "embedding",
-            max_length=len(document_ids), verbose=bool(request.verbose)))
+            max_length=len(document_ids), verbose=bool(request.verbose), detailed=quantized))
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json("runtime.json", {"document_ids": document_ids, "image_size": 448,
         "feature_dim": 128, "hidden_size": 2048, "image_tokens": 1024, "max_query_length": 50,
