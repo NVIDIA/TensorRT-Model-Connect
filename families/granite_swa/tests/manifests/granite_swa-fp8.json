@@ -1,0 +1,22 @@
+{
+  "name": "granite-swash-2b-features-fp8",
+  "hf_id": "ibm-granite/granite-swash-2b",
+  "hf_revision": "af1e3227100b61088eead48389ab5409b5d0e39c",
+  "family": "granite_swa",
+  "task": "text_to_token_features",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 192,
+  "bundle": "granite-swash-2b-features-fp8.bundle",
+  "testcases": [
+    {
+      "name": "granite-swash-2b-features-fp8",
+      "premerge": true,
+      "prompt": "The lighthouse on the northern cape was built in 1874 from granite blocks quarried on the island itself. For more than a century its keepers recorded the weather every four hours, trimmed the wicks of the lamp, and rowed supplies across the narrow channel when storms closed the harbor. When the light was automated in 1982, the last keeper donated his logbooks to the town museum, where visitors can still read his careful notes about fog, shipwrecks, and the migrating birds that struck the lantern glass on autumn nights.",
+      "min_row_cosine": 0.94,
+      "max_mean_kl": 0.012,
+      "min_top1": 0.9
+    }
+  ],
+  "quantization": "fp8"
+}
