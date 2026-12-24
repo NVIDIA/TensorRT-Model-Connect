@@ -5,6 +5,7 @@
 
 import json
 import os
+import struct
 import subprocess
 from pathlib import Path
 
@@ -173,6 +174,7 @@ def checkpoint(tmp_path_factory):
             backend="trt", precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         ))
         notice = _run_json([binary, "inspect", path], runtime)["sections"]["notices/sacremoses.txt"]
         with path.open("rb") as stream:
@@ -193,6 +195,84 @@ def checkpoint(tmp_path_factory):
         yield binary, native_dir, runtime, bundle, reference, tokenizer
     finally:
         torch.set_float32_matmul_precision(prior_precision)
+
+
+def _bundle_sections(bundle):
+    data = Path(bundle).read_bytes()
+    (header_length,) = struct.unpack("<Q", data[8:16])
+    header = json.loads(data[16 : 16 + header_length])
+    base = 16 + header_length
+    return {
+        name: data[base + item["offset"] : base + item["offset"] + item["length"]]
+        for name, item in header["sections"].items()
+    }
+
+
+def _positions(ids):
+    """FSMT position IDs: padding keeps 1, the other tokens count up from 2 (as the runtime)."""
+    result, count = [], 1
+    for token in ids:
+        count += token != 1
+        result.append(1 if token == 1 else count)
+    return result
+
+
+def teacher_forced_kl(bundle, reference, source_ids, reference_ids):
+    """Mean KL(Transformers || engine) of the next-token distributions along ``reference_ids``.
+
+    The bundle's encoder and decoder plans run from Python. The decoder reruns the whole
+    output prefix for every step, as the runtime does. Transformers scores the same tokens in
+    one teacher-forced pass. Returns the mean KL and the share of steps with the same top token.
+    """
+    import tensorrt as trt
+    import torch
+
+    tokens = [reference.generation_config.decoder_start_token_id, *reference_ids[:-1]]
+    with torch.inference_mode():
+        expected = reference(
+            input_ids=torch.tensor([source_ids], device="cuda"),
+            decoder_input_ids=torch.tensor([tokens], device="cuda"),
+            use_cache=False,
+        ).logits[0].float()
+    sections = _bundle_sections(bundle)
+    runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+    engines = {name: runtime.deserialize_cuda_engine(sections[name])
+               for name in ("encoder.plan", "engine.plan")}
+    contexts = {name: engine.create_execution_context() for name, engine in engines.items()}
+    stream = torch.cuda.current_stream()
+
+    def run(name, feeds, output, shape):
+        context = contexts[name]
+        for key, value in feeds.items():
+            context.set_input_shape(key, tuple(value.shape))
+            context.set_tensor_address(key, value.data_ptr())
+        result = torch.empty(shape, device="cuda")
+        context.set_tensor_address(output, result.data_ptr())
+        assert context.execute_async_v3(stream.cuda_stream)
+        return result
+
+    def ints(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    mask = ints([1] * len(source_ids))
+    memory = run("encoder.plan", {"ids": ints(source_ids), "positions": ints(_positions(source_ids)),
+                                  "source_mask": mask}, "encoder_hidden", (len(source_ids), reference.config.d_model))
+    actual = []
+    for step in range(1, len(tokens) + 1):
+        prefix = tokens[:step]
+        causal = torch.tril(torch.ones(step, step, dtype=torch.int32, device="cuda"))[None]
+        logits = run("engine.plan", {
+            "ids": ints(prefix), "positions": ints(_positions(prefix)), "source_mask": mask,
+            "encoder_hidden": memory, "causal": causal, "last_row": ints([step - 1]),
+        }, "logits", (1, reference.config.tgt_vocab_size))
+        actual.append(logits[0])
+    stream.synchronize()
+    actual = torch.stack(actual)
+    assert torch.isfinite(actual).all()
+    reference_log = torch.log_softmax(expected, -1)
+    kl = (reference_log.exp() * (reference_log - torch.log_softmax(actual, -1))).sum(-1)
+    agreement = (expected.argmax(-1) == actual.argmax(-1)).float().mean()
+    return float(kl.mean()), float(agreement)
 
 
 def _check_translation(tmp_path, label, native, reference):
@@ -234,6 +314,12 @@ def test_fsmt_fp16_reference_e2e(case_name, request, tmp_path):
     _check_case(case_name, request, tmp_path)
 
 
+@pytest.mark.gpu
+@covers_variant(precision="fp16", quantization="fp8")
+def test_fsmt_fp8_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
 def _check_case(case_name, request, tmp_path):
     import torch
     binary, native_dir, runtime, build_bundle, reference, tokenizer = request.getfixturevalue(
@@ -264,6 +350,12 @@ def _check_case(case_name, request, tmp_path):
         ], runtime)
     native_ids, native_text = native["token_ids"], native["text"]
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
+    if "max_teacher_forced_kl" in case:
+        # One translation cannot tell a coarser FP8 build from a good one, so a quantized case
+        # also bounds the per-token KL of the engines against Transformers.
+        kl, agreement = teacher_forced_kl(bundle, reference, input_ids, reference_ids)
+        record_evidence("teacher_forced", {"kl": kl, "top_token_agreement": agreement})
+        assert kl <= case["max_teacher_forced_kl"], f"teacher-forced KL {kl:.4g}"
     _check_translation(tmp_path, "cli", {"token_ids": native_ids, "text": native_text},
                        {"token_ids": reference_ids, "text": reference_text})
 
