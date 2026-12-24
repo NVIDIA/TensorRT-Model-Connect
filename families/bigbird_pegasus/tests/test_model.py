@@ -64,7 +64,7 @@ def test_incompatible_checkpoint_topology_is_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "int8"},
         {"task": "text_generation"},
         {"backend": "trt_rtx"},
         {"dynamic_kv_cache": True},
