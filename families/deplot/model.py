@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Deplot patch encoder and cached Pix2Struct table decoder."""
+"""Deplot patch encoder and cached Pix2Struct table decoder.
+
+Precision: bf16 (the default) runs the projections, the attention and the gated GELU of the
+encoder and decoder in bfloat16; the patch embedding, the row and column embeddings, the
+token embedding, the residual stream, the RMS-norm statistics, the attention masks with the
+relative position bias (cast to bfloat16 for the scores) and the engine inputs and outputs
+(including both caches) stay float32. fp32 runs every layer in float32 with TF32 off.
+"""
 
 from __future__ import annotations
 
@@ -9,12 +16,15 @@ import gc
 import json
 from pathlib import Path
 
+import ml_dtypes
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
 
 DEFAULT_PROMPT = "Generate underlying data table of the figure below:"
 FONT_REVISION = "7f29c3755a0de4c552c4b474cef01d10eb3d5e8b"
+# Work precision of the projections, the attention and the gated GELU (see the module docstring).
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
 
 
 def relative_buckets(query_length, key_length, bidirectional, count, maximum):
@@ -34,19 +44,39 @@ def relative_buckets(query_length, key_length, bidirectional, count, maximum):
 
 
 class Graph:
-    def __init__(self, network, config, weights):
+    def __init__(self, network, config, weights, work=trt.float32):
         self.n, self.c, self.w = network, config, weights
+        self.work = work
         self.constants, self.cached = [], {}
 
     def constant(self, value, dtype=np.float32):
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
-        return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+        if value.dtype == ml_dtypes.bfloat16:
+            data = trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+        else:
+            data = trt.Weights(value)
+        return self.n.add_constant(value.shape, data).get_output(0)
 
-    def weight(self, name):
-        if name not in self.cached:
-            self.cached[name] = self.constant(self.w[name])
-        return self.cached[name]
+    def weight(self, name, dtype=trt.float32):
+        if dtype == trt.float32:
+            if name not in self.cached:
+                self.cached[name] = self.constant(self.w[name])
+            return self.cached[name]
+        if dtype != trt.bfloat16:
+            raise ValueError(f"deplot work precision must be float32 or bfloat16, not {dtype}")
+        if (name, dtype) not in self.cached:
+            self.cached[name, dtype] = self.constant(self.w[name], ml_dtypes.bfloat16)
+        return self.cached[name, dtype]
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
+
+    def to_work(self, x):
+        return self.cast(x, self.work)
+
+    def to_float(self, x):
+        return self.cast(x, trt.float32)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -79,11 +109,12 @@ class Graph:
         result = self.n.add_matrix_multiply(
             x,
             trt.MatrixOperation.NONE,
-            self.weight(name + ".weight"),
+            self.weight(name + ".weight", x.dtype),
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
         if name + ".bias" in self.w:
-            result = self.binary(result, self.reshape(self.weight(name + ".bias"), (1, -1)))
+            bias = self.weight(name + ".bias", x.dtype)
+            result = self.binary(result, self.reshape(bias, (1, -1)))
         return result
 
     def norm(self, x, name, epsilon, rms=False):
@@ -138,17 +169,19 @@ class Graph:
 
     def key_mask(self, mask):
         invalid = self.binary(self.constant([1]), mask, trt.ElementWiseOperation.SUB)
-        return self.reshape(self.scale(invalid, -1e9), (1, 1, int(mask.shape[0])))
+        return self.to_work(self.reshape(self.scale(invalid, -1e9), (1, 1, int(mask.shape[0]))))
 
     def feedforward(self, hidden, prefix, epsilon, activation):
-        normal = self.norm(hidden, prefix + ".layer_norm", epsilon, rms=True)
+        normal = self.to_work(self.norm(hidden, prefix + ".layer_norm", epsilon, rms=True))
         gated = self.activation(self.linear(normal, prefix + ".DenseReluDense.wi_0"), activation)
         hidden_ff = self.binary(
             gated,
             self.linear(normal, prefix + ".DenseReluDense.wi_1"),
             trt.ElementWiseOperation.PROD,
         )
-        return self.binary(hidden, self.linear(hidden_ff, prefix + ".DenseReluDense.wo"))
+        return self.binary(
+            hidden, self.to_float(self.linear(hidden_ff, prefix + ".DenseReluDense.wo"))
+        )
 
     def encoder(self, patches, debug=False):
         cfg = self.c["vision_config"]
@@ -172,30 +205,33 @@ class Graph:
         if debug:
             self.output(x, "patch_embeddings")
         additive = self.key_mask(mask)
+        eps = cfg["layer_norm_eps"]
         for layer in range(cfg["num_hidden_layers"]):
             p = f"encoder.encoder.layer.{layer}"
-            normal = self.norm(x, p + ".pre_attention_layer_norm", cfg["layer_norm_eps"], rms=True)
+            normal = self.to_work(self.norm(x, p + ".pre_attention_layer_norm", eps, rms=True))
             q, k, v = [
                 self.linear(normal, p + ".attention." + name) for name in ("query", "key", "value")
             ]
             context = self.attention(q, k, v, cfg["num_attention_heads"], additive)
-            x = self.binary(x, self.linear(context, p + ".attention.output"))
-            normal = self.norm(x, p + ".pre_mlp_layer_norm", cfg["layer_norm_eps"], rms=True)
+            x = self.binary(x, self.to_float(self.linear(context, p + ".attention.output")))
+            normal = self.to_work(self.norm(x, p + ".pre_mlp_layer_norm", eps, rms=True))
             gate = self.activation(self.linear(normal, p + ".mlp.wi_0"), cfg["dense_act_fn"])
             hidden = self.binary(
                 gate, self.linear(normal, p + ".mlp.wi_1"), trt.ElementWiseOperation.PROD
             )
-            x = self.binary(x, self.linear(hidden, p + ".mlp.wo"))
-        x = self.norm(x, "encoder.layernorm", cfg["layer_norm_eps"], rms=True)
+            x = self.binary(x, self.to_float(self.linear(hidden, p + ".mlp.wo")))
+        x = self.norm(x, "encoder.layernorm", eps, rms=True)
         if debug:
             self.output(x, "encoder_hidden_state")
+        x = self.to_work(x)
         for layer in range(self.c["text_config"]["num_layers"]):
             p = f"decoder.layer.{layer}.encoder_decoder_attention.attention"
-            self.output(self.linear(x, p + ".key"), f"cross_k_{layer}")
-            self.output(self.linear(x, p + ".value"), f"cross_v_{layer}")
+            self.output(self.to_float(self.linear(x, p + ".key")), f"cross_k_{layer}")
+            self.output(self.to_float(self.linear(x, p + ".value")), f"cross_v_{layer}")
 
     def decoder(self, patches, capacity):
         cfg = self.c["text_config"]
+        eps = cfg["layer_norm_epsilon"]
         inner = cfg["num_heads"] * cfg["d_kv"]
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
@@ -216,50 +252,64 @@ class Graph:
         bias = table[buckets].transpose(0, 2, 1).copy()
         bias = self.n.add_gather(self.constant(bias), position, 0).get_output(0)
         bias = self.reshape(bias, (cfg["num_heads"], 1, capacity))
-        mask = self.binary(mask, bias)
+        mask = self.to_work(self.binary(mask, bias))
         insert = self.reshape(
             self.binary(indices, position, trt.ElementWiseOperation.EQUAL), (capacity, 1)
         )
         for layer in range(cfg["num_layers"]):
             p = f"decoder.layer.{layer}"
-            normal = self.norm(
-                x, p + ".self_attention.layer_norm", cfg["layer_norm_epsilon"], rms=True
-            )
+            normal = self.to_work(self.norm(x, p + ".self_attention.layer_norm", eps, rms=True))
             query = self.linear(normal, p + ".self_attention.attention.query")
             cached = []
             for component, projection in (("k", "key"), ("v", "value")):
                 current = self.linear(normal, p + ".self_attention.attention." + projection)
                 past = self.n.add_input(f"past_{component}_{layer}", trt.float32, (capacity, inner))
-                present = self.n.add_select(insert, current, past).get_output(0)
+                present = self.n.add_select(insert, self.to_float(current), past).get_output(0)
                 self.output(present, f"present_{component}_{layer}")
-                cached.append(present)
+                cached.append(self.to_work(present))
             context = self.attention(query, *cached, cfg["num_heads"], mask)
-            x = self.binary(x, self.linear(context, p + ".self_attention.attention.output"))
-            normal = self.norm(
-                x, p + ".encoder_decoder_attention.layer_norm", cfg["layer_norm_epsilon"], rms=True
+            x = self.binary(
+                x, self.to_float(self.linear(context, p + ".self_attention.attention.output"))
+            )
+            normal = self.to_work(
+                self.norm(x, p + ".encoder_decoder_attention.layer_norm", eps, rms=True)
             )
             query = self.linear(normal, p + ".encoder_decoder_attention.attention.query")
             cross = [
-                self.n.add_input(f"cross_{name}_{layer}", trt.float32, (patches, inner))
+                self.to_work(
+                    self.n.add_input(f"cross_{name}_{layer}", trt.float32, (patches, inner))
+                )
                 for name in ("k", "v")
             ]
             context = self.attention(query, *cross, cfg["num_heads"], self.key_mask(source_mask))
             x = self.binary(
-                x, self.linear(context, p + ".encoder_decoder_attention.attention.output")
+                x,
+                self.to_float(
+                    self.linear(context, p + ".encoder_decoder_attention.attention.output")
+                ),
             )
-            x = self.feedforward(x, p + ".mlp", cfg["layer_norm_epsilon"], cfg["dense_act_fn"])
-        x = self.norm(x, "decoder.final_layer_norm", cfg["layer_norm_epsilon"], rms=True)
-        self.output(self.linear(x, "decoder.lm_head"), "logits")
+            x = self.feedforward(x, p + ".mlp", eps, cfg["dense_act_fn"])
+        x = self.to_work(self.norm(x, "decoder.final_layer_norm", eps, rms=True))
+        self.output(self.to_float(self.linear(x, "decoder.lm_head")), "logits")
 
 
-def compile_engine(config, weights, patches, capacity, mode, verbose=False, debug=False):
+def compile_engine(
+    config,
+    weights,
+    patches,
+    capacity,
+    mode,
+    verbose=False,
+    debug=False,
+    precision="fp32",
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights)
+    graph = Graph(network, config, weights, WORK_TYPES[precision])
     if mode == "encoder":
         graph.encoder(patches, debug)
     elif mode == "decoder":
@@ -401,12 +451,11 @@ def build(request, writer):
         raise NotImplementedError("deplot does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("deplot does not support max_prefill_tokens")
-    if (
-        request.task != "images_text_to_text"
-        or request.precision != "fp32"
-        or request.backend != "trt"
-    ):
-        raise ValueError("deplot requires images_text_to_text, precision=fp32, backend=trt")
+    if request.task != "images_text_to_text" or request.backend != "trt":
+        raise ValueError("deplot requires images_text_to_text and backend=trt")
+    precision = str(request.precision).lower()
+    if precision not in WORK_TYPES:
+        raise ValueError(f"deplot builds precision {sorted(WORK_TYPES)}, not {request.precision}")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -442,7 +491,15 @@ def build(request, writer):
     for mode in ("encoder", "decoder"):
         writer.add_bytes(
             mode + ".plan",
-            compile_engine(config, weights, patches, capacity, mode, request.verbose),
+            compile_engine(
+                config,
+                weights,
+                patches,
+                capacity,
+                mode,
+                request.verbose,
+                precision=precision,
+            ),
         )
     writer.add_bytes("tokenizer.json", tokenizer_bytes(root))
     writer.add_bytes("header.rgb", header.tobytes())

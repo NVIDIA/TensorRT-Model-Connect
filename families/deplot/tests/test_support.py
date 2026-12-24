@@ -10,5 +10,5 @@ def test_support_selects_pix2struct():
     support = describe(ModelMetadata(config={"model_type": "pix2struct"}, model_index={}))
     assert support.tasks == ("images_text_to_text",)
     assert support.default_task == "images_text_to_text"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
     assert describe(ModelMetadata(config={"model_type": "t5"}, model_index={})) is None
