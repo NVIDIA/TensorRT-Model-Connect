@@ -167,5 +167,8 @@ class SafetensorsDirectory:
             if tuple(tensor.get_shape()) != shape or tensor.get_dtype() != dtype:
                 raise ValueError(f"Allegro {name}: expected {dtype} tensor with shape {shape}")
 
+    def names(self):
+        return tuple(self._tensors)
+
     def __getitem__(self, name):
         return self._tensors[name].get_tensor(name)
