@@ -14,7 +14,7 @@ from tensorrt_model_connect import BuildRequest
         ("tensor_parallel_size", 2),
         ("max_batch_size", 2),
         ("backend", "trt_rtx"),
-        ("quantization", "fp8"),
+        ("quantization", "nvfp4"),
     ],
 )
 def test_unsupported_build_options_fail_before_opening_the_checkpoint(tmp_path, option, value):
