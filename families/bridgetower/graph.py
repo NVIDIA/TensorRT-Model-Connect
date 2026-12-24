@@ -18,6 +18,7 @@ _MASK_NEG_INF = -1.0e9
 _MASK_NEG_FP16 = float(np.finfo(np.float16).min)
 _QUICK_GELU_ALPHA = 1.702
 _INV_SQRT_2 = 1.0 / math.sqrt(2.0)
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
 
 
 def _np_dtype(dtype: trt.DataType) -> np.dtype:
@@ -73,20 +74,27 @@ def _linear(
     compute_dtype: trt.DataType,
     keepalive: list[np.ndarray],
     name: str,
+    quant=None,
+    qname: str | None = None,
 ) -> trt.ITensor:
     x_in = _cast(network, x, compute_dtype, f"{name}.in_cast")
-    # weight is stored as [out_features, in_features]; broadcast leading batch dims.
     rank = len(x_in.shape)
-    w_shape = (1,) * (rank - 2) + weight.shape
-    w_const = _const(network, weight.reshape(w_shape), compute_dtype, keepalive, f"{name}.w")
-    mm = network.add_matrix_multiply(
-        x_in,
-        trt.MatrixOperation.NONE,
-        w_const,
-        trt.MatrixOperation.TRANSPOSE,
-    )
-    mm.name = f"{name}.mm"
-    out = mm.get_output(0)
+    fp8_matmul = quant.matmul(qname) if quant is not None and qname is not None else None
+    if fp8_matmul is not None:
+        # FP8 projection: static-scale Q/DQ on the input, FP8 weight, GEMM in compute_dtype.
+        out = fp8_matmul(network, x_in)
+    else:
+        # weight is stored as [out_features, in_features]; broadcast leading batch dims.
+        w_shape = (1,) * (rank - 2) + weight.shape
+        w_const = _const(network, weight.reshape(w_shape), compute_dtype, keepalive, f"{name}.w")
+        mm = network.add_matrix_multiply(
+            x_in,
+            trt.MatrixOperation.NONE,
+            w_const,
+            trt.MatrixOperation.TRANSPOSE,
+        )
+        mm.name = f"{name}.mm"
+        out = mm.get_output(0)
     if bias is not None:
         b_shape = (1,) * (rank - 1) + bias.shape
         b_const = _const(network, bias.reshape(b_shape), compute_dtype, keepalive, f"{name}.b")
@@ -469,6 +477,7 @@ def _bert_attention_block(
     key_mask_bool_4d: trt.ITensor | None,
     compute_dtype: trt.DataType,
     keepalive: list[np.ndarray],
+    quant=None,
 ) -> trt.ITensor:
     head_dim = hidden_size // num_heads
     q = _linear(
@@ -479,6 +488,8 @@ def _bert_attention_block(
         compute_dtype,
         keepalive,
         f"{prefix}.q",
+        quant,
+        f"{prefix}.self.query",
     )
     k = _linear(
         network,
@@ -488,6 +499,8 @@ def _bert_attention_block(
         compute_dtype,
         keepalive,
         f"{prefix}.k",
+        quant,
+        f"{prefix}.self.key",
     )
     v = _linear(
         network,
@@ -497,6 +510,8 @@ def _bert_attention_block(
         compute_dtype,
         keepalive,
         f"{prefix}.v",
+        quant,
+        f"{prefix}.self.value",
     )
     q_h = _reshape_bshd_to_bhsd(network, q, num_heads, head_dim, keepalive, f"{prefix}.q")
     k_h = _reshape_bshd_to_bhsd(network, k, num_heads, head_dim, keepalive, f"{prefix}.k")
@@ -513,6 +528,8 @@ def _bert_attention_block(
         compute_dtype,
         keepalive,
         f"{prefix}.out_proj",
+        quant,
+        f"{prefix}.output.dense",
     )
     proj32 = _cast(network, proj, trt.DataType.FLOAT, f"{prefix}.out_fp32")
     res_in32 = _cast(network, query_states, trt.DataType.FLOAT, f"{prefix}.res_fp32")
@@ -538,6 +555,7 @@ def _bert_ffn_block(
     eps: float,
     compute_dtype: trt.DataType,
     keepalive: list[np.ndarray],
+    quant=None,
 ) -> trt.ITensor:
     # FP32 builds keep the FFN up projection, GELU, and down projection in FP32; FP16 builds run
     # both projections in FP16 and keep GELU and the residual add in FP32.
@@ -549,6 +567,8 @@ def _bert_ffn_block(
         compute_dtype,
         keepalive,
         f"{prefix}.inter",
+        quant,
+        f"{prefix}.intermediate.dense",
     )
     act = _gelu_erf_fp32(network, inter, keepalive, f"{prefix}.gelu")
     out = _linear(
@@ -559,6 +579,8 @@ def _bert_ffn_block(
         compute_dtype,
         keepalive,
         f"{prefix}.out",
+        quant,
+        f"{prefix}.output.dense",
     )
     out32 = _cast(network, out, trt.DataType.FLOAT, f"{prefix}.out_fp32")
     x32 = _cast(network, x, trt.DataType.FLOAT, f"{prefix}.x_fp32")
@@ -593,6 +615,7 @@ def build_vision_network(
     weights: LoadedWeights,
     precision: str,
     keepalive: list[np.ndarray],
+    quant=None,
 ) -> None:
     compute_dtype = _PRECISIONS[precision]
     tensors = weights.tensors
@@ -684,6 +707,8 @@ def build_vision_network(
             compute_dtype,
             keepalive,
             f"{p}.qkv",
+            quant,
+            f"{p}.attn.in_proj",
         )
         q_sl = network.add_slice(qkv, (0, 0, 0), (1, n_img, v.hidden_size), (1, 1, 1))
         k_sl = network.add_slice(qkv, (0, 0, v.hidden_size), (1, n_img, v.hidden_size), (1, 1, 1))
@@ -705,6 +730,8 @@ def build_vision_network(
             compute_dtype,
             keepalive,
             f"{p}.out_proj",
+            quant,
+            f"{p}.attn.out_proj",
         )
         attn_out32 = _cast(network, attn_out, trt.DataType.FLOAT, f"{p}.attn_out_fp32")
         res1 = network.add_elementwise(h, attn_out32, trt.ElementWiseOperation.SUM)
@@ -730,6 +757,8 @@ def build_vision_network(
             compute_dtype,
             keepalive,
             f"{p}.c_fc",
+            quant,
+            f"{p}.mlp.c_fc",
         )
         act = _quick_gelu_fp32(network, fc1, keepalive, f"{p}.qgelu")
         fc2 = _linear(
@@ -740,6 +769,8 @@ def build_vision_network(
             compute_dtype,
             keepalive,
             f"{p}.c_proj",
+            quant,
+            f"{p}.mlp.c_proj",
         )
         fc2_32 = _cast(network, fc2, trt.DataType.FLOAT, f"{p}.c_proj_fp32")
         res2 = network.add_elementwise(h_res1, fc2_32, trt.ElementWiseOperation.SUM)
@@ -810,6 +841,7 @@ def build_text_network(
     weights: LoadedWeights,
     precision: str,
     keepalive: list[np.ndarray],
+    quant=None,
 ) -> None:
     compute_dtype = _PRECISIONS[precision]
     tensors = weights.tensors
@@ -885,8 +917,11 @@ def build_text_network(
             key_mask_bool_4d,
             compute_dtype,
             keepalive,
+            quant,
         )
-        h = _bert_ffn_block(network, h_attn, tensors, p, t.layer_norm_eps, compute_dtype, keepalive)
+        h = _bert_ffn_block(
+            network, h_attn, tensors, p, t.layer_norm_eps, compute_dtype, keepalive, quant
+        )
 
         if idx >= split_index - 1:
             bridge_idx = idx - (split_index - 1)
@@ -1055,6 +1090,7 @@ def _cross_modal_layer(
     cross_mask_bool_4d: trt.ITensor | None,
     compute_dtype: trt.DataType,
     keepalive: list[np.ndarray],
+    quant=None,
 ) -> trt.ITensor:
     sa = _bert_attention_block(
         network,
@@ -1068,6 +1104,7 @@ def _cross_modal_layer(
         self_mask_bool_4d,
         compute_dtype,
         keepalive,
+        quant,
     )
     ca = _bert_attention_block(
         network,
@@ -1081,8 +1118,11 @@ def _cross_modal_layer(
         cross_mask_bool_4d,
         compute_dtype,
         keepalive,
+        quant,
     )
-    return _bert_ffn_block(network, ca, tensors, prefix, cfg.text.layer_norm_eps, compute_dtype, keepalive)
+    return _bert_ffn_block(
+        network, ca, tensors, prefix, cfg.text.layer_norm_eps, compute_dtype, keepalive, quant
+    )
 
 
 def build_cross_modal_network(
@@ -1091,6 +1131,7 @@ def build_cross_modal_network(
     weights: LoadedWeights,
     precision: str,
     keepalive: list[np.ndarray],
+    quant=None,
 ) -> None:
     compute_dtype = _PRECISIONS[precision]
     tensors = weights.tensors
@@ -1138,6 +1179,7 @@ def build_cross_modal_network(
         None,
         compute_dtype,
         keepalive,
+        quant,
     )
     next_img = _cross_modal_layer(
         network,
@@ -1150,6 +1192,7 @@ def build_cross_modal_network(
         text_mask_bool_4d,
         compute_dtype,
         keepalive,
+        quant,
     )
     cross_txt, cross_img = next_txt, next_img
 
@@ -1184,6 +1227,7 @@ def build_cross_modal_network(
             None,
             compute_dtype,
             keepalive,
+            quant,
         )
         next_img = _cross_modal_layer(
             network,
@@ -1196,6 +1240,7 @@ def build_cross_modal_network(
             text_mask_bool_4d,
             compute_dtype,
             keepalive,
+            quant,
         )
         cross_txt, cross_img = next_txt, next_img
 
@@ -1262,12 +1307,20 @@ def serialize_engine(
     network: trt.INetworkDefinition,
     *,
     profile_shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] | None = None,
+    quant=None,
 ) -> bytes:
     config = builder.create_builder_config()
     if config is None:
         raise RuntimeError("TensorRT failed to create BuilderConfig")
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if quant.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(config, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            # The route is set only when this TensorRT build lists the knob.
+            config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     if profile_shapes:
         profile = builder.create_optimization_profile()
         for name, (min_shape, opt_shape, max_shape) in profile_shapes.items():
