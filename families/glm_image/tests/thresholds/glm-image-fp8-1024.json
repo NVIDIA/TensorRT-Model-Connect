@@ -1,0 +1,7 @@
+{
+  "threshold_overrides": {
+    "min_unquantized_psnr_db": 28.0,
+    "min_unquantized_ssim": 0.93,
+    "min_layout_correlation": 0.55
+  }
+}

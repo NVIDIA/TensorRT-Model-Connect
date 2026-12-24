@@ -184,14 +184,39 @@ def _modulate(
 def _feed_forward(
     graph: Graph,
     tensor: trt.ITensor,
-    w0: np.ndarray,
+    w0: np.ndarray | trt.ITensor,
     b0: np.ndarray,
-    w2: np.ndarray,
+    w2: np.ndarray | trt.ITensor,
     b2: np.ndarray,
+    s0: float | None = None,
+    s2: float | None = None,
 ) -> trt.ITensor:
-    h = trt_ops.linear(graph, tensor, w0, b0)
+    """``Linear -> GELU(tanh) -> Linear``; a projection with an activation scale runs FP8."""
+    h = (
+        trt_ops.fp8_linear(graph, tensor, w0, b0, s0)
+        if s0 is not None
+        else trt_ops.linear(graph, tensor, w0, b0)
+    )
     h = trt_ops.gelu_tanh(graph, h)
+    if s2 is not None:
+        return trt_ops.fp8_linear(graph, h, w2, b2, s2)
     return trt_ops.linear(graph, h, w2, b2)
+
+
+def _projection(
+    graph: Graph,
+    tensor: trt.ITensor,
+    weights: dict[str, np.ndarray],
+    name: str,
+    shape: tuple[int, int],
+    fp8_scales: dict[str, float],
+) -> trt.ITensor:
+    """Linear ``name`` with bias; an FP8 GEMM when ``name`` has a calibrated activation scale."""
+    weight = take(weights, f"{name}.weight", shape)
+    bias = take(weights, f"{name}.bias", (shape[0],))
+    if name in fp8_scales:
+        return trt_ops.fp8_linear(graph, tensor, weight, bias, fp8_scales[name])
+    return trt_ops.linear(graph, tensor, weight, bias)
 
 
 def _transformer_block(
@@ -206,6 +231,7 @@ def _transformer_block(
     layer_idx: int,
     weights: dict[str, np.ndarray],
     config: DitConfig,
+    fp8_scales: dict[str, float],
 ) -> tuple[trt.ITensor, trt.ITensor]:
     p = f"transformer_blocks.{layer_idx}"
     d = config.inner_dim
@@ -246,24 +272,9 @@ def _transformer_block(
 
     # 2. Joint attention: [encoder_hidden_states, hidden_states]
     joint = trt_ops.concat(graph, [norm_e, norm_h], 1)
-    q = trt_ops.linear(
-        graph,
-        joint,
-        take(weights, f"{p}.attn1.to_q.weight", (d, d)),
-        take(weights, f"{p}.attn1.to_q.bias", (d,)),
-    )
-    k = trt_ops.linear(
-        graph,
-        joint,
-        take(weights, f"{p}.attn1.to_k.weight", (d, d)),
-        take(weights, f"{p}.attn1.to_k.bias", (d,)),
-    )
-    v = trt_ops.linear(
-        graph,
-        joint,
-        take(weights, f"{p}.attn1.to_v.weight", (d, d)),
-        take(weights, f"{p}.attn1.to_v.bias", (d,)),
-    )
+    q = _projection(graph, joint, weights, f"{p}.attn1.to_q", (d, d), fp8_scales)
+    k = _projection(graph, joint, weights, f"{p}.attn1.to_k", (d, d), fp8_scales)
+    v = _projection(graph, joint, weights, f"{p}.attn1.to_v", (d, d), fp8_scales)
     q = trt_ops.reshape(graph, q, (1, -1, heads, head_dim))
     k = trt_ops.reshape(graph, k, (1, -1, heads, head_dim))
     v = trt_ops.reshape(graph, v, (1, -1, heads, head_dim))
@@ -282,12 +293,7 @@ def _transformer_block(
 
     attn_out = trt_ops.attention(graph, q, k, v, causal=False)
     attn_out = trt_ops.reshape(graph, attn_out, (1, -1, d), first_transpose=(0, 2, 1, 3))
-    attn_out = trt_ops.linear(
-        graph,
-        attn_out,
-        take(weights, f"{p}.attn1.to_out.0.weight", (d, d)),
-        take(weights, f"{p}.attn1.to_out.0.bias", (d,)),
-    )
+    attn_out = _projection(graph, attn_out, weights, f"{p}.attn1.to_out.0", (d, d), fp8_scales)
     attn_e, attn_h = _split_joint_axis1(graph, attn_out, text_len, image_len)
     hidden = trt_ops.add(graph, hidden, trt_ops.mul(graph, attn_h, gate_msa))
     encoder_hidden = trt_ops.add(graph, encoder_hidden, trt_ops.mul(graph, attn_e, c_gate_msa))
@@ -303,8 +309,15 @@ def _transformer_block(
     b0 = take(weights, f"{p}.ff.net.0.proj.bias", (4 * d,))
     w2 = take(weights, f"{p}.ff.net.2.weight", (d, 4 * d))
     b2 = take(weights, f"{p}.ff.net.2.bias", (d,))
-    ff_h = _feed_forward(graph, ff_h_in, w0, b0, w2, b2)
-    ff_e = _feed_forward(graph, ff_e_in, w0, b0, w2, b2)
+    # Both streams share the feed-forward: FP8 weights are quantized and stored once.
+    s0 = fp8_scales.get(f"{p}.ff.net.0.proj")
+    s2 = fp8_scales.get(f"{p}.ff.net.2")
+    if s0 is not None:
+        w0 = trt_ops.fp8_weight(graph, w0, len(ff_h_in.shape))
+    if s2 is not None:
+        w2 = trt_ops.fp8_weight(graph, w2, len(ff_h_in.shape))
+    ff_h = _feed_forward(graph, ff_h_in, w0, b0, w2, b2, s0, s2)
+    ff_e = _feed_forward(graph, ff_e_in, w0, b0, w2, b2, s0, s2)
     hidden = trt_ops.add(graph, hidden, trt_ops.mul(graph, ff_h, gate_mlp))
     encoder_hidden = trt_ops.add(graph, encoder_hidden, trt_ops.mul(graph, ff_e, c_gate_mlp))
     return hidden, encoder_hidden
@@ -320,8 +333,14 @@ def build_dit_plan(
     latent_width: int,
     max_glyph_seq_len: int,
     verbose: bool,
+    fp8_scales: dict[str, float] | None = None,
 ) -> None:
-    """Build and stream the GLM-Image DiT denoiser engine to ``destination``."""
+    """Build and stream the GLM-Image DiT denoiser engine to ``destination``.
+
+    ``fp8_scales`` maps block projections to their calibrated activation scales; those run as
+    FP8 GEMMs (``quantization="fp8"``). Without it the network is the BF16 / FP32 one.
+    """
+    fp8_scales = fp8_scales or {}
     compute = DTYPES[precision]
     p = config.patch_size
     patch_h = latent_height // p
@@ -460,7 +479,18 @@ def build_dit_plan(
 
     for layer_idx in range(config.num_layers):
         hidden, enc = _transformer_block(
-            graph, hidden, enc, temb, cos_t, sin_t, text_len, image_len, layer_idx, weights, config
+            graph,
+            hidden,
+            enc,
+            temb,
+            cos_t,
+            sin_t,
+            text_len,
+            image_len,
+            layer_idx,
+            weights,
+            config,
+            fp8_scales,
         )
 
     # 6. Final GlmImageAdaLayerNormContinuous (NO SiLU before linear!) -> proj_out -> unpatchify
@@ -508,4 +538,7 @@ def build_dit_plan(
             ),
         },
     )
+    if fp8_scales:
+        # Keep per-layer names and precisions inspectable in quantized plans.
+        graph.config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     trt_ops.write_plan(graph, "denoiser", destination)
