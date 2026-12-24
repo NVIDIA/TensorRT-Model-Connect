@@ -1,0 +1,32 @@
+{
+  "name": "cd-imagenet64-l2-fp16",
+  "family": "consistency_model",
+  "task": "class_id_to_image",
+  "hf_id": "openai/diffusers-cd_imagenet64_l2",
+  "hf_revision": "5f462e4403fc37b72ec6004e806c71805db22387",
+  "bundle": "consistency-fp16.bundle",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "consistency-fp16-seeded-class",
+      "class_id": 207,
+      "seed": 7,
+      "replay": false,
+      "max_abs_pixel_error": 0.03,
+      "max_mean_abs_error": 0.002,
+      "min_psnr_db": 50.0,
+      "premerge": true
+    },
+    {
+      "name": "consistency-fp16-replayed-class",
+      "class_id": 88,
+      "seed": 13,
+      "replay": true,
+      "max_abs_pixel_error": 0.03,
+      "max_mean_abs_error": 0.002,
+      "min_psnr_db": 50.0,
+      "premerge": true
+    }
+  ]
+}
