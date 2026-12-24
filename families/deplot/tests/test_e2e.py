@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned Deplot checkpoint -> TensorRT bundle -> native Task -> exact image-conditioned text."""
+"""Pinned Deplot checkpoint -> TensorRT bundle -> native Task -> image-conditioned text.
+
+Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (16-bit and FP8
+bundles, whose rounding can flip a near tie) passes when every generated token is within
+that margin of the FP32 model's largest logit given the same chart and the bundle's own
+earlier tokens, and the generated table still holds the chart values.
+"""
 
 from decimal import Decimal, InvalidOperation
 import json
@@ -16,7 +23,16 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/deplot.json").read_text())
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))
+    )
+}
+# Every manifest builds the same pinned checkpoint, at its own precision.
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS.values()}) == 1
+MANIFEST = MANIFESTS["deplot"]
+OWNER = {case["name"]: m for m in MANIFESTS.values() for case in m["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -33,15 +49,15 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
+    for case_name, manifest in OWNER.items():
         if model_filters and not model_filters.intersection(
-            {"deplot", MANIFEST["name"], case["name"]}
+            {"deplot", manifest["name"], case_name}
         ):
             continue
-        if case_filters and case["name"] not in case_filters:
+        if case_filters and case_name not in case_filters:
             continue
         marks = [] if enabled else [pytest.mark.skip(reason="select Deplot E2E explicitly")]
-        parameters.append(pytest.param(case["name"], marks=marks))
+        parameters.append(pytest.param(case_name, marks=marks))
     metafunc.parametrize("case_name", parameters)
 
 
@@ -67,7 +83,8 @@ def _charts(case):
 
     from families.deplot.model import font_path
 
-    font = ImageFont.truetype(font_path(), 20)
+    # The basic layout drew the committed fixture; Raqm, when installed, places glyphs differently.
+    font = ImageFont.truetype(font_path(), 20, layout_engine=ImageFont.Layout.BASIC)
     images = []
     for (height, width), values in zip(case["image_sizes"], case["values"]):
         image = Image.new("RGB", (width, height), "white")
@@ -153,6 +170,32 @@ def _preprocessing(root, images, native_build, tmp_path, tolerance):
     return processor, inputs, requests
 
 
+def _greedy_gaps(root, inputs, outputs):
+    """Largest FP32 logit minus the logit of each generated token, given its own prefix."""
+    import torch
+    from transformers import Pix2StructForConditionalGeneration
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model = (
+        Pix2StructForConditionalGeneration.from_pretrained(
+            root, dtype=torch.float32, trust_remote_code=False
+        )
+        .cuda()
+        .eval()
+    )
+    gaps = []
+    for values, output in zip(inputs, outputs, strict=True):
+        tokens = output["token_ids"]
+        prefix = torch.tensor([[model.config.decoder_start_token_id, *tokens[:-1]]], device="cuda")
+        with torch.inference_mode():
+            logits = model(**values.to("cuda"), decoder_input_ids=prefix).logits[0].float()
+        chosen = logits[torch.arange(len(tokens)), torch.tensor(tokens, device="cuda")]
+        gaps.append((logits.max(-1).values - chosen).tolist())
+    del model
+    torch.cuda.empty_cache()
+    return gaps
+
+
 def _reference(root, processor, inputs, limit):
     import torch
     from transformers import Pix2StructForConditionalGeneration
@@ -203,7 +246,8 @@ def _numeric_rows(text):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    manifest = OWNER[case_name]
+    case = next(item for item in manifest["testcases"] if item["name"] == case_name)
     from families.deplot.tests.graph_check import check_graph
 
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
@@ -213,7 +257,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     check_graph()
     root, checkpoint_evidence = _checkpoint()
-    assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
+    assert resolve_family(load_model_metadata(root))[0] == manifest["family"]
     helper_build = ["cmake", "--build", str(native_build), "--target", "test_deplot_sdk_cpp", "deplot_preprocess"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
@@ -221,7 +265,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     consumer = native_build / "test_deplot_sdk_cpp"
     assert consumer.is_file() and (native_build / "deplot_preprocess").is_file()
     images = _charts(case)
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence("checkpoint", checkpoint_evidence)
     with evidence_stage("preprocessing"):
         processor, inputs, requests = _preprocessing(
@@ -238,17 +282,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         "reference must respond to the chart values"
     )
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     for request in requests:
@@ -262,8 +307,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
     record_evidence("native", actual)
     with evidence_stage("compare"):
-        assert actual == expected
         assert actual[0] == actual[-1]
+        if "logit_margin" in case:
+            _check_near_greedy(root, inputs, actual, case)
+            expected = actual
+        else:
+            assert actual == expected
 
     # The ordinary CLI and benchmark use the first, repository-generated sales chart.
     from PIL import Image
@@ -278,3 +327,35 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         output = json.loads(cli.stdout.strip().splitlines()[-1])
         assert output["token_ids"] == expected[0]["token_ids"] and output["text"] == expected[0]["text"]
         record_evidence("commands", {"argv": command})
+
+
+def _check_near_greedy(root, inputs, actual, case):
+    gaps = _greedy_gaps(root, inputs[:2], actual[:2])
+    largest = max(max(values) for values in gaps)
+    record_evidence(
+        "checks",
+        {"largest_greedy_logit_gap": largest, "logit_margin": case["logit_margin"]},
+    )
+    print(f"{case['name']}: largest greedy logit gap {largest:.4g} (bound {case['logit_margin']})")
+    assert largest <= case["logit_margin"], gaps
+    for output, rows in zip(actual[:2], case["expected_rows"], strict=True):
+        first = _first_values(output["text"])
+        for row in rows:
+            label, value = (part.strip() for part in row.split("|"))
+            assert first.get(label) == Decimal(value), output["text"]
+
+
+def _first_values(text):
+    """Value of the first numeric row of every label (a near tie may change a repeated row)."""
+    first = {}
+    for line in text.replace("<0x0A>", "\n").splitlines():
+        columns = [column.strip() for column in line.split("|")]
+        if len(columns) != 2 or not columns[0] or columns[0] in first:
+            continue
+        try:
+            value = Decimal(columns[1])
+        except InvalidOperation:
+            continue
+        if value.is_finite():
+            first[columns[0]] = value
+    return first

@@ -7,5 +7,5 @@ describe = family_support(
     model_types=("pix2struct",),
     tasks=("images_text_to_text",),
     default_task="images_text_to_text",
-    default_precision="fp32",
+    default_precision="bf16",
 )
