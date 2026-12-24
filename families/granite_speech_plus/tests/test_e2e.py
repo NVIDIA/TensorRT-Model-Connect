@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned GraniteSpeechPlus checkpoint through the native abstract multimodal Task."""
+"""Pinned GraniteSpeechPlus checkpoint through the native abstract multimodal Task.
+
+Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 bundle, whose
+rounding can flip a near tie) passes when every generated token is within that margin of the
+FP32 model's largest logit given the same audio and the bundle's own earlier tokens, and
+generation stops at the token cap or at EOS.
+"""
 
 import gc
 import json
@@ -15,9 +22,18 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests/granite-speech-4.1-2b-plus.json").read_text()
-)
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text())
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+}
+# Every manifest builds the same pinned checkpoint, at its own precision.
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS.values()}) == 1
+MANIFEST = MANIFESTS["granite-speech-4.1-2b-plus"]
+OWNER = {case["name"]: m for m in MANIFESTS.values() for case in m["testcases"]}
+EOS = 100257
 
 
 def pytest_generate_tests(metafunc):
@@ -33,9 +49,10 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
+    for name, manifest in OWNER.items():
+        case = next(c for c in manifest["testcases"] if c["name"] == name)
         if models and not models.intersection(
-            {"granite_speech_plus", MANIFEST["name"], case["name"]}
+            {"granite_speech_plus", manifest["name"], case["name"]}
         ):
             continue
         if cases and case["name"] not in cases:
@@ -182,18 +199,93 @@ def reference(root, processor, signals, case):
     return results
 
 
+def greedy_gaps(root, processor, signals, case, outputs):
+    """Per request, the FP32 model's largest logit minus the logit of each native token, with
+    the same audio and the native tokens before it (one teacher-forced pass per request)."""
+    import torch
+    from transformers import GraniteSpeechPlusForConditionalGeneration
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    model = GraniteSpeechPlusForConditionalGeneration.from_pretrained(
+        root,
+        dtype=torch.float32,
+        attn_implementation="eager",
+        trust_remote_code=MANIFEST["trust_remote_code"],
+    )
+    model = model.cuda().eval()
+    gaps = []
+    with torch.inference_mode():
+        for samples, output in zip(signals, outputs):
+            inputs = processor(
+                text=prompt(processor),
+                audio=torch.from_numpy(samples.copy()),
+                sampling_rate=case["sample_rate"],
+                return_tensors="pt",
+            ).to("cuda")
+            ids = output["token_ids"]
+            start = inputs.input_ids.shape[1]
+            tail = torch.tensor([ids[:-1]], dtype=inputs.input_ids.dtype, device="cuda")
+            full = torch.cat([inputs.input_ids, tail], 1)
+            extra = {k: v for k, v in inputs.items() if k not in ("input_ids", "attention_mask")}
+            logits = model(input_ids=full, attention_mask=torch.ones_like(full), **extra).logits
+            logits = logits[0, start - 1 :]
+            chosen = logits[torch.arange(len(ids)), torch.tensor(ids)]
+            gaps.append((logits.max(-1).values - chosen).cpu().tolist())
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+    return gaps
+
+
+def check_near_greedy(root, processor, signals, case, actual, expected):
+    """A bf16 bundle: every native token near the FP32 reference's greedy choice."""
+    assert len(actual) == len(expected)
+    assert actual[0] == actual[-1] and actual[0]["text"]
+    with evidence_stage("reference_gaps"):
+        gaps = greedy_gaps(root, processor, signals, case, actual)
+    largest = max(max(g) for g in gaps)
+    same = sum(a == e for a, e in zip(actual, expected))
+    print(
+        f"largest greedy logit gap {largest:.4g} (bound {case['logit_margin']}), "
+        f"{same}/{len(actual)} outputs equal to the FP32 reference",
+        flush=True,
+    )
+    record_evidence(
+        "reference_comparison",
+        dict(largest_greedy_logit_gap=largest, bound=case["logit_margin"], equal_outputs=same),
+    )
+    assert largest <= case["logit_margin"], (
+        f"greedy logit gap {largest:.4g} > {case['logit_margin']}"
+    )
+    for output in actual:
+        ids = output["token_ids"]
+        assert len(ids) == case["max_new_tokens"] or ids[-1] == EOS
+        assert output["text"] == processor.tokenizer.decode(ids, skip_special_tokens=True)
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     import wave
     from transformers import GraniteSpeechProcessor
     from families.granite_speech_plus.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest = OWNER[case_name]
+    case = next(c for c in manifest["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    assert os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "set TRTMC_NATIVE_BUILD_DIR to a CMake build tree with tests enabled"
+    assert os.environ.get("TRTMC_NATIVE_BUILD_DIR"), (
+        "set TRTMC_NATIVE_BUILD_DIR to a CMake build tree with tests enabled"
+    )
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = ["cmake", "--build", str(native_build), "--target", "test_granite_speech_plus_sdk_cpp", "granite_speech_plus_frontend"]
+    helper_build = [
+        "cmake",
+        "--build",
+        str(native_build),
+        "--target",
+        "test_granite_speech_plus_sdk_cpp",
+        "granite_speech_plus_frontend",
+    ]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
@@ -207,10 +299,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     signals = fixtures(case["test_input_audio"])
     assert all(s.shape == (case["num_samples"],) for s in signals)
     check_inputs(processor, native_build, tmp_path, signals, case)
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case))
+    record_evidence("inputs", dict(manifest=manifest, case=case))
     source = {"model_dir": str(root), "source": "local_override"}
     if not os.environ.get("TRTMC_GRANITE_SPEECH_PLUS_MODEL_DIR"):
-        source.update(source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"])
+        source.update(
+            source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
+        )
     record_evidence("checkpoint", source)
     with evidence_stage("reference"):
         expected = reference(root, processor, signals, case)
@@ -220,17 +314,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         and expected[0]["token_ids"] != expected[2]["token_ids"]
     )
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
             )
         )
     requests = []
@@ -241,11 +335,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "test_granite_speech_plus_sdk_cpp"), str(bundle), str(runtime), str(inputs)]
+        command = [
+            str(native_build / "test_granite_speech_plus_sdk_cpp"),
+            str(bundle),
+            str(runtime),
+            str(inputs),
+        ]
         p = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(p.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
         record_evidence("native", actual)
+    if "logit_margin" in case:
+        check_near_greedy(root, processor, signals, case, actual, expected)
+        expected = actual
+    else:
         assert actual == expected
     wav = tmp_path / "audio.wav"
     with wave.open(str(wav), "wb") as f:

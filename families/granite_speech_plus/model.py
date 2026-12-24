@@ -9,7 +9,7 @@ import ml_dtypes  # noqa: F401 -- BF16 NumPy checkpoint registration
 import numpy as np
 from safetensors.numpy import load_file
 import tensorrt as trt
-from .graph import Graph
+from .graph import WORK_TYPES, Graph
 
 
 def conv1d(g, x, p, padding=0, groups=1):
@@ -20,8 +20,8 @@ def conv1d(g, x, p, padding=0, groups=1):
         g.reshape(x, (batch, channels, frames, 1)),
         w.shape[0],
         (kernel, 1),
-        trt.Weights(w.reshape(*w.shape, 1)),
-        trt.Weights(g.weight(p + ".bias")) if p + ".bias" in g.w else trt.Weights(),
+        g.weights(w.reshape(*w.shape, 1)),
+        g.weights(g.weight(p + ".bias")) if p + ".bias" in g.w else trt.Weights(),
     )
     layer.padding_nd = (padding, 0)
     layer.num_groups = groups
@@ -36,7 +36,7 @@ def audio(g, c, frames=208, debug=False):
     nblocks = math.ceil(frames / context)
     padded = nblocks * context
     features = g.n.add_input("input_features", trt.float32, (1, frames, ec["input_dim"]))
-    x = g.linear(features, p + ".input_linear")
+    x = g.linear(g.cast(features, g.work), p + ".input_linear")
     exported = []
     export_layers = ec.get("cat_hidden_layers") or ()
     if 0 in export_layers:
@@ -74,22 +74,18 @@ def audio(g, c, frames=208, debug=False):
             g.constant(relative[None]),
             trt.MatrixOperation.NONE,
         ).get_output(0)
-        pos = g.mul(g.transpose(pos, (0, 2, 1, 3)), dim**-0.5)
+        pos = g.cast(g.mul(g.transpose(pos, (0, 2, 1, 3)), dim**-0.5), trt.float32)
         if padded != frames:
             mask = np.zeros((nblocks, 1, context, context), np.float32)
             remainder = frames % context
             mask[-1, :, remainder:, :] = np.finfo(np.float32).min
             mask[-1, :, :, remainder:] = np.finfo(np.float32).min
-            pos = g.add(pos, g.constant(mask))
+            pos = g.add(pos, g.constant(mask, None))
         score = g.n.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        score = g.add(g.mul(score, dim**-0.5), pos)
-        sm = g.n.add_softmax(score)
-        sm.axes = 8
-        y = g.n.add_matrix_multiply(
-            sm.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
-        ).get_output(0)
+        score = g.add(g.cast(g.mul(score, dim**-0.5), trt.float32), pos)
+        y = g.attend(score, v)
         y = g.reshape(g.transpose(y, (0, 2, 1, 3)), (1, padded, heads * dim))
         y = g.slice(y, (0, 0, 0), (1, frames, heads * dim))
         x = g.add(x, g.linear(y, a + ".to_out"))
@@ -112,9 +108,9 @@ def audio(g, c, frames=208, debug=False):
             g.output(x, f"encoder_layer_{i}")
         if i + 1 == ec["num_layers"] // 2:
             logits = g.linear(x, p + ".out")
-            sm = g.n.add_softmax(logits)
+            sm = g.n.add_softmax(g.cast(logits, trt.float32))
             sm.axes = 4
-            x = g.add(x, g.linear(sm.get_output(0), p + ".out_mid"))
+            x = g.add(x, g.linear(g.cast(sm.get_output(0), g.work), p + ".out_mid"))
         if i + 1 in export_layers:
             exported.append(x)
     if exported:
@@ -175,6 +171,7 @@ def rotary_parameters(config):
         raise ValueError("granite_speech_plus unsupported rotary scaling")
     factor = r["factor"]
     original = r["original_max_position_embeddings"]
+
     def correction(beta):
         return dim * math.log(original / (beta * 2 * math.pi)) / (2 * math.log(base))
 
@@ -212,7 +209,7 @@ def text(g, c, capacity=256, frames=208, debug=False):
     count = math.ceil(frames / c["window_size"]) * (c["window_size"] // c["downsample_rate"])
     ids = g.n.add_input("input_ids", trt.int32, (1, capacity))
     indices = g.n.add_input("audio_indices", trt.int32, (1, capacity))
-    features = g.n.add_input("audio_features", trt.float32, (count, h))
+    features = g.cast(g.n.add_input("audio_features", trt.float32, (count, h)), g.work)
     last = g.n.add_input("last_index", trt.int32, (1,))
     mask = g.n.add_elementwise(
         ids, g.constant([[c["audio_token_index"]]], np.int32), trt.ElementWiseOperation.EQUAL
@@ -231,7 +228,7 @@ def text(g, c, capacity=256, frames=208, debug=False):
     angle = np.tile(angle, (1, 2))[None, :, None]
     cos = g.constant(np.cos(angle) * scale)
     sin = g.constant(np.sin(angle) * scale)
-    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
+    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1), None)
 
     def rotate(t, nh):
         t = g.reshape(t, (1, capacity, nh, dim))
@@ -268,14 +265,16 @@ def text(g, c, capacity=256, frames=208, debug=False):
     g.output(logits, "logits")
 
 
-def compile_engine(weights, config, mode, frames=208, capacity=256, debug=False, verbose=False):
+def compile_engine(
+    weights, config, mode, frames=208, capacity=256, debug=False, verbose=False, precision="fp32"
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     n = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(n, weights)
+    g = Graph(n, weights, precision)
     if mode == "audio":
         audio(g, config, frames, debug)
     elif mode == "text":
@@ -338,8 +337,10 @@ def build(request, writer):
         raise NotImplementedError("granite_speech_plus does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("granite_speech_plus does not support max_prefill_tokens")
-    if request.task != "speech_transcription" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("granite_speech_plus requires speech_transcription, FP32 and backend=trt")
+    if request.task != "speech_transcription" or request.backend != "trt":
+        raise ValueError("granite_speech_plus requires speech_transcription and backend=trt")
+    if request.precision not in WORK_TYPES:
+        raise ValueError("granite_speech_plus supports bf16 and fp32")
     for name, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -377,7 +378,9 @@ def build(request, writer):
         raise ValueError("granite_speech_plus unsupported speech profile")
     text_config = c["text_config"]
     if (c["audio_token_index"], text_config["eos_token_id"], text_config["vocab_size"]) != (
-        100352, 100257, 100353
+        100352,
+        100257,
+        100353,
     ):
         raise ValueError("granite_speech_plus requires the native audio, EOS and vocabulary IDs")
     processor = GraniteSpeechProcessor.from_pretrained(
@@ -417,7 +420,10 @@ def build(request, writer):
     weights = load_weights(root)
     writer.set_header(family="granite_speech_plus", task=request.task, backend=request.backend)
     for mode in ("audio", "text"):
-        writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
+        plan = compile_engine(
+            weights, c, mode, verbose=request.verbose, precision=request.precision
+        )
+        writer.add_bytes(mode + ".plan", plan)
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "frontend.json",
