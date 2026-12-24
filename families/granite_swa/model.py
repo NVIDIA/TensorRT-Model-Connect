@@ -11,6 +11,9 @@ import tensorrt as trt
 
 from . import graph as g
 
+# Build precision -> TensorRT type of the work tensors (weights, projections, attention products).
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+
 
 def resolve(root, max_sequence_length=None):
     cfg = json.loads((Path(root) / "config.json").read_text())
@@ -78,7 +81,12 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    """Serialized engine. A bf16 build keeps the residual stream, the RMS-norm statistics, the
+    rotary products, the attention scores, Softmax and sink terms, and the output in FP32."""
+    work = WORK_TYPES[precision]
+    # TensorRT borrows the bf16 constant buffers until serialization returns.
+    keep_alive = []
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -102,10 +110,41 @@ def build_engine(weights, cfg, *, verbose=False):
     def multiply(a, b):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
-    def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"])
+    def cast(source, dtype):
+        if source.dtype == dtype:
+            return source
+        return network.add_cast(source, dtype).get_output(0)
 
-    def norm(source, prefix):
+    def work_constant(values):
+        """A weight constant of the work type."""
+        if work == trt.float32:
+            return g.add_constant(network, values.shape, values)
+        import torch
+
+        array = (
+            torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32))
+            .to(torch.bfloat16)
+            .view(torch.int16)
+            .numpy()
+        )
+        keep_alive.append(array)
+        weights_view = trt.Weights(trt.bfloat16, array.ctypes.data, array.size)
+        return network.add_constant(array.shape, weights_view).get_output(0)
+
+    def linear(source, prefix):
+        if work == trt.float32:
+            return g.add_linear(network, source, weights[prefix + ".weight"])
+        weight = weights[prefix + ".weight"]
+        table = work_constant(weight.reshape((1,) * (len(source.shape) - 2) + weight.shape))
+        return network.add_matrix_multiply(
+            source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+
+    def residual(hidden, update):
+        scale = g.add_constant(network, (1, 1, 1), np.asarray(cfg["residual_multiplier"]))
+        return g.add_sum(network, hidden, multiply(cast(update, trt.float32), scale))
+
+    def norm(source, prefix, output=None):
         square = multiply(source, source)
         variance = network.add_reduce(
             square, trt.ReduceOperation.AVG, 1 << (len(source.shape) - 1), True
@@ -118,9 +157,10 @@ def build_engine(weights, cfg, *, verbose=False):
             g.add_constant(network, (1, 1, 1), [1.0]), inverse, trt.ElementWiseOperation.DIV
         ).get_output(0)
         normalized = multiply(source, inverse)
-        return multiply(
+        scaled = multiply(
             normalized, g.add_constant(network, (1, 1, width), weights[prefix + ".weight"])
         )
+        return cast(scaled, work if output is None else output)
 
     def split(source, count):
         layer = network.add_shuffle(source)
@@ -173,17 +213,20 @@ def build_engine(weights, cfg, *, verbose=False):
     repeated_heads = g.add_constant(network, (heads,), repeated_heads, np.int32)
 
     def rotate(source, base):
+        source = cast(source, trt.float32)
         half = multiply(network.add_gather(source, rotation, 3).get_output(0), signs)
-        return g.add_sum(
+        rotated = g.add_sum(
             network, multiply(source, rotary[base][0]), multiply(half, rotary[base][1])
         )
+        return cast(rotated, work)
 
     table = weights["embed_tokens.weight"]
     if table.shape != (cfg["vocab_size"], width):
         raise ValueError("granite_swa token embeddings disagree with metadata")
-    hidden = network.add_gather(g.add_constant(network, table.shape, table), ids, 0).get_output(0)
+    hidden = network.add_gather(work_constant(table), ids, 0).get_output(0)
     hidden = multiply(
-        hidden, g.add_constant(network, (1, 1, 1), np.asarray(cfg["embedding_multiplier"]))
+        cast(hidden, trt.float32),
+        g.add_constant(network, (1, 1, 1), np.asarray(cfg["embedding_multiplier"])),
     )
     indices = {int(k.split(".")[1]) for k in weights if k.startswith("layers.")}
     if indices != set(range(cfg["num_hidden_layers"])):
@@ -204,7 +247,8 @@ def build_engine(weights, cfg, *, verbose=False):
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         scores = multiply(
-            scores, g.add_constant(network, (1, 1, 1, 1), np.asarray(cfg["attention_multiplier"]))
+            cast(scores, trt.float32),
+            g.add_constant(network, (1, 1, 1, 1), np.asarray(cfg["attention_multiplier"])),
         )
         mask = masks[cfg["attention_windows"][index]]
         scores = g.add_sum(network, scores, mask)
@@ -232,33 +276,22 @@ def build_engine(weights, cfg, *, verbose=False):
         ).get_output(0)
         sink_scale = network.add_activation(difference, trt.ActivationType.SIGMOID).get_output(0)
         context = network.add_matrix_multiply(
-            probabilities.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+            cast(probabilities.get_output(0), work),
+            trt.MatrixOperation.NONE,
+            v,
+            trt.MatrixOperation.NONE,
         ).get_output(0)
-        context = multiply(context, sink_scale)
+        context = multiply(context, cast(sink_scale, work))
         merged = network.add_shuffle(context)
         merged.first_transpose = (0, 2, 1, 3)
         merged.reshape_dims = (0, 0, width)
-        hidden = g.add_sum(
-            network,
-            hidden,
-            multiply(
-                linear(merged.get_output(0), attention + ".o_proj"),
-                g.add_constant(network, (1, 1, 1), np.asarray(cfg["residual_multiplier"])),
-            ),
-        )
+        hidden = residual(hidden, linear(merged.get_output(0), attention + ".o_proj"))
         source = norm(hidden, prefix + ".post_attention_layernorm")
         gate = linear(source, prefix + ".mlp.gate_proj")
         sigmoid = network.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         inner = multiply(multiply(gate, sigmoid), linear(source, prefix + ".mlp.up_proj"))
-        hidden = g.add_sum(
-            network,
-            hidden,
-            multiply(
-                linear(inner, prefix + ".mlp.down_proj"),
-                g.add_constant(network, (1, 1, 1), np.asarray(cfg["residual_multiplier"])),
-            ),
-        )
-    hidden = norm(hidden, "norm")
+        hidden = residual(hidden, linear(inner, prefix + ".mlp.down_proj"))
+    hidden = norm(hidden, "norm", trt.float32)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
@@ -270,8 +303,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("granite_swa supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("granite_swa supports unquantized fp32")
+    if request.precision not in WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("granite_swa supports unquantized bf16 and fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -305,7 +338,10 @@ def build(request, writer):
         if key.startswith("model.")
     }
     writer.set_header(family="granite_swa", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+    )
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},
