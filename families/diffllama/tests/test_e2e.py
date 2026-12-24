@@ -1,7 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact token IDs -> bundle -> native dynamic encoder -> reference features."""
+"""Exact token IDs -> bundle -> native dynamic encoder -> reference features.
+
+The float32 case compares every feature with ``atol=0.001, rtol=0.0001``. A case with
+``max_relative_error`` (the fp16 build) bounds, per position, the L2 error of the
+native features relative to the reference features, and bounds the KL divergence between
+the next-token distributions of the two through the checkpoint's tied embedding
+(``max_logit_kl``, mean over positions). Measured on B200 and B300 (TensorRT 11.5), worst
+case over the requests below, fp16 (bounds 0.02, 2e-4): relative error 0.0034 to 0.0062,
+KL at most 2.2e-5.
+"""
 
 import json
 import os
@@ -16,10 +25,24 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "diffllama"
 TASKS = frozenset({"text_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/diffllama.json").read_text())
+MANIFEST_ROOT = Path(__file__).parent / "manifests"
 
 
-def _selected(config, case_name):
+def _case_index():
+    result = {}
+    for path in sorted(MANIFEST_ROOT.glob("*.json")):
+        manifest = json.loads(path.read_text())
+        assert manifest["family"] == FAMILY and manifest["task"] in TASKS
+        for case in manifest["testcases"]:
+            assert case["name"] not in result
+            result[case["name"]] = (manifest, case)
+    return result
+
+
+CASES = _case_index()
+
+
+def _selected(config, case_name, manifest_name):
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(item.strip() for item in value.split(",") if item.strip())
@@ -35,16 +58,17 @@ def _selected(config, case_name):
         cases.update(item.strip() for item in value.split(",") if item.strip())
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, manifest_name, case_name}))
         and (not cases or case_name in cases)
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
-    if not _selected(pytestconfig, case_name):
+    manifest, case = CASES[case_name]
+    if not _selected(pytestconfig, case_name, manifest["name"]):
         pytest.skip("select diffllama with an explicit E2E selector")
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     import torch
     from transformers import DiffLlamaForCausalLM
 
@@ -53,21 +77,22 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_diffllama.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             Path(model_dir),
             bundle,
             FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            manifest["task"],
+            manifest["precision"],
+            quantization=manifest.get("quantization"),
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
         )
     )
     torch.set_num_threads(4)
@@ -79,6 +104,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     )
     assert not loading["missing_keys"]
     assert not loading["mismatched_keys"]
+    embedding = reference.get_input_embeddings().weight.detach()
     reference = reference.eval().model
 
     def invocation(arguments):
@@ -89,7 +115,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
@@ -118,7 +144,22 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         record_evidence("native", native)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        if "max_relative_error" in case:
+            error = np.linalg.norm(native - expected, axis=-1) / np.linalg.norm(expected, axis=-1)
+            with torch.inference_mode():
+                p = torch.log_softmax(
+                    torch.from_numpy(expected).double() @ embedding.double().T, -1
+                )
+                q = torch.log_softmax(torch.from_numpy(native).double() @ embedding.double().T, -1)
+                kl = float((p.exp() * (p - q)).sum(-1).mean())
+            print(
+                f"diffllama {case_name} length {length}: relative error {error.max():.4g}, "
+                f"logit KL {kl:.4g}"
+            )
+            assert error.max() <= case["max_relative_error"]
+            assert kl <= case["max_logit_kl"]
+        else:
+            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
