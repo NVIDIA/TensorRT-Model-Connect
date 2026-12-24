@@ -21,11 +21,16 @@ FLOAT32_LAYERS = frozenset({0})
 _PROJECTION_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
-def _projection(network, source, weight, precision):
+def _projection(network, source, weight, precision, quant=None, name=""):
     """``source @ weight.T`` as one GEMM in ``precision``; float32 in and out.
 
-    The residual stream, the layer norms, the attention and the GELU stay float32.
+    The residual stream, the layer norms, the attention and the GELU stay float32. With a
+    quantization context, the projection ``name`` is an FP8 GEMM with FP16 Dequantize layers.
     """
+    if quant is not None and quant.should_quantize(name):
+        narrow = network.add_cast(source, trt.float16).get_output(0)
+        product = quant.matmul(network, narrow, name, weight)
+        return network.add_cast(product, trt.float32).get_output(0)
     if precision == "fp32":
         return g.add_linear(network, source, weight)
     kind, storage = _PROJECTION_TYPES[precision]
@@ -82,15 +87,20 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
     if precision not in PRECISIONS:
         raise ValueError(f"gpt_neox_japanese builds fp16 or fp32, got {precision!r}")
+    if quant is not None and precision != "fp16":
+        raise ValueError("gpt_neox_japanese fp8 builds on the fp16 graph")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     maximum, width, heads = (
         cfg["max_sequence_length"],
         cfg["hidden_size"],
@@ -108,7 +118,9 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(source, prefix, layer_precision):
-        return _projection(network, source, weights[prefix + ".weight"], layer_precision)
+        return _projection(
+            network, source, weights[prefix + ".weight"], layer_precision, quant, prefix
+        )
 
     def norm(source, prefix):
         return g.add_layer_norm(
@@ -181,7 +193,12 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         q, k, v = [
             split(
                 _projection(
-                    network, source, packed[:, slot].reshape(width, width), layer_precision
+                    network,
+                    source,
+                    packed[:, slot].reshape(width, width),
+                    layer_precision,
+                    quant,
+                    prefix + ".attention.query_key_value",
                 ),
                 heads,
             )
@@ -231,8 +248,13 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("gpt_neox_japanese supports text_to_token_features on TensorRT")
-    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
-        raise NotImplementedError("gpt_neox_japanese supports unquantized fp16 or fp32")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if request.precision not in PRECISIONS or quantization not in (None, "fp8"):
+        raise NotImplementedError(
+            "gpt_neox_japanese supports fp16 or fp32, and fp8 quantization on fp16"
+        )
+    if quantization == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("gpt_neox_japanese fp8 quantization requires precision fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -268,10 +290,17 @@ def build(request, writer):
     }
     if not weights:
         raise ValueError("gpt_neox_japanese checkpoint has no backbone weights")
+    quant = None
+    if quantization == "fp8":
+        from .quantization import make_quant_context
+
+        quant = make_quant_context(cfg, weights)
     writer.set_header(family="gpt_neox_japanese", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",
-        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+        build_engine(
+            weights, cfg, verbose=request.verbose, precision=request.precision, quant=quant
+        ),
     )
     writer.add_json(
         "runtime.json",
