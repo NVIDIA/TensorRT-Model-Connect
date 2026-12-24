@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import Config
+from .quantization import FORMATS, quantize_fsmt, reject_quantized_checkpoint
 from .tokenizer import tokenizer_config
 from .weights import load_weights
 
@@ -34,7 +35,6 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.image_height is not None
         or request.image_width is not None
@@ -42,20 +42,34 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.graph_transform is not None
         or request.mtp_seq_len is not None
     ):
-        raise ValueError("FSMT requires unquantized single-GPU batch-one execution")
+        raise ValueError("FSMT requires single-GPU batch-one execution")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("fsmt does not support max_prefill_tokens")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"fsmt quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
+    if quantization is not None and request.precision != "fp16":
+        raise ValueError("FSMT FP8 quantization builds on the fp16 graph; use precision fp16")
+    if quantization is not None:
+        reject_quantized_checkpoint(request.model_dir)
 
     config = Config.from_directory(request.model_dir, request.max_sequence_length)
     tokenizer = tokenizer_config(request.model_dir, config)
     weights = load_weights(request.model_dir, config)
+    quant_ctx = None if quantization is None else quantize_fsmt(config, weights, quantization)
 
     from .graph import build_decoder, build_encoder
 
     writer.set_header(family="fsmt", task=request.task, backend=request.backend)
     precision = request.precision
-    writer.add_bytes("encoder.plan", build_encoder(config, weights, request.verbose, precision))
-    writer.add_bytes("engine.plan", build_decoder(config, weights, request.verbose, precision))
+    writer.add_bytes(
+        "encoder.plan", build_encoder(config, weights, request.verbose, precision, quant_ctx)
+    )
+    writer.add_bytes(
+        "engine.plan", build_decoder(config, weights, request.verbose, precision, quant_ctx)
+    )
     writer.add_json(
         "runtime.json",
         {

@@ -10,7 +10,7 @@ _SUPPORT = FamilySupport(
     tasks=("conditional_text_generation",),
     default_task="conditional_text_generation",
     default_precision="fp16",
-    variants=(Variant("fp16"), Variant("fp32")),
+    variants=(Variant("fp16"), Variant("fp32"), Variant("fp16", quantization="fp8")),
 )
 
 

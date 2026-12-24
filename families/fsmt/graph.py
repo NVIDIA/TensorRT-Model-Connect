@@ -23,11 +23,12 @@ PRECISIONS = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float1
 
 
 class Graph:
-    def __init__(self, network, weights, width, precision="fp32"):
+    def __init__(self, network, weights, width, precision="fp32", quant_ctx=None):
         self.network = network
         self.weights = weights
         self.width = width
         self.dtype, self.np_dtype = PRECISIONS[precision]
+        self.quant_ctx = quant_ctx
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
@@ -60,9 +61,13 @@ class Graph:
         return self.network.add_gather(value, indices, 0).get_output(0)
 
     def linear(self, value, prefix):
-        """``value @ weight.T + bias`` in the build precision."""
-        weight = self.constant(self.weights[f"{prefix}.weight"], self.np_dtype)
-        result = self.matmul(self.cast(value, self.dtype), weight, transpose=True)
+        """``value @ weight.T + bias`` in the build precision (FP8 GEMM when quantized)."""
+        value = self.cast(value, self.dtype)
+        if self.quant_ctx is not None and self.quant_ctx.should_quantize(prefix):
+            result = self.quant_ctx.linear(trt, self.network, value, prefix)
+        else:
+            weight = self.constant(self.weights[f"{prefix}.weight"], self.np_dtype)
+            result = self.matmul(value, weight, transpose=True)
         bias = self.constant(self.weights[f"{prefix}.bias"][None, :], self.np_dtype)
         return self.binary(result, bias, EW.SUM)
 
@@ -116,7 +121,7 @@ class Graph:
         return self.reshape(flags, shape)
 
 
-def _build(config, weights, tower, verbose, precision="fp32"):
+def _build(config, weights, tower, verbose, precision="fp32", quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -125,7 +130,9 @@ def _build(config, weights, tower, verbose, precision="fp32"):
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     profile = builder.create_optimization_profile()
-    g = Graph(network, weights, config.width, precision)
+    if quant_ctx is not None:
+        quant_ctx.configure_build(trt, options)
+    g = Graph(network, weights, config.width, precision, quant_ctx)
 
     def input_tensor(name, dtype, shape):
         tensor = network.add_input(name, dtype, shape)
@@ -176,9 +183,9 @@ def _build(config, weights, tower, verbose, precision="fp32"):
     return bytes(plan)
 
 
-def build_encoder(config, weights, verbose, precision="fp32"):
-    return _build(config, weights, "encoder", verbose, precision)
+def build_encoder(config, weights, verbose, precision="fp32", quant_ctx=None):
+    return _build(config, weights, "encoder", verbose, precision, quant_ctx)
 
 
-def build_decoder(config, weights, verbose, precision="fp32"):
-    return _build(config, weights, "decoder", verbose, precision)
+def build_decoder(config, weights, verbose, precision="fp32", quant_ctx=None):
+    return _build(config, weights, "decoder", verbose, precision, quant_ctx)
