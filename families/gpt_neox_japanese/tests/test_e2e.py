@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact token IDs -> bundle -> native dynamic encoder -> reference features."""
+"""Exact token IDs -> bundle -> native dynamic encoder -> reference features.
+
+Every manifest in ``manifests`` is a case. Its ``tolerances`` bound the native features against
+the Transformers FP32 backbone: ``atol`` and ``rtol`` element-wise (``numpy.assert_allclose``)
+and, when given, ``cosine_min`` for every token row. The fp32 case keeps the default
+``atol=0.001, rtol=0.0001``.
+"""
 
 import json
 import os
@@ -16,7 +22,12 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "gpt_neox_japanese"
 TASKS = frozenset({"text_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/gpt_neox_japanese.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+DEFAULT_TOLERANCES = {"atol": 0.001, "rtol": 0.0001}
 
 
 def _selected(config, case_name):
@@ -40,10 +51,11 @@ def _selected(config, case_name):
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select gpt_neox_japanese with an explicit E2E selector")
+    manifest, case = CASES[case_name]
     import torch
     from transformers import GPTNeoXJapaneseModel
 
@@ -52,21 +64,21 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_gpt_neox_japanese.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             Path(model_dir),
             bundle,
             FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            manifest["task"],
+            manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
         )
     )
     torch.set_num_threads(4)
@@ -85,7 +97,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
@@ -116,8 +128,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         timeout=180,
     )
     record_evidence("inputs", requests)
-    tolerances = {"atol": 0.001, "rtol": 0.0001}
-    record_evidence("thresholds", tolerances)
+    tolerances = dict(case.get("tolerances", DEFAULT_TOLERANCES))
+    cosine_min = tolerances.pop("cosine_min", None)
+    record_evidence("thresholds", dict(tolerances, cosine_min=cosine_min))
     responses = json.loads(completed.stdout)
     assert len(responses) == len(requests)
     for ids, actual in zip(requests, responses, strict=True):
@@ -132,6 +145,15 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("native", native)
         record_evidence("reference", expected)
         assert np.isfinite(native).all() and np.isfinite(expected).all()
+        cosine = (native * expected).sum(-1) / (
+            np.linalg.norm(native, axis=-1) * np.linalg.norm(expected, axis=-1)
+        )
+        print(
+            f"gpt_neox_japanese {case_name} length {length}: max abs diff "
+            f"{np.abs(native - expected).max():.4g}, min token cosine {cosine.min():.6f}"
+        )
+        if cosine_min is not None:
+            assert cosine.min() >= cosine_min
         np.testing.assert_allclose(native, expected, **tolerances)
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))

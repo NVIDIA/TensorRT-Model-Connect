@@ -11,6 +11,28 @@ import tensorrt as trt
 
 from . import graph as g
 
+# fp16 is the default: the projection GEMMs run in fp16 (the checkpoint stores fp16
+# weights); fp32 keeps every operation in float32. The engine input and output types
+# are the same for both. The projections of the first layer stay float32 in every build:
+# fp16 inputs there moved some token features to a cosine of 0.93 against the float32
+# model, while fp16 in the other 31 layers keeps every token above 0.999.
+PRECISIONS = ("fp16", "fp32")
+FLOAT32_LAYERS = frozenset({0})
+_PROJECTION_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
+
+
+def _projection(network, source, weight, precision):
+    """``source @ weight.T`` as one GEMM in ``precision``; float32 in and out.
+
+    The residual stream, the layer norms, the attention and the GELU stay float32.
+    """
+    if precision == "fp32":
+        return g.add_linear(network, source, weight)
+    kind, storage = _PROJECTION_TYPES[precision]
+    narrow = network.add_cast(source, kind).get_output(0)
+    product = g.add_linear(network, narrow, weight, dtype=storage)
+    return network.add_cast(product, trt.float32).get_output(0)
+
 
 def resolve(root, max_sequence_length=None):
     cfg = json.loads((Path(root) / "config.json").read_text())
@@ -60,7 +82,9 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    if precision not in PRECISIONS:
+        raise ValueError(f"gpt_neox_japanese builds fp16 or fp32, got {precision!r}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -83,8 +107,8 @@ def build_engine(weights, cfg, *, verbose=False):
     def multiply(a, b):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
-    def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"])
+    def linear(source, prefix, layer_precision):
+        return _projection(network, source, weights[prefix + ".weight"], layer_precision)
 
     def norm(source, prefix):
         return g.add_layer_norm(
@@ -148,13 +172,19 @@ def build_engine(weights, cfg, *, verbose=False):
         raise ValueError("gpt_neox_japanese layer depth disagrees with checkpoint")
     for index in range(cfg["num_hidden_layers"]):
         prefix = f"layers.{index}"
+        layer_precision = "fp32" if index in FLOAT32_LAYERS else precision
         source = norm(hidden, prefix + ".input_layernorm")
         interleaved = weights[prefix + ".attention.query_key_value.weight"]
         if interleaved.shape != (3 * width, width):
             raise ValueError("gpt_neox_japanese interleaved QKV shape disagrees with metadata")
         packed = interleaved.reshape(heads, 3, head_dim, width)
         q, k, v = [
-            split(g.add_linear(network, source, packed[:, slot].reshape(width, width)), heads)
+            split(
+                _projection(
+                    network, source, packed[:, slot].reshape(width, width), layer_precision
+                ),
+                heads,
+            )
             for slot in range(3)
         ]
         q, k = rotate(q), rotate(k)
@@ -170,7 +200,7 @@ def build_engine(weights, cfg, *, verbose=False):
         merged = network.add_shuffle(context)
         merged.first_transpose = (0, 2, 1, 3)
         merged.reshape_dims = (0, 0, width)
-        attention = linear(merged.get_output(0), prefix + ".attention.dense")
+        attention = linear(merged.get_output(0), prefix + ".attention.dense", layer_precision)
         if index == cfg["num_hidden_layers"] - 1:
             attention = g.add_sum(
                 network,
@@ -181,10 +211,14 @@ def build_engine(weights, cfg, *, verbose=False):
         inner = g.add_gelu(
             network,
             linear(
-                norm(hidden, prefix + ".post_attention_layernorm"), prefix + ".mlp.dense_h_to_4h"
+                norm(hidden, prefix + ".post_attention_layernorm"),
+                prefix + ".mlp.dense_h_to_4h",
+                layer_precision,
             ),
         )
-        hidden = g.add_sum(network, hidden, linear(inner, prefix + ".mlp.dense_4h_to_h"))
+        hidden = g.add_sum(
+            network, hidden, linear(inner, prefix + ".mlp.dense_4h_to_h", layer_precision)
+        )
     hidden = norm(hidden, "final_layer_norm")
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
@@ -197,8 +231,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("gpt_neox_japanese supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("gpt_neox_japanese supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("gpt_neox_japanese supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -235,7 +269,10 @@ def build(request, writer):
     if not weights:
         raise ValueError("gpt_neox_japanese checkpoint has no backbone weights")
     writer.set_header(family="gpt_neox_japanese", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+    )
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},
