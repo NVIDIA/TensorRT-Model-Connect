@@ -7,7 +7,8 @@ The projections, the rotary positions, the MLP activation and the language head 
 the build precision (fp16 by default, bf16 or FP32). The residual stream, the layer norms,
 the attention scores and the key/value cache stay FP32 in every precision, as the
 Transformers model computes the attention scores in FP32; the engine inputs and outputs
-(cache and logits) are FP32.
+(cache and logits) are FP32. ``--quantization fp8`` routes the
+query, key, value and MLP projections through FP8 Q/DQ (see quantization.py).
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import zipfile
 
 import numpy as np
 import tensorrt as trt
+
+from .quantization import make_quant_context
 
 PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
 
@@ -85,8 +88,9 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity, dtype=trt.float32):
+    def __init__(self, network, config, weights, capacity, dtype=trt.float32, quant_ctx=None):
         self.n, self.c, self.w, self.capacity, self.dtype = network, config, weights, capacity, dtype
+        self.quant = quant_ctx
         self.heads, self.dim, self.rotary, self.inner = geometry(config)
         self.constants = []
 
@@ -116,8 +120,11 @@ class Graph:
 
     def linear(self, x, name):
         """``x @ weight.T + bias`` in the compute type."""
-        x = self.n.add_matrix_multiply(self.cast(x, self.dtype), trt.MatrixOperation.NONE,
-            self.weight(self.w[name + ".weight"]), trt.MatrixOperation.TRANSPOSE).get_output(0)
+        if self.quant is not None and self.quant.should_quantize(name):
+            x = self.quant.matmul(self.n, self.cast(x, self.dtype), name, self.w[name + ".weight"])
+        else:
+            x = self.n.add_matrix_multiply(self.cast(x, self.dtype), trt.MatrixOperation.NONE,
+                self.weight(self.w[name + ".weight"]), trt.MatrixOperation.TRANSPOSE).get_output(0)
         if name + ".bias" in self.w:
             x = self.binary(x, self.weight(self.w[name + ".bias"].reshape(1, -1)))
         return x
@@ -195,14 +202,17 @@ class Graph:
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32", quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity, PRECISIONS[precision])
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, capacity, PRECISIONS[precision], quant_ctx)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -227,8 +237,11 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"gptj does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("gptj does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(f"gptj supports quantization fp8 or none; got {request.quantization!r}")
+    quantized = request.quantization == "fp8"
+    if quantized and request.precision == "fp32":
+        raise NotImplementedError("gptj fp8 builds need precision fp16 or bf16")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
@@ -255,8 +268,11 @@ def build(request, writer):
         if loaded.id_to_token(config[field]) is None:
             raise ValueError(f"gptj tokenizer is missing {field}")
     weights = load_weights(root, config)
+    # The projections are quantized from the original checkpoint while the graph is built,
+    # with the stored activation scales. Quantized weights are never stored.
+    quant_ctx = make_quant_context(weights, config) if quantized else None
     writer.set_header(family="gptj", task=request.task, backend=request.backend)
-    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose, request.precision))
+    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose, request.precision, quant_ctx))
     writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "num_layers": config["n_layer"], "kv_width": config["n_embd"], "max_sequence_length": capacity,
