@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned XLM-RoBERTa-XL checkpoint -> TensorRT bundle -> native Task -> exact greedy tokens."""
+"""Pinned XLM-RoBERTa-XL checkpoint -> TensorRT bundle -> native Task -> first-token encoding."""
 
 import json
 import os
@@ -15,7 +15,9 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/xlm-roberta-xl.json").read_text())
+# Every manifest pins the same checkpoint; they differ in build precision and tolerance.
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +34,8 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"xlm_roberta_xl", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if model_filters and not model_filters.intersection({"xlm_roberta_xl", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -47,7 +49,10 @@ def _checkpoint():
     if path:
         return Path(path)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+    manifest = MANIFESTS[0]
+    assert all((item["hf_id"], item["hf_revision"]) == (manifest["hf_id"], manifest["hf_revision"])
+               for item in MANIFESTS)
+    return Path(snapshot_download(repo_id=manifest["hf_id"], revision=manifest["hf_revision"],
                                   local_files_only=True))
 
 
@@ -79,7 +84,7 @@ def _reference(model_dir, texts, capacity):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    manifest, case = CASES[case_name]
     import numpy as np
     from families.xlm_roberta_xl.tests.encoder_check import check_encoder
 
@@ -96,18 +101,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     consumer = native_build / "xlm_roberta_xl_e2e"
     assert consumer.is_file()
     texts = [*case["texts"], "Hello  ", " ", "one <mask> two", case["texts"][0]]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
-                                    "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest["hf_id"],
+                                    "hf_revision": manifest["hf_revision"]})
     with evidence_stage("reference"):
-        expected = _reference(model_dir, texts, MANIFEST["max_sequence_length"])
+        expected = _reference(model_dir, texts, manifest["max_sequence_length"])
     assert expected[0]["data"] != expected[1]["data"], "reference must respond to its input"
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
-                           MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(model_dir, bundle, manifest["family"], manifest["task"],
+                           manifest["precision"], max_sequence_length=manifest["max_sequence_length"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"]))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps(texts, ensure_ascii=False))
     with evidence_stage("native"):

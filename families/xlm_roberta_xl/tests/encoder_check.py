@@ -17,11 +17,19 @@ def check_encoder():
         intermediate_size=64, vocab_size=64, max_position_embeddings=16, attn_implementation="eager")
     model = XLMRobertaXLModel(config, add_pooling_layer=False).eval()
     weights = {"roberta." + name: tensor.numpy() for name, tensor in model.state_dict().items()}
-    plan = compile_engine(config.to_dict(), weights, 8)
-    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
-    engine = runtime.deserialize_cuda_engine(plan)
-    context = engine.create_execution_context()
     model.cuda()
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    for precision, tolerance in (("fp32", 5e-5), ("fp16", 1e-2)):
+        plan = compile_engine(config.to_dict(), weights, 8, precision=precision)
+        _check_engine(runtime.deserialize_cuda_engine(plan), model, tolerance)
+
+
+def _check_engine(engine, model, tolerance):
+    import tensorrt as trt
+    import torch
+
+    assert engine.get_tensor_dtype("hidden_states") == trt.float32
+    context = engine.create_execution_context()
     for sequence in ([0, 5, 7, 2], [0, 9, 1, 17, 23, 2], [0, 2], [0, 5, 7, 2]):
         length = len(sequence)
         ids = torch.tensor(sequence + [1] * (8 - length), device="cuda", dtype=torch.int32)
@@ -35,4 +43,4 @@ def check_encoder():
         torch.cuda.synchronize()
         with torch.inference_mode():
             expected = model(input_ids=ids.long()[None], attention_mask=mask[None]).last_hidden_state[0]
-        torch.testing.assert_close(actual, expected, atol=5e-5, rtol=5e-5)
+        torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
