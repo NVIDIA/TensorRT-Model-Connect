@@ -71,22 +71,12 @@ models:
       reason: "30B VLM MoE bf16 checkpoint (~60 GiB): exceeds the 128 GB unified memory alongside build buffers"
     - profile: north-mini-code-1.0-bf16
       reason: "bf16 checkpoint (~57 GiB): exceeds the 128 GB unified memory alongside build buffers"
-    - profile: qwen4-35b-a3b-fp8
-      reason: "35B VLM MoE checkpoint (~56 GiB): exceeds the 128 GB unified memory alongside build and reference buffers"
     - profile: ernie-4.5-vl-28b-a3b-thinking-ocr
       reason: "28B VLM MoE bf16 checkpoint (~55 GiB): exceeds the 128 GB unified memory alongside build buffers"
     - profile: ernie-4.5-vl-28b-a3b-thinking-video
       reason: "28B VLM MoE bf16 checkpoint (~55 GiB): exceeds the 128 GB unified memory alongside build buffers"
     - profile: hyperclovax-seed-think-14b
       reason: "14B fp32 checkpoint (~55 GiB): fp32 weights and TRT build buffers exceed the 128 GB unified memory"
-    - profile: qwen36-27b
-      reason: "27B fp16 checkpoint (~54 GiB): exceeds the 128 GB unified memory alongside build buffers"
-    - profile: qwen38-27b
-      reason: "27B fp16 checkpoint (~54 GiB): exceeds the 128 GB unified memory alongside build buffers"
-    - profile: diffusiongemma-26b-a4b-fp32-512
-      reason: "26B MoE fp32 build (~48 GiB checkpoint): fp32 weights and engine exceed the 128 GB unified memory"
-    - profile: diffusiongemma-26b-a4b-fp8-512
-      reason: "26B MoE built from the ~48 GiB bf16 checkpoint: build holds full weights and fp8 calibration buffers beyond 128 GB unified memory"
     - profile: lfm2.5-24b-a2b
       reason: "24B MoE fp32 build: fp32 weights and TRT build buffers exceed the 128 GB unified memory"
 
