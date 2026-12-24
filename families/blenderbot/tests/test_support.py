@@ -14,7 +14,7 @@ def test_checkpoint_resolves_to_encoder_features():
     )
     assert family == "blenderbot"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert (
         describe(
             ModelMetadata(
