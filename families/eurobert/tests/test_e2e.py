@@ -27,7 +27,8 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 
 # Across all four cases on B300 PCIe with TensorRT 11.4, the largest healthy
 # error was 1.04e-5. Omitting RoPE yielded at least 1.98 absolute logit error
-# on each case, including the negative example.
+# on each case, including the negative example. Manifests of other variants set
+# their own "logit_max_abs" and "logit_cosine_min".
 _LOGIT_TOLERANCE = 2e-4
 _COSINE_FLOOR = 0.99999
 
@@ -99,9 +100,16 @@ def _selected_cases(config) -> tuple[list[str], bool]:
     return [], True
 
 
+def _variant(manifest: dict) -> tuple[str, str]:
+    return manifest["precision"], manifest.get("quantization") or "none"
+
+
 def pytest_generate_tests(metafunc) -> None:
     if "case_name" in metafunc.fixturenames:
         names, enabled = _selected_cases(metafunc.config)
+        # Each E2E test covers the cases of the manifests of its variant.
+        variant = getattr(metafunc.function, "trtmc_variant", None)
+        names = [name for name in names if variant in (None, _variant(CASES[name][1]))]
         parameters = names or [_ELSEWHERE]
         if not enabled:
             parameters = [
@@ -113,7 +121,7 @@ def pytest_generate_tests(metafunc) -> None:
                 )
                 for name in names
             ]
-        metafunc.parametrize("case_name", parameters, ids=names)
+        metafunc.parametrize("case_name", parameters, ids=names or None)
 
 
 def _required_path(value: str | None, label: str) -> Path:
@@ -320,7 +328,11 @@ def _reference_logits(model_dir: Path, input_file: Path, tmp_path: Path) -> np.n
     return np.load(output, allow_pickle=False).astype(np.float64)
 
 
-def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> dict:
+def _check_logits(
+    native: np.ndarray, reference: np.ndarray, tmp_path: Path, manifest: dict
+) -> dict:
+    tolerance = float(manifest.get("logit_max_abs", _LOGIT_TOLERANCE))
+    floor = float(manifest.get("logit_cosine_min", _COSINE_FLOOR))
     assert native.shape == reference.shape
     difference = np.abs(native - reference)
     cosine = float(
@@ -328,7 +340,7 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
     )
     ordered = np.sort(reference, axis=1)
     margin = ordered[:, -1] - ordered[:, -2]
-    decided = margin > 2 * _LOGIT_TOLERANCE
+    decided = margin > 2 * tolerance
     agree = native.argmax(axis=1) == reference.argmax(axis=1)
     mismatches = int((decided & ~agree).sum())
     measured = {
@@ -344,9 +356,9 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
     record_evidence(
         "thresholds",
         {
-            "logit_max_abs": _LOGIT_TOLERANCE,
-            "logit_cosine_min": _COSINE_FLOOR,
-            "decided_top2_margin": 2 * _LOGIT_TOLERANCE,
+            "logit_max_abs": tolerance,
+            "logit_cosine_min": floor,
+            "decided_top2_margin": 2 * tolerance,
         },
     )
     if evidence_enabled():
@@ -369,8 +381,8 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
                         "scope": "independent_reference",
                         "actual": cosine,
                         "operator": ">=",
-                        "expected": _COSINE_FLOOR,
-                        "passed": cosine >= _COSINE_FLOOR,
+                        "expected": floor,
+                        "passed": cosine >= floor,
                     },
                     {
                         "name": "logit_max_abs_error",
@@ -378,8 +390,8 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
                         "scope": "independent_reference",
                         "actual": measured["max_abs"],
                         "operator": "<=",
-                        "expected": _LOGIT_TOLERANCE,
-                        "passed": measured["max_abs"] <= _LOGIT_TOLERANCE,
+                        "expected": tolerance,
+                        "passed": measured["max_abs"] <= tolerance,
                     },
                     {
                         "name": "decided_label_mismatches",
@@ -394,8 +406,8 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
             },
         )
     print(f"{FAMILY} parity: {measured}")
-    assert cosine >= _COSINE_FLOOR, f"{FAMILY} logit cosine {cosine}"
-    assert measured["max_abs"] <= _LOGIT_TOLERANCE, (
+    assert cosine >= floor, f"{FAMILY} logit cosine {cosine}"
+    assert measured["max_abs"] <= tolerance, (
         f"{FAMILY} logits differ from the reference by {measured['max_abs']}"
     )
     assert agree[decided].all(), (
@@ -424,6 +436,17 @@ def _require_collected_cases(request) -> None:
 
 @covers_variant(precision="fp32")
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path, tmp_path_factory, request) -> None:
+    _check_case(case_name, tmp_path, tmp_path_factory, request)
+
+
+@covers_variant(precision="fp16")
+def test_fp16_official_checkpoint_e2e(
+    case_name: str, tmp_path: Path, tmp_path_factory, request
+) -> None:
+    _check_case(case_name, tmp_path, tmp_path_factory, request)
+
+
+def _check_case(case_name: str, tmp_path: Path, tmp_path_factory, request) -> None:
     _require_collected_cases(request)
     if case_name == _ELSEWHERE:
         pytest.skip("selectors name other families' cases")
@@ -445,7 +468,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path, tmp_path_factor
     )
     limit = int(manifest["max_sequence_length"])
     assert 0 < len(ids) <= limit
-    if case_name == "euromed-context-limit":
+    if case_name.startswith("euromed-context-limit"):
         assert len(ids) == limit
     with evidence_stage("tokenizer"):
         _check_tokenizer(
@@ -513,4 +536,4 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path, tmp_path_factor
             },
         )
     with evidence_stage("compare"):
-        _check_logits(native, reference, tmp_path)
+        _check_logits(native, reference, tmp_path, manifest)

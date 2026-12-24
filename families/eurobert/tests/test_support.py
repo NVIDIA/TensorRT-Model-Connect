@@ -26,13 +26,13 @@ def test_family_owns_only_the_token_head(architecture, supported):
     if supported:
         assert result.tasks == ("text_to_head_scores",)
         assert result.default_task == "text_to_head_scores"
-        assert result.default_precision == "fp32"
+        assert result.default_precision == "fp16"
     else:
         assert result is None
 
 
-@pytest.mark.parametrize("precision", ["fp16", "bf16"])
-def test_rejects_reduced_precision_build(tmp_path, precision):
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+def test_rejects_unsupported_precision_build(tmp_path, precision):
     request = BuildRequest(
         model_dir=tmp_path,
         output_path=tmp_path / "never-built.bundle",
@@ -40,7 +40,7 @@ def test_rejects_reduced_precision_build(tmp_path, precision):
         task="text_to_head_scores",
         precision=precision,
     )
-    with pytest.raises(ValueError, match="float32 engines only"):
+    with pytest.raises(ValueError, match="fp16 or fp32 engines"):
         build(request, None)
 
 

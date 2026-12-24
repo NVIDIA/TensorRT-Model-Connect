@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 graph for a single unpadded sequence."""
+"""Strongly typed graph for a single unpadded sequence.
+
+The encoder runs in fp16 (default) or fp32. The token IDs input and the ``logits`` output keep
+their types at both precisions; the RMS norms take their statistics in float32 and the
+classifier head runs in float32.
+"""
 
 from __future__ import annotations
 
@@ -12,17 +17,29 @@ from .config import ModelConfig
 
 INPUT_NAME = "input_ids"
 OUTPUT_NAME = "logits"
+# Work type and numpy storage type of the encoder constants per build precision.
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
 class _Graph:
-    def __init__(self, network: trt.INetworkDefinition):
+    def __init__(self, network: trt.INetworkDefinition, precision: str = "fp16"):
         self.network = network
+        self.work, self.work_numpy = PRECISIONS[precision]
         self.constants: list[np.ndarray] = []
 
-    def constant(self, values):
-        values = np.ascontiguousarray(values)
+    def constant(self, values, dtype=None):
+        """A constant (of numpy type ``dtype`` if given); the buffer lives as long as the graph."""
+        values = np.ascontiguousarray(values, dtype=dtype)
         self.constants.append(values)
         return self.network.add_constant(values.shape, trt.Weights(values)).get_output(0)
+
+    def work_constant(self, values):
+        return self.constant(values, self.work_numpy)
+
+    def cast(self, tensor, dtype):
+        return (
+            tensor if tensor.dtype == dtype else self.network.add_cast(tensor, dtype).get_output(0)
+        )
 
     def concat(self, tensors, axis):
         layer = self.network.add_concatenation(tensors)
@@ -48,18 +65,25 @@ class _Graph:
         return self.network.add_elementwise(lhs, rhs, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(self, tensor, weights):
+        """``tensor @ weights.T`` with the weights in the type of ``tensor``."""
         return self.network.add_matrix_multiply(
-            tensor, trt.MatrixOperation.NONE, self.constant(weights), trt.MatrixOperation.TRANSPOSE
+            tensor,
+            trt.MatrixOperation.NONE,
+            self.constant(weights, np.float16 if tensor.dtype == trt.float16 else np.float32),
+            trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
 
-    def rms(self, tensor, weight, eps):
+    def rms(self, tensor, weight, eps, dtype=None):
+        """RMS norm with float32 statistics; the output has type ``dtype`` (default: work type)."""
+        tensor = self.cast(tensor, trt.float32)
         mean_square = self.network.add_reduce(
             self.mul(tensor, tensor), trt.ReduceOperation.AVG, 1 << 1, True
         ).get_output(0)
         variance = self.add(mean_square, self.constant(np.array([[eps]], dtype=np.float32)))
         inverse = self.network.add_unary(variance, trt.UnaryOperation.SQRT).get_output(0)
         inverse = self.network.add_unary(inverse, trt.UnaryOperation.RECIP).get_output(0)
-        return self.mul(self.mul(tensor, inverse), self.constant(weight[None, :]))
+        normed = self.mul(self.mul(tensor, inverse), self.constant(weight[None, :], np.float32))
+        return self.cast(normed, self.work if dtype is None else dtype)
 
 
 def _rope_tables(config: ModelConfig, max_length: int) -> tuple[np.ndarray, np.ndarray]:
@@ -70,11 +94,13 @@ def _rope_tables(config: ModelConfig, max_length: int) -> tuple[np.ndarray, np.n
     return np.cos(phase)[None, :, :], np.sin(phase)[None, :, :]
 
 
-def build_network(network, config: ModelConfig, weights, max_length: int) -> _Graph:
-    graph = _Graph(network)
+def build_network(
+    network, config: ModelConfig, weights, max_length: int, precision: str = "fp16"
+) -> _Graph:
+    graph = _Graph(network, precision)
     ids = network.add_input(INPUT_NAME, trt.int32, (-1,))
     length = network.add_shape(ids).get_output(0)
-    hidden = network.add_gather(graph.constant(weights["model.embed_tokens.weight"]), ids, 0)
+    hidden = network.add_gather(graph.work_constant(weights["model.embed_tokens.weight"]), ids, 0)
     hidden = hidden.get_output(0)
     heads, dim = config.num_attention_heads, config.head_dim
     dim_part = graph.constant(np.array([dim], dtype=np.int64))
@@ -82,10 +108,10 @@ def build_network(network, config: ModelConfig, weights, max_length: int) -> _Gr
     head_part = graph.constant(np.array([heads], dtype=np.int64))
     one = graph.constant(np.array([1], dtype=np.int64))
     cos, sin = (
-        graph.slice(graph.constant(table), (0, 0, 0), (one, length, dim_part))
+        graph.slice(graph.work_constant(table), (0, 0, 0), (one, length, dim_part))
         for table in _rope_tables(config, max_length)
     )
-    q_scale = graph.constant(np.full((1, 1, 1), dim**-0.5, dtype=np.float32))
+    q_scale = graph.work_constant(np.full((1, 1, 1), dim**-0.5))
 
     def rotary(tensor):
         half_dims = (head_part, length, half_part)
@@ -132,10 +158,11 @@ def build_network(network, config: ModelConfig, weights, max_length: int) -> _Gr
         )
         hidden = graph.add(hidden, down)
 
-    hidden = graph.rms(hidden, weights["model.norm.weight"], config.rms_norm_eps)
+    # The final norm and the small classifier head run in float32 at every precision.
+    hidden = graph.rms(hidden, weights["model.norm.weight"], config.rms_norm_eps, trt.float32)
     logits = graph.add(
         graph.linear(hidden, weights["classifier.weight"]),
-        graph.constant(weights["classifier.bias"][None, :]),
+        graph.constant(weights["classifier.bias"][None, :], np.float32),
     )
     logits.name = OUTPUT_NAME
     network.mark_output(logits)
