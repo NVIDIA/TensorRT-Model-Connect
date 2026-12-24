@@ -11,7 +11,7 @@ import numpy as np
 from safetensors.numpy import load_file
 import tensorrt as trt
 
-from .graph import Graph
+from .graph import WORK_TYPES, Graph
 
 
 def sigmoid(g, x):
@@ -25,6 +25,7 @@ def softmax(g, x, axis):
 
 
 def attention(g, query, memory, name, heads, *, mask=None, inner_norm=None, eps=1e-5):
+    """Multi-head attention; the scores, mask and Softmax are FP32 in every precision."""
     qlen, hidden = map(int, query.shape[1:])
     klen = int(memory.shape[1])
     q = g.reshape(
@@ -37,11 +38,11 @@ def attention(g, query, memory, name, heads, *, mask=None, inner_norm=None, eps=
     scores = g.n.add_matrix_multiply(
         q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
     ).get_output(0)
-    scores = g.mul(scores, (hidden // heads) ** -0.5)
+    scores = g.mul(g.cast(scores, trt.float32), (hidden // heads) ** -0.5)
     if mask is not None:
         scores = g.add(scores, mask)
     context = g.n.add_matrix_multiply(
-        softmax(g, scores, 3), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+        g.cast(softmax(g, scores, 3), g.work), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
     ).get_output(0)
     context = g.reshape(g.transpose(context, (0, 2, 1, 3)), (1, qlen, hidden))
     if inner_norm is not None:
@@ -76,12 +77,13 @@ def vision_outputs(g, pixels, config):
         y = g.mul(y, sigmoid(g, g.mul(y, 1.702)))
         x = g.add(x, g.linear(y, q + ".mlp.fc2"))
         outputs[f"vision_{i}"] = x
-    normalized = g.norm(x, p + ".post_layernorm", c["layer_norm_eps"])
+    # The L2 normalization is FP32: the squared sum overflows fp16.
+    normalized = g.cast(g.norm(x, p + ".post_layernorm", c["layer_norm_eps"]), trt.float32)
     norm = g.n.add_reduce(
         g.mul(normalized, normalized), trt.ReduceOperation.SUM, 1 << 2, True
     ).get_output(0)
     norm = g.binary(g.unary(norm, trt.UnaryOperation.SQRT), 1e-12, trt.ElementWiseOperation.MAX)
-    normalized = g.div(normalized, norm)
+    normalized = g.cast(g.div(normalized, norm), g.work)
     projected = g.linear(normalized, "image_to_text_projection.dense")
     query = g.constant(
         g.weight("image_to_text_projection.latent_query").reshape(
@@ -120,7 +122,7 @@ def text_outputs(g, ids, positions, images, last, config, capacity):
     tokens = g.n.add_gather(embeddings, ids, 0).get_output(0)
     prefix = g.slice(tokens, (0, 0, 0), (1, 2, hidden))
     suffix = g.slice(tokens, (0, latent + 2, 0), (1, capacity - latent - 2, hidden))
-    x = g.cat([prefix, images, suffix], 1)
+    x = g.cat([prefix, g.cast(images, g.work), suffix], 1)
     x = g.mul(x, math.sqrt(hidden))
     table = g.constant(sinusoidal(capacity, hidden, c["pad_token_id"]))
     position_values = g.n.add_gather(table, positions, 0).get_output(0)
@@ -130,7 +132,7 @@ def text_outputs(g, ids, positions, images, last, config, capacity):
         np.float32(0),
         np.finfo(np.float32).min,
     ).reshape(1, 1, capacity, capacity)
-    causal = g.constant(causal)
+    causal = g.constant(causal, np.float32)
     outputs = {"text_embedding": x}
     for i in range(c["layers"]):
         q = p + f".layers.{i}"
@@ -158,19 +160,21 @@ def text_outputs(g, ids, positions, images, last, config, capacity):
     return outputs
 
 
-def compile_engine(weights, config, capacity, kind, *, debug=False, verbose=False):
+def compile_engine(
+    weights, config, capacity, kind, *, debug=False, verbose=False, precision="fp32"
+):
+    """Serialize the vision or text engine; inputs and outputs are FP32 in every precision."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, precision)
     if kind == "vision":
         size = config["vision_config"]["image_size"]
-        outputs = vision_outputs(
-            graph, network.add_input("pixel_values", trt.float32, (1, 3, size, size)), config
-        )
+        pixels = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
+        outputs = vision_outputs(graph, graph.cast(pixels, graph.work), config)
         required = "image_embeds"
     else:
         ids = network.add_input("input_ids", trt.int32, (1, capacity))
@@ -185,6 +189,7 @@ def compile_engine(weights, config, capacity, kind, *, debug=False, verbose=Fals
         required = "logits"
     for name, value in outputs.items():
         if debug or name == required:
+            value = graph.cast(value, trt.float32)
             if debug:
                 value = network.add_identity(value).get_output(0)
             value.name = name
@@ -269,9 +274,9 @@ def build(request, writer):
     if (
         request.task != "vision_language_generation"
         or request.backend not in {"trt", "trt_rtx"}
-        or request.precision != "fp32"
+        or request.precision not in WORK_TYPES
     ):
-        raise ValueError("kosmos2 supports FP32 vision_language_generation on TensorRT")
+        raise ValueError("kosmos2 supports fp16 and FP32 vision_language_generation on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -300,12 +305,11 @@ def build(request, writer):
     normalizer, encoder = tokenizer_models(root, tokenizer)
     weights = load_file(root / "model.safetensors")
     writer.set_header(family="kosmos2", task=request.task, backend=request.backend)
-    writer.add_bytes(
-        "vision.plan", compile_engine(weights, config, capacity, "vision", verbose=request.verbose)
-    )
-    writer.add_bytes(
-        "text.plan", compile_engine(weights, config, capacity, "text", verbose=request.verbose)
-    )
+    for kind in ("vision", "text"):
+        plan = compile_engine(
+            weights, config, capacity, kind, verbose=request.verbose, precision=request.precision
+        )
+        writer.add_bytes(f"{kind}.plan", plan)
     writer.add_bytes("normalizer.model", normalizer)
     writer.add_bytes("tokenizer.model", encoder)
     writer.add_json("tokenizer.json", tokenizer)

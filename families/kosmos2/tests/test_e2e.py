@@ -1,6 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned KOSMOS-2 checkpoint through the native abstract multimodal Task."""
+"""Pinned KOSMOS-2 checkpoint through the native abstract multimodal Task.
+
+Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (fp16 bundle,
+whose rounding can flip a near tie) passes when every generated token is within that margin
+of the FP32 model's largest logit, given the same image, prompt and the bundle's own earlier
+tokens."""
 
 import gc
 import json
@@ -13,7 +19,17 @@ import numpy as np
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/kosmos-2-patch14-224.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# The checkpoint pin and the image fixtures are shared by every manifest.
+MANIFEST = MANIFESTS[0]
+assert all(
+    (m["hf_id"], m["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+    for m in MANIFESTS
+)
 
 
 def pytest_generate_tests(metafunc):
@@ -31,8 +47,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"kosmos2", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"kosmos2", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -144,7 +160,7 @@ def check_preprocessing(images, runtime, tmp_path, processor):
         np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-6)
 
 
-def reference(root, images, case, processor):
+def load_reference(root):
     import torch
     from transformers import Kosmos2ForConditionalGeneration
 
@@ -159,7 +175,52 @@ def reference(root, images, case, processor):
         output_loading_info=True,
     )
     assert not info["missing_keys"] and not info["mismatched_keys"] and not info["error_msgs"]
-    model = model.cuda().eval()
+    return model.cuda().eval()
+
+
+def greedy_gaps(root, images, case, processor, native):
+    """Per generated token: the FP32 model's largest logit minus that token's logit, given
+    the same image, prompt and the bundle's earlier tokens."""
+    import torch
+
+    model = load_reference(root)
+    results = []
+    for image, prompt, result in zip(images, case["prompts"], native, strict=True):
+        tokens = result["token_ids"]
+        assert tokens and (tokens[-1] == 2 or len(tokens) == case["max_new_tokens"])
+        inputs = processor(text=prompt, images=image, return_tensors="pt").to("cuda")
+        fed = torch.tensor([tokens[:-1]], device="cuda", dtype=inputs.input_ids.dtype)
+        ids = torch.cat([inputs.input_ids, fed], dim=1)
+        mask = inputs.image_embeds_position_mask
+        mask = torch.cat([mask, torch.zeros_like(fed, dtype=mask.dtype)], dim=1)
+        with torch.inference_mode():
+            logits = model(
+                input_ids=ids,
+                pixel_values=inputs.pixel_values,
+                image_embeds_position_mask=mask,
+                attention_mask=torch.ones_like(ids),
+                use_cache=False,
+            ).logits[0, -len(tokens) :]
+        rows = torch.arange(len(tokens), device="cuda")
+        chosen = logits[rows, torch.tensor(tokens, device="cuda")]
+        results.append(
+            {
+                "logit_gaps": (logits.max(dim=-1).values - chosen).tolist(),
+                "text": processor.tokenizer.decode(
+                    tokens, skip_special_tokens=True, clean_up_tokenization_spaces=True
+                ),
+            }
+        )
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+    return results
+
+
+def reference(root, images, case, processor):
+    import torch
+
+    model = load_reference(root)
     results = []
     for image, prompt in zip(images, case["prompts"]):
         inputs = processor(text=prompt, images=image, return_tensors="pt").to("cuda")
@@ -199,7 +260,7 @@ def reference(root, images, case, processor):
     return results
 
 
-def _run_reference(model_dir, native_build, work, case_name):
+def _run_reference(model_dir, native_build, work, case_name, native=None):
     from tools.ci.environment import prepared_python
     from tools.e2e_evidence import record_evidence
 
@@ -213,6 +274,8 @@ def _run_reference(model_dir, native_build, work, case_name):
     )
     command = [str(python), "-m", "families.kosmos2.tests.test_e2e",
                str(model_dir), str(native_build), str(work), case_name]
+    if native is not None:
+        command.append(str(native))
     record_evidence("commands", {"argv": command})
     subprocess.run(command, check=True, env=environment, cwd=repository, timeout=1800)
     record_evidence("reference_environment", json.loads((work / "environment.json").read_text()))
@@ -223,8 +286,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from tools.e2e_evidence import evidence_stage, record_evidence
 
     from PIL import Image
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
+    near_greedy = "logit_margin" in case
+    assert near_greedy == (manifest["precision"] != "fp32")
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "kosmos2"
     assert (runtime / "libtrtmc_model_kosmos2.so").is_file()
@@ -244,23 +309,25 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
         )
     record_evidence("checkpoint", checkpoint_evidence)
-    with evidence_stage("reference"):
-        expected = _run_reference(root, native_build, tmp_path / "reference", case_name)
-    assert expected[0] == expected[-1] and expected[0]["token_ids"] != expected[1]["token_ids"]
-    record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    if not near_greedy:
+        with evidence_stage("reference"):
+            expected = _run_reference(root, native_build, tmp_path / "reference", case_name)
+        assert expected[0] == expected[-1] and expected[0]["token_ids"] != expected[1]["token_ids"]
+        record_evidence("reference", expected)
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                image_height=MANIFEST["image_height"],
-                image_width=MANIFEST["image_width"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                image_height=manifest["image_height"],
+                image_width=manifest["image_width"],
+                quantization=manifest.get("quantization"),
             )
         )
     requests = []
@@ -283,6 +350,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
+    if near_greedy:
+        native_path = tmp_path / "native.json"
+        native_path.write_text(json.dumps(actual))
+        with evidence_stage("reference"):
+            gaps = _run_reference(
+                root, native_build, tmp_path / "reference", case_name, native_path
+            )
+        record_evidence("reference", gaps)
+        largest = max(max(result["logit_gaps"]) for result in gaps)
+        print(f"{case_name}: largest greedy logit gap {largest:.4g} (bound {case['logit_margin']})")
+        assert [result["text"] for result in actual] == [result["text"] for result in gaps]
+        assert largest <= case["logit_margin"]
+        assert actual[0] == actual[-1] and actual[0]["token_ids"] != actual[1]["token_ids"]
+        expected = actual
     assert actual == expected
     path = tmp_path / "image.png"
     Image.fromarray(images[0]).save(path)
@@ -312,7 +393,7 @@ if __name__ == "__main__":
     import transformers
 
     model_dir, native_build, work = map(Path, sys.argv[1:4])
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == sys.argv[4])
+    case = CASES[sys.argv[4]][1]
     from transformers import CLIPImageProcessor, Kosmos2Processor, PreTrainedTokenizerFast
     from families.kosmos2.tests.math_check import check_stages
 
@@ -330,9 +411,14 @@ if __name__ == "__main__":
         ),
     )
     images = fixtures()
-    check_tokenizer(model_dir, native_build, work, processor)
-    check_preprocessing(images, native_build, work, processor)
-    expected = reference(model_dir, images, case, processor)
+    if len(sys.argv) > 5:
+        # Near-greedy oracle of an fp16 bundle: the FP32 logit gaps of its own tokens.
+        native = json.loads(Path(sys.argv[5]).read_text())
+        expected = greedy_gaps(model_dir, images, case, processor, native)
+    else:
+        check_tokenizer(model_dir, native_build, work, processor)
+        check_preprocessing(images, native_build, work, processor)
+        expected = reference(model_dir, images, case, processor)
     (work / "reference.json").write_text(json.dumps(expected))
     (work / "environment.json").write_text(
         json.dumps({"python": sys.executable, "transformers": transformers.__version__})

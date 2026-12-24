@@ -5,12 +5,20 @@
 import numpy as np
 import tensorrt as trt
 
+# Graph precision -> NumPy and TensorRT type of the work tensors.
+WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+_NUMPY_TYPES = {trt.float16: np.float16, trt.float32: np.float32}
+
 
 class Graph:
-    def __init__(self, network, weights):
+    """Network helpers. Weights and activations use the work type of ``precision``; in fp16
+    the layer-norm statistics stay FP32 (``norm``)."""
+
+    def __init__(self, network, weights, precision="fp32"):
         self.n = network
         self.w = weights
         self.storage = []
+        self.dtype, self.work = WORK_TYPES[precision]
 
     def weight(self, name):
         if name not in self.w:
@@ -21,8 +29,12 @@ class Graph:
         self.storage.append(value)
         return value
 
-    def constant(self, value, dtype=np.float32):
-        value = np.asarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        """A constant; floating-point values use the work type unless ``dtype`` is given."""
+        value = np.asarray(value)
+        if dtype is None and np.issubdtype(value.dtype, np.floating):
+            dtype = self.dtype
+        value = value.astype(dtype or value.dtype)
         if not value.ndim:
             value = value.reshape(1)
         value = np.ascontiguousarray(value)
@@ -31,7 +43,7 @@ class Graph:
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            y = self.constant(np.full((1,) * len(x.shape), y), _NUMPY_TYPES[x.dtype])
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -45,6 +57,11 @@ class Graph:
 
     def div(self, x, y):
         return self.binary(x, y, trt.ElementWiseOperation.DIV)
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
 
     def unary(self, x, op):
         return self.n.add_unary(x, op).get_output(0)
@@ -94,19 +111,28 @@ class Graph:
         return y
 
     def norm(self, x, name, eps):
+        """LayerNorm over the last axis with FP32 statistics, in the work type."""
         shape = (1,) * (len(x.shape) - 1) + (-1,)
         layer = self.n.add_normalization(
-            x,
-            self.constant(self.weight(name + ".weight").reshape(shape)),
-            self.constant(self.weight(name + ".bias").reshape(shape)),
+            self.cast(x, trt.float32),
+            self.constant(self.weight(name + ".weight").reshape(shape), np.float32),
+            self.constant(self.weight(name + ".bias").reshape(shape), np.float32),
             1 << (len(x.shape) - 1),
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.work)
+
+    def storage_of(self, value):
+        """``value`` in the work type, kept alive until serialization."""
+        value = np.ascontiguousarray(value, dtype=self.dtype)
+        self.storage.append(value)
+        return value
 
     def conv(self, x, name, stride=1, padding=0, deconv=False):
-        w = self.weight(name + ".weight")
-        bias = self.weight(name + ".bias") if name + ".bias" in self.w else trt.Weights()
+        w = self.storage_of(self.weight(name + ".weight"))
+        bias = trt.Weights()
+        if name + ".bias" in self.w:
+            bias = self.storage_of(self.weight(name + ".bias"))
         create = self.n.add_deconvolution_nd if deconv else self.n.add_convolution_nd
         layer = create(x, w.shape[1] if deconv else w.shape[0], w.shape[2:], w, bias)
         layer.stride_nd = (stride, stride)

@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("Kosmos2ForConditionalGeneration",),
     tasks=("vision_language_generation",),
     default_task="vision_language_generation",
-    default_precision="fp32",
+    default_precision="fp16",
 )
