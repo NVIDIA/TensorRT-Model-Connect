@@ -51,9 +51,12 @@ class _Network:
     ``dtype`` is the compute type of the weights and projections.
     """
 
-    def __init__(self, network: trt.INetworkDefinition, dtype: trt.DataType = trt.float32) -> None:
+    def __init__(
+        self, network: trt.INetworkDefinition, dtype: trt.DataType = trt.float32, quant_ctx=None
+    ) -> None:
         self.network = network
         self.dtype = dtype
+        self.quant = quant_ctx
         self._arrays: list[np.ndarray] = []
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -93,14 +96,17 @@ class _Network:
         layer.reshape_dims = dims
         return layer.get_output(0)
 
-    def linear(self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray) -> trt.ITensor:
+    def linear(
+        self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray, name: str = ""
+    ) -> trt.ITensor:
         """PyTorch Linear (``[out, in]`` weight) in the compute type; returns the compute type."""
-        product = self.network.add_matrix_multiply(
-            self.cast(tensor, self.dtype),
-            trt.MatrixOperation.NONE,
-            self.weight(weight),
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
+        tensor = self.cast(tensor, self.dtype)
+        if self.quant is not None and self.quant.should_quantize(name):
+            product = self.quant.matmul(self.network, tensor, name, weight)
+        else:
+            product = self.network.add_matrix_multiply(
+                tensor, trt.MatrixOperation.NONE, self.weight(weight), trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         return self.add(product, self.weight(bias, (1, -1)))
 
     def layer_norm(
@@ -219,7 +225,10 @@ def _block(
 
     def linear(tensor: trt.ITensor, name: str) -> trt.ITensor:
         return net.linear(
-            tensor, weights[prefix + name + ".weight"], weights[prefix + name + ".bias"]
+            tensor,
+            weights[prefix + name + ".weight"],
+            weights[prefix + name + ".bias"],
+            prefix + name,
         )
 
     def normalize(tensor: trt.ITensor, name: str) -> trt.ITensor:
@@ -272,6 +281,7 @@ def build_engine(
     max_cache_length: int,
     verbose: bool,
     precision: str = "fp32",
+    quant_ctx=None,
 ) -> bytes:
     """Serialize the prefill / decode engine for a cache of ``max_cache_length`` rows."""
     if not 1 <= max_cache_length <= config.n_positions:
@@ -285,7 +295,10 @@ def build_engine(
     builder_config.builder_optimization_level = 3
     # The checkpoint and the reference are float32; TF32 would round every float32 product.
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network, PRECISIONS[precision])
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        builder_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    net = _Network(network, PRECISIONS[precision], quant_ctx)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
