@@ -81,9 +81,10 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
     """Serialized engine. A bf16 build keeps the residual stream, the RMS-norm statistics, the
-    rotary products, the attention scores, Softmax and sink terms, and the output in FP32."""
+    rotary products, the attention scores, Softmax and sink terms, and the output in FP32.
+    ``quant`` (a ``quantization.QuantContext``) makes its projections FP8 GEMMs."""
     work = WORK_TYPES[precision]
     # TensorRT borrows the bf16 constant buffers until serialization returns.
     keep_alive = []
@@ -93,6 +94,8 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(settings)
     maximum, width, heads, kv_heads = (
         cfg["max_sequence_length"],
         cfg["hidden_size"],
@@ -132,6 +135,8 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         return network.add_constant(array.shape, weights_view).get_output(0)
 
     def linear(source, prefix):
+        if quant is not None and quant.quantized(prefix):
+            return quant.matmul(network, source, weights[prefix + ".weight"], prefix, work)
         if work == trt.float32:
             return g.add_linear(network, source, weights[prefix + ".weight"])
         weight = weights[prefix + ".weight"]
@@ -303,8 +308,11 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("granite_swa supports text_to_token_features on TensorRT")
-    if request.precision not in WORK_TYPES or request.quantization not in (None, "none"):
-        raise NotImplementedError("granite_swa supports unquantized bf16 and fp32")
+    quantization = request.quantization or "none"
+    if request.precision not in WORK_TYPES or quantization not in ("none", "fp8"):
+        raise NotImplementedError("granite_swa supports bf16 and fp32, unquantized or fp8")
+    if quantization != "none" and request.precision != "bf16":
+        raise NotImplementedError("granite_swa FP8 quantization requires bf16 precision")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -330,17 +338,31 @@ def build(request, writer):
     cfg = resolve(request.model_dir, request.max_sequence_length)
     from safetensors.torch import load_file
 
+    tensors = load_file(str(Path(request.model_dir) / "model.safetensors"), device="cpu")
+    if quantization != "none":
+        from .quantization import backbone_quantization, quantized_tensors
+
+        found = quantized_tensors(tensors)
+        if found:
+            raise ValueError(
+                "granite_swa checkpoint is already quantized; FP8 self-quantization needs the "
+                f"original BF16 checkpoint (found {found[0]})"
+            )
     weights = {
         key.removeprefix("model."): value.float().numpy()
-        for key, value in load_file(
-            str(Path(request.model_dir) / "model.safetensors"), device="cpu"
-        ).items()
+        for key, value in tensors.items()
         if key.startswith("model.")
     }
+    del tensors
+    quant = None
+    if quantization != "none":
+        quant = backbone_quantization(cfg, weights["norm.weight"], quantization)
     writer.set_header(family="granite_swa", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",
-        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+        build_engine(
+            weights, cfg, verbose=request.verbose, precision=request.precision, quant=quant
+        ),
     )
     writer.add_json(
         "runtime.json",
