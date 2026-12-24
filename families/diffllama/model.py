@@ -11,6 +11,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import make_quant_context
 
 
 def resolve(root, max_sequence_length=None):
@@ -69,13 +70,15 @@ def resolve(root, max_sequence_length=None):
 DTYPES = {"fp32": (np.float32, trt.float32), "fp16": (np.float16, trt.float16)}
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None and quant.has_fp8_weights:
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     work, work_trt = DTYPES[precision]
 
     def constant(shape, values, dtype=None):
@@ -104,7 +107,10 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], dtype=work)
+        weight = weights[prefix + ".weight"]
+        if quant is not None and quant.should_quantize(prefix):
+            return quant.matmul(network, source, prefix, weight)
+        return g.add_linear(network, source, weight, dtype=work)
 
     def norm(source, prefix=None):
         # float32 statistics for every work type, as in the reference
@@ -253,8 +259,8 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("diffllama supports text_to_token_features on TensorRT")
-    if request.precision not in DTYPES or request.quantization not in (None, "none"):
-        raise NotImplementedError("diffllama supports unquantized fp16 or fp32")
+    if request.precision not in DTYPES or request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("diffllama supports fp16 or fp32, unquantized or fp8")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -284,10 +290,14 @@ def build(request, writer):
             str(Path(request.model_dir) / "model.safetensors"), device="cpu"
         ).items()
     }
+    # fp8: the projections are quantized from the original checkpoint while the graph is built
+    quant = make_quant_context(weights, cfg, "fp8") if request.quantization == "fp8" else None
     writer.set_header(family="diffllama", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",
-        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+        build_engine(
+            weights, cfg, verbose=request.verbose, precision=request.precision, quant=quant
+        ),
     )
     writer.add_json(
         "runtime.json",

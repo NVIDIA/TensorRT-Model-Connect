@@ -10,7 +10,7 @@ import json
 import pytest
 
 
-def tiny_error(tmp_path, precision: str) -> float:
+def tiny_error(tmp_path, precision: str, quant_scale: float | None = None) -> float:
     """Largest per-position relative L2 error of a tiny random DiffLlama engine's features."""
     torch = pytest.importorskip("torch")
     trt = pytest.importorskip("tensorrt")
@@ -50,8 +50,15 @@ def tiny_error(tmp_path, precision: str) -> float:
     ids = torch.randint(0, 96, (1, 20), generator=torch.Generator().manual_seed(4))
     with torch.inference_mode():
         expected = model.model(input_ids=ids, use_cache=False).last_hidden_state[0]
+    quant = None
+    if quant_scale is not None:
+        from families.diffllama.quantization import DiffLlamaQuantContext, projections
+
+        quant = DiffLlamaQuantContext({name: quant_scale for name in projections(cfg)})
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
-    engine = runtime.deserialize_cuda_engine(build_engine(weights, cfg, precision=precision))
+    engine = runtime.deserialize_cuda_engine(
+        build_engine(weights, cfg, precision=precision, quant=quant)
+    )
     context = engine.create_execution_context()
     inputs = dict(
         input_ids=ids.int().cuda(), position_ids=torch.arange(20, dtype=torch.int32).cuda()

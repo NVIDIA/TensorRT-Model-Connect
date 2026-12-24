@@ -4,12 +4,16 @@
 """Exact token IDs -> bundle -> native dynamic encoder -> reference features.
 
 The float32 case compares every feature with ``atol=0.001, rtol=0.0001``. A case with
-``max_relative_error`` (the fp16 build) bounds, per position, the L2 error of the
+``max_relative_error`` (the fp16 and FP8 builds) bounds, per position, the L2 error of the
 native features relative to the reference features, and bounds the KL divergence between
 the next-token distributions of the two through the checkpoint's tied embedding
 (``max_logit_kl``, mean over positions). Measured on B200 and B300 (TensorRT 11.5), worst
-case over the requests below, fp16 (bounds 0.02, 2e-4): relative error 0.0034 to 0.0062,
-KL at most 2.2e-5.
+case over the requests below:
+
+- fp16 (bounds 0.02, 2e-4): relative error 0.0034 to 0.0062, KL at most 2.2e-5.
+- FP8 (bounds 0.2, 0.02): relative error 0.104 to 0.110, KL at most 0.0061. Builds with
+  activation scales x0.3 give a relative error of 0.39 to 0.41 (KL up to 0.11) and x0.1
+  give 0.92 to 1.02; both fail.
 """
 
 import json
