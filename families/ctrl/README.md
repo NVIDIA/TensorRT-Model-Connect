@@ -1,7 +1,8 @@
 # Salesforce CTRL
 
 The `ctrl` family runs [Salesforce/ctrl](https://huggingface.co/Salesforce/ctrl)
-through the native `text_continuation` task on one TensorRT GPU in FP32.
+through the native `text_continuation` task on one TensorRT GPU, in fp16 by
+default.
 The checkpoint uses control codes at the start of the prompt. For example,
 `Wikipedia The llama is` asks for a continuation in the Wikipedia domain.
 
@@ -16,4 +17,29 @@ limited to 1 MiB before tokenization.
 
 The premerge tests compare native greedy token IDs and decoded text with
 the pinned Transformers reference. They exercise text tokenization, direct
-token IDs, and decode through the last cache row.
+token IDs, and decode through the last cache row. The FP32 cases require the
+exact FP32 Transformers tokens; the fp16 cases require every generated token to
+be at most 1.0 logit below the FP32 model's top logit for the same prefix.
+
+## Precision
+
+The default build is fp16 (`--precision fp16`); `bf16` and `fp32` are also
+accepted. The weights, the projections, the ReLU feed-forward and the
+language-head product run in the build precision. The residual stream, the
+layer norms, the attention, the KV cache and the logits stay float32, so the
+engine inputs and outputs and the runtime are the same for every precision.
+
+TensorRT 11.5, 256-row cache, one decode step at 128 cached rows and one
+128-token prefill:
+
+| Build | Decode B200 | Decode B300 | Prefill B200 | Prefill B300 | Plan (B200 / B300) |
+|---|---|---|---|---|---|
+| fp32 | 3.43 ms | 3.29 ms | 13.18 ms | 12.69 ms | 6,260 MiB |
+| fp16 | 2.68 ms (1.28x) | 2.39 ms (1.37x) | 3.43 ms (3.8x) | 3.12 ms (4.1x) | 3,137 / 3,739 MiB |
+
+Against the FP32 Transformers model on 4,096 next-token positions of
+WikiText-2 test text (16 windows of 256 tokens, each starting with the
+`Wikipedia` control code), fp16 has KL 1.7e-5 (B200) and 7.0e-6 (B300),
+top-1 agreement 99.7% / 99.8% and perplexity 24.601 / 24.600 against 24.600;
+no output is non-finite. bf16 is about as fast (2.50 / 2.37 ms) but less exact
+(KL 3.1e-4, top-1 98.3%).

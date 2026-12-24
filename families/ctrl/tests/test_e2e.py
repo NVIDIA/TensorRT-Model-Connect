@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare native CTRL continuation against Transformers offline."""
+"""Compare native CTRL continuation against Transformers offline.
+
+An fp32 bundle must generate exactly the greedy token IDs and text of the FP32 Transformers
+model. A case with ``logit_margin`` (16-bit and quantized bundles, whose rounding can flip a
+near tie) instead requires every generated token to be within that margin of the FP32
+model's largest logit given the same prefix.
+"""
 
 from __future__ import annotations
 
@@ -20,8 +26,12 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 _TEST_DIR = Path(__file__).resolve().parent
 _FAMILY = "ctrl"
 _TASK = "text_continuation"
-_MANIFEST = json.loads((_TEST_DIR / "manifests" / "salesforce-ctrl.json").read_bytes())
-_CASES = {case["name"]: (_MANIFEST, case) for case in _MANIFEST["testcases"]}
+_MANIFESTS = [
+    json.loads(path.read_bytes()) for path in sorted((_TEST_DIR / "manifests").glob("*.json"))
+]
+_CASES = {
+    case["name"]: (manifest, case) for manifest in _MANIFESTS for case in manifest["testcases"]
+}
 
 
 def _csv_values(values: list[str]) -> set[str]:
@@ -143,6 +153,7 @@ def _bundle(bundles: dict, manifest: dict, model_dir: Path) -> Path:
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle
@@ -207,6 +218,16 @@ def _reference(model, prompt_ids, count, torch):
             sequence.append(token)
             continuation.append(token)
     return continuation
+
+
+def _margins(model, prompt_ids, token_ids, torch):
+    """Per generated token: the FP32 model's largest logit minus the logit of that token."""
+    with torch.inference_mode():
+        logits = model(
+            torch.tensor([list(prompt_ids) + list(token_ids)], device="cuda"), use_cache=False
+        ).logits[0, len(prompt_ids) - 1 : -1]
+    chosen = logits.gather(1, torch.tensor(token_ids, device="cuda")[:, None])[:, 0]
+    return (logits.max(-1).values - chosen).tolist()
 
 
 @pytest.fixture(scope="session")
@@ -292,15 +313,35 @@ def test_e2e(case_name, request, tmp_path, _bundles, _reference_models):
     reference_file.write_text(
         json.dumps({"token_ids": reference_ids, "text": reference_text}), encoding="utf-8"
     )
-    checks = [
-        ("token_ids", "Greedy token IDs match Transformers", native_ids == reference_ids),
-        ("decoded_text", "Decoded text matches Transformers", native_text == reference_text),
-    ]
+    margin = case.get("logit_margin")
+    if margin is None:
+        checks = [
+            ("token_ids", "Greedy token IDs match Transformers", native_ids == reference_ids),
+            ("decoded_text", "Decoded text matches Transformers", native_text == reference_text),
+        ]
+        expected_ids, expected_text = reference_ids, reference_text
+    else:
+        gaps = _margins(_reference_models[model_dir], prompt_ids, native_ids, torch)
+        same = sum(a == b for a, b in zip(native_ids, reference_ids))
+        print(
+            f"CTRL logit margin: largest gap {max(gaps):.4g} (bound {margin}), "
+            f"{same}/{len(gaps)} tokens equal to the FP32 greedy tokens"
+        )
+        record_evidence("logit_margin", {"gaps": gaps, "bound": margin, "equal_tokens": same})
+        checks = [
+            ("logit_margin", "Every token is within the logit margin", max(gaps) <= margin),
+            (
+                "decoded_text",
+                "Decoded text matches the Transformers tokenizer",
+                native_text == tokenizer.decode(native_ids, skip_special_tokens=True),
+            ),
+        ]
+        expected_ids, expected_text = native_ids, native_text
     checks.extend(
         (
             f"sdk_{name}",
-            f"{name} SDK token IDs and text match Transformers",
-            out["token_ids"] == reference_ids and out["text"] == reference_text,
+            f"{name} SDK token IDs and text match the native run",
+            out["token_ids"] == expected_ids and out["text"] == expected_text,
         )
         for name, out in outputs
     )
@@ -328,9 +369,4 @@ def test_e2e(case_name, request, tmp_path, _bundles, _reference_models):
     )
     with evidence_stage("compare"):
         assert len(native_ids) == case["max_new_tokens"]
-        assert native_ids == reference_ids
-        assert native_text == reference_text
-        assert all(
-            out["token_ids"] == reference_ids and out["text"] == reference_text
-            for _, out in outputs
-        )
+        assert all(passed for _, _, passed in checks), [name for name, _, ok in checks if not ok]

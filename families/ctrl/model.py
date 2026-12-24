@@ -16,18 +16,19 @@ if TYPE_CHECKING:
 
 FAMILY = "ctrl"
 TASK = "text_continuation"
-# The checkpoint is float32, and float32 is the only precision this family builds.
-PRECISION = "fp32"
+# The checkpoint is float32. fp16 is the default build precision; bf16 and fp32 are also
+# built. The engine inputs and outputs (KV cache and logits) are float32 in every precision.
+PRECISIONS = ("fp16", "bf16", "fp32")
 
 
-def runtime_config(config: CtrlConfig, max_cache_length: int) -> dict:
+def runtime_config(config: CtrlConfig, max_cache_length: int, precision: str = "fp32") -> dict:
     return {
         "vocab_size": config.vocab_size,
         "num_hidden_layers": config.n_layer,
         "num_attention_heads": config.n_head,
         "head_dim": config.head_dim,
         "max_cache_length": max_cache_length,
-        "precision": PRECISION,
+        "precision": precision,
         "eos_token_ids": list(config.eos_token_ids),
     }
 
@@ -39,8 +40,8 @@ def build(request, writer: "BundleWriter") -> None:
     if request.backend != "trt":
         raise ValueError(f"{FAMILY} supports only the trt backend")
     precision = str(request.precision).lower()
-    if precision != PRECISION:
-        raise ValueError(f"{FAMILY} builds the float32 checkpoint at fp32 only, got {precision}")
+    if precision not in PRECISIONS:
+        raise ValueError(f"{FAMILY} builds at fp16, bf16 or fp32, got {precision}")
     if request.quantization not in (None, "none"):
         raise NotImplementedError(
             f"{FAMILY} does not support quantization={request.quantization!r}"
@@ -81,10 +82,14 @@ def build(request, writer: "BundleWriter") -> None:
 
     weights = load_weights(model_dir, config)
     plan = build_engine(
-        config, weights, max_cache_length=max_cache_length, verbose=bool(request.verbose)
+        config,
+        weights,
+        max_cache_length=max_cache_length,
+        verbose=bool(request.verbose),
+        precision=precision,
     )
     del weights
     writer.set_header(family="ctrl", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
-    writer.add_json("runtime.json", runtime_config(config, max_cache_length))
+    writer.add_json("runtime.json", runtime_config(config, max_cache_length, precision))
     writer.add_bytes("tokenizer.json", tokenizer)

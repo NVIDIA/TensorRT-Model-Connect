@@ -40,6 +40,19 @@ void check_fixtures() {
             std::string_view(error.what()) == "CTRL runtime.json repeats an EOS id";
     }
     check(refused_duplicate_eos, "repeated EOS IDs must be rejected");
+    runtime["eos_token_ids"] = {0, 1};
+    for (const char* precision : {"fp16", "bf16"}) {
+        runtime["precision"] = precision;
+        (void)trtmc::ctrl::parse_runtime_config(runtime.dump());
+    }
+    runtime["precision"] = "int8";
+    bool refused_precision = false;
+    try {
+        (void)trtmc::ctrl::parse_runtime_config(runtime.dump());
+    } catch (const std::runtime_error&) {
+        refused_precision = true;
+    }
+    check(refused_precision, "an unknown precision must be rejected");
 
     for (int seed = 0; seed < 32; ++seed) {
         trtmc::ctrl::SamplingParams params;
