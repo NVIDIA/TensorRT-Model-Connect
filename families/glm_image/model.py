@@ -58,8 +58,13 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("glm_image does not support tensor parallelism")
     if request.context_parallel_size != 1:
         raise NotImplementedError("glm_image does not support context parallelism")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("glm_image does not support quantization")
+    quantization = "none" if request.quantization is None else str(request.quantization)
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(
+            f"glm_image supports quantization fp8 or none, got {request.quantization!r}"
+        )
+    if quantization == "fp8" and request.precision != "bf16":
+        raise ValueError("glm_image quantization=fp8 needs precision=bf16")
     if request.fp32_layers:
         raise NotImplementedError("glm_image does not support fp32_layers")
     if request.mtp_seq_len is not None:
@@ -168,7 +173,12 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         )
     del byt5_weights
 
-    # 3. DiT denoiser
+    # 3. DiT denoiser (FP8 block projections when quantization="fp8")
+    fp8_scales: dict[str, float] = {}
+    if quantization == "fp8":
+        from .quantization import recipe
+
+        fp8_scales = recipe(dit_config.num_layers, dit_config.inner_dim)
     dit_weights = load_dit_weights(model_dir / "transformer", dit_config)
     with writer.open_section("denoiser.plan") as section:
         build_dit_plan(
@@ -180,6 +190,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             latent_width=geometry.latent_width,
             max_glyph_seq_len=geometry.max_glyph_seq_len,
             verbose=verbose,
+            fp8_scales=fp8_scales,
         )
     del dit_weights
 

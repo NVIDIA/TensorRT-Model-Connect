@@ -291,6 +291,68 @@ def linear(
     return prod
 
 
+def fp8_weight(graph: Graph, weight: np.ndarray, rank: int) -> trt.ITensor:
+    """e4m3 constant of ``weight`` ``[out, in]`` (per-tensor scale ``amax / 448``) -> BF16 Dequantize.
+
+    The result can feed several :func:`fp8_linear` calls that share the weight.
+    """
+    from .quantization import quantize_fp8_weight
+
+    if graph.compute != BF16:
+        raise ValueError("FP8 projections need a BF16 graph")
+    out_features, in_features = weight.shape
+    quantized, weight_scale = quantize_fp8_weight(weight)
+    lead = (1,) * (rank - 2)
+    stored = np.ascontiguousarray(quantized.reshape(*lead, out_features, in_features)).view(
+        np.uint8
+    )
+    graph.anchors.append(stored)
+    constant_fp8 = graph.network.add_constant(
+        stored.shape, trt.Weights(trt.fp8, stored.ctypes.data, stored.size)
+    ).get_output(0)
+    return graph.network.add_dequantize(
+        constant_fp8, _scale_constant(graph, weight_scale), BF16
+    ).get_output(0)
+
+
+def fp8_linear(
+    graph: Graph,
+    tensor: trt.ITensor,
+    weight: np.ndarray | trt.ITensor,
+    bias: np.ndarray | None,
+    input_scale: float,
+) -> trt.ITensor:
+    """FP8 ``tensor @ weight.T (+ bias)``: static per-tensor activation scale, e4m3 weight.
+
+    ``activation -> Quantize -> Dequantize`` and ``FP8 weight -> Dequantize`` feed one MatMul
+    that TensorRT runs as an FP8 GEMM; both Dequantize layers output BF16. ``weight`` is the
+    checkpoint ``[out, in]`` array or a shared :func:`fp8_weight` tensor.
+    """
+    rank = len(tensor.shape)
+    rhs = fp8_weight(graph, weight, rank) if isinstance(weight, np.ndarray) else weight
+    out_features, in_features = (int(dim) for dim in rhs.shape[-2:])
+    if len(rhs.shape) != rank:
+        raise ValueError(f"FP8 weight rank {len(rhs.shape)} does not match input rank {rank}")
+    if int(tensor.shape[-1]) != in_features:
+        raise ValueError(f"linear expects {in_features} input features, got {tensor.shape[-1]}")
+    scale = _scale_constant(graph, input_scale)
+    activation = graph.network.add_quantize(cast(graph, tensor, BF16), scale, trt.fp8).get_output(0)
+    activation = graph.network.add_dequantize(activation, scale, BF16).get_output(0)
+    prod = graph.network.add_matrix_multiply(
+        activation, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.TRANSPOSE
+    ).get_output(0)
+    if bias is not None:
+        lead = (1,) * (rank - 2)
+        b = constant_compute(graph, np.asarray(bias).reshape(*lead, 1, out_features))
+        prod = add(graph, prod, b)
+    return prod
+
+
+def _scale_constant(graph: Graph, value: float) -> trt.ITensor:
+    """0-d BF16 Quantize / Dequantize scale."""
+    return constant_compute(graph, np.array(value, dtype=np.float32))
+
+
 def rms_norm(graph: Graph, tensor: trt.ITensor, weight: np.ndarray, eps: float) -> trt.ITensor:
     """RMSNorm matching GlmImageRMSNorm and T5LayerNorm: FP32 variance/rsqrt, cast before weight."""
     rank = len(tensor.shape)
