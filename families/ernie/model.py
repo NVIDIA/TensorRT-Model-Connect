@@ -14,6 +14,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .quantization import (
+    FORMATS,
+    load_activation_scales,
+    quantize_fp8_weight,
+    reject_quantized_checkpoint,
+)
 from .support import TASKS, is_ernie_model_config
 
 if TYPE_CHECKING:
@@ -469,7 +475,13 @@ class _Graph:
     fp16; the embeddings sum, every residual sum, the LayerNorms and both outputs stay fp32."""
 
     def __init__(
-        self, trt, network, weights: _WeightStore, cfg: ErnieConfig, precision: str = "fp32"
+        self,
+        trt,
+        network,
+        weights: _WeightStore,
+        cfg: ErnieConfig,
+        precision: str = "fp32",
+        fp8_scales: dict[str, float] | None = None,
     ):
         self.trt = trt
         self.network = network
@@ -479,6 +491,8 @@ class _Graph:
         self.mm = trt.MatrixOperation
         self.dtype = np.float16 if precision == "fp16" else np.float32
         self.compute = trt.float16 if precision == "fp16" else trt.float32
+        self.fp8_scales = fp8_scales or {}
+        self._keep: list[np.ndarray] = []  # FP8 weight bytes referenced until the build ends
 
     def constant(self, data: np.ndarray):
         data = np.ascontiguousarray(data)
@@ -488,6 +502,28 @@ class _Graph:
         if tensor.dtype == dtype:
             return tensor
         return self.network.add_cast(tensor, dtype).get_output(0)
+
+    def fp8_constant(self, data: np.ndarray, dtype):
+        data = np.ascontiguousarray(data)
+        self._keep.append(data)
+        return self.network.add_constant(
+            data.shape, self.trt.Weights(dtype, data.ctypes.data, data.size)
+        ).get_output(0)
+
+    def fp8_matmul(self, x, weight: np.ndarray, input_scale: float):
+        """FP8 W8A8 ``x @ weight.T``: static input scale, per-tensor weight scale, fp16 out."""
+        trt = self.trt
+        packed, weight_scale = quantize_fp8_weight(weight)
+        stored = self.fp8_constant(packed, trt.DataType.FP8)
+        weight_dq = self.network.add_dequantize(
+            stored, self.constant(np.array([weight_scale], dtype=np.float32)), trt.float16
+        ).get_output(0)
+        scale = self.constant(np.array([input_scale], dtype=np.float32))
+        quantized = self.network.add_quantize(x, scale, trt.DataType.FP8).get_output(0)
+        x_dq = self.network.add_dequantize(quantized, scale, trt.float16).get_output(0)
+        return self.network.add_matrix_multiply(
+            x_dq, self.mm.NONE, weight_dq, self.mm.TRANSPOSE
+        ).get_output(0)
 
     def elementwise(self, left, right, op):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -515,12 +551,14 @@ class _Graph:
         weight = self.weights.read_fp32(f"{key}.weight", (out_width, in_width))
         bias = self.weights.read_fp32(f"{key}.bias", (out_width,))[None, :]
         bias = self.constant(bias.astype(self.dtype))
-        projected = self.network.add_matrix_multiply(
-            self.cast(x, self.compute),
-            self.mm.NONE,
-            self.constant(weight.astype(self.dtype)),
-            self.mm.TRANSPOSE,
-        ).get_output(0)
+        x = self.cast(x, self.compute)
+        input_scale = self.fp8_scales.get(key)
+        if input_scale is not None:
+            projected = self.fp8_matmul(x, weight, input_scale)
+        else:
+            projected = self.network.add_matrix_multiply(
+                x, self.mm.NONE, self.constant(weight.astype(self.dtype)), self.mm.TRANSPOSE
+            ).get_output(0)
         return self.elementwise(projected, bias, self.ew.SUM)
 
     def norm(self, x, key: str):
@@ -619,9 +657,14 @@ def _build_engine(
     max_length: int,
     verbose: bool,
     precision: str = "fp32",
+    fp8_scales: dict[str, float] | None = None,
 ) -> bytes:
+    """Serialize the plan. ``fp8_scales`` (fp16 only) maps a projection module name to its
+    static FP8 input scale; those projections run as FP8 W8A8 (see ``quantization.py``)."""
     import tensorrt as trt
 
+    if fp8_scales and precision != "fp16":
+        raise ValueError("ERNIE FP8 quantization requires precision fp16")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -629,13 +672,16 @@ def _build_engine(
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if fp8_scales:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
 
     profile = builder.create_optimization_profile()
     input_ids = network.add_input("input_ids", trt.int32, (-1,))
     profile.set_shape("input_ids", (1,), (min(_OPT_SEQUENCE_LENGTH, max_length),), (max_length,))
     config.add_optimization_profile(profile)
 
-    graph = _Graph(trt, network, weights, cfg, precision)
+    graph = _Graph(trt, network, weights, cfg, precision, fp8_scales)
     last_hidden, pooler_output = _build_ernie_graph(graph, input_ids, max_length)
     for output, name, shape in (
         (last_hidden, "last_hidden_state", (-1, cfg.hidden_size)),
@@ -659,8 +705,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     if request.backend != "trt" or precision not in PRECISIONS:
         raise ValueError("ERNIE requires the trt backend and fp16 or fp32 precision")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("ERNIE does not support quantization or per-layer precision overrides")
+    if request.fp32_layers:
+        raise ValueError("ERNIE does not support per-layer precision overrides")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"ernie quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
+    if quantization is not None and precision != "fp16":
+        raise ValueError(f"ernie quantization={quantization} requires precision fp16")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -706,9 +759,17 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("ERNIE tokenizer.json must be a JSON object")
     cls_token_id, sep_token_id = _validate_tokenizer_json(tokenizer_json, cfg.vocab_size)
 
+    fp8_scales = None
+    if quantization is not None:
+        reject_quantized_checkpoint(
+            _load_json_object(model_dir / "config.json", "config.json"), model_dir
+        )
+        fp8_scales = load_activation_scales(cfg)
     with ExitStack() as stack:
         weights = _WeightStore.open(stack, model_dir)
-        plan = _build_engine(cfg, weights, max_length, bool(request.verbose), precision)
+        plan = _build_engine(
+            cfg, weights, max_length, bool(request.verbose), precision, fp8_scales
+        )
 
     writer.set_header(family="ernie", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
