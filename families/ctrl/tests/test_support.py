@@ -16,7 +16,7 @@ def test_released_ctrl_config_resolves_without_architectures():
     assert family == "ctrl"
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_other_ctrl_heads_are_not_claimed():

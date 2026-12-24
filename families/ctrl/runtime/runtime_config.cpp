@@ -67,8 +67,11 @@ RuntimeConfig parse_runtime_config(std::string_view text) {
         fields.insert(item.key());
     if (fields != kRuntimeFields)
         throw std::runtime_error("CTRL runtime.json has an unexpected field set");
-    if (!json.at("precision").is_string() || json.at("precision").get<std::string>() != "fp32")
-        throw std::runtime_error("CTRL runtime.json precision must be fp32");
+    // The build precision; the engine's cache and logits are float32 in every precision.
+    static const std::set<std::string> kPrecisions{"fp32", "fp16", "bf16"};
+    if (!json.at("precision").is_string() ||
+        kPrecisions.count(json.at("precision").get<std::string>()) == 0)
+        throw std::runtime_error("CTRL runtime.json precision must be fp32, fp16 or bf16");
     RuntimeConfig config{
         integer_in(json.at("vocab_size"), 1, "vocab_size"),
         integer_in(json.at("num_hidden_layers"), 1, "num_hidden_layers"),

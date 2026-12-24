@@ -3,7 +3,7 @@
 
 """TensorRT decoder graph of ``CTRLLMHeadModel`` with a fixed-capacity native KV cache.
 
-One FP32 engine carries two optimization profiles over the same weights: profile 0
+One engine carries two optimization profiles over the same weights: profile 0
 prefills a prefix of up to the cache capacity in one launch, profile 1 decodes one
 token. Tensor contract (``Sq`` = tokens in the launch, ``C`` = cache capacity):
 
@@ -17,8 +17,13 @@ token. Tensor contract (``Sq`` = tokens in the launch, ``C`` = cache capacity):
 
 CTRL scales the token embedding, adds grouped sinusoidal positions, and uses
 pre-norm attention and ReLU feed-forward blocks with a final LayerNorm. The LM
-head shares the token embedding and has a learned bias. All inference
-arithmetic uses float32, with TF32 disabled.
+head shares the token embedding and has a learned bias.
+
+The weights, the projections, the ReLU feed-forward and the language-head product run in
+the build precision (fp16 by default, bf16 or float32). The residual stream, the layer
+norms, the attention scores, softmax and weighted sum, the KV cache and the logits stay
+float32 in every precision, so the engine inputs and outputs are the same for every
+precision. TF32 is disabled.
 """
 
 from __future__ import annotations
@@ -37,13 +42,18 @@ PREFILL_TOKENS_OPTIMUM = 64
 ACTIVE_KEY_ROWS_OPTIMUM = 256
 # A masked score; its probability is exactly zero after the softmax.
 _MASKED_SCORE = -1.0e30
+PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
 
 
 class _Network:
-    """Float32 network-building helpers; keeps every host constant alive until serialization."""
+    """Network-building helpers; keeps every host constant alive until serialization.
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    ``dtype`` is the compute type of the weights and projections.
+    """
+
+    def __init__(self, network: trt.INetworkDefinition, dtype: trt.DataType = trt.float32) -> None:
         self.network = network
+        self.dtype = dtype
         self._arrays: list[np.ndarray] = []
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -54,6 +64,17 @@ class _Network:
             array = np.ascontiguousarray(array)
         self._arrays.append(array)
         return self.network.add_constant(array.shape, trt.Weights(array)).get_output(0)
+
+    def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+        if tensor.dtype == dtype:
+            return tensor
+        return self.network.add_cast(tensor, dtype).get_output(0)
+
+    def weight(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
+        """A constant in the compute type (bf16 through a cast that TensorRT folds at build)."""
+        if self.dtype == trt.float16:
+            return self.constant(np.asarray(values, dtype=np.float16), shape)
+        return self.cast(self.constant(np.asarray(values, dtype=np.float32), shape), self.dtype)
 
     def scalar(self, value: float, rank: int) -> trt.ITensor:
         return self.constant(np.full((1,) * rank, value, dtype=np.float32))
@@ -73,11 +94,14 @@ class _Network:
         return layer.get_output(0)
 
     def linear(self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray) -> trt.ITensor:
-        """PyTorch Linear uses an ``[out, in]`` weight."""
+        """PyTorch Linear (``[out, in]`` weight) in the compute type; returns the compute type."""
         product = self.network.add_matrix_multiply(
-            tensor, trt.MatrixOperation.NONE, self.constant(weight), trt.MatrixOperation.TRANSPOSE
+            self.cast(tensor, self.dtype),
+            trt.MatrixOperation.NONE,
+            self.weight(weight),
+            trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
-        return self.add(product, self.constant(bias, (1, -1)))
+        return self.add(product, self.weight(bias, (1, -1)))
 
     def layer_norm(
         self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray, eps: float
@@ -206,7 +230,10 @@ def _block(
     normed = normalize(hidden, "layernorm1")
     query, key, value = (
         _rows_to_heads(
-            net, linear(normed, "multi_head_attention." + name), config.n_head, config.head_dim
+            net,
+            net.cast(linear(normed, "multi_head_attention." + name), trt.float32),
+            config.n_head,
+            config.head_dim,
         )
         for name in ("Wq", "Wk", "Wv")
     )
@@ -221,10 +248,11 @@ def _block(
     active = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
     context = _attention(net, config, query, active[0], active[1], io["masks"])
     attended = linear(_heads_to_rows(net, context, config.n_embd), "multi_head_attention.dense")
-    residual = net.add(hidden, attended)
+    residual = net.add(hidden, net.cast(attended, trt.float32))
     inner = linear(normalize(residual, "layernorm2"), "ffn.0")
     activated = net.network.add_activation(inner, trt.ActivationType.RELU).get_output(0)
-    return net.add(residual, linear(activated, "ffn.2")), updates[0], updates[1]
+    output = net.cast(linear(activated, "ffn.2"), trt.float32)
+    return net.add(residual, output), updates[0], updates[1]
 
 
 def _last_row(net: _Network, tensor: trt.ITensor, width: int) -> trt.ITensor:
@@ -243,18 +271,21 @@ def build_engine(
     *,
     max_cache_length: int,
     verbose: bool,
+    precision: str = "fp32",
 ) -> bytes:
-    """Serialize the float32 prefill / decode engine for a cache of ``max_cache_length`` rows."""
+    """Serialize the prefill / decode engine for a cache of ``max_cache_length`` rows."""
     if not 1 <= max_cache_length <= config.n_positions:
         raise ValueError("CTRL cache capacity must be within n_positions")
+    if precision not in PRECISIONS:
+        raise ValueError(f"CTRL precision must be one of {sorted(PRECISIONS)}, got {precision!r}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     builder_config = builder.create_builder_config()
     builder_config.builder_optimization_level = 3
-    # The checkpoint and the reference are float32; TF32 would round every matrix product.
+    # The checkpoint and the reference are float32; TF32 would round every float32 product.
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network)
+    net = _Network(network, PRECISIONS[precision])
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -285,12 +316,12 @@ def build_engine(
             net, token_id, cache_write_indices, key_value_lengths, key_positions
         ),
     }
-    # One constant serves the embedding lookup and the tied LM head.
-    tokens_embed = net.constant(weights["transformer.w.weight"])
+    # One constant in the compute type serves the embedding lookup and the tied LM head.
+    tokens_embed = net.weight(weights["transformer.w.weight"])
     position_table = net.constant(positional_encoding(max_cache_length, config.n_embd))
     hidden = net.add(
         net.mul(
-            network.add_gather(tokens_embed, token_id, 0).get_output(0),
+            net.cast(network.add_gather(tokens_embed, token_id, 0).get_output(0), trt.float32),
             net.scalar(math.sqrt(config.n_embd), 2),
         ),
         network.add_gather(position_table, position_id, 0).get_output(0),
@@ -306,12 +337,12 @@ def build_engine(
         config.layer_norm_epsilon,
     )
     logits = network.add_matrix_multiply(
-        hidden,
+        net.cast(hidden, net.dtype),
         trt.MatrixOperation.NONE,
         tokens_embed,
         trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
-    logits = net.add(logits, net.constant(weights["lm_head.bias"], (1, -1)))
+    logits = net.add(net.cast(logits, trt.float32), net.constant(weights["lm_head.bias"], (1, -1)))
     logits.name = "logits"
     network.mark_output(logits)
     for index, (present_k, present_v) in enumerate(presents):
@@ -322,7 +353,7 @@ def build_engine(
 
     if verbose:
         print(
-            f"[trtmc build] ctrl fp32 engine: layers={config.n_layer} "
+            f"[trtmc build] ctrl {precision} engine: layers={config.n_layer} "
             f"n_embd={config.n_embd} cache={max_cache_length}",
             file=sys.stderr,
         )
