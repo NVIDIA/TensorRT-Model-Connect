@@ -1,17 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 Data2Vec Audio CTC graph with a dynamic waveform length."""
+"""Strongly typed Data2Vec Audio CTC graph with a dynamic waveform length.
+
+The graph computes in fp16 (the default) or fp32. In fp16 every normalization takes
+its statistics and affine term in fp32; the engine still reads the fp32 waveform and
+writes fp32 logits at both precisions.
+"""
 
 import numpy as np
 import tensorrt as trt
 
 from . import config as c
 
+WORK_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
-def _constant(network, values):
-    data = np.ascontiguousarray(values, dtype=np.float32)
+
+def _constant(network, values, dtype=np.float32):
+    data = np.ascontiguousarray(values, dtype=dtype)
     return network.add_constant(data.shape, data).get_output(0)
+
+
+def _cast(network, tensor, dtype):
+    return tensor if tensor.dtype == dtype else network.add_cast(tensor, dtype).get_output(0)
 
 
 def _binary(network, left, right, operation):
@@ -26,16 +37,24 @@ def _gelu(network, tensor):
     return network.add_activation(tensor, trt.ActivationType.GELU_ERF).get_output(0)
 
 
+def _numpy_type(tensor):
+    return np.float16 if tensor.dtype == trt.float16 else np.float32
+
+
 def _linear(network, tensor, weights, name):
+    dtype = _numpy_type(tensor)
     product = network.add_matrix_multiply(
         tensor, trt.MatrixOperation.NONE,
-        _constant(network, weights[name + ".weight"]), trt.MatrixOperation.TRANSPOSE,
+        _constant(network, weights[name + ".weight"], dtype), trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
-    return _sum(network, product, _constant(network, weights[name + ".bias"][None, :]))
+    return _sum(network, product, _constant(network, weights[name + ".bias"][None, :], dtype))
 
 
 def _norm(network, tensor, axis, weights=None, name=None):
-    # Normalize across channels for each frame, using centered FP32 variance.
+    # Normalize across channels for each frame, using centered FP32 variance. fp16
+    # inputs are cast to fp32 for the statistics and the affine term, then back.
+    source = tensor.dtype
+    tensor = _cast(network, tensor, trt.float32)
     axes = 1 << axis
     mean = network.add_reduce(tensor, trt.ReduceOperation.AVG, axes, True).get_output(0)
     centered = _binary(network, tensor, mean, trt.ElementWiseOperation.SUB)
@@ -44,22 +63,25 @@ def _norm(network, tensor, axis, weights=None, name=None):
     variance = _sum(network, variance, _constant(network, np.full((1,) * len(tensor.shape), c.EPS)))
     deviation = network.add_unary(variance, trt.UnaryOperation.SQRT).get_output(0)
     result = _binary(network, centered, deviation, trt.ElementWiseOperation.DIV)
-    if weights is None:
-        return result
-    gamma = weights[name + ".weight"]
-    shape = tuple(gamma.size if dim == axis else 1 for dim in range(len(tensor.shape)))
-    scaled = _binary(
-        network, result, _constant(network, gamma.reshape(shape)), trt.ElementWiseOperation.PROD,
-    )
-    return _sum(network, scaled, _constant(network, weights[name + ".bias"].reshape(shape)))
+    if weights is not None:
+        gamma = weights[name + ".weight"]
+        shape = tuple(gamma.size if dim == axis else 1 for dim in range(len(tensor.shape)))
+        scaled = _binary(
+            network, result, _constant(network, gamma.reshape(shape)), trt.ElementWiseOperation.PROD,
+        )
+        result = _sum(network, scaled, _constant(network, weights[name + ".bias"].reshape(shape)))
+    return _cast(network, result, source)
 
 
 def _conv(network, tensor, weights, name, *, stride=1, padding=0, groups=1):
-    weight = weights[name + ".weight"]
-    width, _, kernel = weight.shape
+    dtype = _numpy_type(tensor)
+    weight = np.ascontiguousarray(weights[name + ".weight"][:, :, None, :], dtype=dtype)
+    width, _, _, kernel = weight.shape
     bias = weights.get(name + ".bias")
+    if bias is not None:
+        bias = np.ascontiguousarray(bias, dtype=dtype)
     layer = network.add_convolution_nd(
-        tensor, width, (1, kernel), trt.Weights(np.ascontiguousarray(weight[:, :, None, :])),
+        tensor, width, (1, kernel), trt.Weights(weight),
         trt.Weights(bias) if bias is not None else trt.Weights(),
     )
     layer.stride_nd = (1, stride)
@@ -97,7 +119,8 @@ def _attention(network, tensor, weights, name):
         projections.append(heads.get_output(0))
 
     query, key, value = projections
-    scale = _constant(network, np.full((1, 1, 1), head_dim ** -0.5))
+    # The query is scaled before the score product, so fp16 scores stay small.
+    scale = _constant(network, np.full((1, 1, 1), head_dim ** -0.5), _numpy_type(query))
     query = _binary(network, query, scale, trt.ElementWiseOperation.PROD)
     scores = network.add_matrix_multiply(
         query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE,
@@ -113,8 +136,10 @@ def _attention(network, tensor, weights, name):
     return _linear(network, merge.get_output(0), weights, name + "out_proj")
 
 
-def forward(network, waveform, weights):
-    features = waveform
+def forward(network, waveform, weights, precision="fp32"):
+    """fp32 waveform ``[1, 1, 1, samples]`` to fp32 CTC logits ``[frames, vocab]``."""
+    work_type, _ = WORK_TYPES[precision]
+    features = _cast(network, waveform, work_type)
     for index, stride in enumerate(c.STRIDES):
         name = f"{c.PREFIX}feature_extractor.conv_layers.{index}."
         features = _conv(network, features, weights, name + "conv", stride=stride)
@@ -132,4 +157,4 @@ def forward(network, waveform, weights):
         hidden = _gelu(network, _linear(network, rows, weights, name + "feed_forward.intermediate_dense"))
         hidden = _linear(network, hidden, weights, name + "feed_forward.output_dense")
         rows = _norm(network, _sum(network, rows, hidden), 1, weights, name + "final_layer_norm")
-    return _linear(network, rows, weights, "lm_head")
+    return _cast(network, _linear(network, rows, weights, "lm_head"), trt.float32)
