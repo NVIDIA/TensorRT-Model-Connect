@@ -20,8 +20,8 @@ def test_build_rejects_unqualified_precision(tmp_path, precision) -> None:
         build(replace(request, precision=precision), None)
 
 
-def tiny_logits(precision: str):
-    """Logits of a tiny random Dia built at ``precision``."""
+def tiny_logits(precision: str, quant_scale: float | None = None):
+    """Logits of a tiny random Dia built at ``precision`` (FP8 projections at ``quant_scale``)."""
     torch = pytest.importorskip("torch")
     trt = pytest.importorskip("tensorrt")
     if not torch.cuda.is_available():
@@ -62,6 +62,13 @@ def tiny_logits(precision: str):
     ).to_dict()
     model = DiaForConditionalGeneration(DiaConfig(**c)).eval()
     weights = {k: v.detach().numpy().copy() for k, v in model.state_dict().items()}
+    quant = None
+    if quant_scale is not None:
+        from families.dia.quantization import DiaQuantContext, projections
+
+        layers = dict(num_hidden_layers=2)
+        names = projections(dict(encoder_config=layers, decoder_config=layers))
+        quant = DiaQuantContext({name: quant_scale for name in names})
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
     generator = torch.Generator().manual_seed(9)
     ids = torch.randint(3, 64, (1, 16), dtype=torch.int32, generator=generator).cuda()
@@ -85,7 +92,7 @@ def tiny_logits(precision: str):
         return outputs
 
     plans = [
-        compile_engine(weights, c, mode, 16, 24, precision=precision)
+        compile_engine(weights, c, mode, 16, 24, precision=precision, quant=quant)
         for mode in ("encoder", "decoder")
     ]
     memory = run(plans[0], dict(input_ids=ids, text_mask=mask))["encoder_hidden"]
