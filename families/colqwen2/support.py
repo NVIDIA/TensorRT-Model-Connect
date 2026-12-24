@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("ColQwen2ForRetrieval",),
     tasks=("multi_vector_retrieval",),
     default_task="multi_vector_retrieval",
-    default_precision="fp32",
+    default_precision="bf16",
 )

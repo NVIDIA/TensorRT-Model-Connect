@@ -1,15 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Family-private TensorRT graph primitives."""
+"""Family-private TensorRT graph primitives.
 
+``dtype`` is the work type of the engine: float32 or bfloat16. In a bfloat16 build the
+checkpoint weights, the residual streams and the matmuls use the work type; normalization statistics and the attention softmax are computed in float32. The
+engine inputs and outputs stay float32 in every build.
+"""
+
+import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
+_NUMPY_TYPES = {trt.float32: np.float32, trt.bfloat16: ml_dtypes.bfloat16}
+
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, dtype=trt.float32):
+        if dtype not in _NUMPY_TYPES:
+            raise ValueError(f"colqwen2 has no {dtype} work type")
         self.n = network
         self.w = weights
+        self.dtype = dtype
         self.storage = []
 
     def weight(self, name):
@@ -27,11 +38,25 @@ class Graph:
             value = value.reshape(1)
         value = np.ascontiguousarray(value)
         self.storage.append(value)
+        if value.dtype == ml_dtypes.bfloat16:
+            weights = trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+            return self.n.add_constant(value.shape, weights).get_output(0)
         return self.n.add_constant(value.shape, value).get_output(0)
+
+    def work(self, value):
+        """Constant in the engine work type."""
+        return self.constant(np.asarray(value, np.float32), _NUMPY_TYPES[self.dtype])
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            y = self.constant(
+                np.full((1,) * len(x.shape), y, dtype=np.float32), _NUMPY_TYPES[x.dtype]
+            )
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -80,38 +105,40 @@ class Graph:
 
     def linear(self, x, name, bias=True):
         weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+        w = self.work(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         if bias:
             y = self.add(
                 y,
-                self.constant(
-                    self.weight(name + ".bias").reshape((1,) * (len(x.shape) - 1) + (-1,))
-                ),
+                self.work(self.weight(name + ".bias").reshape((1,) * (len(x.shape) - 1) + (-1,))),
             )
         return y
 
     def norm(self, x, name, eps):
         shape = (1,) * (len(x.shape) - 1) + (-1,)
         layer = self.n.add_normalization(
-            x,
+            self.cast(x, trt.float32),
             self.constant(self.weight(name + ".weight").reshape(shape)),
             self.constant(self.weight(name + ".bias").reshape(shape)),
             1 << (len(x.shape) - 1),
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.dtype)
 
     def rms(self, x, name, eps):
+        x = self.cast(x, trt.float32)
         mean = self.n.add_reduce(
             self.mul(x, x), trt.ReduceOperation.AVG, 1 << (len(x.shape) - 1), True
         ).get_output(0)
         root = self.unary(self.add(mean, eps), trt.UnaryOperation.SQRT)
         shape = (1,) * (len(x.shape) - 1) + (-1,)
-        return self.mul(
-            self.div(x, root), self.constant(self.weight(name + ".weight").reshape(shape))
+        return self.cast(
+            self.mul(
+                self.div(x, root), self.constant(self.weight(name + ".weight").reshape(shape))
+            ),
+            self.dtype,
         )
 
     def silu(self, x):
@@ -150,13 +177,16 @@ class Graph:
         score = self.n.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        score = self.mul(score, head_dim**-0.5 if scale is None else scale)
+        score = self.mul(self.cast(score, trt.float32), head_dim**-0.5 if scale is None else scale)
         if mask is not None:
             score = self.add(score, mask)
         softmax = self.n.add_softmax(score)
         softmax.axes = 8
         out = self.n.add_matrix_multiply(
-            softmax.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+            self.cast(softmax.get_output(0), self.dtype),
+            trt.MatrixOperation.NONE,
+            v,
+            trt.MatrixOperation.NONE,
         ).get_output(0)
         return self.reshape(self.transpose(out, (0, 2, 1, 3)), (batch, qn, heads * head_dim))
 
