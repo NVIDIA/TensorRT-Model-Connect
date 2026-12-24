@@ -8,5 +8,5 @@ describe = family_support(
     tasks=("speech_transcription",),
     default_task="speech_transcription",
     default_precision="bf16",
-    variants=(Variant("bf16"), Variant("fp32")),
+    variants=(Variant("bf16"), Variant("bf16", "fp8"), Variant("fp32")),
 )

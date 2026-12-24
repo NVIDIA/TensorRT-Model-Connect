@@ -16,11 +16,13 @@ WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
 
 
 class Graph:
-    def __init__(self, network, weights, precision="fp32"):
+    def __init__(self, network, weights, precision="fp32", quant=None):
         self.n = network
         self.w = weights
         self.storage = []
         self.work = WORK_TYPES[precision]
+        # FP8 projections (quantization.GraniteSpeechPlusQuantContext) or None.
+        self.quant = quant
 
     def weight(self, name):
         if name not in self.w:
@@ -111,10 +113,13 @@ class Graph:
 
     def linear(self, x, name, bias=True):
         weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if self.quant is not None and self.quant.should_quantize(name):
+            y = self.quant.matmul(self.n, x, name, weight)
+        else:
+            w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         if bias:
             y = self.add(
                 y,
