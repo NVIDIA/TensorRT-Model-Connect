@@ -12,3 +12,9 @@ to 257 frames with at most 65,536 total latent tokens.
 double quotation marks goes through the Glyph ByT5 encoder (256 tokens). Sampling accepts `seed`,
 `num_steps`, `negative_prompt`, `guidance_scale`, `fps`, `height`, `width`, and `num_frames`.
 Request-specific latent input uses contiguous CTHW float32.
+
+Each joint-attention layer of the video transformer gets its own copy of the key-padding mask:
+TensorRT 11.5 does not fuse attention layers that share one mask computed in the graph, so the
+121-frame default failed to build and shorter clips ran unfused softmax attention. The VAE
+decoder engine is built with a 64 GiB TensorRT workspace: its full-resolution layers need more than
+48 GiB at 121 frames, and the engine uses about 65 GiB of device memory there.

@@ -153,7 +153,9 @@ class Denoiser:
                 self.linear(ops.silu(g, embedding), name + ".norm_out.linear", 2 * self.hidden), 2
             )
             normed = self.affine_norm(x, name + ".norm1")
-            output = self.attend(self.qkv(normed, name + ".attn", refiner=True), scores)
+            output = self.attend(
+                self.qkv(normed, name + ".attn", refiner=True), _layer_mask(g, scores, i)
+            )
             # Zero fully masked query rows so uniform softmax over masked sentinels has zero weight.
             output = ops.mul(g, output, mask_compute)
             x = ops.add(
@@ -216,6 +218,18 @@ def _reduce_sum(g, x, axis: int):
 def _attention_bias(g, keys, shape: tuple[int, ...]):
     bias = ops.mul_scalar(g, ops.add_scalar(g, keys, -1.0), -ops.MASKED_SCORE)
     return ops.reshape(g, bias, shape)
+
+
+def _layer_mask(g, mask, index: int):
+    """A copy of the additive attention ``mask`` that belongs to one attention layer.
+
+    TensorRT 11.5 does not fuse attention layers that share one mask computed in the graph:
+    the 121-frame default denoiser fails to build and shorter clips fall back to unfused
+    softmax attention. Adding and subtracting the layer index keeps the values exact (0 and
+    -1e9 in FP32) and gives every layer its own mask tensor.
+    """
+    offset = float(index + 1)
+    return ops.sub(g, ops.add_scalar(g, mask, offset), ops.scalar(g, offset, mask))
 
 
 def _time_features(graph, step):
@@ -304,7 +318,7 @@ def build_denoiser(
     video = ops.linear(g, tokens, patch_weight[:, :out_channels, 0, 0, 0], patch_bias)
 
     for i in range(c["num_layers"]):
-        video, context = model.dual(video, context, time, mask, i)
+        video, context = model.dual(video, context, time, _layer_mask(g, mask, i), i)
 
     scale, shift = model.chunks(
         model.linear(ops.silu(g, time), "norm_out.linear", 2 * model.hidden), 2

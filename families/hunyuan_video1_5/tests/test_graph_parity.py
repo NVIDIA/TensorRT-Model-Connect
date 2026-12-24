@@ -166,6 +166,29 @@ def test_denoiser_graph_matches_diffusers(tmp_path, precision, relative_limit):
     torch.testing.assert_close(out_a, out_b, rtol=0, atol=1e-5)
 
 
+def test_every_attention_layer_gets_its_own_exact_mask():
+    import torch
+
+    from families.hunyuan_video1_5 import trt_ops
+    from families.hunyuan_video1_5.denoiser import _attention_bias, _layer_mask
+
+    graph = trt_ops.create_graph(verbose=False, workspace_bytes=1 << 28, optimization_level=0)
+    keys = graph.network.add_input("keys", trt_ops.FP32, (6,))
+    mask = _attention_bias(graph, keys, (1, 1, 1, 6))
+    layers = (0, 1, 53)
+    for index in layers:
+        layer_mask = _layer_mask(graph, mask, index)
+        assert layer_mask is not mask
+        layer_mask.name = f"mask{index}"
+        graph.network.mark_output(layer_mask)
+    keys_value = torch.tensor([1.0, 0.0, 1.0, 1.0, 0.0, 1.0])
+    outputs = _run(trt_ops.serialize(graph, "mask"), keys=keys_value)
+    expected = ((keys_value - 1.0) * -trt_ops.MASKED_SCORE).reshape(1, 1, 1, 6)
+    assert set(outputs) == {f"mask{index}" for index in layers}
+    for value in outputs.values():
+        assert torch.equal(value, expected)
+
+
 @pytest.mark.parametrize("frames", [1, 3])
 @pytest.mark.parametrize("precision,error_limit", [("fp32", 3e-5), ("bf16", 0.05)])
 def test_vae_3d_decoder_matches_diffusers(tmp_path, frames, precision, error_limit):
