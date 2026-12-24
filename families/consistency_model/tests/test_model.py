@@ -10,7 +10,7 @@ from families.consistency_model.model import build
 @pytest.mark.parametrize(
     "change",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"dynamic_kv_cache": True},
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
