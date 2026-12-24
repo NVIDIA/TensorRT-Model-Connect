@@ -10,7 +10,6 @@ from tensorrt_model_connect import BuildRequest
 @pytest.mark.parametrize(
     "option,value",
     [
-        ("precision", "fp16"),
         ("precision", "bf16"),
         ("tensor_parallel_size", 2),
         ("max_batch_size", 2),

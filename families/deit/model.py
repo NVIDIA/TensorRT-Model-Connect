@@ -7,13 +7,17 @@ from pathlib import Path
 
 from . import config
 
+# Encoder work type per build precision. fp16 keeps float32 engine I/O, float32
+# layer-norm statistics and a float32 head.
+_WORK_DTYPES = {"fp16": "float16", "fp32": "float32"}
+
 
 def build(request, writer):
-    """Write one fixed-shape FP32 DeiT engine and its task metadata."""
+    """Write one fixed-shape DeiT engine (fp16 or fp32) and its task metadata."""
     options = (
         ("task", request.task, ("image_to_class_scores",)),
         ("backend", request.backend, ("trt",)),
-        ("precision", request.precision, ("fp32",)),
+        ("precision", request.precision, tuple(_WORK_DTYPES)),
         ("max_batch_size", request.max_batch_size, (1,)),
         ("tensor_parallel_size", request.tensor_parallel_size, (1,)),
         ("context_parallel_size", request.context_parallel_size, (1,)),
@@ -38,12 +42,14 @@ def build(request, writer):
     ):
         raise ValueError(f"DeiT requires the checkpoint's {cfg.image_size}-pixel square crop")
 
+    import numpy as np
     from safetensors.numpy import load_file
 
     from . import graph
 
     weights = load_file(model_dir / "model.safetensors")
-    plan = graph.serialize(weights, cfg, verbose=request.verbose)
+    dtype = np.float16 if _WORK_DTYPES[request.precision] == "float16" else np.float32
+    plan = graph.serialize(weights, cfg, verbose=request.verbose, dtype=dtype)
     writer.set_header(family="deit", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json(

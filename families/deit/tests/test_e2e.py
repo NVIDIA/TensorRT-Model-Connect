@@ -24,7 +24,8 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 
 # One vehicle image, 1,000 logits. The native FP32 runs differ from
 # Transformers by at most 1.5e-5. Class-only inference and direct resize
-# negative controls differ from the same reference by 4.66 and 1.25.
+# negative controls differ from the same reference by 4.66 and 1.25. A case
+# may set its own bound (``max_logit_error``), as the fp16 case does.
 MAX_LOGIT_ERROR = 2e-3
 
 
@@ -198,7 +199,9 @@ def _reference(model_dir: Path, image: Path):
     return logits, labels
 
 
-def _record_reference_checks(tmp_path: Path, native: dict, reference: dict, max_abs_error: float):
+def _record_reference_checks(
+    tmp_path: Path, native: dict, reference: dict, max_abs_error: float, bound: float
+):
     if not evidence_enabled():
         return
 
@@ -222,7 +225,7 @@ def _record_reference_checks(tmp_path: Path, native: dict, reference: dict, max_
             1,
         ),
         ("top_class", "Predicted class ID", native["top_class"], "==", reference["top_class"]),
-        ("logit_error", "Maximum absolute logit error", max_abs_error, "<=", MAX_LOGIT_ERROR),
+        ("logit_error", "Maximum absolute logit error", max_abs_error, "<=", bound),
     ]
     contracts = [
         (
@@ -289,6 +292,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 family=FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
@@ -333,9 +337,11 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         record_evidence("native", native)
         record_evidence("reference", reference)
         max_abs_error = float(np.max(np.abs(native_logits - reference_logits)))
-        _record_reference_checks(tmp_path, native, reference, max_abs_error)
+        bound = float(case.get("max_logit_error", MAX_LOGIT_ERROR))
+        _record_reference_checks(tmp_path, native, reference, max_abs_error, bound)
         print(
-            f"DeiT FP32 max logit error: {max_abs_error:.3g}; {reference_labels[reference_top_class]}"
+            f"DeiT {case_name} max logit error: {max_abs_error:.3g}; "
+            f"{reference_labels[reference_top_class]}"
         )
-        assert max_abs_error <= MAX_LOGIT_ERROR
+        assert max_abs_error <= bound
         assert native_top_class == reference_top_class
