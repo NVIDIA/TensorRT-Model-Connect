@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""ViT-MAE encoder with the checkpoint mask ratio and explicit visible-patch indices."""
+"""ViT-MAE encoder with the checkpoint mask ratio and explicit visible-patch indices.
+
+Precision: fp16 (the default) runs the patch embedding, the encoder layers and the final
+norm in fp16; the engine casts the FP32 pixels after the input and the features back to
+FP32 before the output, so the runtime contract is the same for both precisions.
+``--precision fp32`` builds the FP32 network with TF32 off.
+"""
 
 import json
 from pathlib import Path
@@ -9,6 +15,9 @@ from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
+
+# Work type of each supported build precision: TensorRT type and the constants' numpy type.
+_WORK_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
 def geometry(config):
@@ -63,16 +72,27 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    def __init__(self, network, config, weights, capacity, precision="fp32"):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.patches, self.kept = geometry(config)
         self.heads, self.dim = config["num_attention_heads"], config["hidden_size"] // config["num_attention_heads"]
+        self.work, self.dtype = _WORK_TYPES[precision]
         self.constants = []
 
-    def constant(self, value, dtype=np.float32):
-        value = np.ascontiguousarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        """Constant in the work type (``dtype`` overrides it); the buffer outlives the build."""
+        value = np.ascontiguousarray(value, dtype=self.dtype if dtype is None else dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
+
+    def weights(self, value):
+        """Convolution weights in the work type, kept alive until the build ends."""
+        value = np.ascontiguousarray(value, dtype=self.dtype)
+        self.constants.append(value)
+        return trt.Weights(value)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -103,8 +123,8 @@ class Graph:
         pixels = self.n.add_input("pixel_values", trt.float32, (1, 3, size, size))
         visible = self.n.add_input("visible_indices", trt.int32, (self.kept,))
         prefix = "vit.embeddings.patch_embeddings.projection"
-        convolution = self.n.add_convolution_nd(pixels, width, (patch, patch),
-            trt.Weights(self.w[prefix + ".weight"]), trt.Weights(self.w[prefix + ".bias"]))
+        convolution = self.n.add_convolution_nd(self.cast(pixels, self.work), width, (patch, patch),
+            self.weights(self.w[prefix + ".weight"]), self.weights(self.w[prefix + ".bias"]))
         convolution.stride_nd = (patch, patch)
         x = self.reshape(convolution.get_output(0), (width, self.patches), (1, 0))
         x = self.binary(x, self.constant(self.w["vit.embeddings.position_embeddings"][0, 1:]))
@@ -131,19 +151,21 @@ class Graph:
             intermediate = self.linear(self.norm(x, prefix + ".layernorm_after"), prefix + ".intermediate.dense")
             intermediate = self.n.add_activation(intermediate, trt.ActivationType.GELU_ERF).get_output(0)
             x = self.binary(self.linear(intermediate, prefix + ".output.dense"), x)
-        x = self.norm(x, "vit.layernorm")
+        x = self.cast(self.norm(x, "vit.layernorm"), trt.float32)
         x.name = "last_hidden_state"
         self.n.mark_output(x)
 
 
-def compile_engine(config, weights, verbose=False):
+def compile_engine(config, weights, verbose=False, precision="fp32"):
+    if precision not in _WORK_TYPES:
+        raise NotImplementedError(f"vit_mae builds fp16 or fp32, not {precision}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, geometry(config)[1] + 1)
+    graph = Graph(network, config, weights, geometry(config)[1] + 1, precision)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -174,8 +196,8 @@ def build(request, writer):
         raise NotImplementedError("vit_mae does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("vit_mae does not support max_prefill_tokens")
-    if request.task != "image_to_token_features" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("vit_mae requires image_to_token_features, precision=fp32, backend=trt")
+    if request.task != "image_to_token_features" or request.precision not in _WORK_TYPES or request.backend != "trt":
+        raise ValueError("vit_mae requires image_to_token_features, precision fp16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1), ("max_sequence_length", request.max_sequence_length, None),
@@ -215,7 +237,8 @@ def build(request, writer):
     if not np.isfinite(endpoints).all():
         raise ValueError("vit_mae normalization must cover the pixel range in float32")
     writer.set_header(family="vit_mae", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", compile_engine(config, load_weights(root, config), request.verbose))
+    writer.add_bytes("model.plan", compile_engine(config, load_weights(root, config), request.verbose,
+                                                  request.precision))
     writer.add_json("runtime.json", {"schema_version": 1, "image_size": config["image_size"],
         "patch_size": config["patch_size"], "patches": patches, "kept": kept, "hidden_size": config["hidden_size"],
         "image_mean": mean, "image_std": std, "resample": 2})

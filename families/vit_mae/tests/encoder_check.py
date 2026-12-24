@@ -23,7 +23,7 @@ def _checkpoint_key(name):
     return f"vit.{name}"
 
 
-def check_encoder():
+def check_encoder(precision="fp32"):
     import numpy as np
     import tensorrt as trt
     import torch
@@ -38,7 +38,7 @@ def check_encoder():
     model = ViTMAEModel(config).eval()
     weights = {_checkpoint_key(name): value.numpy() for name, value in model.state_dict().items()}
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
-    engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights))
+    engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, precision=precision))
     assert engine is not None
     context = engine.create_execution_context()
     model.cuda()
@@ -56,4 +56,5 @@ def check_encoder():
         with torch.inference_mode():
             output = model(pixels, noise=torch.from_numpy(ranks[None]).cuda())
         assert output.ids_restore[0].argsort()[:4].tolist() == order[:4].tolist()
-        torch.testing.assert_close(actual, output.last_hidden_state[0], atol=5e-5, rtol=5e-5)
+        tolerance = 5e-5 if precision == "fp32" else 2e-2
+        torch.testing.assert_close(actual, output.last_hidden_state[0], atol=tolerance, rtol=tolerance)

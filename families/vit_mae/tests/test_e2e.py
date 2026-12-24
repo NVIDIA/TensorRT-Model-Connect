@@ -15,7 +15,9 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/vit-mae-base.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+assert len(CASES) == sum(len(manifest["testcases"]) for manifest in MANIFESTS)
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +34,8 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"vit_mae", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if model_filters and not model_filters.intersection({"vit_mae", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -42,12 +44,12 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     path = os.environ.get("TRTMC_VIT_MAE_MODEL_DIR")
     if path:
         return Path(path)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+    return Path(snapshot_download(repo_id=manifest["hf_id"], revision=manifest["hf_revision"],
                                   local_files_only=True))
 
 
@@ -85,13 +87,13 @@ def _reference(model_dir, inputs):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    manifest, case = CASES[case_name]
     import numpy as np
     from families.vit_mae.tests.encoder_check import check_encoder
 
     assert case["reference_precision"] == "fp32"
     check_encoder()
-    model_dir = _checkpoint()
+    model_dir = _checkpoint(manifest)
     assert resolve_family(load_model_metadata(model_dir))[0] == "vit_mae"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
@@ -106,18 +108,19 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
               for height, width in case["image_shapes"]]
     first_seed, second_seed = case["mask_seeds"]
     inputs = [(images[0], first_seed), (images[1], second_seed), (images[0], first_seed), (images[0], second_seed)]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
-                                    "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest["hf_id"],
+                                    "hf_revision": manifest["hf_revision"]})
     with evidence_stage("reference"):
         expected = _reference(model_dir, inputs)
     assert not np.array_equal(expected[0]["features"], expected[1]["features"])
     assert expected[0]["tokens"] != expected[3]["tokens"]
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(model_dir, bundle, manifest["family"], manifest["task"], manifest["precision"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           quantization=manifest.get("quantization")))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps([{"height": image.shape[0], "width": image.shape[1], "mask_seed": seed,
         "pixels": (image.astype(np.float32) / 255).reshape(-1).tolist()} for image, seed in inputs]))
