@@ -24,7 +24,9 @@ _REQUIREMENTS_PROFILES = {
 
 
 def _env(tmp_path: Path) -> Environment:
-    return Environment({"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)})
+    return Environment(
+        {"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)}
+    )
 
 
 def test_family_requirements_profiles_bind_existing_requirements_files(tmp_path):
@@ -44,11 +46,11 @@ def test_vlm_and_ctc_asr_profiles_match_family_request_contracts(tmp_path):
     git_suite = resolve_model("git-base", env)["absolute"][0]["suite_definition"]
     assert git_suite["request"]["max_new_tokens"] == 32
     assert git_suite["request"]["use_chat_template"] is False
-    assert "enable_thinking" not in git_suite["request"]
 
-    instructblip_suite = resolve_model("instructblip-flan-t5-xl", env)["absolute"][0]["suite_definition"]
+    instructblip_suite = resolve_model("instructblip-flan-t5-xl", env)["absolute"][0][
+        "suite_definition"
+    ]
     assert instructblip_suite["request"]["use_chat_template"] is False
-    assert "enable_thinking" not in instructblip_suite["request"]
 
     idefics2_suite = resolve_model("idefics2-8b", env)["absolute"][0]["suite_definition"]
     assert idefics2_suite["letterbox"] == {"image": [378, 378]}
@@ -59,14 +61,22 @@ def test_vlm_and_ctc_asr_profiles_match_family_request_contracts(tmp_path):
     assert kosmos2_suite["request"]["temperature"] == 1.0
     assert kosmos2_suite["request"]["use_chat_template"] is False
 
-    idefics = resolve_model("idefics-80b-instruct", env)["absolute"][0]["suite_definition"]["request"]
-    assert idefics == {"max_new_tokens": 16, "do_sample": False}
+    idefics = resolve_model("idefics-80b-instruct", env)["absolute"][0]["suite_definition"][
+        "request"
+    ]
+    assert idefics["max_new_tokens"] == 16
+    assert idefics["do_sample"] is False
+    assert "use_chat_template" not in idefics
 
-    dsvl_13 = resolve_model("deepseek-vl-1.3b-chat", env)["absolute"][0]["suite_definition"]["request"]
-    assert dsvl_13 == {"max_new_tokens": 128, "temperature": 0.0}
+    dsvl_13 = resolve_model("deepseek-vl-1.3b-chat", env)["absolute"][0]["suite_definition"][
+        "request"
+    ]
+    assert dsvl_13["max_new_tokens"] == 128
+    assert "use_chat_template" not in dsvl_13
 
     dsvl_7 = resolve_model("deepseek-vl-7b-chat", env)["absolute"][0]["suite_definition"]["request"]
-    assert dsvl_7 == {"max_new_tokens": 32, "temperature": 0.0}
+    assert dsvl_7["max_new_tokens"] == 32
+    assert "use_chat_template" not in dsvl_7
 
     glm41 = resolve_model("glm4.1v-9b-thinking", env)["absolute"][0]["suite_definition"]
     assert glm41["letterbox"] == {"image": [224, 224]}

@@ -1398,14 +1398,34 @@ Json run_predict_structure(trtmc::ITask& task, const Json& request, const Timing
         });
 }
 
+bool is_noop_implicit_text_control(std::string_view name, const Json& value) {
+    // Strictly neutral greedy/non-thinking workload controls (matching dataset_benchmark.cpp).
+    // Any non-default value (e.g. temperature=0.7, top_k=40, enable_thinking=true) or explicit
+    // chat-template choice is never treated as a no-op and is rejected by the Task contract.
+    if (name == "enable_thinking")
+        return value.is_boolean() && !value.get<bool>();
+    if (value.is_boolean())
+        return false;
+    if (name == "temperature" || name == "min_p")
+        return value.is_number() && value.get<double>() == 0.0;
+    if (name == "top_k")
+        return value.is_number_integer() && value.get<std::int64_t>() == 1;
+    if (name == "top_p" || name == "repetition_penalty")
+        return value.is_number() && value.get<double>() == 1.0;
+    return false;
+}
+
 trtmc::Config sdk_config(const Json& request, const std::vector<trtmc::ConfigField>& fields,
                          std::initializer_list<std::string_view> input_names) {
     trtmc::Config config;
-    auto add = [&](const std::string& name, const Json& value) {
+    auto add = [&](const std::string& name, const Json& value, bool allow_noop_implicit) {
         const auto field = std::find_if(fields.begin(), fields.end(),
                                         [&](const auto& field) { return field.name == name; });
-        if (field == fields.end())
+        if (field == fields.end()) {
+            if (allow_noop_implicit && is_noop_implicit_text_control(name, value))
+                return;
             throw std::invalid_argument("selected Task does not declare config '" + name + "'");
+        }
         if (field->kind == trtmc::ConfigKind::String && !value.is_string())
             throw std::invalid_argument("config '" + name + "' must be a string");
         config.add(name, trtmc::app::parse_config_value(
@@ -1421,9 +1441,9 @@ trtmc::Config sdk_config(const Json& request, const std::vector<trtmc::ConfigFie
             if (!value.is_object())
                 throw std::invalid_argument("config must be an object");
             for (const auto& [key, item] : value.items())
-                add(key, item);
+                add(key, item, /*allow_noop_implicit=*/false);
         } else
-            add(name, value);
+            add(name, value, /*allow_noop_implicit=*/true);
     }
     return config; // No model defaults; conflicting flat/nested keys stay duplicated.
 }

@@ -3,8 +3,3 @@
 
 reference:
   requirements: families/cohere_compass/tests/requirements.txt
-
-# Cohere Compass Task declares neither top_k nor top_p.
-absolute:
-  - name: ocrbench
-    request: {enable_thinking: null, top_k: null, top_p: null}

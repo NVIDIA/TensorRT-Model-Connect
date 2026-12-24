@@ -73,14 +73,14 @@ def test_pretokenized_encoders_and_task_request_overrides_resolve(tmp_path: Path
     assert emu3["absolute"][0]["suite_definition"]["letterbox"] == {"image": [512, 512]}
 
     fuyu = resolve_model("fuyu-8b-bf16", env)
-    assert "temperature" not in fuyu["absolute"][0]["suite_definition"]["request"]
+    assert fuyu["reference"]["precision"] == "fp32"
 
     granite = resolve_model("granite-vision-4.1-4b", env)
     req = granite["absolute"][0]["suite_definition"]["request"]
     assert req["temperature"] == 1.0 and req["top_k"] == 1 and req["top_p"] == 1.0
 
     north = resolve_model("north-micro-vision-instruct", env)
-    assert "top_k" not in north["absolute"][0]["suite_definition"]["request"]
+    assert north["reference"]["requirements"] == "families/cohere_compass/tests/requirements.txt"
 
     s2t = resolve_model("s2t-small-librispeech-asr", env)
     assert s2t["absolute"][0]["suite_definition"]["request"]["max_new_tokens"] == 192

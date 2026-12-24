@@ -10,4 +10,3 @@ absolute:
   - name: ocrbench
     request:
       use_chat_template: null
-      enable_thinking: null

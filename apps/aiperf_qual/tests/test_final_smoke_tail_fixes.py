@@ -54,8 +54,7 @@ def test_final_smoke_tail_profiles_resolve(tmp_path: Path) -> None:
     assert diar["absolute"][0]["suite_definition"]["request"] == {}
 
     fuyu = resolve_model("fuyu-8b-bf16", env)
-    req = fuyu["absolute"][0]["suite_definition"]["request"]
-    assert "temperature" not in req and "top_k" not in req
+    assert fuyu["reference"]["precision"] == "fp32"
 
     granite = resolve_model("granite-vision-4.1-4b", env)
     assert granite["absolute"][0]["suite_definition"]["letterbox"] == {"image": [384, 384]}

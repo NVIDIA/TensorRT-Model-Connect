@@ -5,8 +5,3 @@ reference:
   adapter: families/llama4/reference/adapter.py
   precision: bf16
   mode: eager
-
-# Llama 4 Scout's native Task runs greedy decoding and does not declare sampling controls.
-absolute:
-  - name: ocrbench
-    request: {enable_thinking: null, temperature: null, top_k: null, top_p: null}

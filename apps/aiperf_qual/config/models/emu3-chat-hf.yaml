@@ -5,4 +5,3 @@
 absolute:
   - name: ocrbench
     letterbox: {image: [512, 512]}
-    request: {enable_thinking: null}
