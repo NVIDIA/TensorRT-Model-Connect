@@ -120,8 +120,8 @@ def _base_tokenizer() -> dict[str, object]:
     [
         ({"task": "text_continuation"}, ValueError, "task"),
         ({"backend": "trt_rtx"}, ValueError, "trt backend"),
-        ({"precision": "fp16"}, ValueError, "fp32"),
-        ({"precision": "bf16"}, ValueError, "fp32"),
+        ({"precision": "bf16"}, ValueError, "fp16 or fp32 precision"),
+        ({"precision": "int8"}, ValueError, "fp16 or fp32 precision"),
         ({"quantization": "fp8"}, ValueError, "quantization"),
         ({"fp32_layers": (0,)}, ValueError, "per-layer"),
         ({"max_batch_size": 2}, ValueError, "parallel"),
@@ -419,7 +419,7 @@ def test_build_packages_exact_validated_tokenizer_bytes(tmp_path, monkeypatch):
         tmp_path / "model.safetensors",
     )
 
-    def _mutate_during_engine_build(cfg, weights, max_length, verbose):
+    def _mutate_during_engine_build(cfg, weights, max_length, verbose, precision):
         mutated = _base_tokenizer()
         mutated["post_processor"]["special_tokens"]["[CLS]"]["ids"] = [5]
         tok_path.write_bytes(json.dumps(mutated).encode("utf-8"))
@@ -453,6 +453,17 @@ def test_build_packages_exact_validated_tokenizer_bytes(tmp_path, monkeypatch):
 @covers_variant(precision="fp32")
 @pytest.mark.parametrize("use_task_id", [True, False])
 def test_tiny_ernie_trt_matches_pytorch_with_and_without_task_id(tmp_path, use_task_id):
+    _check_tiny_engine(tmp_path, use_task_id, "fp32", tolerance=(1e-4, 1e-5))
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+@pytest.mark.parametrize("use_task_id", [True, False])
+def test_tiny_ernie_fp16_trt_matches_pytorch(tmp_path, use_task_id):
+    _check_tiny_engine(tmp_path, use_task_id, "fp16", tolerance=(1e-2, 1e-2))
+
+
+def _check_tiny_engine(tmp_path, use_task_id, precision, tolerance):
     import tensorrt as trt
     import torch
     from transformers import ErnieConfig as HfErnieConfig
@@ -480,9 +491,10 @@ def test_tiny_ernie_trt_matches_pytorch_with_and_without_task_id(tmp_path, use_t
         output_path=bundle_path,
         family="ernie",
         task="text_to_embedding",
-        precision="fp32",
+        precision=precision,
         max_sequence_length=16,
     )
+
     class _MemoryWriter:
         def __init__(self):
             self.header = None
@@ -501,6 +513,7 @@ def test_tiny_ernie_trt_matches_pytorch_with_and_without_task_id(tmp_path, use_t
     model.build(req, writer)
     assert writer.header == ("ernie", "text_to_embedding", "trt")
     assert writer.sections["runtime.json"]["use_task_id"] is use_task_id
+    assert writer.sections["runtime.json"]["precision"] == precision
 
     plan_bytes = writer.sections["engine.plan"]
     assert isinstance(plan_bytes, bytes)
@@ -535,5 +548,6 @@ def test_tiny_ernie_trt_matches_pytorch_with_and_without_task_id(tmp_path, use_t
         torch.backends.cuda.matmul.allow_tf32 = prev_matmul
         torch.backends.cudnn.allow_tf32 = prev_cudnn
 
-    np.testing.assert_allclose(hidden_gpu.cpu().numpy(), ref_hidden, rtol=1e-4, atol=1e-5)
-    np.testing.assert_allclose(pool_gpu[0].cpu().numpy(), ref_pool, rtol=1e-4, atol=1e-5)
+    rtol, atol = tolerance
+    np.testing.assert_allclose(hidden_gpu.cpu().numpy(), ref_hidden, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(pool_gpu[0].cpu().numpy(), ref_pool, rtol=rtol, atol=atol)

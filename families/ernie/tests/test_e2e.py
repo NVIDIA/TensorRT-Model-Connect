@@ -19,32 +19,44 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
 FAMILY = "ernie"
-MANIFEST_PATH = Path(__file__).parent / "manifests" / "text2vec-base-chinese-paraphrase.json"
-MANIFEST = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFEST_PATHS = sorted((Path(__file__).parent / "manifests").glob("*.json"))
+MANIFESTS = {path.name: json.loads(path.read_text(encoding="utf-8")) for path in MANIFEST_PATHS}
+# Case name -> (manifest file name, case).
+CASES = {
+    case["name"]: (source, case)
+    for source, manifest in MANIFESTS.items()
+    for case in manifest["testcases"]
+}
 EMB_TASK = "text_to_embedding"
 POOL_TASK = "text_to_pooled_features"
 TOKEN_TASK = "text_to_token_features"
 
 # FP32 strongly-typed TRT vs FP32 Transformers (TF32 disabled) bounds;
 # calibrated against healthy runs and negative controls (swapped sentences / CLS vs mean).
+# A case may set its own bounds (``max_relative_l2``, ``min_cosine``, ``max_pair_cosine_delta``).
 MAX_RELATIVE_L2 = 1e-3
 MIN_COSINE = 0.99999
+MAX_PAIR_COSINE_DELTA = 1e-4
 
 
 def _selectors(values) -> set[str]:
     return {item.strip() for value in values or [] for item in str(value).split(",") if item.strip()}
 
 
-def _resolve_selection(models: set[str], cases: set[str]) -> list[str]:
-    owned = {FAMILY, MANIFEST["name"], *CASES}
+def _variant(manifest) -> tuple[str, str]:
+    return manifest["precision"], manifest.get("quantization") or "none"
+
+
+def _resolve_selection(models: set[str], cases: set[str], variant=None) -> list[str]:
+    owned = {FAMILY, *(manifest["name"] for manifest in MANIFESTS.values()), *CASES}
     matched = [
         name
-        for name in CASES
-        if (not models or name in models or {FAMILY, MANIFEST["name"]} & models)
+        for name, (source, _) in CASES.items()
+        if (variant is None or _variant(MANIFESTS[source]) == variant)
+        and (not models or name in models or {FAMILY, MANIFESTS[source]["name"]} & models)
         and (not cases or name in cases)
     ]
-    if not matched and models & owned:
+    if not matched and models & owned and variant is None:
         raise pytest.UsageError("The explicit ERNIE model and testcase selection matched no cases")
     return matched
 
@@ -62,7 +74,9 @@ def pytest_generate_tests(metafunc) -> None:
             if line.strip() and not line.lstrip().startswith("#")
         )
     cases = _selectors(config.getoption("--e2e-testcase"))
-    matched = _resolve_selection(models, cases)
+    # Each E2E test covers the cases of the manifests of its variant.
+    variant = getattr(metafunc.function, "trtmc_variant", None)
+    matched = _resolve_selection(models, cases, variant)
     enabled = bool(models or cases)
     params = matched if enabled else []
     metafunc.parametrize("case_name", params or [None])
@@ -102,8 +116,7 @@ def _disable_tf32():
         torch.backends.cudnn.allow_tf32 = prev_cudnn
 
 
-@pytest.fixture(scope="module")
-def checkpoint() -> Path:
+def _checkpoint(manifest) -> Path:
     explicit = os.environ.get("TRTMC_ERNIE_MODEL_DIR")
     if explicit:
         path = Path(explicit).resolve()
@@ -113,30 +126,44 @@ def checkpoint() -> Path:
 
     return Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
+            repo_id=manifest["hf_id"],
+            revision=manifest["hf_revision"],
             local_files_only=True,
         )
     )
 
 
 @pytest.fixture(scope="module")
-def bundle(request, tmp_path_factory) -> Path:
-    model_dir = request.getfixturevalue("checkpoint")
-    path = tmp_path_factory.mktemp("ernie_bundle") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=model_dir,
-                output_path=path,
-                family=FAMILY,
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return path
+def checkpoint() -> Path:
+    return _checkpoint(next(iter(MANIFESTS.values())))
+
+
+@pytest.fixture(scope="module")
+def bundles(tmp_path_factory):
+    """One bundle per manifest, built on first use."""
+    built: dict[str, Path] = {}
+
+    def bundle(source: str) -> Path:
+        if source not in built:
+            manifest = MANIFESTS[source]
+            path = tmp_path_factory.mktemp("ernie_bundle") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=_checkpoint(manifest),
+                        output_path=path,
+                        family=FAMILY,
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        max_sequence_length=manifest["max_sequence_length"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                        quantization=manifest.get("quantization"),
+                    )
+                )
+            built[source] = path
+        return built[source]
+
+    return bundle
 
 
 @pytest.fixture(scope="module")
@@ -177,7 +204,15 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a64, b64) / denom)
 
 
-def _compare_arrays(tmp_path: Path, slug: str, label: str, actual: np.ndarray, expected: np.ndarray):
+def _compare_arrays(
+    tmp_path: Path,
+    slug: str,
+    label: str,
+    actual: np.ndarray,
+    expected: np.ndarray,
+    bounds: tuple[float, float] = (MAX_RELATIVE_L2, MIN_COSINE),
+):
+    max_relative_l2, min_cosine = bounds
     assert actual.shape == expected.shape and actual.size > 0
     assert np.isfinite(actual).all() and np.isfinite(expected).all()
     actual_rows = np.atleast_2d(actual).astype(np.float64)
@@ -187,6 +222,7 @@ def _compare_arrays(tmp_path: Path, slug: str, label: str, actual: np.ndarray, e
     assert np.all(ref_norms > 0) and np.all(act_norms > 0)
     rel_l2 = float(np.max(np.linalg.norm(actual_rows - expected_rows, axis=1) / ref_norms))
     min_cos = float(np.min(np.sum(actual_rows * expected_rows, axis=1) / (act_norms * ref_norms)))
+    print(f"ERNIE {label}: max_row_relative_l2={rel_l2:.6g} min_row_cosine={min_cos:.8f}")
 
     native_file = tmp_path / f"{slug}_native.npy"
     reference_file = tmp_path / f"{slug}_reference.npy"
@@ -207,8 +243,8 @@ def _compare_arrays(tmp_path: Path, slug: str, label: str, actual: np.ndarray, e
                     "scope": "independent_reference",
                     "actual": rel_l2,
                     "operator": "<=",
-                    "expected": MAX_RELATIVE_L2,
-                    "passed": rel_l2 <= MAX_RELATIVE_L2,
+                    "expected": max_relative_l2,
+                    "passed": rel_l2 <= max_relative_l2,
                 },
                 {
                     "name": "min_row_cosine",
@@ -216,19 +252,29 @@ def _compare_arrays(tmp_path: Path, slug: str, label: str, actual: np.ndarray, e
                     "scope": "independent_reference",
                     "actual": min_cos,
                     "operator": ">=",
-                    "expected": MIN_COSINE,
-                    "passed": min_cos >= MIN_COSINE,
+                    "expected": min_cosine,
+                    "passed": min_cos >= min_cosine,
                 },
             ],
         },
     )
-    assert rel_l2 <= MAX_RELATIVE_L2, f"{label} max relative L2={rel_l2}"
-    assert min_cos >= MIN_COSINE, f"{label} min cosine={min_cos}"
+    assert rel_l2 <= max_relative_l2, f"{label} max relative L2={rel_l2}"
+    assert min_cos >= min_cosine, f"{label} min cosine={min_cos}"
 
 
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 def test_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+def test_fp16_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+def _check_case(case_name, request, tmp_path):
     if case_name is None:
         selected = _selectors(request.config.getoption("--e2e-testcase"))
         if (
@@ -249,12 +295,15 @@ def test_reference_e2e(case_name, request, tmp_path):
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
 
-    case = CASES[case_name]
+    source, case = CASES[case_name]
+    manifest = MANIFESTS[source]
     sentences: list[str] = list(case["sentences"])
-    record_evidence("inputs", {"prompt": " | ".join(sentences), "sentences": sentences})
+    record_evidence(
+        "inputs", {"prompt": " | ".join(sentences), "sentences": sentences, "source": source}
+    )
 
     tokenizer, ref_model = request.getfixturevalue("reference")
-    bundle_path = request.getfixturevalue("bundle")
+    bundle_path = request.getfixturevalue("bundles")(source)
 
     ref_ids_list: list[list[int]] = []
     ref_embeddings: list[np.ndarray] = []
@@ -264,7 +313,7 @@ def test_reference_e2e(case_name, request, tmp_path):
         for sentence in sentences:
             encoded = tokenizer(sentence, return_tensors="pt")
             ids = encoded["input_ids"][0].tolist()
-            assert len(ids) <= MANIFEST["max_sequence_length"]
+            assert len(ids) <= manifest["max_sequence_length"]
             outputs = ref_model(**encoded)
             hidden = outputs.last_hidden_state[0].cpu().numpy().astype(np.float32)
             pooled = outputs.pooler_output[0].cpu().numpy().astype(np.float32)
@@ -414,12 +463,20 @@ def test_reference_e2e(case_name, request, tmp_path):
         ref_summary["paraphrase_cosine"] = ref_pair_cos
         ref_summary["unrelated_cosine"] = ref_unrel_cos
         assert native_pair_cos > native_unrel_cos + 0.3
-        assert abs(native_pair_cos - ref_pair_cos) < 1e-4
-        assert abs(native_unrel_cos - ref_unrel_cos) < 1e-4
+        pair_delta = case.get("max_pair_cosine_delta", MAX_PAIR_COSINE_DELTA)
+        assert abs(native_pair_cos - ref_pair_cos) < pair_delta
+        assert abs(native_unrel_cos - ref_unrel_cos) < pair_delta
 
     record_evidence("native", native_summary)
     record_evidence("reference", ref_summary)
 
-    _compare_arrays(tmp_path, "embeddings", "Mean-pooled sentence embeddings", native_emb_mat, ref_emb_mat)
-    _compare_arrays(tmp_path, "pooler", "ErniePooler CLS output", native_pool_mat, ref_pool_mat)
-    _compare_arrays(tmp_path, "tokens", "Token hidden states", native_tok_mat, ref_tok_mat)
+    bounds = (
+        case.get("max_relative_l2", MAX_RELATIVE_L2),
+        case.get("min_cosine", MIN_COSINE),
+    )
+    for slug, label, actual, expected in (
+        ("embeddings", "Mean-pooled sentence embeddings", native_emb_mat, ref_emb_mat),
+        ("pooler", "ErniePooler CLS output", native_pool_mat, ref_pool_mat),
+        ("tokens", "Token hidden states", native_tok_mat, ref_tok_mat),
+    ):
+        _compare_arrays(tmp_path, slug, label, actual, expected, bounds)

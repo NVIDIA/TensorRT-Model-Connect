@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build an ERNIE encoder bundle as a strongly typed FP32 TensorRT network."""
+"""Build an ERNIE encoder bundle as a strongly typed TensorRT network (fp16 or fp32)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from tensorrt_model_connect.bundle_writer import BundleWriter
 
 _INT32_MAX = (1 << 31) - 1
+PRECISIONS = ("fp16", "fp32")
 _DEFAULT_MAX_SEQUENCE_LENGTH = 512
 _OPT_SEQUENCE_LENGTH = 64
 
@@ -464,17 +465,29 @@ class _WeightStore:
 
 
 class _Graph:
-    def __init__(self, trt, network, weights: _WeightStore, cfg: ErnieConfig):
+    """The encoder graph. ``precision`` fp16 runs the linears, the attention core and the GELU in
+    fp16; the embeddings sum, every residual sum, the LayerNorms and both outputs stay fp32."""
+
+    def __init__(
+        self, trt, network, weights: _WeightStore, cfg: ErnieConfig, precision: str = "fp32"
+    ):
         self.trt = trt
         self.network = network
         self.weights = weights
         self.cfg = cfg
         self.ew = trt.ElementWiseOperation
         self.mm = trt.MatrixOperation
+        self.dtype = np.float16 if precision == "fp16" else np.float32
+        self.compute = trt.float16 if precision == "fp16" else trt.float32
 
     def constant(self, data: np.ndarray):
         data = np.ascontiguousarray(data)
         return self.network.add_constant(data.shape, data).get_output(0)
+
+    def cast(self, tensor, dtype):
+        if tensor.dtype == dtype:
+            return tensor
+        return self.network.add_cast(tensor, dtype).get_output(0)
 
     def elementwise(self, left, right, op):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -498,10 +511,17 @@ class _Graph:
         return layer.get_output(0)
 
     def linear(self, x, key: str, in_width: int, out_width: int):
-        weight = self.constant(self.weights.read_fp32(f"{key}.weight", (out_width, in_width)))
-        bias = self.constant(self.weights.read_fp32(f"{key}.bias", (out_width,))[None, :])
-        projected = self.network.add_matrix_multiply(x, self.mm.NONE, weight, self.mm.TRANSPOSE)
-        return self.elementwise(projected.get_output(0), bias, self.ew.SUM)
+        """``x @ weight.T + bias`` in the compute type."""
+        weight = self.weights.read_fp32(f"{key}.weight", (out_width, in_width))
+        bias = self.weights.read_fp32(f"{key}.bias", (out_width,))[None, :]
+        bias = self.constant(bias.astype(self.dtype))
+        projected = self.network.add_matrix_multiply(
+            self.cast(x, self.compute),
+            self.mm.NONE,
+            self.constant(weight.astype(self.dtype)),
+            self.mm.TRANSPOSE,
+        ).get_output(0)
+        return self.elementwise(projected, bias, self.ew.SUM)
 
     def norm(self, x, key: str):
         width = self.cfg.hidden_size
@@ -527,7 +547,7 @@ class _Graph:
             )
             for name in ("query", "key", "value")
         ]
-        scale = self.constant(np.full((1, 1, 1), head_dim**-0.5, dtype=np.float32))
+        scale = self.constant(np.full((1, 1, 1), head_dim**-0.5, dtype=self.dtype))
         query = self.elementwise(query, scale, self.ew.PROD)
         scores = self.network.add_matrix_multiply(query, self.mm.NONE, keys, self.mm.TRANSPOSE)
         softmax = self.network.add_softmax(scores.get_output(0))
@@ -537,14 +557,20 @@ class _Graph:
         )
         attn_rows = self.reshape(self.transpose(context.get_output(0), (1, 0, 2)), (-1, width))
         attn_out = self.linear(attn_rows, f"{attention}.output.dense", width, width)
-        x = self.norm(self.elementwise(x, attn_out, self.ew.SUM), f"{attention}.output.LayerNorm")
+        x = self.norm(
+            self.elementwise(x, self.cast(attn_out, self.trt.float32), self.ew.SUM),
+            f"{attention}.output.LayerNorm",
+        )
 
         intermediate = self.network.add_activation(
             self.linear(x, f"{prefix}.intermediate.dense", width, self.cfg.intermediate_size),
             self.trt.ActivationType.GELU_ERF,
         ).get_output(0)
         ffn_out = self.linear(intermediate, f"{prefix}.output.dense", self.cfg.intermediate_size, width)
-        return self.norm(self.elementwise(x, ffn_out, self.ew.SUM), f"{prefix}.output.LayerNorm")
+        return self.norm(
+            self.elementwise(x, self.cast(ffn_out, self.trt.float32), self.ew.SUM),
+            f"{prefix}.output.LayerNorm",
+        )
 
 
 def _build_ernie_graph(g: _Graph, input_ids, max_length: int):
@@ -557,12 +583,17 @@ def _build_ernie_graph(g: _Graph, input_ids, max_length: int):
         "embeddings.token_type_embeddings.weight", (cfg.type_vocab_size, cfg.hidden_size)
     )
 
-    hidden = g.gather(g.constant(word_table), input_ids)
+    def table_rows(table, indices):
+        # The tables are stored in the compute type; the embedding sum runs in fp32.
+        rows = g.gather(g.constant(table.astype(g.dtype)), indices)
+        return g.cast(rows, g.trt.float32)
+
+    hidden = table_rows(word_table, input_ids)
     hidden = g.elementwise(hidden, g.constant(type_table[0:1]), g.ew.SUM)
     positions = g.prefix_like(
         g.constant(np.arange(max_length, dtype=np.int32)), input_ids, max_length
     )
-    hidden = g.elementwise(hidden, g.gather(g.constant(pos_table[:max_length]), positions), g.ew.SUM)
+    hidden = g.elementwise(hidden, table_rows(pos_table[:max_length], positions), g.ew.SUM)
     if cfg.use_task_id:
         task_table = g.weights.read_fp32(
             "embeddings.task_type_embeddings.weight", (cfg.task_type_vocab_size, cfg.hidden_size)
@@ -579,10 +610,16 @@ def _build_ernie_graph(g: _Graph, input_ids, max_length: int):
         g.linear(cls_token, "pooler.dense", cfg.hidden_size, cfg.hidden_size),
         g.trt.ActivationType.TANH,
     ).get_output(0)
-    return hidden, pooled
+    return hidden, g.cast(pooled, g.trt.float32)
 
 
-def _build_engine(cfg: ErnieConfig, weights: _WeightStore, max_length: int, verbose: bool) -> bytes:
+def _build_engine(
+    cfg: ErnieConfig,
+    weights: _WeightStore,
+    max_length: int,
+    verbose: bool,
+    precision: str = "fp32",
+) -> bytes:
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -598,7 +635,8 @@ def _build_engine(cfg: ErnieConfig, weights: _WeightStore, max_length: int, verb
     profile.set_shape("input_ids", (1,), (min(_OPT_SEQUENCE_LENGTH, max_length),), (max_length,))
     config.add_optimization_profile(profile)
 
-    last_hidden, pooler_output = _build_ernie_graph(_Graph(trt, network, weights, cfg), input_ids, max_length)
+    graph = _Graph(trt, network, weights, cfg, precision)
+    last_hidden, pooler_output = _build_ernie_graph(graph, input_ids, max_length)
     for output, name, shape in (
         (last_hidden, "last_hidden_state", (-1, cfg.hidden_size)),
         (pooler_output, "pooler_output", (1, cfg.hidden_size)),
@@ -618,8 +656,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one self-contained ERNIE feature and embedding bundle."""
     if request.family != "ernie" or request.task not in TASKS:
         raise ValueError(f"ERNIE requires family='ernie' and task in {TASKS}")
-    if request.backend != "trt" or str(request.precision).lower() != "fp32":
-        raise ValueError("ERNIE requires the trt backend and fp32 precision")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in PRECISIONS:
+        raise ValueError("ERNIE requires the trt backend and fp16 or fp32 precision")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("ERNIE does not support quantization or per-layer precision overrides")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
@@ -669,7 +708,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
 
     with ExitStack() as stack:
         weights = _WeightStore.open(stack, model_dir)
-        plan = _build_engine(cfg, weights, max_length, bool(request.verbose))
+        plan = _build_engine(cfg, weights, max_length, bool(request.verbose), precision)
 
     writer.set_header(family="ernie", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
@@ -684,6 +723,6 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             "sep_token_id": sep_token_id,
             "pad_token_id": cfg.pad_token_id,
             "use_task_id": cfg.use_task_id,
-            "precision": "fp32",
+            "precision": precision,
         },
     )

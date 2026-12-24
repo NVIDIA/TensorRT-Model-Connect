@@ -17,7 +17,8 @@ def test_ernie_model_resolves_to_single_owner():
         "text_to_pooled_features",
         "text_to_token_features",
     )
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert {variant.precision for variant in support.variants} == {"fp16", "fp32"}
     family, resolved = resolve_family(metadata)
     assert family == "ernie"
     assert resolved == support

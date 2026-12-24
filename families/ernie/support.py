@@ -16,8 +16,8 @@ _ERNIE = family_support(
     architectures=("ErnieModel",),
     tasks=TASKS,
     default_task="text_to_embedding",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )
 
 
