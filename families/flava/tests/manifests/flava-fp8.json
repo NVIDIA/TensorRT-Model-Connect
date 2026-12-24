@@ -1,0 +1,19 @@
+{
+  "name": "flava-fp8",
+  "hf_id": "facebook/flava-full",
+  "hf_revision": "51e2b5fac49169959b01da7f3708d8e0d8d7304a",
+  "family": "flava",
+  "task": "image_to_embedding",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "bundle": "flava-full-fp8.bundle",
+  "testcases": [
+    {
+      "name": "flava-fp8",
+      "premerge": true,
+      "min_cosine": 0.99,
+      "max_abs_error": 0.03
+    }
+  ]
+}

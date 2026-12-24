@@ -18,8 +18,8 @@ Preprocessing matches the checkpoint's FLAVA processor: bicubic resize of the
 whole RGB image to 224×224, 1/255 rescale, and the checkpoint mean/std. The declared
 224×224 center crop is a no-op after that resize. It does not preserve aspect ratio
 before cropping. One image at the native resolution is supported, in fp16 (the
-default) or fp32. Quantization, batching, custom image sizes, and KV caches are
-rejected.
+default) or fp32, optionally with FP8 projections (see below). Other quantization
+formats, batching, custom image sizes, and KV caches are rejected.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
@@ -31,7 +31,8 @@ checkpoint, native CLI, and DSO directory. The E2E compares every image embeddin
 component with the projected, normalized class row from the independent
 Transformers image branch for a nonsquare image and its mirror, and checks
 unit vector length. The fp32 case bounds every component (1e-4); the fp16 case
-bounds the cosine (at least 0.9999) and the largest component error (0.003).
+bounds the cosine (at least 0.9999) and the largest component error (0.003), and
+the FP8 case the same two values at 0.99 and 0.03.
 
 ## Precision
 
@@ -56,3 +57,31 @@ prompts embedded by the Transformers text branch) on 996 and 999 of 1000 images
 (B200, B300); zero-shot accuracy 58.6% and 58.3% against 58.3%. No non-finite
 output, also for all-zero, saturated and noise inputs. The largest residual-stream
 value of the reference on these images is 16.5.
+
+## FP8 quantization
+
+`--quantization fp8` (with the default fp16 precision) quantizes the original
+checkpoint at build time. Query, key, value, the attention output,
+`intermediate.dense` and `output.dense` of all 12 encoder blocks (72 projections)
+get per-tensor FP8 weights (amax / 448) and static activation scales from
+`fp8_activation_scales.json`. The scales were calibrated once with
+`calibrate_fp8_scales.py` (largest input of each projection over 500 ImageNet
+validation images, divided by 448); FP8 weights are never stored. Dequantize and the
+GEMMs run in fp16; the patch convolution, embeddings, layer norms, attention
+matmuls, final layer norm, image projection and L2 normalization are not quantized.
+FP8 with `--precision fp32` raises, and so does a checkpoint without calibrated
+scales.
+
+TensorRT 11.5, one image, CUDA-graph replay of the engine:
+
+| Build | B200 | B300 | Plan |
+|---|---|---|---|
+| fp16 (default) | 0.384 ms | 0.482 ms | 169 MiB |
+| fp16 + FP8 | 0.368 ms (1.04x) | 0.365 ms (1.32x) | 88 MiB |
+
+On 1000 held-out ImageNet validation images (not used for calibration) the FP8
+embeddings have a mean cosine of 0.997 to the Transformers fp32 embeddings (lowest
+0.913) and give the same zero-shot class as the fp32 model on 952 to 954 of 1000
+images; zero-shot accuracy 58.2% to 58.4% against 58.3%. No non-finite output.
+Leaving the attention output projection in fp16 was not better (953 of 1000,
+0.381 and 0.388 ms, 95 MiB).
