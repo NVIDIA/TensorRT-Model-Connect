@@ -18,3 +18,16 @@ Measured with TensorRT 11.5 at batch 1 (engine time; a document runs the vision 
 | FP16 (default) | 13.1 / 1.7 ms | 14.2 / 1.6 ms | 5.5 GiB | 1.0000 / 0.988 to 0.991 | 0.25% | 0.646 |
 
 The FP16 build is 8.7x (B300) to 9.6x (B200) faster per document and 3.0x to 3.2x per query. The official model run in FP16 gives document token cosine 0.994; run in BF16 it gives 0.957.
+
+## FP8 quantization
+
+`--quantization fp8` (with the default `--precision fp16`) runs the q, k, v, o, gate, up and down projections of the 18 Gemma layers as FP8 GEMMs. No FP8 checkpoint exists for ColPali: each quantized projection is replaced before the export by an FP8 Quantize/Dequantize pair on its input and on its weight (one per-tensor weight scale, `max(abs(weight)) / 448`), TensorRT folds the weight into an FP8 constant, and nothing quantized is stored. The static per-tensor input scales were calibrated once with `calibrate_fp8_scales.py` (max of the absolute projection inputs over 64 pages and queries each of `vidore/infovqa_test_subsampled` and `vidore/arxivqa_test_subsampled`) and are read from `fp8_activation_scales.json`. The down projections of layers 7 and 17 have input scales more than 20x the median of their kind and stay FP16. The SigLIP tower, the projector, the embeddings and the output projection stay FP16, as in the public VLM recipes; FP8 in the SigLIP tower too lowered the document token cosine from 0.955 to 0.885 and nDCG@5 from 0.648 to 0.631 in a BF16 study. The default build is unchanged.
+
+Measured as in the precision table (TensorRT 11.5, 200 DocVQA pages and queries, against the official FP32 model):
+
+| Build | B200 document / query | B300 document / query | Prefix engine | Query / document token cosine (mean) | MaxSim score error (mean) | nDCG@5 |
+|---|---|---|---|---|---|---|
+| FP16 (default) | 13.1 / 1.7 ms | 14.2 / 1.6 ms | 4.7 GiB | 1.0000 / 0.988 to 0.991 | 0.25% | 0.646 |
+| FP8 | 7.6 / 1.4 ms | 8.9 / 1.2 ms | 2.9 GiB | 0.997 / 0.982 | 1.2% | 0.641 to 0.649 |
+
+FP8 is 1.6x (B300) to 1.7x (B200) faster per document and 1.25x to 1.28x per query, and the engines shrink from 5.5 to 3.7 GiB. The prefix-encoder plan has 88 (B200) and 106 (B300) FP8 GEMM layers. The FP8 E2E cases bound the relevance score error at 0.2 (revenue fixture, measured up to 0.11) and 0.4 (map fixture, measured up to 0.21); they fail with the activation scales multiplied by 0.1 or 0.3.
