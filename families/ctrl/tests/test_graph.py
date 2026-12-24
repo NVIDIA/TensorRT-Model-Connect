@@ -9,11 +9,12 @@ import pytest
 TOLERANCE = {"fp32": 1e-4, "fp16": 1e-2, "bf16": 5e-2}
 
 
-def small_decoder(precision):
+def small_decoder(precision, quant_ctx_factory=None):
     """Build a small random CTRL engine; return the per-step relative logit errors.
 
     The prompt is prefilled in one launch (profile 0), then every further token is decoded
     one at a time (profile 1); each step is compared with a full-prefix Transformers forward.
+    ``quant_ctx_factory(reference, weights)`` returns a quantization context, or None.
     """
     import tensorrt as trt
     import torch
@@ -39,9 +40,15 @@ def small_decoder(precision):
         for name, value in reference.state_dict().items()
         if name != "lm_head.weight"
     }
+    quant_ctx = quant_ctx_factory(reference, weights) if quant_ctx_factory else None
     capacity, sequence, prompt = 12, [5, 7, 9, 11, 13, 17, 19, 23, 29, 31], 4
     plan = build_engine(
-        config, weights, max_cache_length=capacity, verbose=False, precision=precision
+        config,
+        weights,
+        max_cache_length=capacity,
+        verbose=False,
+        precision=precision,
+        quant_ctx=quant_ctx,
     )
     engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(plan)
     contexts = [engine.create_execution_context() for _ in range(2)]

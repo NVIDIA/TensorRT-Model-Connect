@@ -6,7 +6,8 @@
 An fp32 bundle must generate exactly the greedy token IDs and text of the FP32 Transformers
 model. A case with ``logit_margin`` (16-bit and quantized bundles, whose rounding can flip a
 near tie) instead requires every generated token to be within that margin of the FP32
-model's largest logit given the same prefix.
+model's largest logit given the same prefix, and, with ``min_equal_tokens``, at least that
+many generated tokens equal to the FP32 greedy tokens at the same position.
 """
 
 from __future__ import annotations
@@ -330,6 +331,11 @@ def test_e2e(case_name, request, tmp_path, _bundles, _reference_models):
         record_evidence("logit_margin", {"gaps": gaps, "bound": margin, "equal_tokens": same})
         checks = [
             ("logit_margin", "Every token is within the logit margin", max(gaps) <= margin),
+            (
+                "equal_tokens",
+                "Enough tokens equal the FP32 greedy tokens",
+                same >= case.get("min_equal_tokens", 0),
+            ),
             (
                 "decoded_text",
                 "Decoded text matches the Transformers tokenizer",

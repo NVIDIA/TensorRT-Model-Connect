@@ -1,0 +1,32 @@
+{
+  "name": "salesforce-ctrl-fp8",
+  "hf_id": "Salesforce/ctrl",
+  "hf_revision": "3ff4f697e86bb0b95f7a70e39822af96671727d9",
+  "bundle": "salesforce-ctrl-fp8.bundle",
+  "family": "ctrl",
+  "task": "text_continuation",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 32,
+  "testcases": [
+    {
+      "name": "salesforce-ctrl-fp8-wikipedia",
+      "premerge": true,
+      "input": "text",
+      "prompt": "Wikipedia The llama is",
+      "max_new_tokens": 16,
+      "logit_margin": 1.5,
+      "min_equal_tokens": 13
+    },
+    {
+      "name": "salesforce-ctrl-fp8-full-cache",
+      "premerge": true,
+      "input": "token_ids",
+      "prompt": "Wikipedia The solar system consists of the Sun and the objects bound to it by gravity, including eight planets, their moons, dwarf planets, and many small bodies. The largest planet is Jupiter.",
+      "max_new_tokens": 4,
+      "logit_margin": 1.5,
+      "min_equal_tokens": 3
+    }
+  ],
+  "quantization": "fp8"
+}

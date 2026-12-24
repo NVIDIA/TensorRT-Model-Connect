@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import CtrlConfig, load_config
+from .quantization import make_quant_context
 from .tokenizer_contract import tokenizer_bytes
 
 if TYPE_CHECKING:
@@ -42,10 +43,13 @@ def build(request, writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     if precision not in PRECISIONS:
         raise ValueError(f"{FAMILY} builds at fp16, bf16 or fp32, got {precision}")
-    if request.quantization not in (None, "none"):
+    if request.quantization not in (None, "none", "fp8"):
         raise NotImplementedError(
-            f"{FAMILY} does not support quantization={request.quantization!r}"
+            f"{FAMILY} supports quantization fp8 or none, got {request.quantization!r}"
         )
+    quantized = request.quantization == "fp8"
+    if quantized and precision == "fp32":
+        raise NotImplementedError(f"{FAMILY} fp8 builds need precision fp16 or bf16")
     for name, value in (
         ("image_height", request.image_height),
         ("image_width", request.image_width),
@@ -81,12 +85,16 @@ def build(request, writer: "BundleWriter") -> None:
     from .weights import load_weights
 
     weights = load_weights(model_dir, config)
+    # The projections are quantized from the original checkpoint while the graph is built,
+    # with the stored activation scales. Quantized weights are never stored.
+    quant_ctx = make_quant_context(weights, config) if quantized else None
     plan = build_engine(
         config,
         weights,
         max_cache_length=max_cache_length,
         verbose=bool(request.verbose),
         precision=precision,
+        quant_ctx=quant_ctx,
     )
     del weights
     writer.set_header(family="ctrl", task=request.task, backend=request.backend)
