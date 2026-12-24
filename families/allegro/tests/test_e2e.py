@@ -690,7 +690,8 @@ def test_e2e(case_name, tmp_path, request):
     checks = [
         _check("t5_nrmse", "T5 matched-tensor NRMSE", t5, "<=", 1e-4),
         _check("dit_nrmse", "DiT worst single-step NRMSE", dit, "<=", 5e-3),
-        _check("vae_nrmse", "VAE matched-tile NRMSE", vae, "<=", 1e-4),
+        # The BF16 VAE decoder against the Diffusers FP32 decoder (FP32 engine: about 1e-6).
+        _check("vae_nrmse", "VAE matched-tile NRMSE", vae, "<=", 2e-2),
         _check("short_psnr", "Two-step replay tile PSNR (dB)", short_psnr, ">=", 25.0),
         _check(
             "tokenizer_parity",
@@ -732,5 +733,5 @@ def test_e2e(case_name, tmp_path, request):
         },
     )
     assert tokenizer_passed, f"Native tokenizer parity failed: {tokenizer_details}"
-    assert t5 < 1e-4 and dit < 5e-3 and vae < 1e-4
+    assert t5 < 1e-4 and dit < 5e-3 and vae < 2e-2
     assert all(row["passed"] for row in checks), [row for row in checks if not row["passed"]]

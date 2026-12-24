@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 graph for one Allegro VAE decoder tile."""
+"""Graph for one Allegro VAE decoder tile.
+
+Engine input and output stay FP32; the decoder computes in the graph precision (BF16 in the
+bundle) with FP32 normalization statistics, SiLU and mid-block attention.
+"""
 
 TILE_LATENT = (1, 4, 6, 40, 40)
 CHANNELS = (512, 512, 256, 128)
@@ -152,7 +156,7 @@ def build_vae_decoder_network(graph, weights):
         h = graph.reshape(graph.transpose(h, (0, 2, 1)), tuple(flat.shape))
         return unflatten_frames(graph.add(flat, h))
 
-    x = conv2d(flatten_frames(latent), "post_quant_conv")
+    x = conv2d(flatten_frames(graph.cast(latent, graph.dtype)), "post_quant_conv")
     x = unflatten_frames(conv2d(x, "decoder.conv_in", padding=1))
     x = graph.add(x, conv3d(x, "decoder.temp_conv_in", (1, 0, 0)))
     for i in range(2):
@@ -177,5 +181,6 @@ def build_vae_decoder_network(graph, weights):
     x = unflatten_frames(graph.silu(norm(flatten_frames(x), "decoder.conv_norm_out")))
     x = graph.add(x, conv3d(x, "decoder.temp_conv_out", (1, 0, 0)))
     output = unflatten_frames(conv2d(flatten_frames(x), "decoder.conv_out", padding=1))
+    output = graph.cast(output, trt.float32)
     output.name = "frames"
     network.mark_output(output)
