@@ -16,5 +16,5 @@ def test_bigbird_pegasus_resolves_to_encoder_features():
     family, support = resolve_family(metadata)
     assert family == "bigbird_pegasus"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(dict(metadata.config, model_type="pegasus"), {})) is None

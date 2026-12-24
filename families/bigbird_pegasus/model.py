@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bidirectional BigBirdPegasus encoder with dynamic, unpadded token input."""
+"""Bidirectional BigBirdPegasus encoder with dynamic, unpadded token input.
+
+The weights, the projections, the attention and GELU run in the build precision (fp16 by
+default, bf16 or FP32). The residual stream, the layer norms and the output features stay
+FP32 in every precision, so the engine inputs and outputs are the same for every precision.
+"""
 
 import json
 import math
@@ -11,6 +16,8 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+
+PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
 
 
 def resolve(root, max_sequence_length=None):
@@ -59,13 +66,14 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    dtype = PRECISIONS[precision]
     ids = network.add_input("input_ids", trt.int32, (1, -1))
     positions = network.add_input("position_ids", trt.int32, (1, -1))
     profile = builder.create_optimization_profile()
@@ -86,14 +94,32 @@ def build_engine(weights, cfg, *, verbose=False):
             cfg["layer_norm_eps"],
         )
 
+    def cast(source, target):
+        return source if source.dtype == target else network.add_cast(source, target).get_output(0)
+
+    def compute_constant(shape, values):
+        """A constant in the compute type (bf16 through a cast that TensorRT folds at build)."""
+        if dtype == trt.float16:
+            return g.add_constant(network, shape, values, dtype=np.float16)
+        return cast(g.add_constant(network, shape, values), dtype)
+
     def linear(source, prefix):
-        return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias")
-        )
+        """``source @ weight.T + bias`` in the compute type."""
+        source = cast(source, dtype)
+        weight, bias = weights[prefix + ".weight"], weights.get(prefix + ".bias")
+        out = network.add_matrix_multiply(
+            source,
+            trt.MatrixOperation.NONE,
+            compute_constant((1, *weight.shape), weight),
+            trt.MatrixOperation.TRANSPOSE,
+        ).get_output(0)
+        if bias is None:
+            return out
+        return g.add_sum(network, out, compute_constant((1, 1, bias.shape[0]), bias))
 
     def gelu_new(source):
         def constant(value):
-            return g.add_constant(network, (1, 1, 1), np.asarray(value))
+            return compute_constant((1, 1, 1), np.asarray(value))
 
         def multiply(a, b):
             return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
@@ -108,9 +134,10 @@ def build_engine(weights, cfg, *, verbose=False):
         table = weights[prefix + ".weight"]
         if table.shape != (rows, width):
             raise ValueError(f"bigbird_pegasus invalid embedding shape: {prefix}")
-        return network.add_gather(
-            g.add_constant(network, table.shape, table), source, 0
-        ).get_output(0)
+        return cast(
+            network.add_gather(compute_constant(table.shape, table), source, 0).get_output(0),
+            trt.float32,
+        )
 
     def split_heads(source):
         shuffle = network.add_shuffle(source)
@@ -147,7 +174,7 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(math.sqrt(head_dim)))
+        scale = compute_constant((1, 1, 1, 1), np.asarray(math.sqrt(head_dim)))
         scores = network.add_elementwise(scores, scale, trt.ElementWiseOperation.DIV).get_output(0)
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
@@ -158,10 +185,10 @@ def build_engine(weights, cfg, *, verbose=False):
         combined.first_transpose = (0, 2, 1, 3)
         combined.reshape_dims = (0, 0, width)
         attention = linear(combined.get_output(0), prefix + ".self_attn.output")
-        hidden = g.add_sum(network, hidden, attention)
+        hidden = g.add_sum(network, hidden, cast(attention, trt.float32))
         source = norm(hidden, prefix + ".final_layer_norm")
         inner = gelu_new(linear(source, prefix + ".fc1"))
-        hidden = g.add_sum(network, hidden, linear(inner, prefix + ".fc2"))
+        hidden = g.add_sum(network, hidden, cast(linear(inner, prefix + ".fc2"), trt.float32))
     hidden = norm(hidden, "model.encoder.layernorm_embedding")
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
@@ -174,8 +201,10 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("bigbird_pegasus supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("bigbird_pegasus supports unquantized fp32")
+    if request.precision not in PRECISIONS:
+        raise NotImplementedError("bigbird_pegasus builds at fp16, bf16 or fp32")
+    if request.quantization not in (None, "none"):
+        raise NotImplementedError("bigbird_pegasus does not support quantization")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -209,7 +238,10 @@ def build(request, writer):
         )
         weights = {name: value.float().numpy() for name, value in tensors.items()}
     writer.set_header(family="bigbird_pegasus", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+    )
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},
