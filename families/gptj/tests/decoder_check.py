@@ -3,8 +3,12 @@
 
 """Compare every cached step of a small complete decoder with upstream GPT-J."""
 
+# Largest logit error relative to max(1, largest reference logit), per precision.
+TOLERANCE = {"fp32": 5e-5, "fp16": 1e-2, "bf16": 5e-2}
 
-def check_cached_decoder():
+
+def check_cached_decoder(precision="fp32"):
+    """Build the small decoder in ``precision`` and compare every step with the FP32 reference."""
     import tensorrt as trt
     import torch
     from transformers import GPTJConfig, GPTJForCausalLM
@@ -17,7 +21,7 @@ def check_cached_decoder():
                        vocab_size=64, attn_implementation="eager")
     model = GPTJForCausalLM(config).eval()
     weights = {name: value.numpy() for name, value in model.state_dict().items()}
-    plan = compile_engine(config.to_dict(), weights, 8)
+    plan = compile_engine(config.to_dict(), weights, 8, precision=precision)
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
     engine = runtime.deserialize_cuda_engine(plan)
     context = engine.create_execution_context()
@@ -37,6 +41,10 @@ def check_cached_decoder():
         torch.cuda.synchronize()
         with torch.inference_mode():
             expected = model(torch.tensor([sequence[:position + 1]], device="cuda"), use_cache=False).logits[:, -1]
-        torch.testing.assert_close(outputs["logits"], expected, atol=5e-5, rtol=5e-5)
+        if precision == "fp32":
+            torch.testing.assert_close(outputs["logits"], expected, atol=5e-5, rtol=5e-5)
+        else:
+            error = float((outputs["logits"] - expected).abs().max()) / max(1.0, float(expected.abs().max()))
+            assert error <= TOLERANCE[precision], (precision, position, error)
         cache = {name.replace("present_", "past_"): tensor for name, tensor in outputs.items()
                  if name.startswith("present_")}

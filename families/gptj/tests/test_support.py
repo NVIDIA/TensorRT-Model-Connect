@@ -11,4 +11,5 @@ def test_gptj_owner():
     family, support = resolve_family(metadata)
     assert family == "gptj"
     assert support.default_task == "text_continuation"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "gpt2"}, model_index={})) is None

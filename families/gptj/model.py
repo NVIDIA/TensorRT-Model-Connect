@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GPT-J parallel residual blocks and partial adjacent-pair rotary decoding."""
+"""GPT-J parallel residual blocks and partial adjacent-pair rotary decoding.
+
+The projections, the rotary positions, the MLP activation and the language head run in
+the build precision (fp16 by default, bf16 or FP32). The residual stream, the layer norms,
+the attention scores and the key/value cache stay FP32 in every precision, as the
+Transformers model computes the attention scores in FP32; the engine inputs and outputs
+(cache and logits) are FP32.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +18,8 @@ import zipfile
 
 import numpy as np
 import tensorrt as trt
+
+PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
 
 
 def geometry(config):
@@ -76,8 +85,8 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
-        self.n, self.c, self.w, self.capacity = network, config, weights, capacity
+    def __init__(self, network, config, weights, capacity, dtype=trt.float32):
+        self.n, self.c, self.w, self.capacity, self.dtype = network, config, weights, capacity, dtype
         self.heads, self.dim, self.rotary, self.inner = geometry(config)
         self.constants = []
 
@@ -85,6 +94,15 @@ class Graph:
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
+
+    def weight(self, value):
+        """A constant in the compute type (bf16 through a cast TensorRT folds at build)."""
+        if self.dtype == trt.float16:
+            return self.constant(value, np.float16)
+        return self.cast(self.constant(value), self.dtype)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -97,10 +115,11 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"]), trt.MatrixOperation.TRANSPOSE).get_output(0)
+        """``x @ weight.T + bias`` in the compute type."""
+        x = self.n.add_matrix_multiply(self.cast(x, self.dtype), trt.MatrixOperation.NONE,
+            self.weight(self.w[name + ".weight"]), trt.MatrixOperation.TRANSPOSE).get_output(0)
         if name + ".bias" in self.w:
-            x = self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
+            x = self.binary(x, self.weight(self.w[name + ".bias"].reshape(1, -1)))
         return x
 
     def norm(self, x, name):
@@ -133,9 +152,11 @@ class Graph:
         heads, dim, width = self.heads, self.dim, self.c["n_embd"]
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
-        x = self.n.add_gather(self.constant(self.w["transformer.wte.weight"]), ids, 0).get_output(0)
-        cos, sin = [self.reshape(self.n.add_gather(self.constant(table), position, 0).get_output(0),
-                                 (1, 1, self.rotary)) for table in rotary_tables(self.capacity, self.rotary)]
+        x = self.cast(self.n.add_gather(self.weight(self.w["transformer.wte.weight"]), ids, 0).get_output(0),
+                      trt.float32)
+        cos, sin = [self.cast(self.reshape(self.n.add_gather(self.constant(table), position, 0).get_output(0),
+                                           (1, 1, self.rotary)), self.dtype)
+                    for table in rotary_tables(self.capacity, self.rotary)]
         indices = self.constant(np.arange(self.capacity), np.int32)
         future = self.binary(indices, position, trt.ElementWiseOperation.GREATER)
         future = self.n.add_cast(future, trt.float32).get_output(0)
@@ -145,9 +166,9 @@ class Graph:
         for layer in range(self.c["n_layer"]):
             prefix = f"transformer.h.{layer}"
             normalized = self.norm(x, prefix + ".ln_1")
-            query = self.rotate(self.linear(normalized, prefix + ".attn.q_proj"), cos, sin)
-            key = self.rotate(self.linear(normalized, prefix + ".attn.k_proj"), cos, sin)
-            value = self.linear(normalized, prefix + ".attn.v_proj")
+            query, key = [self.cast(self.rotate(self.linear(normalized, prefix + ".attn." + projection), cos, sin),
+                                    trt.float32) for projection in ("q_proj", "k_proj")]
+            value = self.cast(self.linear(normalized, prefix + ".attn.v_proj"), trt.float32)
             caches = []
             for component, current in (("k", key), ("v", value)):
                 past = self.n.add_input(f"past_{component}_{layer}", trt.float32, (self.capacity, width))
@@ -168,20 +189,20 @@ class Graph:
             feed_forward = self.linear(normalized, prefix + ".mlp.fc_in")
             feed_forward = self.n.add_activation(feed_forward, trt.ActivationType.GELU_TANH).get_output(0)
             feed_forward = self.linear(feed_forward, prefix + ".mlp.fc_out")
-            x = self.binary(self.binary(attention, feed_forward), x)
-        logits = self.linear(self.norm(x, "transformer.ln_f"), "lm_head")
+            x = self.binary(self.binary(self.cast(attention, trt.float32), self.cast(feed_forward, trt.float32)), x)
+        logits = self.cast(self.linear(self.norm(x, "transformer.ln_f"), "lm_head"), trt.float32)
         logits.name = "logits"
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    graph = Graph(network, config, weights, capacity, PRECISIONS[precision])
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -194,8 +215,9 @@ def build(request, writer):
         raise NotImplementedError("gptj does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("gptj does not support max_prefill_tokens")
-    if request.task not in {"text_continuation", "text_generation"} or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("gptj requires text continuation, precision=fp32, backend=trt")
+    if (request.task not in {"text_continuation", "text_generation"} or request.precision not in PRECISIONS
+            or request.backend != "trt"):
+        raise ValueError("gptj requires text continuation, precision fp16, bf16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -234,7 +256,7 @@ def build(request, writer):
             raise ValueError(f"gptj tokenizer is missing {field}")
     weights = load_weights(root, config)
     writer.set_header(family="gptj", task=request.task, backend=request.backend)
-    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
+    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose, request.precision))
     writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "num_layers": config["n_layer"], "kv_width": config["n_embd"], "max_sequence_length": capacity,
