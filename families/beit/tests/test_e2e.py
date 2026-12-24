@@ -16,13 +16,18 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import record_evidence
 from tools.variant_coverage import covers_variant
 
+FAMILY = "beit"
 TEST_ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((TEST_ROOT / "manifests/dit-base-rvlcdip.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((TEST_ROOT / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 # On a GB300 with TensorRT 11.4.0.106 and Transformers 5.2.0, the largest FP32
 # logit errors were 2.48e-6 for invoice and 2.46e-5 for letter. In the reference,
 # omitting either LayerScale branch or pooling CLS changed a logit by at least
-# 2.90 on each of these two documents.
+# 2.90 on each of these two documents. A case may set its own bound
+# (``max_logit_error``), as the fp16 cases do.
 MAX_LOGIT_ERROR = 1e-3
 
 
@@ -36,11 +41,12 @@ def _values(config, name):
 
 
 def _selected_case_names(models, names):
-    selectors = {MANIFEST["name"], MANIFEST["family"]}
+    selectors = {FAMILY} | {manifest["name"] for manifest in MANIFESTS}
     selected = [
         name
-        for name in CASES
-        if (not names or name in names) and (not models or bool((selectors | {name}) & models))
+        for name, (manifest, _) in CASES.items()
+        if (not names or name in names)
+        and (not models or bool({FAMILY, manifest["name"], name} & models))
     ]
     if names and (selectors | CASES.keys()) & models and not selected:
         raise pytest.UsageError("DiT selection matches no BEiT testcase")
@@ -81,28 +87,45 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", selected)
 
 
+def _checkpoint(manifest):
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
+        )
+    )
+
+
 @pytest.fixture(scope="module")
 def model_artifacts(tmp_path_factory):
+    """Build each selected manifest's bundle once and load the Transformers reference."""
     import torch
-    from huggingface_hub import snapshot_download
     from transformers import AutoImageProcessor, BeitForImageClassification
 
-    checkpoint = Path(
-        snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
-    bundle = tmp_path_factory.mktemp("beit") / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=checkpoint,
-            output_path=bundle,
-            family=MANIFEST["family"],
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
-    )
+    bundles = {}
+
+    def bundle_for(manifest):
+        if manifest["name"] not in bundles:
+            bundle = tmp_path_factory.mktemp(manifest["name"]) / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=_checkpoint(manifest),
+                    output_path=bundle,
+                    family=manifest["family"],
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    quantization=manifest.get("quantization"),
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            bundles[manifest["name"]] = bundle
+        return bundles[manifest["name"]]
+
+    (reference_manifest,) = {
+        (manifest["hf_id"], manifest["hf_revision"]): manifest for manifest in MANIFESTS
+    }.values()
+    checkpoint = _checkpoint(reference_manifest)
     processor = AutoImageProcessor.from_pretrained(
         checkpoint, use_fast=False, local_files_only=True
     )
@@ -112,7 +135,7 @@ def model_artifacts(tmp_path_factory):
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(min(8, previous_threads))
     try:
-        yield bundle, processor, model
+        yield bundle_for, processor, model
     finally:
         torch.set_num_threads(previous_threads)
 
@@ -123,6 +146,7 @@ def _top(scores, labels):
 
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 def test_e2e(case_name, request, tmp_path):
     import torch
     from PIL import Image
@@ -134,10 +158,12 @@ def test_e2e(case_name, request, tmp_path):
     if case_name is None:
         pytest.skip("selection belongs to another family")
 
-    case = CASES[case_name]
+    manifest, case = CASES[case_name]
     image_path = TEST_ROOT / case["test_image"]
     record_evidence("inputs", {"image": image_path})
-    bundle, processor, model = request.getfixturevalue("model_artifacts")
+    bundle_for, processor, model = request.getfixturevalue("model_artifacts")
+    bundle = bundle_for(manifest)
+    max_logit_error = float(case.get("max_logit_error", MAX_LOGIT_ERROR))
     with Image.open(image_path) as image, torch.inference_mode():
         inputs = processor(images=image.convert("RGB"), return_tensors="pt")
         reference = model(**inputs).logits[0].numpy()
@@ -150,7 +176,7 @@ def test_e2e(case_name, request, tmp_path):
             "--runtime-root",
             os.environ["TRTMC_RUNTIME_ROOT"],
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             "--image",
             str(image_path),
         ],
@@ -165,7 +191,7 @@ def test_e2e(case_name, request, tmp_path):
     result = json.loads(native.stdout)
     labels = [model.config.id2label[index] for index in range(16)]
     assert result["score_kind"] == "logit"
-    assert result["vocabulary_id"] == MANIFEST["hf_id"]
+    assert result["vocabulary_id"] == manifest["hf_id"]
     assert result["labels"] == labels
     scores = np.asarray(result["scores"], dtype=np.float32)
     assert scores.shape == reference.shape == (16,)
@@ -195,14 +221,14 @@ def test_e2e(case_name, request, tmp_path):
         },
     )
     checks = [
-        ("max_absolute_logit_error", error, "<=", MAX_LOGIT_ERROR, error <= MAX_LOGIT_ERROR),
+        ("max_absolute_logit_error", error, "<=", max_logit_error, error <= max_logit_error),
         ("predicted_label", top, "==", ref_top, top == ref_top),
         ("expected_document_class", ref_top, "==", expected_top, ref_top == expected_top),
     ]
     record_evidence(
         "reference_comparison",
         {
-            "label": "Transformers BEiT FP32 class logits",
+            "label": f"Transformers BEiT FP32 class logits ({case_name})",
             "scope": "independent_reference",
             "enforced": True,
             "native": native_path,
@@ -223,5 +249,5 @@ def test_e2e(case_name, request, tmp_path):
     )
     assert ref_top == expected_top, (labels[ref_top], case["expected_label"])
     assert top == ref_top
-    assert error <= MAX_LOGIT_ERROR
+    assert error <= max_logit_error
     print(f"{case_name}: {labels[top]}, max absolute logit error {error:.7g}")

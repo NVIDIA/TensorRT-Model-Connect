@@ -1,0 +1,26 @@
+{
+  "name": "dit-base-rvlcdip-fp16",
+  "hf_id": "microsoft/dit-base-finetuned-rvlcdip",
+  "hf_revision": "87fb1d94bf7aad1469a1aabe19a4666da28c4947",
+  "family": "beit",
+  "task": "image_to_class_scores",
+  "bundle": "dit-base-rvlcdip-fp16.bundle",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "dit-base-rvlcdip-fp16-invoice",
+      "premerge": true,
+      "test_image": "data/invoice.png",
+      "expected_label": "invoice",
+      "max_logit_error": 0.3
+    },
+    {
+      "name": "dit-base-rvlcdip-fp16-letter",
+      "premerge": true,
+      "test_image": "data/letter.png",
+      "expected_label": "letter",
+      "max_logit_error": 0.3
+    }
+  ]
+}
