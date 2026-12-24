@@ -11,7 +11,11 @@ _classification = family_support(
     # fp16 is faster than fp32 on B200 and B300 and passes its own E2E case;
     # --precision fp32 still builds the float32 graph.
     default_precision="fp16",
-    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+        Variant(precision="fp16", quantization="fp8"),
+    ),
 )
 
 

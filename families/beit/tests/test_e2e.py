@@ -147,6 +147,7 @@ def _top(scores, labels):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 def test_e2e(case_name, request, tmp_path):
     import torch
     from PIL import Image

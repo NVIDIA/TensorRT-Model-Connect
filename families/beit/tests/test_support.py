@@ -13,7 +13,11 @@ def test_classification_ownership():
     assert result.tasks == ("image_to_class_scores",)
     assert result.default_task == "image_to_class_scores"
     assert result.default_precision == "fp16"
-    assert [variant.precision for variant in result.variants] == ["fp16", "fp32"]
+    assert [(variant.precision, variant.quantization) for variant in result.variants] == [
+        ("fp16", None),
+        ("fp32", None),
+        ("fp16", "fp8"),
+    ]
     assert (
         describe(ModelMetadata({"model_type": "beit", "architectures": ["BeitModel"]}, {})) is None
     )

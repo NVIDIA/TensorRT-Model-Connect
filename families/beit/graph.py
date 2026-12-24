@@ -36,13 +36,16 @@ def _multiply(network, left, right):
     return network.add_elementwise(left, right, trt.ElementWiseOperation.PROD).get_output(0)
 
 
-def _linear(network, source, weights, name, dtype, *, bias=True):
-    projected = network.add_matrix_multiply(
-        source,
-        trt.MatrixOperation.NONE,
-        _constant(network, weights[f"{name}.weight"], dtype),
-        trt.MatrixOperation.TRANSPOSE,
-    ).get_output(0)
+def _linear(network, source, weights, name, dtype, *, bias=True, quant=None):
+    """``source @ weight.T (+ bias)``; FP8 when the quantization context names ``name``."""
+    projected = None if quant is None else quant.matmul(network, source, name)
+    if projected is None:
+        projected = network.add_matrix_multiply(
+            source,
+            trt.MatrixOperation.NONE,
+            _constant(network, weights[f"{name}.weight"], dtype),
+            trt.MatrixOperation.TRANSPOSE,
+        ).get_output(0)
     if bias:
         projected = _add(
             network, projected, _constant(network, weights[f"{name}.bias"][None, :], dtype)
@@ -70,7 +73,7 @@ def _gelu(network, source, dtype):
     return _multiply(network, half, gate)
 
 
-def _attention(network, source, weights, block, dtype):
+def _attention(network, source, weights, block, dtype, quant):
     tokens = PATCH_COUNT + 1
     head_dim = WIDTH // HEADS
     projections = []
@@ -82,6 +85,7 @@ def _attention(network, source, weights, block, dtype):
             f"{block}.attention.attention.{name}",
             dtype,
             bias=name != "key",
+            quant=quant,
         )
         # Rank-4 [1, heads, tokens, head_dim] operands: with rank-3 [heads, tokens,
         # head_dim] operands the fp16 engine of this checkpoint agrees with the
@@ -105,7 +109,7 @@ def _attention(network, source, weights, block, dtype):
     merged.first_transpose = (0, 2, 1, 3)
     merged.reshape_dims = (tokens, WIDTH)
     output = f"{block}.attention.output.dense"
-    return _linear(network, merged.get_output(0), weights, output, dtype)
+    return _linear(network, merged.get_output(0), weights, output, dtype, quant=quant)
 
 
 def _embed(network, pixels, weights, dtype):
@@ -137,36 +141,59 @@ def _embed(network, pixels, weights, dtype):
     return _cast(network, hidden, trt.float16 if dtype == np.float16 else trt.float32)
 
 
-def _encode(network, hidden, weights, eps, dtype):
+def _encode(network, hidden, weights, eps, dtype, quant):
     for index in range(LAYERS):
         block = f"beit.encoder.layer.{index}"
         attn_input = _layer_norm(network, hidden, weights, f"{block}.layernorm_before", eps)
-        branch = _attention(network, attn_input, weights, block, dtype)
+        branch = _attention(network, attn_input, weights, block, dtype, quant)
         scale = _constant(network, weights[f"{block}.lambda_1"][None, :], dtype)
         hidden = _add(network, hidden, _multiply(network, branch, scale))
         mlp_input = _layer_norm(network, hidden, weights, f"{block}.layernorm_after", eps)
-        intermediate = _linear(network, mlp_input, weights, f"{block}.intermediate.dense", dtype)
+        intermediate = _linear(
+            network, mlp_input, weights, f"{block}.intermediate.dense", dtype, quant=quant
+        )
         branch = _linear(
-            network, _gelu(network, intermediate, dtype), weights, f"{block}.output.dense", dtype
+            network,
+            _gelu(network, intermediate, dtype),
+            weights,
+            f"{block}.output.dense",
+            dtype,
+            quant=quant,
         )
         scale = _constant(network, weights[f"{block}.lambda_2"][None, :], dtype)
         hidden = _add(network, hidden, _multiply(network, branch, scale))
     return hidden
 
 
-def build_engine(config, weights, verbose, dtype=np.float32):
-    """Serialize the engine; ``dtype`` is the encoder work type (float32 or float16)."""
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
+def build_engine(config, weights, verbose, dtype=np.float32, quant=None):
+    """Serialize the engine.
+
+    ``dtype`` is the encoder work type (float32 or float16); ``quant`` (a
+    ``BeitQuantContext``, fp16 only) routes its projections through FP8 Q/DQ.
+    """
     dtype = np.dtype(dtype).type
     if dtype not in (np.float32, np.float16):
         raise ValueError(f"BEiT builds float32 or float16, got {dtype}")
+    if quant is not None and dtype != np.float16:
+        raise ValueError("BEiT FP8 builds the float16 graph only")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     builder_config = builder.create_builder_config()
     builder_config.builder_optimization_level = 3
     builder_config.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        builder_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if _DUAL_GEMM_KNOB in getattr(builder_config, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            builder_config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, IMAGE_SIZE, IMAGE_SIZE))
-    hidden = _encode(network, _embed(network, pixels, weights, dtype), weights, config.eps, dtype)
+    hidden = _embed(network, pixels, weights, dtype)
+    hidden = _encode(network, hidden, weights, config.eps, dtype, quant)
     # The classifier pools only patch rows, then normalizes the pooled vector. The
     # mean, the pooler layer norm and the classifier run in float32 at every precision.
     hidden = _cast(network, hidden, trt.float32)

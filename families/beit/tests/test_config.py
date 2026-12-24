@@ -125,5 +125,5 @@ def test_unqualified_precision_is_rejected_before_loading_weights(tmp_path, prec
         task="image_to_class_scores",
         precision=precision,
     )
-    with pytest.raises(ValueError, match="unquantized fp16 or fp32"):
+    with pytest.raises(ValueError, match="supports fp16 or fp32"):
         build(request, None)
