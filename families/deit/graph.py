@@ -60,14 +60,17 @@ def _matmul(network, left, right, *, transpose_right=False):
     ).get_output(0)
 
 
-def _linear(network, inp, weights, name, out_width):
-    """``inp @ weight.T + bias`` in the type of ``inp``."""
+def _linear(network, inp, weights, name, out_width, quant=None):
+    """``inp @ weight.T + bias`` in the type of ``inp``; FP8 when ``quant`` names ``name``."""
     dtype = _work_dtype(inp)
-    shape = (out_width, int(inp.shape[-1]))
-    weight = _constant(network, shape, _weight(weights, f"{name}.weight", shape), dtype)
     bias = _weight(weights, f"{name}.bias", (out_width,))
     bias = _constant(network, (1, out_width), bias, dtype)
-    return _sum(network, _matmul(network, inp, weight, transpose_right=True), bias)
+    product = None if quant is None else quant.matmul(network, inp, name)
+    if product is None:
+        shape = (out_width, int(inp.shape[-1]))
+        weight = _constant(network, shape, _weight(weights, f"{name}.weight", shape), dtype)
+        product = _matmul(network, inp, weight, transpose_right=True)
+    return _sum(network, product, bias)
 
 
 def _layer_norm(network, inp, weights, name, epsilon):
@@ -102,10 +105,12 @@ def _to_heads(network, inp, cfg):
     return shuffle.get_output(0)
 
 
-def _attention(network, hidden, weights, name, cfg):
+def _attention(network, hidden, weights, name, cfg, quant):
     query, key, value = (
         _to_heads(
-            network, _linear(network, hidden, weights, f"{name}.attention.{kind}", cfg.width), cfg
+            network,
+            _linear(network, hidden, weights, f"{name}.attention.{kind}", cfg.width, quant),
+            cfg,
         )
         for kind in ("query", "key", "value")
     )
@@ -118,15 +123,21 @@ def _attention(network, hidden, weights, name, cfg):
     shuffle = network.add_shuffle(context)
     shuffle.first_transpose = (1, 0, 2)
     shuffle.reshape_dims = (int(hidden.shape[0]), cfg.width)
-    return _linear(network, shuffle.get_output(0), weights, f"{name}.output.dense", cfg.width)
+    output = f"{name}.output.dense"
+    return _linear(network, shuffle.get_output(0), weights, output, cfg.width, quant)
 
 
-def _block(network, hidden, weights, name, cfg):
+def _block(network, hidden, weights, name, cfg, quant=None):
     normed = _layer_norm(network, hidden, weights, f"{name}.layernorm_before", cfg.epsilon)
-    hidden = _sum(network, hidden, _attention(network, normed, weights, f"{name}.attention", cfg))
+    attention = _attention(network, normed, weights, f"{name}.attention", cfg, quant)
+    hidden = _sum(network, hidden, attention)
     normed = _layer_norm(network, hidden, weights, f"{name}.layernorm_after", cfg.epsilon)
-    inner = _linear(network, normed, weights, f"{name}.intermediate.dense", cfg.intermediate_size)
-    output = _linear(network, _gelu(network, inner), weights, f"{name}.output.dense", cfg.width)
+    inner = _linear(
+        network, normed, weights, f"{name}.intermediate.dense", cfg.intermediate_size, quant
+    )
+    output = _linear(
+        network, _gelu(network, inner), weights, f"{name}.output.dense", cfg.width, quant
+    )
     return _sum(network, hidden, output)
 
 
@@ -170,22 +181,37 @@ def _classify(network, hidden, weights, cfg):
     return _mul(network, _sum(network, *logits), _constant(network, (1, 1), 0.5))
 
 
-def serialize(weights, cfg, *, verbose: bool, dtype=np.float32) -> bytes:
-    """Serialize the engine; ``dtype`` is the encoder work type (float32 or float16)."""
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
+def serialize(weights, cfg, *, verbose: bool, dtype=np.float32, quant=None) -> bytes:
+    """Serialize the engine.
+
+    ``dtype`` is the encoder work type (float32 or float16); ``quant`` (a
+    ``DeitQuantContext``, fp16 only) routes its projections through FP8 Q/DQ.
+    """
     dtype = np.dtype(dtype).type
     if dtype not in (np.float32, np.float16):
         raise ValueError(f"DeiT builds float32 or float16, got {dtype}")
+    if quant is not None and dtype != np.float16:
+        raise ValueError("DeiT FP8 builds the float16 graph only")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if _DUAL_GEMM_KNOB in getattr(config, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, cfg.image_size, cfg.image_size))
     hidden = _embeddings(network, pixels, weights, cfg, dtype)
     for index in range(cfg.layers):
-        hidden = _block(network, hidden, weights, f"deit.encoder.layer.{index}", cfg)
+        hidden = _block(network, hidden, weights, f"deit.encoder.layer.{index}", cfg, quant)
     # The final layer norm and both classifiers run in float32 at every precision.
     hidden = _cast(network, hidden, trt.float32)
     hidden = _layer_norm(network, hidden, weights, "deit.layernorm", cfg.epsilon)
