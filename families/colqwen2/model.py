@@ -31,17 +31,19 @@ def vision(g, config, image_size, debug=False):
     pixels = g.n.add_input(
         "pixel_values", trt.float32, (count, 3 * c["temporal_patch_size"] * c["patch_size"] ** 2)
     )
+    pixels = g.cast(pixels, g.dtype)
     # Processor vectors flatten C,T,H,W within each spatial patch.
     patch_size = c["patch_size"]
     patches = g.reshape(pixels, (count, 3, c["temporal_patch_size"], patch_size, patch_size))
-    kernel = g.weight(p + ".patch_embed.proj.weight")
+    kernel = g.work(g.weight(p + ".patch_embed.proj.weight"))
     convolution = g.n.add_convolution_nd(
         patches,
         h,
         (c["temporal_patch_size"], patch_size, patch_size),
-        trt.Weights(kernel),
+        trt.Weights(),
         trt.Weights(),
     )
+    convolution.set_input(1, kernel)
     convolution.stride_nd = (c["temporal_patch_size"], patch_size, patch_size)
     x = convolution.get_output(0)
     x = g.reshape(x, (1, count, h))
@@ -56,7 +58,7 @@ def vision(g, config, image_size, debug=False):
     inv = 1 / (np.float32(10000) ** (np.arange(0, dim // 2, 2, dtype=np.float32) / (dim // 2)))
     angles = (coords[:, :, None].astype(np.float32) * inv).reshape(count, dim // 2)
     angles = np.tile(angles, (1, 2))[None, :, None]
-    cos, sin = g.constant(np.cos(angles)), g.constant(np.sin(angles))
+    cos, sin = g.work(np.cos(angles)), g.work(np.sin(angles))
     for i in range(c["depth"]):
         b = f"{p}.blocks.{i}"
         y = g.norm(x, b + ".norm1", 1e-6)
@@ -69,11 +71,11 @@ def vision(g, config, image_size, debug=False):
         y = g.mul(y, g.activate(g.mul(y, 1.702), trt.ActivationType.SIGMOID))
         x = g.add(x, g.linear(y, b + ".mlp.fc2"))
         if debug:
-            g.output(x, f"vision_layer_{i}")
+            g.output(g.cast(x, trt.float32), f"vision_layer_{i}")
     x = g.norm(x, p + ".merger.ln_q", 1e-6)
     x = g.reshape(x, (1, count // (merge * merge), h * merge * merge))
     x = g.linear(g.gelu(g.linear(x, p + ".merger.mlp.0")), p + ".merger.mlp.2")
-    g.output(x, "image_features")
+    g.output(g.cast(x, trt.float32), "image_features")
 
 
 def text(g, config, capacity, image_size, debug=False):
@@ -87,8 +89,8 @@ def text(g, config, capacity, image_size, debug=False):
     indices = g.n.add_input("image_indices", trt.int32, (1, capacity))
     features = g.n.add_input("image_features", trt.float32, (count, h))
     observed = g.n.add_input("attention_mask", trt.float32, (1, capacity))
-    x = g.n.add_gather(g.constant(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
-    image = g.n.add_gather(features, indices, 0).get_output(0)
+    x = g.n.add_gather(g.work(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
+    image = g.n.add_gather(g.cast(features, g.dtype), indices, 0).get_output(0)
     mask = g.n.add_elementwise(
         ids,
         g.constant([[config["vlm_config"]["image_token_id"]]], np.int32),
@@ -101,7 +103,7 @@ def text(g, config, capacity, image_size, debug=False):
     inv = 1 / (np.float32(rope["rope_theta"]) ** (np.arange(0, dim, 2, dtype=np.float32) / dim))
     angles = np.arange(capacity, dtype=np.float32)[:, None] * inv[None]
     angles = np.tile(angles, (1, 2))[None, :, None]
-    cos, sin = g.constant(np.cos(angles)), g.constant(np.sin(angles))
+    cos, sin = g.work(np.cos(angles)), g.work(np.sin(angles))
     causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
     keymask = g.reshape(
         g.mul(g.sub(g.constant(np.ones((1, capacity), np.float32)), observed), -1e30),
@@ -122,9 +124,9 @@ def text(g, config, capacity, image_size, debug=False):
             x, g.mlp(g.rms(x, b + ".post_attention_layernorm", c["rms_norm_eps"]), b + ".mlp")
         )
         if debug:
-            g.output(x, f"text_layer_{i}")
+            g.output(g.cast(x, trt.float32), f"text_layer_{i}")
     x = g.rms(x, p + ".norm", c["rms_norm_eps"])
-    x = g.linear(x, "embedding_proj_layer")
+    x = g.cast(g.linear(x, "embedding_proj_layer"), trt.float32)
     squared = g.mul(x, x)
     norm = g.unary(
         g.n.add_reduce(squared, trt.ReduceOperation.SUM, 4, True).get_output(0),
@@ -133,14 +135,28 @@ def text(g, config, capacity, image_size, debug=False):
     g.output(g.mul(g.div(x, norm), g.reshape(observed, (1, capacity, 1))), "embeddings")
 
 
-def compile_engine(weights, config, mode, capacity=128, image_size=224, debug=False, verbose=False):
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+
+
+def compile_engine(
+    weights,
+    config,
+    mode,
+    capacity=128,
+    image_size=224,
+    debug=False,
+    verbose=False,
+    precision="fp32",
+):
+    if precision not in WORK_TYPES:
+        raise ValueError(f"colqwen2 has no {precision} build")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     n = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     opts = builder.create_builder_config()
     opts.builder_optimization_level = 3
     opts.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(n, weights)
+    g = Graph(n, weights, WORK_TYPES[precision])
     if mode == "vision":
         vision(g, config, image_size, debug)
     elif mode == "text":
@@ -165,10 +181,10 @@ def build(request, writer):
         raise NotImplementedError("colqwen2 does not support max_prefill_tokens")
     if (
         request.task != "multi_vector_retrieval"
-        or request.precision != "fp32"
+        or request.precision not in WORK_TYPES
         or request.backend != "trt"
     ):
-        raise ValueError("colqwen2 requires multi_vector_retrieval, FP32 and backend=trt")
+        raise ValueError("colqwen2 requires multi_vector_retrieval, BF16 or FP32 and backend=trt")
     for name, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -215,7 +231,16 @@ def build(request, writer):
     weights = load_weights(root)
     writer.set_header(family="colqwen2", task=request.task, backend=request.backend)
     for mode in ("vision", "text"):
-        writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
+        writer.add_bytes(
+            mode + ".plan",
+            compile_engine(
+                weights,
+                c,
+                mode,
+                verbose=request.verbose,
+                precision=request.precision,
+            ),
+        )
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",
