@@ -1,0 +1,36 @@
+{
+  "name": "text2vec-base-chinese-paraphrase-fp16",
+  "family": "ernie",
+  "hf_id": "shibing624/text2vec-base-chinese-paraphrase",
+  "hf_revision": "e90c150a9c7fb55a67712a766d6820c55fb83cdd",
+  "bundle": "text2vec-base-chinese-paraphrase-fp16.bundle",
+  "task": "text_to_embedding",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "testcases": [
+    {
+      "name": "text2vec-base-chinese-paraphrase-fp16-zh",
+      "premerge": true,
+      "sentences": [
+        "如何更换花呗绑定银行卡",
+        "花呗更改绑定银行卡",
+        "今天北京天气晴朗，适合去公园散步。"
+      ],
+      "max_relative_l2": 0.05,
+      "min_cosine": 0.999,
+      "max_pair_cosine_delta": 0.001
+    },
+    {
+      "name": "text2vec-base-chinese-paraphrase-fp16-multilingual",
+      "premerge": true,
+      "sentences": [
+        "ERNIE 3.0 中文语义匹配测试: Café naïve 99.5%!",
+        "验证特殊标记[MASK]与中英文混排标点，以及长短句向量一致性。"
+      ],
+      "max_relative_l2": 0.05,
+      "min_cosine": 0.999,
+      "max_pair_cosine_delta": 0.001
+    }
+  ]
+}
