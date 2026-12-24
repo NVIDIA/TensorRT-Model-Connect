@@ -1,0 +1,14 @@
+{
+  "name": "data2vec-vision-base-fp8",
+  "hf_id": "facebook/data2vec-vision-base",
+  "hf_revision": "72a7bdadab41d0e9a2c8d6887b9f8a50eebb8e0f",
+  "family": "data2vec_vision",
+  "task": "image_to_token_features",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "bundle": "data2vec-vision-base-fp8.bundle",
+  "testcases": [
+    {"name": "data2vec-vision-base-fp8", "premerge": true, "max_abs_error": 1.0, "min_token_cosine": 0.98}
+  ]
+}

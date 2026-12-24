@@ -54,6 +54,7 @@ def test_relative_index_preserves_direction_and_all_three_class_relations():
         {"backend": "trt_rtx"},
         {"task": "image_to_class_scores"},
         {"quantization": "fp8"},
+        {"precision": "fp16", "quantization": "nvfp4"},
         {"max_batch_size": 2},
         {"dynamic_kv_cache": True},
         {"max_sequence_length": 32},

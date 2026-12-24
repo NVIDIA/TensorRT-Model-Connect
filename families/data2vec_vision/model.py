@@ -32,7 +32,7 @@ def _cast(network, tensor, dtype):
     return tensor if tensor.dtype == dtype else network.add_cast(tensor, dtype).get_output(0)
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
     work_type, dtype = WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -40,6 +40,8 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(settings)
     size, patch, width = cfg["image_size"], cfg["patch_size"], cfg["hidden_size"]
     heads, grid = cfg["num_attention_heads"], cfg["grid"]
     image = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
@@ -74,8 +76,14 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         shared = relative_bias("encoder.relative_position_bias.relative_position_bias_table")
 
     def linear(source, name):
+        matmul = None if quant is None else quant.matmul_for(name)
         return g.add_linear(
-            network, source, weights[f"{name}.weight"], weights.get(f"{name}.bias"), dtype
+            network,
+            source,
+            weights[f"{name}.weight"],
+            weights.get(f"{name}.bias"),
+            dtype,
+            matmul=matmul,
         )
 
     def norm(source, name):
@@ -129,8 +137,16 @@ def build(request, writer):
     if request.task != "image_to_token_features" or request.backend != "trt":
         raise ValueError("data2vec_vision supports image_to_token_features on TensorRT")
     precision = str(request.precision).lower()
-    if precision not in WORK_TYPES or request.quantization not in (None, "none"):
-        raise NotImplementedError("data2vec_vision supports unquantized fp16 or fp32")
+    if precision not in WORK_TYPES:
+        raise NotImplementedError("data2vec_vision supports fp16 or fp32")
+    quantization = None if request.quantization in (None, "none") else str(request.quantization)
+    if quantization not in (None, "fp8"):
+        raise NotImplementedError(
+            f"data2vec_vision supports quantization fp8 or none, not {quantization}"
+        )
+    if quantization is not None and precision != "fp16":
+        # FP8 is measured and tested on the fp16 graph only (see the README).
+        raise NotImplementedError("data2vec_vision quantization=fp8 requires precision=fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -148,15 +164,22 @@ def build(request, writer):
         raise NotImplementedError(
             "data2vec_vision does not support language or video build options"
         )
+    quant = None
+    if quantization is not None:
+        from . import quantization as quantization_module
+
+        quantization_module.check_not_quantized(request.model_dir)
     weights = load_weights(request.model_dir)
     cfg = resolve(request.model_dir, weights)
+    if quantization is not None:
+        quant = quantization_module.quantize(cfg, weights, quantization)
     if any(
         value is not None and value != cfg["image_size"]
         for value in (request.image_height, request.image_width)
     ):
         raise NotImplementedError("data2vec_vision uses the checkpoint's native image resolution")
     writer.set_header(family="data2vec_vision", task=request.task, backend=request.backend)
-    plan = build_engine(weights, cfg, verbose=request.verbose, precision=precision)
+    plan = build_engine(weights, cfg, verbose=request.verbose, precision=precision, quant=quant)
     writer.add_bytes("model.plan", plan)
     writer.add_json(
         "runtime.json",
