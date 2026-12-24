@@ -33,6 +33,62 @@ models:
       reason: "27B bf16: the TRTMC build does not fit the 128 GB unified memory (TensorRT cannot allocate a 53.8 GB buffer next to the resident weights)"
     - profile: minicpm-v-4.7-35b-a3b
       reason: "35B bf16: about 70 GiB of weights alone, does not fit the 128 GB unified memory alongside build buffers"
+    - profile: idefics-80b-instruct
+      reason: "80B bf16 checkpoint (~298 GiB): exceeds the 128 GB unified memory"
+    - profile: minimax-m3.1-flash-bf16
+      reason: "230B MoE bf16 checkpoint (~239 GiB): exceeds the 128 GB unified memory"
+    - profile: glm-4.5-air
+      reason: "106B MoE bf16 checkpoint (~212 GiB): exceeds the 128 GB unified memory"
+    - profile: pika-h3-flex
+      reason: "audio-video diffusion bf16 checkpoint (~205 GiB): exceeds the 128 GB unified memory"
+    - profile: llama-4-scout-17b-16e-instruct-bf16
+      reason: "109B MoE bf16 checkpoint (~202 GiB): exceeds the 128 GB unified memory"
+    - profile: glm4.5v
+      reason: "106B VLM MoE bf16 checkpoint (~201 GiB): exceeds the 128 GB unified memory"
+    - profile: solar-open-100b
+      reason: "102B MoE bf16 checkpoint (~191 GiB): exceeds the 128 GB unified memory"
+    - profile: deepseek-v4-flash-0731
+      reason: "MoE bf16 checkpoint (~155 GiB): exceeds the 128 GB unified memory"
+    - profile: hunyuan-a13b
+      reason: "80B MoE bf16 checkpoint (~150 GiB): exceeds the 128 GB unified memory"
+    - profile: qwen4-35b-a3b-bf16
+      reason: "35B VLM MoE bf16 checkpoint (~106 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: kimi-linear-48b-fp16
+      reason: "48B MoE fp16 checkpoint (~92 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: flex-olmo-7x7b-1t
+      reason: "37B MoE fp32 build (~74 GiB bf16 checkpoint): exceeds the 128 GB unified memory"
+    - profile: hermes-4.3-36b
+      reason: "36B bf16 checkpoint (~72 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: exaone-4-5-33b-bf16
+      reason: "33B VLM bf16 checkpoint (~64 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: cwm-32b-greedy
+      reason: "32B fp32 build (~64 GiB checkpoint): exceeds the 128 GB unified memory"
+    - profile: glm-z1-32b-0414
+      reason: "32B bf16 checkpoint (~64 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: exaone4-32b
+      reason: "32B fp32 build (~60 GiB checkpoint): exceeds the 128 GB unified memory"
+    - profile: qwen3-vl-30b-a3b-instruct
+      reason: "30B VLM MoE bf16 checkpoint (~60 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: north-mini-code-1.0-bf16
+      reason: "bf16 checkpoint (~57 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: qwen4-35b-a3b-fp8
+      reason: "35B VLM MoE checkpoint (~56 GiB): exceeds the 128 GB unified memory alongside build and reference buffers"
+    - profile: ernie-4.5-vl-28b-a3b-thinking-ocr
+      reason: "28B VLM MoE bf16 checkpoint (~55 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: ernie-4.5-vl-28b-a3b-thinking-video
+      reason: "28B VLM MoE bf16 checkpoint (~55 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: hyperclovax-seed-think-14b
+      reason: "14B fp32 checkpoint (~55 GiB): fp32 weights and TRT build buffers exceed the 128 GB unified memory"
+    - profile: qwen36-27b
+      reason: "27B fp16 checkpoint (~54 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: qwen38-27b
+      reason: "27B fp16 checkpoint (~54 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: diffusiongemma-26b-a4b-fp32-512
+      reason: "26B MoE fp32 build (~48 GiB checkpoint): fp32 weights and engine exceed the 128 GB unified memory"
+    - profile: diffusiongemma-26b-a4b-fp8-512
+      reason: "26B MoE built from the ~48 GiB bf16 checkpoint: build holds full weights and fp8 calibration buffers beyond 128 GB unified memory"
+    - profile: lfm2.5-24b-a2b
+      reason: "24B MoE fp32 build: fp32 weights and TRT build buffers exceed the 128 GB unified memory"
 
 # AIPerf runs (seconds) that take or may take longer than the 12-hour default here: text and vision-language
 # generation runs about 6-11x slower than on GB300.
