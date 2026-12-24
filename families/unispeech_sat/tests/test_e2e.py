@@ -64,6 +64,7 @@ def _cosine(first, second):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 @pytest.mark.parametrize("case_name", CASES)
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
     manifest, case = CASES[case_name]
