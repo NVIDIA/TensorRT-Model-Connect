@@ -5,7 +5,8 @@
 
 The projections, the attention and GELU run in the build precision (fp16 by default, or
 FP32). The embeddings are added, and the residual stream, the layer norms and the output
-features stay FP32 in every precision.
+features stay FP32 in every precision. ``--quantization fp8`` routes the attention and MLP
+projections through FP8 Q/DQ (see quantization.py).
 """
 
 import json
@@ -16,6 +17,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import make_quant_context
 
 PRECISIONS = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
 
@@ -66,13 +68,16 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     ids = network.add_input("input_ids", trt.int32, (1, -1))
     positions = network.add_input("position_ids", trt.int32, (1, -1))
     profile = builder.create_optimization_profile()
@@ -99,12 +104,20 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
 
     def linear(source, prefix):
         """``source @ weight.T + bias`` in the compute type."""
+        matmul = None
+        if quant_ctx is not None and quant_ctx.should_quantize(prefix):
+            weight = weights[prefix + ".weight"]
+
+            def matmul(net, activation):
+                return quant_ctx.matmul(net, activation, prefix, weight)
+
         return g.add_linear(
             network,
             cast(source, dtype),
             weights[prefix + ".weight"],
             weights[prefix + ".bias"],
             np_dtype,
+            matmul=matmul,
         )
 
     def embed(source, prefix, rows):
@@ -178,8 +191,11 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("blenderbot supports text_to_token_features on TensorRT")
-    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
-        raise NotImplementedError("blenderbot supports unquantized fp16 or fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("blenderbot supports fp16 or fp32, quantization fp8 or none")
+    quantized = request.quantization == "fp8"
+    if quantized and request.precision != "fp16":
+        raise NotImplementedError("blenderbot fp8 builds need precision fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -213,9 +229,14 @@ def build(request, writer):
         )
         weights = {name: value.float().numpy() for name, value in tensors.items()}
     writer.set_header(family="blenderbot", task=request.task, backend=request.backend)
+    # The projections are quantized from the original checkpoint while the graph is built,
+    # with the stored activation scales. Quantized weights are never stored.
+    quant_ctx = make_quant_context(weights, cfg) if quantized else None
     writer.add_bytes(
         "model.plan",
-        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+        build_engine(
+            weights, cfg, verbose=request.verbose, precision=request.precision, quant_ctx=quant_ctx
+        ),
     )
     writer.add_json(
         "runtime.json",
