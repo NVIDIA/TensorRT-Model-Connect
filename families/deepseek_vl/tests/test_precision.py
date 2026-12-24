@@ -83,3 +83,30 @@ def test_fp16_weights_keep_norm_attention_gating_and_logits_finite():
     for name, output in actual.items():
         assert not np.isfinite(unsafe[name]).all(), name
         np.testing.assert_allclose(output, expected[name], rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_projections_are_bf16_gemms_with_fp32_range_and_the_head_stays_fp32():
+    import ml_dtypes
+    import tensorrt as trt
+    import torch
+
+    from families.deepseek_vl.graph import Graph, create_network, serialize
+
+    logger, builder, network, settings = create_network()
+    weight = np.array([[1.0, 2**-9], [3.0, 1.0]], dtype=np.float16)
+    graph = Graph(network, {"mlp.up_proj.weight": weight, "lm_head.weight": weight})
+    inputs = {"projection_input": np.array([[70001.0, 1.0]], dtype=np.float32)}
+    tensor = network.add_input("projection_input", trt.float32, (1, 2))
+    graph.mark(graph.linear(tensor, "mlp.up_proj"), "projection")
+    graph.mark(graph.linear(tensor, "lm_head"), "head")
+    actual = _execute(trt, torch, serialize(builder, network, settings), inputs)
+    bf16 = ml_dtypes.bfloat16
+    rounded = inputs["projection_input"].astype(bf16).astype(np.float32)
+    projection = (rounded @ weight.astype(bf16).astype(np.float32).T).astype(bf16).astype(np.float32)
+    # FP16 operands would overflow at 70001; FP32 operands keep 70001 and the 2**-9 term.
+    np.testing.assert_array_equal(actual["projection"], projection)
+    np.testing.assert_allclose(actual["head"], inputs["projection_input"] @ weight.astype(np.float32).T,
+                               rtol=1e-6)
+    assert not np.array_equal(actual["projection"], actual["head"])

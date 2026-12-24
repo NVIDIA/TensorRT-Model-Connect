@@ -8,6 +8,11 @@ from __future__ import annotations
 import numpy as np
 import tensorrt as trt
 
+# Projections run as BF16 GEMMs between FP32 activations: BF16 keeps the FP32
+# exponent range, so no projection input or output can overflow. The
+# language-model head stays FP32.
+FP32_PROJECTIONS = frozenset({"lm_head"})
+
 
 class Graph:
     """Family-owned mathematical operators and constant-buffer lifetimes."""
@@ -22,10 +27,10 @@ class Graph:
         self.buffers.append(values)
         return self.net.add_constant(shape, trt.Weights(values)).get_output(0)
 
-    def weight(self, name):
-        if name not in self.constants:
-            self.constants[name] = self.net.add_cast(self.const(self.weights[name]), trt.float32).get_output(0)
-        return self.constants[name]
+    def weight(self, name, dtype=trt.float32):
+        if (name, dtype) not in self.constants:
+            self.constants[name, dtype] = self.net.add_cast(self.const(self.weights[name]), dtype).get_output(0)
+        return self.constants[name, dtype]
 
     def op(self, left, right, kind):
         return self.net.add_elementwise(left, right, kind).get_output(0)
@@ -77,12 +82,16 @@ class Graph:
         return self.reshape_dynamic(value, [1] + [self.dimension(value, axis) for axis in range(len(value.shape))])
 
     def linear(self, value, name, *, bias=False):
-        weight = self.weight(name + ".weight")
+        dtype = trt.float32 if name in FP32_PROJECTIONS else trt.bfloat16
+        operand = value if dtype == trt.float32 else self.net.add_cast(value, dtype).get_output(0)
+        weight = self.weight(name + ".weight", dtype)
         for _ in range(len(value.shape) - 2):
             weight = self.unsqueeze_front(weight)
         projected = self.net.add_matrix_multiply(
-            value, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE,
+            operand, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
+        if projected.dtype != trt.float32:
+            projected = self.net.add_cast(projected, trt.float32).get_output(0)
         if bias:
             offset = self.reshape(self.weight(name + ".bias"), (1,) * (len(value.shape) - 1) + (-1,))
             projected = self.add(projected, offset)
