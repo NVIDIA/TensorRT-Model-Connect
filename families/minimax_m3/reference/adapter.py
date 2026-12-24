@@ -47,7 +47,7 @@ class Adapter:
             generated: list[int] = []
             with torch.inference_mode():
                 for _ in range(limit):
-                    scores = self.ref.logits(tokens)[-1]
+                    scores, _ = self.ref.logits(tokens)
                     next_id = int(scores.argmax().item())
                     generated.append(next_id)
                     if self.eos_id is not None and next_id == self.eos_id:

@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Fuyu's native Task runs greedy decoding and declares neither temperature nor top_k.
+# Native Fuyu bf16 hits a Float/BFloat16 matmul mismatch in upstream Transformers; run native in fp32.
+reference:
+  precision: fp32
+
+# Fuyu's native Task runs greedy decoding and declares none of temperature, top_k, or top_p.
 absolute:
   - name: ocrbench
-    request: {enable_thinking: null, temperature: null, top_k: null}
+    request: {enable_thinking: null, temperature: null, top_k: null, top_p: null}

@@ -19,7 +19,9 @@ benchmarks:
       checker: families.dia.reference.validation:check_dia_waveform_parity
       keep_artifacts: true
       sample_rate: 44100
-      min_rms: 0.005
+      min_rms: 0.0001
+      min_rms_ratio: 0.85
+      max_rms_ratio: 1.15
       min_cosine: 0.999
       max_abs_error: 0.01
     suite_definition:
@@ -29,13 +31,13 @@ benchmarks:
         kind: inline
         records:
           - id: welcome
-            request: {prompt: "[S1] Hello, welcome to our show.", max_new_tokens: 48}
+            request: {prompt: "[S1] Hello, welcome to our show.", max_new_tokens: 128}
           - id: weather
-            request: {prompt: "[S1] The weather is beautiful today.", max_new_tokens: 48}
+            request: {prompt: "[S1] The weather is beautiful today.", max_new_tokens: 128}
           - id: dialogue
-            request: {prompt: "[S1] How are you? [S2] I am doing well.", max_new_tokens: 48}
+            request: {prompt: "[S1] How are you? [S2] I am doing well.", max_new_tokens: 128}
           - id: train
-            request: {prompt: "[S1] The express train arrives at platform seven.", max_new_tokens: 48}
+            request: {prompt: "[S1] The express train arrives at platform seven.", max_new_tokens: 128}
       selection: {method: first, count: 4}
 performance:
   suite: {from_benchmark: dia-dialogue-waveform-parity}

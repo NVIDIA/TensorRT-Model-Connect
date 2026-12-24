@@ -1,5 +1,34 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Use NanoChat's own tiktoken + PyTorch reference adapter matching families/nanochat/tests/test_e2e.py.
 reference:
+  adapter: families/nanochat/reference/adapter.py
   trust_remote_code: true
+  mode: eager
+
+# Chinese BabyLM NanoChat uses a custom pickle tokenizer incompatible with the AIPerf client venv;
+# qualify deterministic Chinese continuation parity over trtmc_task using both sides' native tokenizers.
+absolute: [nanochat_continuation_parity]
+benchmarks:
+  nanochat_continuation_parity:
+    suite: nanochat-continuation-parity
+    metric: text_parity
+    gate: {max_distance: 0.05}
+    suite_definition:
+      suite: nanochat-chinese-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: park
+            request: {prompt: "春天来了，公园里的花", max_new_tokens: 16, temperature: 0.0}
+          - id: library
+            request: {prompt: "小明走进图书馆，拿起一本", max_new_tokens: 16, temperature: 0.0}
+          - id: weather
+            request: {prompt: "早间天气预报说今天有雨，出门要带", max_new_tokens: 16, temperature: 0.0}
+          - id: school
+            request: {prompt: "放学以后，同学们一起去操场", max_new_tokens: 16, temperature: 0.0}
+      selection: {method: first, count: 4}
+performance:
+  suite: {from_benchmark: nanochat-continuation-parity}

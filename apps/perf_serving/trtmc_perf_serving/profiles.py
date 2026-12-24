@@ -114,6 +114,15 @@ def resolve_profile(
             else {}
         )
         case = replace(case, request_error=None, request={**controls, **dict(case.request or {})})
+    if overrides:
+        request_overrides = {
+            key.removeprefix("request."): value
+            for key, value in overrides.items()
+            if key.startswith("request.")
+        }
+        if request_overrides:
+            merged = {**dict(case.request or {}), **request_overrides}
+            case = replace(case, request={k: v for k, v in merged.items() if v is not None})
     request = case.with_values(runtime_root=runtime_root or Path("/")).worker_request()
     if runtime_root is None:
         request.pop("runtime_root")

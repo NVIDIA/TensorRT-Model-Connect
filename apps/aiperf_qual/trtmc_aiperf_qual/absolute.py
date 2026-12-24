@@ -251,7 +251,13 @@ def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, 
         samples = suite.samples
         if item.get("pretokenize"):  # pretokenized-only runtimes: identical token_ids on both sides
             limit = int(item["truncate_tokens"]) if item.get("truncate_tokens") else None
-            samples = _pretokenized(model, samples, limit)
+            samples = _pretokenized(
+                model,
+                samples,
+                limit,
+                environment=environment,
+                tokenizer_class=item.get("tokenizer_class"),
+            )
         elif item.get("truncate_tokens"):  # the same text on both sides, whatever each side's own cut
             samples = _head_truncated(model, samples, int(item["truncate_tokens"]))
         if item.get("fit_prompt"):  # text prompts on a generation bundle: the shipped length decides
@@ -452,25 +458,112 @@ def _head_truncated(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any
     return result
 
 
+def _pretokenize_via_reference_python(
+    model: Mapping[str, Any],
+    prompts: Sequence[str],
+    effective: int | None,
+    environment: Environment,
+    tokenizer_class: str | None = None,
+) -> list[list[int]]:
+    """Tokenize prompts inside the model's reference Python venv when its tokenizer needs family packages
+    (such as rjieba or sacremoses) absent from the orchestrator environment."""
+    from .services import _serve_env, reference_python
+
+    python = reference_python(environment, dict(model))
+    if not python:
+        raise RuntimeError("reference Python environment unavailable for pretokenization")
+    source, revision = tokenizer_source(model)
+    trust = bool(model.get("reference", {}).get("trust_remote_code"))
+    payload = json.dumps(
+        {
+            "source": source,
+            "revision": revision,
+            "trust_remote_code": trust,
+            "max_length": effective,
+            "prompts": list(prompts),
+            "tokenizer_class": tokenizer_class,
+        }
+    )
+    script = (
+        "import json, sys\n"
+        "import transformers\n"
+        "cfg = json.loads(sys.stdin.read())\n"
+        "src, rev, trust = cfg['source'], cfg['revision'], cfg['trust_remote_code']\n"
+        "cls_name = cfg.get('tokenizer_class')\n"
+        "if cls_name:\n"
+        "    cls = getattr(transformers, cls_name)\n"
+        "    tok = cls.from_pretrained(src, revision=rev, trust_remote_code=trust)\n"
+        "else:\n"
+        "    tok = transformers.AutoTokenizer.from_pretrained(src, revision=rev, trust_remote_code=trust)\n"
+        "kw = {'add_special_tokens': True}\n"
+        "if cfg['max_length'] is not None:\n"
+        "    kw.update(truncation=True, max_length=int(cfg['max_length']))\n"
+        "out = [[int(t) for t in tok(p, **kw)['input_ids']] for p in cfg['prompts']]\n"
+        "print(json.dumps(out))\n"
+    )
+    env = _serve_env(environment)
+    if not model.get("reference", {}).get("offline"):
+        env.pop("HF_HUB_OFFLINE", None)
+    completed = subprocess.run(
+        [python, "-c", script],
+        input=payload,
+        capture_output=True,
+        text=True,
+        cwd=environment.path("repo"),
+        env=env,
+        timeout=300,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"reference pretokenization failed ({completed.returncode}): {completed.stderr[-500:]}"
+        )
+    return json.loads(completed.stdout)
+
+
 def _pretokenized(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]],
-                  limit: int | None = None) -> list[dict[str, Any]]:
+                  limit: int | None = None, *,
+                  environment: Environment | None = None,
+                  tokenizer_class: str | None = None) -> list[dict[str, Any]]:
     """Replace ``prompt`` with ``token_ids`` from the checkpoint tokenizer, capped to the bundle's
     ``max_sequence_length`` (and ``limit`` when set), so pretokenized-only runtimes and native references
     run on identical token IDs."""
-    tokenizer = _candidate_tokenizer(model)
     length = int(model["candidate"].get("max_sequence_length") or 0)
     effective = min(limit, length) if (limit and length) else (limit or length or None)
     if effective is not None and effective <= 0:
         raise ValueError(f"pretokenize requires a positive sequence limit (got {effective})")
+    prompts = [
+        sample["request"]["prompt"]
+        for sample in samples
+        if isinstance(sample["request"].get("prompt"), str) and "token_ids" not in sample["request"]
+    ]
+    encoded_list: list[list[int]] | None = None
+    tokenizer: Any = None
+    if tokenizer_class and environment is not None:
+        encoded_list = _pretokenize_via_reference_python(
+            model, prompts, effective, environment, tokenizer_class=tokenizer_class
+        )
+    else:
+        try:
+            tokenizer = _candidate_tokenizer(model)
+        except Exception:
+            if environment is None or not model.get("reference", {}).get("requirements"):
+                raise
+            encoded_list = _pretokenize_via_reference_python(model, prompts, effective, environment)
     result = []
+    encoded_idx = 0
     for sample in samples:
         request = dict(sample["request"])
         if isinstance(request.get("prompt"), str) and "token_ids" not in request:
             prompt = request.pop("prompt")
-            kwargs: dict[str, Any] = {"add_special_tokens": True}
-            if effective is not None:
-                kwargs.update(truncation=True, max_length=effective)
-            ids = [int(token) for token in tokenizer(prompt, **kwargs)["input_ids"]]
+            if encoded_list is not None:
+                ids = [int(token) for token in encoded_list[encoded_idx]]
+                encoded_idx += 1
+            else:
+                kwargs: dict[str, Any] = {"add_special_tokens": True}
+                if effective is not None:
+                    kwargs.update(truncation=True, max_length=effective)
+                ids = [int(token) for token in tokenizer(prompt, **kwargs)["input_ids"]]
             if not ids:
                 raise ValueError(f"tokenizer produced empty token_ids for sample {sample.get('sample_id')!r}")
             request["token_ids"] = ids

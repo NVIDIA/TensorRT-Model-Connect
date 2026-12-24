@@ -78,64 +78,57 @@ def build(request, writer):
     # external_files staged <model_dir>/nltk_data, unpack into a runner-owned temp dir so read-only
     # checkpoints are never modified and scope nltk.data.path strictly to tokenizer initialization.
     required_resources = (
-        "corpora/cmudict.zip",
-        "taggers/averaged_perceptron_tagger.zip",
-        "taggers/averaged_perceptron_tagger_eng",
+        ("corpora/cmudict", "corpora/cmudict.zip"),
+        ("taggers/averaged_perceptron_tagger", "taggers/averaged_perceptron_tagger.zip"),
+        ("taggers/averaged_perceptron_tagger_eng", "taggers/averaged_perceptron_tagger_eng.zip"),
     )
 
-    def _missing_resources() -> list[str]:
-        missing = []
-        for resource in required_resources:
+    def _has_resource(candidates: tuple[str, ...]) -> bool:
+        for candidate in candidates:
             try:
-                nltk.data.find(resource)
+                nltk.data.find(candidate)
+                return True
             except LookupError:
-                missing.append(resource)
-        return missing
+                continue
+        return False
+
+    def _missing_resources() -> list[tuple[str, ...]]:
+        return [group for group in required_resources if not _has_resource(group)]
 
     staged_nltk = directory / "nltk_data"
     with tempfile.TemporaryDirectory(prefix="trtmc-fs2-nltk-") as nltk_tmp:
         added_nltk_path = False
         if _missing_resources() and staged_nltk.is_dir():
-            tmp_root = Path(nltk_tmp)
-            for rel in ("corpora/cmudict.zip", "taggers/averaged_perceptron_tagger.zip"):
-                src = staged_nltk / rel
-                if src.is_file():
-                    dst = tmp_root / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.symlink_to(src.resolve())
-            tagger_src = staged_nltk / "taggers" / "averaged_perceptron_tagger_eng"
-            tagger_zip = staged_nltk / "taggers" / "averaged_perceptron_tagger_eng.zip"
-            tagger_root = (tmp_root / "taggers").resolve()
-            tagger_root.mkdir(parents=True, exist_ok=True)
-            if tagger_src.is_dir():
-                (tagger_root / "averaged_perceptron_tagger_eng").symlink_to(
-                    tagger_src.resolve(), target_is_directory=True
-                )
-            elif tagger_zip.is_file():
-                with zipfile.ZipFile(tagger_zip) as archive:
-                    names = [m.filename for m in archive.infolist() if m.filename]
-                    has_prefix = all(
-                        n == "averaged_perceptron_tagger_eng"
-                        or n.startswith("averaged_perceptron_tagger_eng/")
-                        for n in names
-                    )
-                    extract_root = (
-                        tagger_root
-                        if has_prefix
-                        else (tagger_root / "averaged_perceptron_tagger_eng")
-                    )
-                    extract_root.mkdir(parents=True, exist_ok=True)
-                    resolved_extract = extract_root.resolve()
-                    for member in archive.infolist():
-                        target = (resolved_extract / member.filename).resolve()
-                        if not target.is_relative_to(resolved_extract):
-                            raise ValueError(f"unsafe NLTK archive entry: {member.filename}")
-                    archive.extractall(resolved_extract)
+            tmp_root = Path(nltk_tmp).resolve()
+            for subdir, name in (
+                ("corpora", "cmudict"),
+                ("taggers", "averaged_perceptron_tagger"),
+                ("taggers", "averaged_perceptron_tagger_eng"),
+            ):
+                parent_dir = (tmp_root / subdir).resolve()
+                parent_dir.mkdir(parents=True, exist_ok=True)
+                src_dir = staged_nltk / subdir / name
+                src_zip = staged_nltk / subdir / f"{name}.zip"
+                if src_dir.is_dir():
+                    (parent_dir / name).symlink_to(src_dir.resolve(), target_is_directory=True)
+                elif src_zip.is_file():
+                    with zipfile.ZipFile(src_zip) as archive:
+                        names = [m.filename for m in archive.infolist() if m.filename]
+                        has_prefix = all(n == name or n.startswith(f"{name}/") for n in names)
+                        extract_root = parent_dir if has_prefix else (parent_dir / name)
+                        extract_root.mkdir(parents=True, exist_ok=True)
+                        resolved_extract = extract_root.resolve()
+                        for member in archive.infolist():
+                            target = (resolved_extract / member.filename).resolve()
+                            if not target.is_relative_to(resolved_extract):
+                                raise ValueError(f"unsafe NLTK archive entry: {member.filename}")
+                        archive.extractall(resolved_extract)
             nltk.data.path.insert(0, str(tmp_root))
             added_nltk_path = True
         try:
-            for resource in required_resources:
-                nltk.data.find(resource)
+            for group in required_resources:
+                if not _has_resource(group):
+                    nltk.data.find(group[0])
             tokenizer = FastSpeech2ConformerTokenizer.from_pretrained(
                 directory, local_files_only=True
             )

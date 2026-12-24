@@ -94,6 +94,15 @@ def check_dia_waveform_parity(
         return None, f"native waveform silent (RMS {ref_rms:.6f} < {min_rms})"
     if cand_rms < min_rms:
         return False, f"candidate waveform silent (RMS {cand_rms:.6f} < {min_rms})"
+    rms_ratio = cand_rms / ref_rms
+    min_ratio = float(gate.get("min_rms_ratio", 0.85))
+    max_ratio = float(gate.get("max_rms_ratio", 1.15))
+    if not (min_ratio <= rms_ratio <= max_ratio):
+        return (
+            False,
+            f"candidate RMS ratio {rms_ratio:.4f} outside [{min_ratio}, {max_ratio}]"
+            f" (candidate={cand_rms:.6f}, native={ref_rms:.6f})",
+        )
     denom = float(np.linalg.norm(actual) * np.linalg.norm(expected))
     cosine = float(np.dot(actual, expected) / denom) if denom > 0.0 else 0.0
     max_abs = float(np.max(np.abs(actual - expected)))
@@ -102,5 +111,6 @@ def check_dia_waveform_parity(
     ok = cosine >= min_cosine and max_abs <= max_abs_limit
     return (
         ok,
-        f"cosine {cosine:.6f} (min {min_cosine}), max_abs {max_abs:.6f} (max {max_abs_limit})",
+        f"cosine {cosine:.6f} (min {min_cosine}), rms_ratio {rms_ratio:.4f},"
+        f" max_abs {max_abs:.6f} (max {max_abs_limit})",
     )
