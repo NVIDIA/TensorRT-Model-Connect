@@ -11,5 +11,5 @@ def test_vit_mae_owner():
     assert family == "vit_mae"
     assert support.default_task == "image_to_token_features"
     assert support.default_precision == "fp16"
-    assert support.variants == (Variant("fp16"), Variant("fp32"))
+    assert support.variants == (Variant("fp16"), Variant("fp32"), Variant("fp16", "fp8"))
     assert describe(ModelMetadata(config={"model_type": "vit"}, model_index={})) is None
