@@ -89,7 +89,7 @@ def test_incompatible_topology_is_rejected(tmp_path, changes):
         {"dynamic_kv_cache": True},
         {"max_batch_size": 2},
         {"image_height": 224},
-        {"quantization": "fp8"},
+        {"quantization": "nvfp4"},
     ],
 )
 def test_unsupported_requests_fail_before_loading_weights(tmp_path, changes):
