@@ -35,3 +35,38 @@ test text, fp16 has KL 1.0e-5 (B200) and 1.6e-5 (B300), top-1 agreement 99.7% to
 bf16 is as fast (3.49 / 3.62 ms) but less exact (KL 3.5e-4, top-1 97.5%).
 The fp16 E2E case bounds every generated token at 1.0 logit below the FP32
 model's top logit.
+
+## FP8 quantization
+
+`--precision fp16 --quantization fp8` quantizes the original checkpoint while
+the engine is built; no FP8 weights are stored. Recipe (dense-LLM guideline,
+ModelOpt and Edge-LLM public recipes): the query, key and value projections and
+`mlp.fc_in` / `mlp.fc_out` of the 28 blocks are W8A8 with FP8 e4m3 weights (one
+scale per tensor, `amax / 448`, floor 2^-24) and static per-tensor input scales
+(ModelOpt `FP8_DEFAULT_CFG` max calibration over 256 windows of 256 tokens of
+WikiText-2 training text, `calibrate_fp8_scales.py`, stored in
+`fp8_activation_scales.json`). The attention output projection, the
+embeddings, the norms, the float32 attention and KV cache and the language head
+are not quantized. The FP8 Dequantize layers and the GEMM are float32: with
+fp16 Dequantize layers the unscaled `mlp.fc_out` result overflows fp16 and
+every logit was non-finite.
+
+TensorRT 11.5, one decode step at 128 cached rows (256-row cache):
+
+| Build | B200 | B300 | Plan |
+|---|---|---|---|
+| fp16 | 3.55 ms | 3.45 ms | 11,544 MiB |
+| FP8 | 2.74 ms (1.30x) | 2.46 ms (1.40x) | 6,621 MiB |
+
+On the same 4,096 WikiText-2 test positions FP8 has KL 0.0054 (B200) and
+0.0055 (B300) against the FP32 Transformers model, top-1 agreement 96.3% /
+95.7%, perplexity 14.000 / 14.013 against 14.020; no output is non-finite.
+The plan has 168 FP8 layers. The FP8 E2E case bounds every generated token at
+1.5 logits below the FP32 model's top logit; it measures 0 on B200 and B300
+(every token equals the FP32 greedy token), and builds with the activation
+scales multiplied by 0.1 or 0.3 fail it (largest gap 16.2 and 5.1 on B300).
+
+NVFP4 is not shipped. With `mlp.fc_in` / `mlp.fc_out` in NVFP4 and the query,
+key and value projections in FP8, a decode step takes 2.47 ms (B200) and
+2.41 ms (B300), 1.0x to 1.1x of FP8, but the KL is 0.042 to 0.044 (about 8x
+the FP8 KL), top-1 agreement 89% to 90% and perplexity 14.47 to 14.59.
