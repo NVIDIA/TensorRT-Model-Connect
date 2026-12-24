@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned strongly typed graph operations for Data2Vec Vision."""
+"""Family-owned strongly typed graph operations for Data2Vec Vision.
+
+Operations take the work type from their input tensor: float16 (the default build) or
+float32. Layer norms compute their statistics and affine term in float32 at both.
+"""
 
 from __future__ import annotations
 
@@ -147,7 +151,8 @@ def add_attention(network, query, key, value, *, num_heads, head_dim, bias=None)
     )
     scores = network.add_elementwise(scores, scale, trt.ElementWiseOperation.PROD).get_output(0)
     if bias is not None:
-        scores = add_sum(network, scores, add_constant(network, bias.shape, bias))
+        bias_type = np.dtype(trt.nptype(scores.dtype))
+        scores = add_sum(network, scores, add_constant(network, bias.shape, bias, dtype=bias_type))
     weights = network.add_softmax(scores)
     weights.axes = 1 << 3
     context = network.add_matrix_multiply(

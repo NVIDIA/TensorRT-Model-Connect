@@ -50,7 +50,7 @@ def test_relative_index_preserves_direction_and_all_three_class_relations():
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"backend": "trt_rtx"},
         {"task": "image_to_class_scores"},
         {"quantization": "fp8"},

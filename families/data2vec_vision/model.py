@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build unmasked Data2Vec Vision features directly as a TensorRT graph."""
+"""Build unmasked Data2Vec Vision features directly as a TensorRT graph.
+
+The encoder runs in float16 (the default) or float32. The engine input and the features
+stay float32 at both precisions, and so do the patch convolution, the class and position
+embeddings and every layer-norm statistic.
+"""
 
 from pathlib import Path
 
@@ -10,6 +15,9 @@ import tensorrt as trt
 
 from . import graph as g
 from .config import relative_position_index, resolve
+
+# Encoder work type per build precision.
+WORK_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
 def load_weights(root):
@@ -20,7 +28,12 @@ def load_weights(root):
     return {key: value.float().numpy() for key, value in values.items()}
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def _cast(network, tensor, dtype):
+    return tensor if tensor.dtype == dtype else network.add_cast(tensor, dtype).get_output(0)
+
+
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    work_type, dtype = WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -50,6 +63,7 @@ def build_engine(weights, cfg, *, verbose=False):
             hidden,
             g.add_constant(network, hidden.shape, weights["embeddings.position_embeddings"]),
         )
+    hidden = _cast(network, hidden, work_type)
     index = relative_position_index(grid)
 
     def relative_bias(name):
@@ -60,7 +74,9 @@ def build_engine(weights, cfg, *, verbose=False):
         shared = relative_bias("encoder.relative_position_bias.relative_position_bias_table")
 
     def linear(source, name):
-        return g.add_linear(network, source, weights[f"{name}.weight"], weights.get(f"{name}.bias"))
+        return g.add_linear(
+            network, source, weights[f"{name}.weight"], weights.get(f"{name}.bias"), dtype
+        )
 
     def norm(source, name):
         return g.add_layer_norm(
@@ -72,7 +88,7 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def scale(source, name):
-        factor = g.add_constant(network, (1, width), weights[name])
+        factor = g.add_constant(network, (1, width), weights[name], dtype)
         return network.add_elementwise(source, factor, trt.ElementWiseOperation.PROD).get_output(0)
 
     for layer in range(cfg["num_hidden_layers"]):
@@ -96,11 +112,11 @@ def build_engine(weights, cfg, *, verbose=False):
             attention = scale(attention, f"{prefix}.lambda_1")
         hidden = g.add_sum(network, hidden, attention)
         inner = linear(norm(hidden, f"{prefix}.layernorm_after"), f"{prefix}.intermediate.dense")
-        inner = linear(g.add_gelu(network, inner), f"{prefix}.output.dense")
+        inner = linear(g.add_gelu(network, inner, dtype), f"{prefix}.output.dense")
         if cfg.get("layer_scale_init_value", 0.1) > 0:
             inner = scale(inner, f"{prefix}.lambda_2")
         hidden = g.add_sum(network, hidden, inner)
-    hidden = norm(hidden, "layernorm")
+    hidden = _cast(network, norm(hidden, "layernorm"), trt.float32)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
@@ -112,8 +128,9 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_token_features" or request.backend != "trt":
         raise ValueError("data2vec_vision supports image_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("data2vec_vision supports unquantized fp32")
+    precision = str(request.precision).lower()
+    if precision not in WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("data2vec_vision supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -139,7 +156,8 @@ def build(request, writer):
     ):
         raise NotImplementedError("data2vec_vision uses the checkpoint's native image resolution")
     writer.set_header(family="data2vec_vision", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, verbose=request.verbose, precision=precision)
+    writer.add_bytes("model.plan", plan)
     writer.add_json(
         "runtime.json",
         {
