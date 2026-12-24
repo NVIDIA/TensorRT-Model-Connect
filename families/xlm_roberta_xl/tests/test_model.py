@@ -38,6 +38,6 @@ def test_checkpoint_requires_final_encoder_norm(tmp_path):
 def test_unsupported_profiles_fail_before_weights(tmp_path):
     request = BuildRequest(tmp_path, tmp_path / "out.bundle", "xlm_roberta_xl", "encoding", "fp32")
     for update in ({"precision": "bf16"}, {"task": "embedding"}, {"tensor_parallel_size": 2},
-                   {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
+                   {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "nvfp4"}):
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **update), None)

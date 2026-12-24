@@ -64,10 +64,11 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity, precision="fp16"):
+    def __init__(self, network, config, weights, capacity, precision="fp16", quant=None):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.heads, self.dim = geometry(config)
         self.work, self.work_numpy = PRECISIONS[precision]
+        self.quant = quant
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
@@ -93,8 +94,12 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.work_constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
+        fp8_matmul = self.quant.matmul(name) if self.quant is not None else None
+        if fp8_matmul is not None:
+            x = fp8_matmul(self.n, x)
+        else:
+            x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
+                self.work_constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
         if name + ".bias" in self.w:
             x = self.binary(x, self.work_constant(self.w[name + ".bias"].reshape(1, -1)))
         return x
@@ -144,14 +149,17 @@ class Graph:
         self.n.mark_output(x)
 
 
-def compile_engine(config, weights, capacity, verbose=False, precision="fp16"):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp16", quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity, precision)
+    if quant is not None:
+        # Kernel names in the plan inspector show that the projections run as FP8 GEMMs.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, capacity, precision, quant)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -175,8 +183,9 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"xlm_roberta_xl does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("xlm_roberta_xl does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(f"xlm_roberta_xl supports quantization none or fp8, got {quantization!r}")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
@@ -216,7 +225,13 @@ def build(request, writer):
             raise ValueError("xlm_roberta_xl added token ID is outside the checkpoint vocabulary")
     weights = load_weights(root, config)
     writer.set_header(family="xlm_roberta_xl", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", compile_engine(config, weights, capacity, request.verbose, request.precision))
+    quant = None
+    if quantization == "fp8":
+        from .quantization import quantize_xlm_roberta_xl
+
+        quant = quantize_xlm_roberta_xl(weights, config, quantization)
+    writer.add_bytes("encoder.plan",
+                     compile_engine(config, weights, capacity, request.verbose, request.precision, quant))
     writer.add_bytes("tokenizer.json", json.dumps(tokenizer, ensure_ascii=False).encode("utf-8"))
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "hidden_size": config["hidden_size"], "max_sequence_length": capacity, "pad_token_id": config["pad_token_id"]})
