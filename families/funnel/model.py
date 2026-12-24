@@ -8,7 +8,8 @@ the attention score terms, the attention-weighted sum, GELU-new and the residual
 The embedding table and its layer norm, the layer-norm statistics, the attention mask, the
 softmax and the pooled mask stay float32. ``--precision fp32`` builds the float32 graph
 (TF32 off). The engine reads int32 IDs and a float32 mask and writes float32 features at
-both precisions.
+both precisions. ``--quantization fp8`` (fp16 only) routes the layer projections through
+FP8 Q/DQ (see quantization.py).
 """
 
 import json
@@ -109,12 +110,18 @@ def relative_positions(length, width):
 
 
 _WORK_TYPES = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
-    """Serialize the token-feature engine with the transformer layers in ``precision``."""
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
+    """Serialize the token-feature engine with the transformer layers in ``precision``.
+
+    ``quant`` (a ``FunnelQuantContext``, fp16 only) routes its projections through FP8 Q/DQ.
+    """
     if precision not in _WORK_TYPES:
         raise ValueError(f"funnel builds fp16 or fp32, not {precision!r}")
+    if quant is not None and precision != "fp16":
+        raise ValueError("funnel FP8 builds the fp16 graph only")
     work, work_np = _WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -122,6 +129,12 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if _DUAL_GEMM_KNOB in getattr(settings, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            settings.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     capacity, width, heads, head_dim = (
         cfg[k] for k in ("max_sequence_length", "d_model", "n_head", "d_head")
     )
@@ -149,8 +162,19 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         return operation(a, b, trt.ElementWiseOperation.PROD)
 
     def linear(source, prefix):
+        matmul = None
+        if quant is not None and prefix in quant.projections:
+
+            def matmul(net, activation):
+                return quant.matmul(net, activation, prefix)
+
         return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias"), work_np
+            network,
+            source,
+            weights[prefix + ".weight"],
+            weights.get(prefix + ".bias"),
+            work_np,
+            matmul=matmul,
         )
 
     def norm(source, prefix):
@@ -313,8 +337,15 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("funnel supports text_to_token_features on TensorRT")
-    if request.precision not in _WORK_TYPES or request.quantization not in (None, "none"):
-        raise NotImplementedError("funnel supports unquantized fp16 or fp32")
+    if request.precision not in _WORK_TYPES:
+        raise NotImplementedError("funnel supports fp16 or fp32")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"funnel supports quantization fp8 or none, got {request.quantization!r}"
+        )
+    if request.quantization == "fp8" and request.precision != "fp16":
+        # FP8 inside the fp32 graph is slower than plain fp16, so FP8 uses the fp16 graph.
+        raise NotImplementedError("funnel quantization=fp8 requires precision=fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -334,6 +365,10 @@ def build(request, writer):
     ):
         raise NotImplementedError("funnel does not support image, video, or decoder-cache options")
     cfg = resolve(request.model_dir, request.max_sequence_length)
+    if request.quantization == "fp8":
+        from .quantization import check_not_quantized
+
+        check_not_quantized(request.model_dir)
     import torch
 
     tensors = torch.load(
@@ -341,7 +376,14 @@ def build(request, writer):
     )
     weights = {key: value.float().numpy() for key, value in tensors.items()}
     writer.set_header(family="funnel", task=request.task, backend=request.backend)
-    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import quantize
+
+        quant = quantize(weights, cfg, "fp8")
+    plan = build_engine(
+        weights, cfg, verbose=request.verbose, precision=request.precision, quant=quant
+    )
     writer.add_bytes("model.plan", plan)
     writer.add_json(
         "runtime.json",

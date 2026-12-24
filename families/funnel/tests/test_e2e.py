@@ -74,6 +74,7 @@ def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
                 FAMILY,
                 manifest["task"],
                 manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=manifest["tensor_parallel_size"],
                 max_sequence_length=manifest["max_sequence_length"],
             )
@@ -93,12 +94,18 @@ def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
             *arguments,
         ]
 
-    for length in (1, 5, 13, 32, 64, 5):
-        ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
-        if length > 1:
-            ids[1] = reference.config.vocab_size - 1
-        if length > 2:
-            ids[2] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+    sequences = case.get("token_ids")
+    if sequences is None:
+        sequences = []
+        for length in (1, 5, 13, 32, 64, 5):
+            ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
+            if length > 1:
+                ids[1] = reference.config.vocab_size - 1
+            if length > 2:
+                ids[2] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+            sequences.append(ids)
+    for ids in sequences:
+        length = len(ids)
         record_evidence("inputs", {"token_ids": ids})
         with evidence_stage("native"):
             completed = subprocess.run(

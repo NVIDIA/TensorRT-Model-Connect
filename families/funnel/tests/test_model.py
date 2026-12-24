@@ -113,6 +113,7 @@ def test_changed_pooling_and_attention_semantics_are_rejected(tmp_path, changes)
         {"task": "text_to_head_scores"},
         {"max_batch_size": 2},
         {"quantization": "fp8"},
+        {"quantization": "nvfp4", "precision": "fp16"},
         {"dynamic_kv_cache": True},
         {"image_height": 224},
     ],
