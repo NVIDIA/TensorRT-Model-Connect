@@ -12,18 +12,22 @@ from .config import Config
 from .tokenizer import tokenizer_config
 from .weights import load_weights
 
+# Build precisions; fp16 is the default (support.py).
+PRECISIONS = ("fp16", "fp32")
+
 if TYPE_CHECKING:
     from tensorrt_model_connect.build import BuildRequest
     from tensorrt_model_connect.bundle_writer import BundleWriter
 
 
 def build(request: BuildRequest, writer: BundleWriter) -> None:
-    if (request.task, request.backend, request.precision) != (
+    if (request.task, request.backend) != (
         "conditional_text_generation",
         "trt",
-        "fp32",
-    ):
-        raise ValueError("FSMT requires conditional_text_generation, the trt backend and FP32")
+    ) or request.precision not in PRECISIONS:
+        raise ValueError(
+            "FSMT requires conditional_text_generation, the trt backend and fp16 or fp32"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("fsmt does not support dynamic_kv_cache")
     if (
@@ -49,8 +53,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     from .graph import build_decoder, build_encoder
 
     writer.set_header(family="fsmt", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", build_encoder(config, weights, request.verbose))
-    writer.add_bytes("engine.plan", build_decoder(config, weights, request.verbose))
+    precision = request.precision
+    writer.add_bytes("encoder.plan", build_encoder(config, weights, request.verbose, precision))
+    writer.add_bytes("engine.plan", build_decoder(config, weights, request.verbose, precision))
     writer.add_json(
         "runtime.json",
         {

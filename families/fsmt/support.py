@@ -9,7 +9,8 @@ from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, V
 _SUPPORT = FamilySupport(
     tasks=("conditional_text_generation",),
     default_task="conditional_text_generation",
-    variants=(Variant("fp32"),),
+    default_precision="fp16",
+    variants=(Variant("fp16"), Variant("fp32")),
 )
 
 

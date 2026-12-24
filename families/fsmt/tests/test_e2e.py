@@ -16,8 +16,28 @@ from tools.variant_coverage import covers_variant
 
 ROOT = Path(__file__).parent
 FAMILY = "fsmt"
-MANIFEST = json.loads((ROOT / "manifests" / "wmt19-en-de.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    path.name: json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+}
+CASES = {
+    case["name"]: (source, case)
+    for source, manifest in MANIFESTS.items()
+    for case in manifest["testcases"]
+}
+# All manifests share one checkpoint and one sequence capacity.
+_SOURCES = {
+    (manifest["hf_id"], manifest["hf_revision"], manifest["max_sequence_length"])
+    for manifest in MANIFESTS.values()
+}
+assert len(_SOURCES) == 1, _SOURCES
+((HF_ID, HF_REVISION, MAX_SEQUENCE_LENGTH),) = _SOURCES
+NAMES = {manifest["name"] for manifest in MANIFESTS.values()}
+
+
+def _variant(source):
+    manifest = MANIFESTS[source]
+    return manifest["precision"], manifest.get("quantization") or "none"
 
 
 def _selector_set(items):
@@ -40,14 +60,16 @@ def pytest_generate_tests(metafunc):
     if "case_name" not in metafunc.fixturenames:
         return
     models, cases = _selection(metafunc.config)
+    variant = getattr(metafunc.function, "trtmc_variant", None)
+    owned = [name for name, (source, _) in CASES.items() if _variant(source) == variant]
     if not models and not cases:
         metafunc.parametrize(
             "case_name",
             [pytest.param(name, marks=pytest.mark.skip(reason="explicit E2E selector required"))
-             for name in CASES],
+             for name in owned],
         )
         return
-    model_names = {FAMILY, MANIFEST["name"], *CASES}
+    model_names = {FAMILY, *NAMES, *CASES}
     if models and not models & model_names and not any(name.startswith("fsmt-") for name in models):
         metafunc.parametrize("case_name", [])
         return
@@ -55,13 +77,13 @@ def pytest_generate_tests(metafunc):
     if unknown:
         raise pytest.UsageError(f"Unknown FSMT E2E selectors: {sorted(unknown)}")
     allowed = [name for name in CASES if not models or models.intersection(
-        {FAMILY, MANIFEST["name"], name}
+        {FAMILY, MANIFESTS[CASES[name][0]]["name"], name}
     )]
     selected = [name for name in allowed if not cases or name in cases]
     excluded = (cases & CASES.keys()) - set(allowed)
     if excluded or (not selected and models & model_names):
         raise pytest.UsageError("The E2E selectors did not select the requested FSMT cases")
-    metafunc.parametrize("case_name", selected)
+    metafunc.parametrize("case_name", [name for name in selected if name in owned])
 
 
 def _required_path(name):
@@ -105,9 +127,9 @@ def checkpoint(tmp_path_factory):
     from families.fsmt.tokenizer import tokenizer_config
 
     directory = Path(snapshot_download(
-        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True,
+        repo_id=HF_ID, revision=HF_REVISION, local_files_only=True,
     ))
-    assert directory.name == MANIFEST["hf_revision"]
+    assert directory.name == HF_REVISION
     runtime = _required_path("TRTMC_RUNTIME_ROOT")
     binary = _required_path("TRTMC_BINARY")
     native_dir = _required_path("TRTMC_NATIVE_BUILD_DIR")
@@ -116,9 +138,9 @@ def checkpoint(tmp_path_factory):
     assert torch.cuda.is_available(), "selected FSMT E2E requires a CUDA GPU"
     output = tmp_path_factory.mktemp("fsmt")
     tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
-    prompts = [_prompt(case)[1] for case in CASES.values()]
+    prompts = sorted({_prompt(case)[1] for _, case in CASES.values()})
     prompts.extend(["I can’t believe it! Mr. Müller paid $5,300.", "<s>Berlin.</s>", "你好，world!", "<pad>"])
-    cfg = Config.from_directory(directory, MANIFEST["max_sequence_length"])
+    cfg = Config.from_directory(directory, MAX_SEQUENCE_LENGTH)
     tokenizer_path = output / "tokenizer.json"
     tokenizer_path.write_text(json.dumps(tokenizer_config(directory, cfg)), encoding="utf-8")
     native = _run_json([native_dir / "test_fsmt_tokenizer", tokenizer_path], runtime, json.dumps({
@@ -139,19 +161,27 @@ def checkpoint(tmp_path_factory):
         "vocab": len(quote_vocabulary), "prompts": [], "tokens": [[4, 5, 6, 7]],
     }))
     assert decoded["text"] == [MosesDetokenizer(lang="de").detokenize(quotes)]
-    bundle = output / MANIFEST["bundle"]
-    build(BuildRequest(
-        model_dir=directory, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
-        backend="trt", precision=MANIFEST["precision"],
-        max_sequence_length=MANIFEST["max_sequence_length"],
-        tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-    ))
-    notice = _run_json([binary, "inspect", bundle], runtime)["sections"]["notices/sacremoses.txt"]
-    with bundle.open("rb") as stream:
-        assert stream.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
-        header_size = int.from_bytes(stream.read(8), "little")
-        stream.seek(header_size + notice["offset"], 1)
-        assert stream.read(notice["length"]) == (ROOT.parent / "NOTICE").read_bytes()
+    bundles = {}
+
+    def bundle(source):
+        if source in bundles:
+            return bundles[source]
+        manifest = MANIFESTS[source]
+        path = output / manifest["bundle"]
+        build(BuildRequest(
+            model_dir=directory, output_path=path, family=FAMILY, task=manifest["task"],
+            backend="trt", precision=manifest["precision"],
+            max_sequence_length=manifest["max_sequence_length"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+        ))
+        notice = _run_json([binary, "inspect", path], runtime)["sections"]["notices/sacremoses.txt"]
+        with path.open("rb") as stream:
+            assert stream.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+            header_size = int.from_bytes(stream.read(8), "little")
+            stream.seek(header_size + notice["offset"], 1)
+            assert stream.read(notice["length"]) == (ROOT.parent / "NOTICE").read_bytes()
+        bundles[source] = path
+        return path
     prior_precision = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     try:
@@ -195,13 +225,27 @@ def _check_translation(tmp_path, label, native, reference):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 def test_fsmt_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+def test_fsmt_fp16_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+def _check_case(case_name, request, tmp_path):
     import torch
-    binary, native_dir, runtime, bundle, reference, tokenizer = request.getfixturevalue("checkpoint")
-    case = CASES[case_name]
+    binary, native_dir, runtime, build_bundle, reference, tokenizer = request.getfixturevalue(
+        "checkpoint"
+    )
+    source_name, case = CASES[case_name]
+    manifest = MANIFESTS[source_name]
+    bundle = build_bundle(source_name)
     path, prompt = _prompt(case)
     count = case["max_new_tokens"]
     record_evidence("inputs", {"prompt": prompt, "source_file": path, "max_new_tokens": count})
-    record_evidence("checkpoint", {key: MANIFEST[key] for key in ("hf_id", "hf_revision", "precision")})
+    record_evidence("checkpoint", {key: manifest[key] for key in ("hf_id", "hf_revision", "precision")})
 
     with evidence_stage("reference"), torch.inference_mode():
         source = tokenizer(prompt, return_tensors="pt").to("cuda")
@@ -225,8 +269,8 @@ def test_fsmt_reference_e2e(case_name, request, tmp_path):
 
     # Reuse one loaded C++ Task, including a changed source profile and mask.
     padded = [1, *input_ids, 1]
-    if case_name == "fsmt-berlin-train":
-        padded.extend([1] * (MANIFEST["max_sequence_length"] - len(padded)))
+    if case["source_file"] == "berlin-train.txt":
+        padded.extend([1] * (manifest["max_sequence_length"] - len(padded)))
     sdk_inputs = tmp_path / "sdk-inputs.json"
     sdk_inputs.write_text(json.dumps([
         {"text": prompt, "max_new_tokens": count},
