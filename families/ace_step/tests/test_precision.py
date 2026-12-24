@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import io
+from pathlib import Path
 
 import ml_dtypes
 import numpy as np
@@ -96,3 +97,32 @@ def test_flow_load_ignores_backup_shards(tmp_path, monkeypatch):
     monkeypatch.setattr(engines, "read_weights", check_weights)
     with pytest.raises(WeightsChecked):
         engines.build_flow(tmp_path, None, 11, False)
+
+
+@pytest.mark.trt
+def test_dit_and_decoder_build_with_tf32(monkeypatch):
+    import tensorrt as trt
+
+    from families.ace_step import engines
+    from families.ace_step.graph import Graph
+
+    graphs = []
+
+    class Recorder(Graph):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            graphs.append(self)
+
+    silence = np.zeros((1, 750, 64), dtype=ml_dtypes.bfloat16)
+    monkeypatch.setattr(engines, "Graph", Recorder)
+    monkeypatch.setattr(engines, "transformer_shards", lambda root: ())
+    monkeypatch.setattr(engines, "read_weights", lambda *paths: {"silence_latent": silence})
+    # The missing weights stop each build at its first projection, after the config is set.
+    with pytest.raises(KeyError):
+        engines.build_flow(Path("unused"), None, 11, False)
+    with pytest.raises(KeyError):
+        engines.build_decoder(Path("unused"), None, False)
+    assert len(graphs) == 2
+    assert all(graph.config.get_flag(trt.BuilderFlag.TF32) for graph in graphs)
+    # Other graphs, such as the conditioner, keep strict FP32 for their FP32 islands.
+    assert not Graph({}, False).config.get_flag(trt.BuilderFlag.TF32)

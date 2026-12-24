@@ -110,6 +110,9 @@ def build_flow(root, section, lyric_length, verbose):
     condition_weights = read_weights(root / "condition_encoder/diffusion_pytorch_model.safetensors")
     silence = _silence_latent(condition_weights)
     g = Graph(weights, verbose)
+    # The FP32 attention matmuls run as TF32: the DiT step is about 1.2x faster, and the
+    # reference itself computes attention in BF16.
+    g.config.set_flag(trt.BuilderFlag.TF32)
     latent = g.net.add_input("latents", FP32, (1, LATENT_FRAMES, ACOUSTIC_CHANNELS))
     sigma = g.net.add_input("sigma", FP32, (1, 1))
     delta = g.net.add_input("delta", FP32, (1, 1, 1))
@@ -203,6 +206,9 @@ def _snake(g, x, name):
 def build_decoder(root, section, verbose):
     weights = read_weights(root / "vae/diffusion_pytorch_model.safetensors")
     g = Graph(weights, verbose)
+    # TF32 convolutions: about 5x faster than strict FP32, and the waveform stays within
+    # cosine 0.9999997 of it.
+    g.config.set_flag(trt.BuilderFlag.TF32)
     latents = g.net.add_input("latents", FP32, (1, LATENT_FRAMES, ACOUSTIC_CHANNELS))
     x = g.reshape(g.transpose(latents, (0, 2, 1)), (1, ACOUSTIC_CHANNELS, 1, LATENT_FRAMES))
     x = _convolve(g, x, "decoder.conv1", pad=3)
