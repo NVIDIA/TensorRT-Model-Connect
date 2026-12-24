@@ -65,13 +65,27 @@ def resolve(root, max_sequence_length=None):
     return dict(cfg, max_sequence_length=maximum)
 
 
-def build_engine(weights, cfg, *, verbose=False):
+# Work types of the engine; norms keep float32 statistics, the output is float32.
+DTYPES = {"fp32": (np.float32, trt.float32), "fp16": (np.float16, trt.float16)}
+
+
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    work, work_trt = DTYPES[precision]
+
+    def constant(shape, values, dtype=None):
+        return g.add_constant(network, shape, values, work if dtype is None else dtype)
+
+    def cast(source, dtype):
+        if source.dtype == dtype:
+            return source
+        return network.add_cast(source, dtype).get_output(0)
+
     maximum, width, heads, kv_heads = (
         cfg["max_sequence_length"],
         cfg["hidden_size"],
@@ -90,10 +104,12 @@ def build_engine(weights, cfg, *, verbose=False):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"])
+        return g.add_linear(network, source, weights[prefix + ".weight"], dtype=work)
 
     def norm(source, prefix=None):
+        # float32 statistics for every work type, as in the reference
         ones = (1,) * len(source.shape)
+        source = cast(source, trt.float32)
         square = multiply(source, source)
         variance = network.add_reduce(
             square, trt.ReduceOperation.AVG, 1 << (len(source.shape) - 1), True
@@ -105,12 +121,10 @@ def build_engine(weights, cfg, *, verbose=False):
         inverse = network.add_elementwise(
             g.add_constant(network, ones, [1.0]), inverse, trt.ElementWiseOperation.DIV
         ).get_output(0)
-        normalized = multiply(source, inverse)
+        normalized = cast(multiply(source, inverse), work_trt)
         if prefix is None:
             return normalized
-        return multiply(
-            normalized, g.add_constant(network, (1, 1, width), weights[prefix + ".weight"])
-        )
+        return multiply(normalized, constant((1, 1, width), weights[prefix + ".weight"]))
 
     def split(source, count):
         layer = network.add_shuffle(source)
@@ -119,11 +133,9 @@ def build_engine(weights, cfg, *, verbose=False):
         return layer.get_output(0)
 
     causal = np.where(
-        np.arange(maximum)[None, :] > np.arange(maximum)[:, None], np.finfo(np.float32).min, 0
-    ).astype(np.float32)
-    mask = network.add_gather(
-        g.add_constant(network, causal.shape, causal), positions, 0
-    ).get_output(0)
+        np.arange(maximum)[None, :] > np.arange(maximum)[:, None], np.finfo(work).min, 0
+    ).astype(work)
+    mask = network.add_gather(constant(causal.shape, causal), positions, 0).get_output(0)
     mask = network.add_gather(mask, positions, 1).get_output(0)
     shape = network.add_cast(network.add_shape(mask).get_output(0), trt.int32).get_output(0)
     dimensions = network.add_concatenation([g.add_constant(network, (2,), [1, 1], np.int32), shape])
@@ -150,9 +162,7 @@ def build_engine(weights, cfg, *, verbose=False):
     angles = np.concatenate([angles, angles], axis=-1)
     rotary = []
     for table in (np.cos(angles), np.sin(angles)):
-        rows = network.add_gather(
-            g.add_constant(network, table.shape, table), positions, 0
-        ).get_output(0)
+        rows = network.add_gather(constant(table.shape, table), positions, 0).get_output(0)
         shuffled = network.add_shuffle(rows)
         shuffled.reshape_dims = (1, 1, -1, head_dim)
         rotary.append(shuffled.get_output(0))
@@ -161,7 +171,7 @@ def build_engine(weights, cfg, *, verbose=False):
     )
     signs = np.concatenate([-np.ones(head_dim // 2), np.ones(head_dim // 2)])
     rotation = g.add_constant(network, (head_dim,), order, np.int32)
-    signs = g.add_constant(network, (1, 1, 1, head_dim), signs)
+    signs = constant((1, 1, 1, head_dim), signs)
     repeated_heads = np.repeat(np.arange(kv_heads, dtype=np.int32), heads // kv_heads)
     repeated_heads = g.add_constant(network, (heads,), repeated_heads, np.int32)
     first = g.add_constant(network, (heads // 2,), np.arange(heads // 2), np.int32)
@@ -175,7 +185,7 @@ def build_engine(weights, cfg, *, verbose=False):
     table = weights["model.embed_tokens.weight"]
     if table.shape != (cfg["vocab_size"], width):
         raise ValueError("diffllama token embeddings disagree with metadata")
-    hidden = network.add_gather(g.add_constant(network, table.shape, table), ids, 0).get_output(0)
+    hidden = network.add_gather(constant(table.shape, table), ids, 0).get_output(0)
     indices = {int(k.split(".")[2]) for k in weights if k.startswith("model.layers.")}
     if indices != set(range(cfg["num_hidden_layers"])):
         raise ValueError("diffllama layer depth disagrees with checkpoint")
@@ -202,7 +212,7 @@ def build_engine(weights, cfg, *, verbose=False):
         ).get_output(0)
         scores = network.add_elementwise(
             scores,
-            g.add_constant(network, (1, 1, 1, 1), np.asarray(math.sqrt(head_dim))),
+            constant((1, 1, 1, 1), np.asarray(math.sqrt(head_dim))),
             trt.ElementWiseOperation.DIV,
         ).get_output(0)
         probabilities = network.add_softmax(g.add_sum(network, scores, mask))
@@ -219,11 +229,9 @@ def build_engine(weights, cfg, *, verbose=False):
         coefficient = np.float32(lambda_1 - lambda_2 + lambda_init)
         left = network.add_gather(context, first, 1).get_output(0)
         right = network.add_gather(context, second, 1).get_output(0)
-        right = multiply(right, g.add_constant(network, (1, 1, 1, 1), coefficient))
+        right = multiply(right, constant((1, 1, 1, 1), coefficient))
         context = network.add_elementwise(left, right, trt.ElementWiseOperation.SUB).get_output(0)
-        context = multiply(
-            norm(context), g.add_constant(network, (1, 1, 1, 1), np.asarray(1 - lambda_init))
-        )
+        context = multiply(norm(context), constant((1, 1, 1, 1), np.asarray(1 - lambda_init)))
         merged = network.add_shuffle(context)
         merged.first_transpose = (0, 2, 1, 3)
         merged.reshape_dims = (0, 0, width)
@@ -233,7 +241,7 @@ def build_engine(weights, cfg, *, verbose=False):
         sigmoid = network.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         inner = multiply(multiply(gate, sigmoid), linear(source, prefix + ".mlp.up_proj"))
         hidden = g.add_sum(network, hidden, linear(inner, prefix + ".mlp.down_proj"))
-    hidden = norm(hidden, "model.norm")
+    hidden = cast(norm(hidden, "model.norm"), trt.float32)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
@@ -245,8 +253,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("diffllama supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("diffllama supports unquantized fp32")
+    if request.precision not in DTYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("diffllama supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -277,7 +285,10 @@ def build(request, writer):
         ).items()
     }
     writer.set_header(family="diffllama", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+    )
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},

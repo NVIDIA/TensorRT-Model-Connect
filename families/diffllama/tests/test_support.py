@@ -12,5 +12,5 @@ def test_diffllama_resolves_without_claiming_cached_generation():
     family, support = resolve_family(metadata)
     assert family == "diffllama"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(dict(metadata.config, model_type="llama"), {})) is None
