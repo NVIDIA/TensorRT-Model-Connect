@@ -9,6 +9,7 @@ import numpy as np
 from safetensors.numpy import load_file
 import tensorrt as trt
 from .graph import Graph
+from .quantization import make_quant_context
 
 
 def rotate(g, x, cos, sin, tokens, heads, dim):
@@ -147,6 +148,7 @@ def compile_engine(
     debug=False,
     verbose=False,
     precision="fp32",
+    quant=None,
 ):
     if precision not in WORK_TYPES:
         raise ValueError(f"colqwen2 has no {precision} build")
@@ -156,7 +158,10 @@ def compile_engine(
     opts = builder.create_builder_config()
     opts.builder_optimization_level = 3
     opts.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(n, weights, WORK_TYPES[precision])
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        opts.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    g = Graph(n, weights, WORK_TYPES[precision], quant)
     if mode == "vision":
         vision(g, config, image_size, debug)
     elif mode == "text":
@@ -199,8 +204,10 @@ def build(request, writer):
         raise ValueError("colqwen2 requires a 128-token profile")
     if request.image_height not in (None, 224) or request.image_width not in (None, 224):
         raise ValueError("colqwen2 requires 224x224 images")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("colqwen2 does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("colqwen2 supports quantization fp8 or none")
+    if request.quantization == "fp8" and request.precision != "bf16":
+        raise NotImplementedError("colqwen2 FP8 builds with precision bf16")
     from transformers import ColQwen2Config, ColQwen2Processor
 
     root = Path(request.model_dir)
@@ -229,6 +236,9 @@ def build(request, writer):
     ):
         raise ValueError("colqwen2 unsupported image processor")
     weights = load_weights(root)
+    # fp8: the decoder projections are quantized from the original checkpoint while the graph
+    # is built, with the stored activation scales. FP8 weights are never stored.
+    quant = make_quant_context(weights, c, "fp8") if request.quantization == "fp8" else None
     writer.set_header(family="colqwen2", task=request.task, backend=request.backend)
     for mode in ("vision", "text"):
         writer.add_bytes(
@@ -239,6 +249,7 @@ def build(request, writer):
                 mode,
                 verbose=request.verbose,
                 precision=request.precision,
+                quant=quant,
             ),
         )
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
