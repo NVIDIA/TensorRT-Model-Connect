@@ -27,7 +27,9 @@ def latent_shape(frames: int, height: int, width: int) -> tuple[int, ...]:
     return 1, 4, frames // 4, height // 8, width // 8
 
 
-def _write_plan(writer, root, section, precision, define, verbose, optimization_level=1):
+def _write_plan(
+    writer, root, section, precision, define, verbose, optimization_level=1, configure=None
+):
     import tensorrt as trt
 
     from .checkpoint import SafetensorsDirectory
@@ -43,6 +45,8 @@ def _write_plan(writer, root, section, precision, define, verbose, optimization_
     graph = Graph(network, precision)
     weights = SafetensorsDirectory(root)
     try:
+        if configure is not None:
+            configure(config, weights)
         define(graph, weights)
         plan = builder.build_serialized_network(network, config)
         if plan is None:
@@ -62,7 +66,7 @@ def build(request, writer) -> None:
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8", "nvfp4")
         or request.fp32_layers
         or request.mtp_seq_len is not None
     ):
@@ -89,17 +93,31 @@ def build(request, writer) -> None:
     writer.set_header(family="allegro", task=request.task, backend=request.backend)
     writer.add_json("runtime.json", {"frames": frames, "height": height, "width": width})
     writer.add_bytes("tokenizer.json", tokenizer_json(root, 32128))
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    quant = None
+
+    def configure_transformer(config, weights):
+        nonlocal quant
+        if quantization is not None:
+            from .quantization import transformer_quantization
+
+            quant = transformer_quantization(weights, quantization)
+            quant.configure(config)
+
     # The VAE decoder runs once per tile (75 tiles at the default geometry); BF16 at
     # optimization level 3 decodes a tile 3.5x faster than FP32 at level 1.
     components = (
-        ("text_encoder", "fp32", build_text_encoder_network, 1),
+        ("text_encoder", "fp32", build_text_encoder_network, 1, None),
         (
             "transformer",
             "bf16",
-            lambda graph, weights: build_transformer_network(graph, weights, shape),
+            lambda graph, weights: build_transformer_network(graph, weights, shape, quant),
             1,
+            configure_transformer,
         ),
-        ("vae", "bf16", build_vae_decoder_network, 3),
+        ("vae", "bf16", build_vae_decoder_network, 3, None),
     )
-    for section, precision, define, level in components:
-        _write_plan(writer, root / section, section, precision, define, request.verbose, level)
+    for section, precision, define, level, configure in components:
+        _write_plan(
+            writer, root / section, section, precision, define, request.verbose, level, configure
+        )

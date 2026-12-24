@@ -186,6 +186,7 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
             image_width=manifest["image_width"],
             video_num_frames=manifest["video_num_frames"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
 
@@ -687,12 +688,20 @@ def test_e2e(case_name, tmp_path, request):
     record_evidence(
         "reference", {"text": f"Diffusers generated {shape[0]} frames.", "video": reference_file}
     )
+    # A quantized transformer (manifest ``quantization``) sets its own DiT and replay bounds.
+    dit_limit = case.get("dit_nrmse_max", 5e-3)
     checks = [
         _check("t5_nrmse", "T5 matched-tensor NRMSE", t5, "<=", 1e-4),
-        _check("dit_nrmse", "DiT worst single-step NRMSE", dit, "<=", 5e-3),
+        _check("dit_nrmse", "DiT worst single-step NRMSE", dit, "<=", dit_limit),
         # The BF16 VAE decoder against the Diffusers FP32 decoder (FP32 engine: about 1e-6).
         _check("vae_nrmse", "VAE matched-tile NRMSE", vae, "<=", 2e-2),
-        _check("short_psnr", "Two-step replay tile PSNR (dB)", short_psnr, ">=", 25.0),
+        _check(
+            "short_psnr",
+            "Two-step replay tile PSNR (dB)",
+            short_psnr,
+            ">=",
+            case.get("short_psnr_min", 25.0),
+        ),
         _check(
             "tokenizer_parity",
             "Exact tokenizer parity cases",
@@ -733,5 +742,5 @@ def test_e2e(case_name, tmp_path, request):
         },
     )
     assert tokenizer_passed, f"Native tokenizer parity failed: {tokenizer_details}"
-    assert t5 < 1e-4 and dit < 5e-3 and vae < 2e-2
+    assert t5 < 1e-4 and dit < dit_limit and vae < 2e-2
     assert all(row["passed"] for row in checks), [row for row in checks if not row["passed"]]

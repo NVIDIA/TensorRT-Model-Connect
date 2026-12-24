@@ -51,7 +51,8 @@ def transformer_tensors():
     return shapes
 
 
-def build_transformer_network(graph, weights, latent_shape):
+def build_transformer_network(graph, weights, latent_shape, quant_ctx=None):
+    """Build the denoiser; ``quant_ctx`` (``quantization.QuantContext``) makes its projections FP8."""
     import tensorrt as trt
 
     weights.require_tensors(transformer_tensors(), dtype="BF16")
@@ -65,6 +66,10 @@ def build_transformer_network(graph, weights, latent_shape):
     time = network.add_input("timestep_embedding", trt.float32, (1, 1, 256))
 
     def linear(x, path, dtype=None):
+        if quant_ctx is not None and quant_ctx.quantized(path):
+            return quant_ctx.linear(
+                graph, x, weights[f"{path}.weight"], weights[f"{path}.bias"], path
+            )
         return graph.linear(x, weights[f"{path}.weight"], weights[f"{path}.bias"], dtype=dtype)
 
     def quant(x):
