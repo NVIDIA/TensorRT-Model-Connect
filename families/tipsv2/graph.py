@@ -210,18 +210,23 @@ def add_layer_norm(network, inp, gamma, beta, eps):
     return restore_dtype(network, clamp_to_finite(network, affine, narrow), original)
 
 
-def add_linear(network, inp, weight, bias=None, dtype=np.float32):
+def add_linear(network, inp, weight, bias=None, dtype=np.float32, *, matmul=None):
     """``y = x @ W^T + b``, matching ``torch.nn.Linear``'s weight layout.
 
     The weight and the bias are handed over as the checkpoint stores them; `add_constant` is what
-    narrows them, so its overflow check sees values that are still finite.
+    narrows them, so its overflow check sees values that are still finite. ``matmul``
+    (``(network, input) -> output``) replaces the matrix product, which is how an FP8 projection
+    takes its place; the bias is added the same way either way.
     """
     rank = len(inp.shape)
-    weight = np.asarray(weight)
-    shape = (1,) * (rank - 2) + tuple(weight.shape)
-    constant = add_constant(network, shape, weight, dtype=dtype, what="a linear weight")
-    out = network.add_matrix_multiply(inp, trt.MatrixOperation.NONE, constant,
-                                      trt.MatrixOperation.TRANSPOSE).get_output(0)
+    if matmul is not None:
+        out = matmul(network, inp)
+    else:
+        weight = np.asarray(weight)
+        shape = (1,) * (rank - 2) + tuple(weight.shape)
+        constant = add_constant(network, shape, weight, dtype=dtype, what="a linear weight")
+        out = network.add_matrix_multiply(inp, trt.MatrixOperation.NONE, constant,
+                                          trt.MatrixOperation.TRANSPOSE).get_output(0)
     if bias is None:
         return out
     bias = np.asarray(bias)

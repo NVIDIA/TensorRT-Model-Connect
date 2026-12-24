@@ -103,9 +103,17 @@ def _layer_scaled(network, branch, gamma, width, *, dtype):
     return g.add_prod(network, branch, g.add_constant(network, (1, width), gamma, dtype=dtype))
 
 
-def build_vision_tower(network, pixel_values, weights, cfg, *, dtype=np.float32):
-    """``[1, 3, H, W]`` pixels to the unnormalised class embedding ``[width]``."""
+def build_vision_tower(network, pixel_values, weights, cfg, *, dtype=np.float32, quant=None):
+    """``[1, 3, H, W]`` pixels to the unnormalised class embedding ``[width]``.
+
+    ``quant`` (a ``quantization.TipsQuantContext``) makes the block projections FP8.
+    """
     width = cfg["hidden_size"]
+
+    def linear(source, name, weight, bias):
+        matmul = None if quant is None else quant.matmul(name, weight)
+        return g.add_linear(network, source, weight, bias, dtype=dtype, matmul=matmul)
+
     hidden = _embed_tokens(network, pixel_values, weights, cfg, dtype=dtype)
 
     for index in range(cfg["num_layers"]):
@@ -116,23 +124,23 @@ def build_vision_tower(network, pixel_values, weights, cfg, *, dtype=np.float32)
                                   weights[f"{layer}.norm1.bias"], cfg["eps"])
         attention = g.add_attention(
             network,
-            g.add_linear(network, normed, q_w, q_b, dtype=dtype),
-            g.add_linear(network, normed, k_w, k_b, dtype=dtype),
-            g.add_linear(network, normed, v_w, v_b, dtype=dtype),
+            linear(normed, f"{layer}.attn.qkv", q_w, q_b),
+            linear(normed, f"{layer}.attn.qkv", k_w, k_b),
+            linear(normed, f"{layer}.attn.qkv", v_w, v_b),
             num_heads=cfg["num_heads"], head_dim=cfg["head_dim"], dtype=dtype)
-        attention = g.add_linear(network, attention, weights[f"{layer}.attn.proj.weight"],
-                                 weights[f"{layer}.attn.proj.bias"], dtype=dtype)
+        attention = linear(attention, f"{layer}.attn.proj", weights[f"{layer}.attn.proj.weight"],
+                           weights[f"{layer}.attn.proj.bias"])
         attention = _layer_scaled(network, attention, weights[f"{layer}.ls1.gamma"], width,
                                   dtype=dtype)
         hidden = g.add_residual(network, hidden, attention, dtype)
 
         normed = g.add_layer_norm(network, hidden, weights[f"{layer}.norm2.weight"],
                                   weights[f"{layer}.norm2.bias"], cfg["eps"])
-        inner = g.add_linear(network, normed, weights[f"{layer}.mlp.fc1.weight"],
-                             weights[f"{layer}.mlp.fc1.bias"], dtype=dtype)
+        inner = linear(normed, f"{layer}.mlp.fc1", weights[f"{layer}.mlp.fc1.weight"],
+                       weights[f"{layer}.mlp.fc1.bias"])
         inner = g.add_gelu_exact(network, inner, dtype=dtype)
-        inner = g.add_linear(network, inner, weights[f"{layer}.mlp.fc2.weight"],
-                             weights[f"{layer}.mlp.fc2.bias"], dtype=dtype)
+        inner = linear(inner, f"{layer}.mlp.fc2", weights[f"{layer}.mlp.fc2.weight"],
+                       weights[f"{layer}.mlp.fc2.bias"])
         inner = _layer_scaled(network, inner, weights[f"{layer}.ls2.gamma"], width, dtype=dtype)
         hidden = g.add_residual(network, hidden, inner, dtype)
         if int(hidden.shape[-1]) != width:

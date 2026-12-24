@@ -181,15 +181,19 @@ def _serialize(builder, network, config, what: str) -> bytes:
     return bytes(plan)
 
 
-def build_vision_engine(weights, cfg, work_np, *, verbose: bool = False) -> bytes:
+def build_vision_engine(weights, cfg, work_np, *, verbose: bool = False, quant=None) -> bytes:
+    """``quant`` (a ``quantization.TipsQuantContext``) makes the block projections FP8."""
     builder, network, config = _builder(verbose)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     size = cfg["vision"]["image_size"]
     # Float32 whatever the engine computes in: the runtime hands over the preprocessed pixels in
     # one dtype, so the bundle's input contract does not change with the build precision. The
     # tower casts to its own dtype before the patch convolution.
     source = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
     embeds = vision_builder.build_vision_tower(network, source, weights, cfg["vision"],
-                                               dtype=work_np)
+                                               dtype=work_np, quant=quant)
     embeds.name = "image_embeds"
     network.mark_output(embeds)
     return _serialize(builder, network, config, "vision")
@@ -221,9 +225,9 @@ def build(request, writer) -> None:
         raise NotImplementedError("tipsv2 does not support context parallelism")
     if request.video_num_frames is not None:
         raise NotImplementedError("tipsv2 does not support video_num_frames")
-    if request.quantization not in {None, "none"}:
+    if request.quantization not in {None, "none", "fp8"}:
         raise NotImplementedError(
-            f"tipsv2 supports no quantization; got {request.quantization!r}")
+            f"tipsv2 supports fp8 quantization or none; got {request.quantization!r}")
     if request.fp32_layers:
         raise NotImplementedError("tipsv2 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -236,6 +240,9 @@ def build(request, writer) -> None:
         raise NotImplementedError(
             f"tipsv2 builds {' or '.join(sorted(_PRECISIONS))}; {precision} is not qualified")
     work_np = _PRECISIONS[precision]
+    if request.quantization == "fp8" and precision != "fp16":
+        # The FP8 scales and the measurements are for the fp16 graph.
+        raise ValueError(f"tipsv2 fp8 builds fp16 only; got precision {precision}")
 
     model_dir = Path(request.model_dir)
     # Header first, tensors second. `config.resolve` reads shapes and nothing else, so the whole
@@ -280,9 +287,17 @@ def build(request, writer) -> None:
             f"tipsv2 tokenizer has {len(asset.pieces)} pieces but the embedding table has "
             f"{text['vocab_size']} rows")
 
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context, scale_key
+
+        # Only the vision tower: the text engine runs 64 rows, too few for FP8 GEMMs to pay.
+        quant = make_quant_context(weights, scale_key(vision), vision["num_layers"], "fp8")
+
     writer.set_header(family="tipsv2", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan",
-                     build_vision_engine(weights, cfg, work_np, verbose=bool(request.verbose)))
+                     build_vision_engine(weights, cfg, work_np, verbose=bool(request.verbose),
+                                         quant=quant))
     writer.add_bytes("text.plan",
                      build_text_engine(weights, cfg, work_np, verbose=bool(request.verbose)))
     writer.add_bytes("tokenizer.spm", tokenizer_asset)
