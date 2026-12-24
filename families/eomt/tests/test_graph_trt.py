@@ -131,7 +131,7 @@ def test_synthetic_trt_graph_matches_pytorch_reference(
             for k, v in ref_model.state_dict().items()
             if k != "criterion.empty_weight"
         }
-        plan = _build_engine(weights, eomt_cfg, verbose=False)
+        plan = _build_engine(weights, eomt_cfg, verbose=False, precision="fp32")
 
         rng = np.random.default_rng(123)
         pixel_values = rng.standard_normal((1, 3, 32, 32)).astype(np.float32)

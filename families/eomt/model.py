@@ -3,11 +3,11 @@
 
 """Build an EoMT semantic-segmentation bundle.
 
-One float32 strongly typed TensorRT engine maps the preprocessed padded square image to the
-per-class semantic scores computed before unpadding and the final resize to the original image
-resolution. The native runtime owns the fast-processor preprocessing (aspect-preserving uint8
-antialiased bilinear resize, bottom-right zero padding, fused normalization), unpadding, bilinear
-resize to the original resolution, and argmax.
+One strongly typed TensorRT engine (fp16 by default, or fp32; float32 input and output) maps the
+preprocessed padded square image to the per-class semantic scores computed before unpadding and
+the final resize to the original image resolution. The native runtime owns the fast-processor
+preprocessing (aspect-preserving uint8 antialiased bilinear resize, bottom-right zero padding,
+fused normalization), unpadding, bilinear resize to the original resolution, and argmax.
 """
 
 from __future__ import annotations
@@ -20,8 +20,12 @@ from .config import EomtConfig
 
 _TASK = "image_to_semantic_segmentation"
 
+# Build precisions. fp16 (the default) keeps float32 engine I/O, embeddings, the residual stream,
+# layer-norm statistics, the attention mask and the score composition (graph.py).
+PRECISIONS = ("fp16", "fp32")
 
-def _build_engine(weights, config: EomtConfig, *, verbose: bool) -> bytes:
+
+def _build_engine(weights, config: EomtConfig, *, verbose: bool, precision: str = "fp16") -> bytes:
     import tensorrt as trt
 
     from .graph import build_network
@@ -33,7 +37,8 @@ def _build_engine(weights, config: EomtConfig, *, verbose: bool) -> bytes:
         "pixel_values", trt.float32, (1, 3, config.image_size, config.image_size)
     )
     # Keep GraphBuilder alive until serialization finishes so every trt.Weights buffer stays valid.
-    graph_holder, scores = build_network(network, pixels, weights, config)
+    work = {"fp16": trt.float16, "fp32": trt.float32}[precision]
+    graph_holder, scores = build_network(network, pixels, weights, config, work)
     scores.name = "semantic_scores"
     network.mark_output(scores)
 
@@ -55,10 +60,8 @@ def build(request, writer) -> None:
     if request.backend != "trt":
         raise ValueError("eomt supports only backend=trt")
     precision = str(request.precision).lower()
-    if precision != "fp32":
-        raise ValueError(
-            f"eomt builds the float32 checkpoint at fp32 only, got precision={precision}"
-        )
+    if precision not in PRECISIONS:
+        raise ValueError(f"eomt builds fp16 or fp32, got precision={precision}")
     if request.quantization not in {None, "none"}:
         raise NotImplementedError("eomt does not support quantization")
     if request.fp32_layers:
@@ -92,7 +95,10 @@ def build(request, writer) -> None:
                 f"{name}={value} is not supported"
             )
     plan = _build_engine(
-        weights_module.load(model_dir, config), config, verbose=bool(request.verbose)
+        weights_module.load(model_dir, config),
+        config,
+        verbose=bool(request.verbose),
+        precision=precision,
     )
 
     writer.set_header(family="eomt", task=request.task, backend=request.backend)

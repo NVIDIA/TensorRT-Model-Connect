@@ -277,8 +277,8 @@ def _request(model_dir: Path, **overrides):
     [
         ({"task": "image_to_boxes"}, ValueError),
         ({"backend": "rtx"}, ValueError),
-        ({"precision": "fp16"}, ValueError),
         ({"precision": "bf16"}, ValueError),
+        ({"precision": "int8"}, ValueError),
         ({"quantization": "fp8"}, NotImplementedError),
         ({"fp32_layers": ("layer0",)}, NotImplementedError),
         ({"max_batch_size": 2}, NotImplementedError),

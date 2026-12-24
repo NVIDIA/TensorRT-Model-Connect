@@ -29,8 +29,8 @@ def test_checkpoint_identity_selects_semantic_segmentation(model_type, architect
     assert support is not None
     assert support.tasks == ("image_to_semantic_segmentation",)
     assert support.default_task == "image_to_semantic_segmentation"
-    assert support.default_precision == "fp32"
-    assert support.variants == (Variant(precision="fp32"),)
+    assert support.default_precision == "fp16"
+    assert support.variants == (Variant(precision="fp16"), Variant(precision="fp32"))
 
 
 def test_related_segmentation_checkpoints_are_not_claimed():
