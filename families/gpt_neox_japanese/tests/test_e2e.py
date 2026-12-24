@@ -79,6 +79,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             manifest["precision"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
             max_sequence_length=manifest["max_sequence_length"],
+            quantization=manifest.get("quantization"),
         )
     )
     torch.set_num_threads(4)
