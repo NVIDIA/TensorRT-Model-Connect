@@ -6,4 +6,3 @@ absolute:
     request:
       max_new_tokens: 32
       use_chat_template: false
-      enable_thinking: null

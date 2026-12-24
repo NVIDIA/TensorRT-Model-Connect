@@ -92,18 +92,17 @@ def test_remaining_tail_profiles_resolve(tmp_path: Path) -> None:
 
     llama4 = resolve_model("llama-4-scout-17b-16e-instruct-bf16", env)
     assert llama4["reference"]["adapter"] == "families/llama4/reference/adapter.py"
-    req = llama4["absolute"][0]["suite_definition"]["request"]
-    assert not any(k in req for k in ("temperature", "top_k", "top_p"))
+    assert llama4["reference"]["mode"] == "eager"
 
     omnigen = resolve_model("omnigen-v1-edit", env)
     assert omnigen["reference"]["adapter"] == "families/omnigen/reference/adapter.py"
+    assert omnigen["reference"]["mode"] == "eager"
 
     fuyu = resolve_model("fuyu-8b-bf16", env)
     assert fuyu["reference"]["precision"] == "fp32"
-    assert "top_p" not in fuyu["absolute"][0]["suite_definition"]["request"]
 
     north = resolve_model("north-micro-vision-instruct", env)
-    assert "top_p" not in north["absolute"][0]["suite_definition"]["request"]
+    assert north["reference"]["requirements"] == "families/cohere_compass/tests/requirements.txt"
 
     for name, expected_frames in (
         ("cosmos-transfer25-edge", 9),

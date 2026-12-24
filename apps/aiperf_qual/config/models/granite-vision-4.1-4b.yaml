@@ -8,4 +8,4 @@ reference:
 absolute:
   - name: ocrbench
     letterbox: {image: [384, 384]}
-    request: {enable_thinking: null, temperature: 1.0, top_k: 1, top_p: 1.0}
+    request: {temperature: 1.0, top_k: 1, top_p: 1.0}

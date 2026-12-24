@@ -12,7 +12,9 @@ REPO = Path(__file__).resolve().parents[3]
 
 
 def _env(tmp_path: Path) -> Environment:
-    return Environment({"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)})
+    return Environment(
+        {"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)}
+    )
 
 
 def test_family_reference_adapter_configs_resolve_cleanly(tmp_path):
@@ -41,11 +43,20 @@ def test_family_reference_adapter_configs_resolve_cleanly(tmp_path):
         "temperature": 0.0,
         "top_k": 1,
         "top_p": 1.0,
+        "enable_thinking": False,
     }
 
     for prof, adp, req in (
-        ("pp-ocrv6-medium-rec-fp32", "families/pp_ocrv6_rec/reference/adapter.py", "families/pp_ocrv6_rec/requirements.txt"),
-        ("pp-ocrv6-tiny-rec", "families/pp_ocrv6_tiny_rec/reference/adapter.py", "families/pp_ocrv6_tiny_rec/tests/requirements.txt"),
+        (
+            "pp-ocrv6-medium-rec-fp32",
+            "families/pp_ocrv6_rec/reference/adapter.py",
+            "families/pp_ocrv6_rec/requirements.txt",
+        ),
+        (
+            "pp-ocrv6-tiny-rec",
+            "families/pp_ocrv6_tiny_rec/reference/adapter.py",
+            "families/pp_ocrv6_tiny_rec/tests/requirements.txt",
+        ),
     ):
         m = resolve_model(prof, env)
         assert m["reference"]["adapter"] == adp
