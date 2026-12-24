@@ -5399,11 +5399,10 @@ Json run_generate(const trtmc::Model& model, const Json& request, const Timing& 
                 "the selected image-text Task always applies its chat template; "
                 "use_chat_template false is not supported");
         const auto config =
-            templated
-                ? sdk_config(request, fields, {"prompt", "image_path", "use_chat_template"},
-                             /*allow_noop_text_controls=*/true)
-                : sdk_config(request, fields, {"prompt", "image_path"},
-                             /*allow_noop_text_controls=*/true);
+            templated ? sdk_config(request, fields, {"prompt", "image_path", "use_chat_template"},
+                                   /*allow_noop_text_controls=*/true)
+                      : sdk_config(request, fields, {"prompt", "image_path"},
+                                   /*allow_noop_text_controls=*/true);
         const auto path = request.at("image_path").get<std::string>();
         std::optional<Image> cached;
         if (!timing.asset_loading_included)
