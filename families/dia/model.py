@@ -12,6 +12,7 @@ import tensorrt as trt
 
 from .graph import Graph
 from .codec import Graph as CodecGraph
+from .quantization import make_quant_context
 
 # Work types of the encoder and decoder engines. The DAC codec always runs in float32.
 DTYPES = {"fp32": np.float32, "fp16": np.float16}
@@ -163,6 +164,7 @@ def compile_engine(
     debug=False,
     verbose=False,
     precision="fp32",
+    quant=None,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -170,7 +172,9 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights, DTYPES[precision])
+    if quant is not None and quant.has_fp8_weights:
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    g = Graph(network, weights, DTYPES[precision], quant)
     if mode == "encoder":
         encoder(g, config, text_capacity, debug)
     elif mode == "decoder":
@@ -233,12 +237,12 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("dia supports one utterance without parallel sharding")
-    if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
-        or request.mtp_seq_len is not None
-    ):
-        raise NotImplementedError("dia does not support quantization, precision overrides or MTP")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"dia supports quantization fp8 or none; got {request.quantization!r}"
+        )
+    if request.fp32_layers or request.mtp_seq_len is not None:
+        raise NotImplementedError("dia does not support precision overrides or MTP")
     if (
         request.image_height is not None
         or request.image_width is not None
@@ -292,10 +296,14 @@ def build(request, writer):
         raise ValueError("dia requires its byte tokenizer")
     writer.set_header(family="dia", task=request.task, backend=request.backend)
     weights = load_weights(root)
+    # fp8: the projections are quantized from the original checkpoint while the graph is built
+    quant = make_quant_context(weights, c, "fp8") if request.quantization == "fp8" else None
     for mode in ("encoder", "decoder"):
         writer.add_bytes(
             mode + ".plan",
-            compile_engine(weights, c, mode, verbose=request.verbose, precision=request.precision),
+            compile_engine(
+                weights, c, mode, verbose=request.verbose, precision=request.precision, quant=quant
+            ),
         )
     writer.add_bytes(
         "codec.plan",

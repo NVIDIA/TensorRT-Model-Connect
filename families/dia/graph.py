@@ -7,12 +7,14 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights, dtype=np.float32):
+    def __init__(self, network, weights, dtype=np.float32, quant=None):
         self.n = network
         self.w = weights
         self.storage = []
         # Work type of the constants and activations (float32 or float16).
         self.dtype = np.dtype(dtype)
+        # Optional FP8 context (see quantization.py) for the projections it names.
+        self.quant = quant
 
     def weight(self, name):
         if name not in self.w:
@@ -87,10 +89,13 @@ class Graph:
 
     def linear(self, x, name, bias=True):
         weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if self.quant is not None and self.quant.should_quantize(name):
+            y = self.quant.matmul(self.n, x, name, weight)
+        else:
+            w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         if bias:
             y = self.add(
                 y,

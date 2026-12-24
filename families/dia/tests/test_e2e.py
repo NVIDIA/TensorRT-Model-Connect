@@ -4,14 +4,18 @@
 
 The float32 case requires the exact upstream codebook tokens and waveform. Greedy decoding
 amplifies any rounding difference over the following steps, so a case with
-``min_teacher_forced_top1`` (the fp16 build) checks the decoder teacher-forced instead:
+``min_teacher_forced_top1`` (fp16 and FP8 builds) checks the decoder teacher-forced instead:
 the bundle's encoder and decoder engines read the upstream token sequence of every prompt,
 and at every generated step and codebook the engine's most likely token must agree with the
 upstream one (share of agreements at least ``min_teacher_forced_top1``) and the mean KL
 divergence of the engine's distribution from the upstream one must stay at most
 ``max_teacher_forced_kl``. The native requests must still be valid, repeatable speech.
-Measured on B200 and B300 (TensorRT 11.5) over the manifest prompts, fp16 (bounds 0.98,
-5e-4): top-1 agreement 0.9967 to 0.9984, KL at most 5.1e-5.
+Measured on B200 and B300 (TensorRT 11.5), worst case over the manifest prompts:
+
+- fp16 (bounds 0.98, 5e-4): top-1 agreement 0.9967 to 0.9984, KL at most 5.1e-5.
+- FP8 (bounds 0.93, 0.04): top-1 agreement 0.9739 to 0.9869, KL at most 0.0096. Builds
+  with activation scales x0.3 give 0.645 to 0.662 (KL 1.07 to 1.09) and x0.1 give 0.155 to
+  0.190 (KL 3.6 to 3.7); both fail.
 """
 
 import gc
