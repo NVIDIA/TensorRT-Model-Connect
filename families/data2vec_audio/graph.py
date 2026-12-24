@@ -41,12 +41,15 @@ def _numpy_type(tensor):
     return np.float16 if tensor.dtype == trt.float16 else np.float32
 
 
-def _linear(network, tensor, weights, name):
+def _linear(network, tensor, weights, name, quant=None, short=None):
     dtype = _numpy_type(tensor)
-    product = network.add_matrix_multiply(
-        tensor, trt.MatrixOperation.NONE,
-        _constant(network, weights[name + ".weight"], dtype), trt.MatrixOperation.TRANSPOSE,
-    ).get_output(0)
+    if quant is not None and quant.should_quantize(short):
+        product = quant.matmul(network, tensor, weights[name + ".weight"], short)
+    else:
+        product = network.add_matrix_multiply(
+            tensor, trt.MatrixOperation.NONE,
+            _constant(network, weights[name + ".weight"], dtype), trt.MatrixOperation.TRANSPOSE,
+        ).get_output(0)
     return _sum(network, product, _constant(network, weights[name + ".bias"][None, :], dtype))
 
 
@@ -109,11 +112,11 @@ def _positional(network, rows, weights):
     return _sum(network, rows, _to_rows(network, position, c.WIDTH))
 
 
-def _attention(network, tensor, weights, name):
+def _attention(network, tensor, weights, name, quant=None, short=None):
     head_dim = c.WIDTH // c.HEADS
     projections = []
-    for projection in ("q_proj", "k_proj", "v_proj"):
-        heads = network.add_shuffle(_linear(network, tensor, weights, name + projection))
+    for projection, stem in (("q_proj", "q"), ("k_proj", "k"), ("v_proj", "v")):
+        heads = network.add_shuffle(_linear(network, tensor, weights, name + projection, quant, f"{short}.{stem}"))
         heads.reshape_dims = (-1, c.HEADS, head_dim)
         heads.second_transpose = (1, 0, 2)
         projections.append(heads.get_output(0))
@@ -133,10 +136,10 @@ def _attention(network, tensor, weights, name):
     merge = network.add_shuffle(context)
     merge.first_transpose = (1, 0, 2)
     merge.reshape_dims = (-1, c.WIDTH)
-    return _linear(network, merge.get_output(0), weights, name + "out_proj")
+    return _linear(network, merge.get_output(0), weights, name + "out_proj", quant, f"{short}.o")
 
 
-def forward(network, waveform, weights, precision="fp32"):
+def forward(network, waveform, weights, precision="fp32", quant=None):
     """fp32 waveform ``[1, 1, 1, samples]`` to fp32 CTC logits ``[frames, vocab]``."""
     work_type, _ = WORK_TYPES[precision]
     features = _cast(network, waveform, work_type)
@@ -152,9 +155,11 @@ def forward(network, waveform, weights, precision="fp32"):
     rows = _norm(network, _positional(network, rows, weights), 1, weights, c.PREFIX + "encoder.layer_norm")
     for index in range(c.BLOCKS):
         name = f"{c.PREFIX}encoder.layers.{index}."
-        attended = _attention(network, rows, weights, name + "attention.")
+        short = f"layer.{index}"
+        attended = _attention(network, rows, weights, name + "attention.", quant, short)
         rows = _norm(network, _sum(network, rows, attended), 1, weights, name + "layer_norm")
-        hidden = _gelu(network, _linear(network, rows, weights, name + "feed_forward.intermediate_dense"))
-        hidden = _linear(network, hidden, weights, name + "feed_forward.output_dense")
+        hidden = _linear(network, rows, weights, name + "feed_forward.intermediate_dense", quant, short + ".fc1")
+        hidden = _linear(network, _gelu(network, hidden), weights, name + "feed_forward.output_dense", quant,
+                         short + ".fc2")
         rows = _norm(network, _sum(network, rows, hidden), 1, weights, name + "final_layer_norm")
     return _cast(network, _linear(network, rows, weights, "lm_head"), trt.float32)

@@ -33,7 +33,7 @@ def load_weights(model_dir):
     return weights
 
 
-def build_engine(weights, max_samples, verbose, precision="fp32"):
+def build_engine(weights, max_samples, verbose, precision="fp32", quant=None):
     import ml_dtypes  # noqa: F401
     import tensorrt as trt
 
@@ -46,8 +46,10 @@ def build_engine(weights, max_samples, verbose, precision="fp32"):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if quant is not None:
+        quant.configure(config)
     audio = network.add_input("audio", trt.float32, (1, 1, 1, -1))
-    logits = graph.forward(network, audio, weights, precision)
+    logits = graph.forward(network, audio, weights, precision, quant)
     logits.name = "logits"
     network.mark_output(logits)
 
@@ -76,11 +78,17 @@ def build(request, writer):
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("data2vec_audio does not support max_prefill_tokens")
     if (
-        request.fp32_layers or request.quantization not in (None, "none")
+        request.fp32_layers
         or request.mtp_seq_len is not None or request.video_num_frames is not None
         or request.image_width is not None or request.image_height is not None
     ):
         raise ValueError("Data2Vec Audio Base accepts only waveform build options")
+    quantization = None if request.quantization in (None, "none") else str(request.quantization)
+    if quantization not in (None, "fp8"):
+        raise NotImplementedError(f"data2vec_audio supports quantization fp8 or none, not {quantization}")
+    if quantization is not None and precision != "fp16":
+        # FP8 is measured and tested on the fp16 graph only (see the README).
+        raise NotImplementedError("data2vec_audio quantization=fp8 builds on the fp16 graph")
 
     max_samples = request.max_sequence_length
     if max_samples is None:
@@ -88,8 +96,14 @@ def build(request, writer):
     if type(max_samples) is not int or not c.MIN_SAMPLES <= max_samples <= c.MAX_SAMPLES:
         raise ValueError(f"max_sequence_length must be a sample count in [{c.MIN_SAMPLES}, {c.MAX_SAMPLES}]")
     root = Path(request.model_dir)
+    if quantization is not None:
+        from . import quantization as quantization_module
+
+        quantization_module.refuse_quantized_checkpoint(root)
     tokens = c.load_config(root)
-    plan = build_engine(load_weights(root), max_samples, request.verbose, precision)
+    weights = load_weights(root)
+    quant = None if quantization is None else quantization_module.quant_context(weights, quantization, c.BLOCKS)
+    plan = build_engine(weights, max_samples, request.verbose, precision, quant)
     writer.set_header(family="data2vec_audio", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", {"max_samples": max_samples, "tokens": tokens})
