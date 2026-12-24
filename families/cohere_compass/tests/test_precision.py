@@ -78,3 +78,28 @@ def test_attention_scores_do_not_overflow_fp16_before_softmax():
     )
     torch.testing.assert_close(actual, value[0].float().expand_as(actual), atol=0, rtol=0)
     assert torch.isinf(query.half().transpose(0, 1) @ key.half().permute(1, 2, 0)).all()
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_projections_and_attention_products_run_bf16_gemms():
+    import numpy as np
+    import tensorrt as trt
+
+    from families.cohere_compass.checkpoint import BF16
+    from families.cohere_compass.graph import Graph, attention
+
+    builder = trt.Builder(trt.Logger(trt.Logger.ERROR))
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    graph = Graph(network, lambda name: np.ones((4, 4) if name.endswith("weight") else 4, BF16))
+    x = network.add_input("x", trt.bfloat16, (3, 4))
+    heads = graph.reshape(graph.linear(x, "proj"), (0, 2, 2))
+    graph.output("result", graph.fp32(attention(graph, heads, heads, heads, 2)))
+    products = [
+        network.get_layer(index)
+        for index in range(network.num_layers)
+        if network.get_layer(index).type == trt.LayerType.MATRIX_MULTIPLY
+    ]
+    assert len(products) == 3
+    for layer in products:
+        assert [layer.get_input(i).dtype for i in range(2)] == [trt.bfloat16] * 2

@@ -71,9 +71,10 @@ class Graph:
         return self.gather(x, 1, self.constant(np.arange(start, end, dtype=np.int32)))
 
     def matmul(self, x, y, transpose=False):
+        # BF16 operands with FP32 accumulation, as in the BF16 reference.
         operation = MM.TRANSPOSE if transpose else MM.NONE
         return self.net.add_matrix_multiply(
-            self.fp32(x), MM.NONE, self.fp32(y), operation
+            self.bf16(x), MM.NONE, self.bf16(y), operation
         ).get_output(0)
 
     def linear(self, x, name, *, bias=True, flatten=False):
@@ -83,7 +84,7 @@ class Graph:
         result = self.matmul(x, self.constant(weight), transpose=True)
         if bias:
             b = self.weights(name + ".bias")
-            result = self.add(result, self.fp32(self.constant(b.reshape(1, -1))))
+            result = self.add(self.fp32(result), self.fp32(self.constant(b.reshape(1, -1))))
         return self.bf16(result)
 
     def reduce(self, x, op, axis, keep=True):
@@ -139,14 +140,14 @@ def rotary(g, x, cos, sin, head_dim, *, round_products):
 
 def attention(g, q, k, v, head_dim, mask=None):
     q, k, v = (g.transpose(x, (1, 0, 2)) for x in (q, k, v))
-    scores = g.matmul(q, k, transpose=True)
+    scores = g.fp32(g.matmul(q, k, transpose=True))
     scores = g.multiply(scores, g.scalar(head_dim**-0.5, 3))
     if mask is not None:
         scores = g.add(scores, mask)
     softmax = g.net.add_softmax(scores)
     softmax.axes = 1 << 2
     weights = g.bf16(softmax.get_output(0))
-    return g.transpose(g.bf16(g.matmul(weights, v)), (1, 0, 2))
+    return g.transpose(g.matmul(weights, v), (1, 0, 2))
 
 
 def rotary_input(g, prefix, head_dim):
