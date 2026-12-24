@@ -15,6 +15,11 @@ import tensorrt as trt
 from . import trt_ops as ops
 from .weights import read_json, read_safetensors, take, validate_vae_config, write_plan
 
+# The full-resolution decoder layers of the 121-frame default need more than 48 GiB of TensorRT
+# workspace (the engine then uses about 65 GiB of device memory). With 8 GiB no tactic fits from
+# 33 frames on. TensorRT takes only what the chosen tactics need (about 5 GiB at 9 frames).
+_WORKSPACE_BYTES = 64 << 30
+
 
 def _repeat_channels_5d(g, x: trt.ITensor, repeats: int) -> trt.ITensor:
     if repeats == 1:
@@ -173,7 +178,7 @@ def build_vae(
     temporal_steps = int(round(math.log2(config["temporal_compression_ratio"])))
 
     graph = ops.create_graph(
-        verbose=verbose, workspace_bytes=8 << 30, optimization_level=3, compute=compute
+        verbose=verbose, workspace_bytes=_WORKSPACE_BYTES, optimization_level=3, compute=compute
     )
     decoder = Decoder3D(graph, read_safetensors(directory, prefixes=("decoder.",)))
     latent = graph.network.add_input("latents", ops.FP32, (1, channels, frames, height, width))
