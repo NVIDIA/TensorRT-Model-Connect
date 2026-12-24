@@ -18,6 +18,7 @@ def test_support_is_specific_to_the_classification_head():
     assert [(variant.precision, variant.quantization) for variant in matched.variants] == [
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     ]
     assert describe(metadata("donut-swin", "DonutSwinModel")) is None
     assert describe(metadata("vision-encoder-decoder", "VisionEncoderDecoderModel")) is None

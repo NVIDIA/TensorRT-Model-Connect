@@ -29,7 +29,7 @@ CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS.values() for c
 # On GB300 with TensorRT 11.5 and Transformers 5.2, both FP32 cases had at most
 # 5.25e-6 absolute error. Swapping the first merge's off-diagonal patch order
 # yielded at least 12.05 absolute error across those same cases. A testcase may set
-# its own bound ("max_logit_error"), as the fp16 cases do.
+# its own bound ("max_logit_error"), as the fp16 and FP8 cases do.
 MAX_LOGIT_ERROR = 1e-3
 
 
@@ -84,6 +84,7 @@ def model_artifacts(tmp_path_factory):
                 task=manifest["task"],
                 precision=manifest["precision"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             ))
             bundles[manifest["name"]] = bundle
         return bundles[manifest["name"]], *references[checkpoint]
@@ -108,6 +109,7 @@ def _summary(scores, labels):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 def test_e2e(case_name, model_artifacts, tmp_path):
     import torch
 

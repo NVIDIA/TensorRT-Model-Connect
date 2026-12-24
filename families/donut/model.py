@@ -22,7 +22,7 @@ def _output(layer, operation):
 
 
 class _Graph:
-    def __init__(self, trt, network, state, work_dtype=np.float32):
+    def __init__(self, trt, network, state, work_dtype=np.float32, quant_ctx=None):
         self.trt = trt
         self.net = network
         self.state = state
@@ -30,6 +30,8 @@ class _Graph:
         self.used = set()
         # Floating-point constants and activations use the work type (fp16 or FP32).
         self.work_dtype = np.dtype(work_dtype)
+        # Projections named by the FP8 context run as FP8 GEMMs (see quantization.py).
+        self.quant_ctx = quant_ctx
 
     def weight(self, key, shape, *, dtype=np.float32):
         value = self.state.get(key)
@@ -111,11 +113,14 @@ class _Graph:
     def _numpy_type(self, tensor):
         return np.float16 if tensor.dtype == self.trt.float16 else np.float32
 
-    def project(self, x, weight, bias):
+    def project(self, x, weight, bias, name=None):
         rank = len(x.shape)
         dtype = self._numpy_type(x)
-        weight = weight.reshape((1,) * (rank - 2) + weight.shape)
-        result = self.matmul(x, self.constant(weight, dtype), transpose=True)
+        if self.quant_ctx is not None and self.quant_ctx.should_quantize(name):
+            result = self.quant_ctx.matmul(self.net, x, name)
+        else:
+            weight = weight.reshape((1,) * (rank - 2) + weight.shape)
+            result = self.matmul(x, self.constant(weight, dtype), transpose=True)
         if bias is not None:
             result = self.add(result, self.constant(bias.reshape((1,) * (rank - 1) + bias.shape), dtype))
         return result
@@ -123,7 +128,7 @@ class _Graph:
     def linear(self, x, name, width, *, bias=True):
         weight = self.weight(name + ".weight", (width, x.shape[-1]))
         offset = self.weight(name + ".bias", (width,)) if bias else None
-        return self.project(x, weight, offset)
+        return self.project(x, weight, offset, name)
 
     def normalize(self, x, name):
         width = x.shape[-1]
@@ -163,7 +168,7 @@ def _attention(g, x, name, heads, shift, position_index):
     projections = ("query", "key", "value")
     weights = np.concatenate([g.weight(f"{prefix}.{key}.weight", (channels, channels)) for key in projections])
     offsets = np.concatenate([g.weight(f"{prefix}.{key}.bias", (channels,)) for key in projections])
-    qkv = g.project(tokens, weights, offsets)
+    qkv = g.project(tokens, weights, offsets, prefix)
     qkv = g.shuffle(qkv, (count, area, 3, heads, head_dim), (2, 0, 3, 1, 4))
     query, key, value = [
         g.shuffle(g.section(qkv, 0, index, 1), (count, heads, area, head_dim))
@@ -217,12 +222,12 @@ def _merge(g, x, prefix):
     return g.linear(normalized, prefix + ".reduction", 2 * channels, bias=False)
 
 
-def _build_engine(weights, verbose, precision="fp16"):
+def _build_engine(weights, verbose, precision="fp16", quant_ctx=None):
     """Serialized plan in ``precision`` (fp16 or fp32); pixels and logits stay FP32.
 
     fp16 runs the encoder (patch projection, layer norms, attention, MLP, patch merging)
     in fp16; the average pooling and the classifier stay FP32. A weight beyond the fp16
-    range fails the build.
+    range fails the build. ``quant_ctx`` (fp16 only) runs the projections it names as FP8.
     """
     if precision not in PRECISIONS:
         raise ValueError(f"Donut precision must be fp16 or fp32, got {precision!r}")
@@ -236,9 +241,13 @@ def _build_engine(weights, verbose, precision="fp16"):
     settings.builder_optimization_level = 3
     if precision == "fp32":
         settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        from .quantization import configure_fp8_build
+
+        configure_fp8_build(settings, quant_ctx)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * (1 << 30))
     work_dtype = np.float16 if precision == "fp16" else np.float32
-    graph = _Graph(trt, network, weights, work_dtype)
+    graph = _Graph(trt, network, weights, work_dtype, quant_ctx)
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, config.HEIGHT, config.WIDTH))
     if precision == "fp16":
         pixels = _output(network.add_cast(pixels, trt.float16), "input cast")
@@ -282,8 +291,8 @@ def _build_engine(weights, verbose, precision="fp16"):
 def build(request, writer):
     if request.task != "image_to_class_scores" or request.backend != "trt":
         raise ValueError("Donut requires image_to_class_scores with the TensorRT backend")
-    if request.precision not in PRECISIONS or request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("Donut requires unquantized fp16 or FP32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none", "fp8") or request.fp32_layers:
+        raise ValueError("Donut requires fp16 or FP32, unquantized or FP8")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("Donut requires batch size one and a single device")
     if request.image_height not in (None, config.HEIGHT) or request.image_width not in (None, config.WIDTH):
@@ -297,7 +306,13 @@ def build(request, writer):
 
     model_dir = Path(request.model_dir)
     labels = config.read_labels(model_dir)
-    plan = _build_engine(load_file(model_dir / "model.safetensors"), request.verbose, request.precision)
+    weights = load_file(model_dir / "model.safetensors")
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import calibrate_donut
+
+        quant_ctx = calibrate_donut(weights, request.quantization, precision=request.precision)
+    plan = _build_engine(weights, request.verbose, request.precision, quant_ctx)
     writer.set_header(family="donut", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", {
