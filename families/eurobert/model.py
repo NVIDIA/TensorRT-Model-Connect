@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a strongly typed FP32 EuroBERT token classification bundle."""
+"""Build a strongly typed fp16 or fp32 EuroBERT token classification bundle."""
 
 from __future__ import annotations
 
@@ -17,11 +17,18 @@ if TYPE_CHECKING:
 
 FAMILY = "eurobert"
 TASK = "text_to_head_scores"
+PRECISIONS = ("fp16", "fp32")
 DEFAULT_MAX_SEQUENCE_LENGTH = 512
 OPTIMIZATION_PROFILE_OPT_LENGTH = 64
 
 
-def _build_engine(config: ModelConfig, model_dir: Path, max_length: int, verbose: bool) -> bytes:
+def _build_engine(
+    config: ModelConfig,
+    model_dir: Path,
+    max_length: int,
+    verbose: bool,
+    precision: str = "fp16",
+) -> bytes:
     import tensorrt as trt
 
     from .graph import INPUT_NAME, build_network
@@ -35,7 +42,7 @@ def _build_engine(config: ModelConfig, model_dir: Path, max_length: int, verbose
     builder_config.builder_optimization_level = 3
     # Float32 GEMMs must not round their inputs to TF32.
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    graph = build_network(network, config, weights, max_length)
+    graph = build_network(network, config, weights, max_length, precision)
     profile = builder.create_optimization_profile()
     profile.set_shape(
         INPUT_NAME, (1,), (min(OPTIMIZATION_PROFILE_OPT_LENGTH, max_length),), (max_length,)
@@ -54,8 +61,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError(f"{FAMILY} supports only the trt backend")
     if request.task != TASK:
         raise ValueError(f"{FAMILY} supports only the {TASK} task")
-    if str(request.precision).lower() != "fp32":
-        raise ValueError(f"{FAMILY} builds float32 engines only (precision fp32)")
+    precision = str(request.precision).lower()
+    if precision not in PRECISIONS:
+        raise ValueError(f"{FAMILY} builds fp16 or fp32 engines (precision fp16 or fp32)")
     if request.quantization not in (None, "none"):
         raise NotImplementedError(f"{FAMILY} does not support quantization")
     if request.fp32_layers:
@@ -89,7 +97,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             f"{config.max_position_embeddings}"
         )
     tokenizer = load_tokenizer(model_dir / "tokenizer.json", config.vocab_size)
-    plan = _build_engine(config, model_dir, max_length, bool(request.verbose))
+    plan = _build_engine(config, model_dir, max_length, bool(request.verbose), precision)
     writer.set_header(family="eurobert", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
     writer.add_bytes("tokenizer.json", tokenizer)

@@ -10,6 +10,9 @@ describe = family_support(
     architectures=("EuroBertForTokenClassification",),
     tasks=("text_to_head_scores",),
     default_task="text_to_head_scores",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+    ),
 )
