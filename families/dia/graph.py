@@ -7,10 +7,12 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, dtype=np.float32):
         self.n = network
         self.w = weights
         self.storage = []
+        # Work type of the constants and activations (float32 or float16).
+        self.dtype = np.dtype(dtype)
 
     def weight(self, name):
         if name not in self.w:
@@ -21,8 +23,8 @@ class Graph:
         self.storage.append(value)
         return value
 
-    def constant(self, value, dtype=np.float32):
-        value = np.asarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        value = np.asarray(value, dtype=self.dtype if dtype is None else dtype)
         if not value.ndim:
             value = value.reshape(1)
         value = np.ascontiguousarray(value)
@@ -31,7 +33,7 @@ class Graph:
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            y = self.constant(np.full((1,) * len(x.shape), y), trt.nptype(x.dtype))
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -78,6 +80,11 @@ class Graph:
     def slice(self, x, start, size):
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
+
     def linear(self, x, name, bias=True):
         weight = self.weight(name + ".weight")
         w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
@@ -105,13 +112,17 @@ class Graph:
         return layer.get_output(0)
 
     def rms(self, x, name, eps):
+        # The statistics run in float32 for every work type, as in the reference.
+        work = x.dtype
+        x = self.cast(x, trt.float32)
         mean = self.n.add_reduce(
             self.mul(x, x), trt.ReduceOperation.AVG, 1 << (len(x.shape) - 1), True
         ).get_output(0)
         root = self.unary(self.add(mean, eps), trt.UnaryOperation.SQRT)
         shape = (1,) * (len(x.shape) - 1) + (-1,)
         return self.mul(
-            self.div(x, root), self.constant(self.weight(name + ".weight").reshape(shape))
+            self.cast(self.div(x, root), work),
+            self.constant(self.weight(name + ".weight").reshape(shape)),
         )
 
     def silu(self, x):

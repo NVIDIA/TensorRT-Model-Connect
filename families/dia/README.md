@@ -1,7 +1,9 @@
 # Dia
 
 The `dia` family builds `nari-labs/Dia-1.6B-0626` and its published
-`descript/dac_44khz` audio tokenizer as three FP32 TensorRT engines. It owns the
+`descript/dac_44khz` audio tokenizer as three TensorRT engines: the encoder and
+the decoder in fp16 by default (`--precision fp32` is also supported; the norms
+keep float32 statistics) and the DAC codec in FP32. It owns the
 UTF-8 byte tokenizer, encoder, multichannel decoder, delayed EOS/BOS generation,
 DAC codebook reconstruction, and 44.1 kHz mono waveform decoding.
 
@@ -24,7 +26,7 @@ loaded with the updated runtime.
 
 ```bash
 python -m tensorrt_model_connect build CHECKPOINT -o dia.bundle \
-  --family dia --task text_to_speech --precision fp32 --max-sequence-length 256
+  --family dia --task text_to_speech --max-sequence-length 256
 trtmc generate-audio dia.bundle --prompt '[S1] Hello, welcome to our show.' \
   --max-new-tokens 128 --output speech.wav
 pytest families/dia/tests --e2e-model dia
@@ -36,5 +38,28 @@ requests with unsupported fields fail before engine execution.
 
 Validation compares every small-model encoder and decoder layer, multichannel
 logits, and DAC waveforms under FP32. Full-checkpoint tests require exact native
-codebook tokens and FP32 waveform agreement, repeated requests, invalid-request
-recovery, and command-line float WAV output. Native builds require ICU.
+codebook tokens and FP32 waveform agreement for the fp32 build, repeated
+requests, invalid-request recovery, and command-line float WAV output. Greedy
+decoding turns any rounding difference into a different continuation, so the
+fp16 build is checked teacher-forced: on the upstream token sequence of every
+prompt its decoder must pick the upstream token at nearly every generated step
+and codebook, with a small mean KL divergence (see `tests/test_e2e.py`).
+Native builds require ICU.
+
+## Precision
+
+One request of 128 decoder steps (encoder, 128 full-prefix decoder steps and
+the DAC decoder; median, TensorRT 11.5), one decoder step, and plan size
+(encoder and decoder):
+
+| Build | Request B200 | Request B300 | Step B200 | Step B300 | Plans |
+|---|---|---|---|---|---|
+| fp32 | 1706 ms | 1599 ms | 13.08 ms | 12.16 ms | 6149 MiB |
+| fp16 (default) | 291 ms (5.9x) | 277 ms (5.8x) | 2.05 ms | 1.88 ms | 3078 MiB |
+
+Teacher-forced on the upstream FP32 greedy token sequences of 24 short phrases
+of the WikiText-2 `test` split (128 steps), the fp16 decoder agrees with the
+upstream top-1 token at 99.97 % (B200) and 99.94 % (B300) of the 2328 generated
+steps x 9 codebooks, with a mean KL of 1.9e-5 and 4.7e-5. Running free, greedy
+decoding reproduces the FP32 tokens exactly for 15 (B200) and 9 (B300) of the
+24 phrases; no output is non-finite.

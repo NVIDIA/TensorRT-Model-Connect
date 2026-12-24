@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("DiaForConditionalGeneration",),
     tasks=("text_to_speech", "audio_generation"),
     default_task="text_to_speech",
-    default_precision="fp32",
+    default_precision="fp16",
 )

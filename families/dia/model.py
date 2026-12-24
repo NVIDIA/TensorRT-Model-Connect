@@ -13,6 +13,10 @@ import tensorrt as trt
 from .graph import Graph
 from .codec import Graph as CodecGraph
 
+# Work types of the encoder and decoder engines. The DAC codec always runs in float32.
+DTYPES = {"fp32": np.float32, "fp16": np.float16}
+WORK = {np.dtype(np.float32): trt.float32, np.dtype(np.float16): trt.float16}
+
 
 def rotary(g, x, config, heads):
     batch, length = x.shape[:2]
@@ -58,11 +62,24 @@ def mlp(g, x, config, prefix):
     return g.linear(g.mul(g.silu(a), b), prefix + ".down_proj", False)
 
 
+def additive_mask(g, mask):
+    """Cast the float32 additive text mask to the work type without overflowing to -inf."""
+    if g.dtype == np.float32:
+        return mask
+    floor = g.constant(np.full((1, 1, 1, 1), np.finfo(g.dtype).min), np.float32)
+    mask = g.n.add_elementwise(mask, floor, trt.ElementWiseOperation.MAX).get_output(0)
+    return g.cast(mask, WORK[g.dtype])
+
+
+def output(g, x, name):
+    g.output(g.cast(x, trt.float32), name)
+
+
 def encoder(g, config, text_capacity, debug):
     c = config["encoder_config"]
     p = "model.encoder"
     ids = g.n.add_input("input_ids", trt.int32, (1, text_capacity))
-    mask = g.n.add_input("text_mask", trt.float32, (1, 1, 1, text_capacity))
+    mask = additive_mask(g, g.n.add_input("text_mask", trt.float32, (1, 1, 1, text_capacity)))
     x = g.n.add_gather(g.constant(g.weight(p + ".embedding.weight")), ids, 0).get_output(0)
     for i in range(c["num_hidden_layers"]):
         b = p + f".layers.{i}"
@@ -74,8 +91,8 @@ def encoder(g, config, text_capacity, debug):
         )
         x = g.add(x, mlp(g, g.rms(x, b + ".post_sa_norm", c["norm_eps"]), c, b + ".mlp"))
         if debug:
-            g.output(x, f"encoder_layer_{i}")
-    g.output(g.rms(x, p + ".norm", c["norm_eps"]), "encoder_hidden")
+            output(g, x, f"encoder_layer_{i}")
+    output(g, g.rms(x, p + ".norm", c["norm_eps"]), "encoder_hidden")
 
 
 def decoder(g, config, text_capacity, audio_capacity, debug):
@@ -83,10 +100,15 @@ def decoder(g, config, text_capacity, audio_capacity, debug):
     p = "model.decoder"
     channels, vocab = c["num_channels"], c["vocab_size"]
     ids = g.n.add_input("audio_ids", trt.int32, (1, audio_capacity, channels))
-    memory = g.n.add_input(
-        "encoder_hidden", trt.float32, (1, text_capacity, config["encoder_config"]["hidden_size"])
+    memory = g.cast(
+        g.n.add_input(
+            "encoder_hidden",
+            trt.float32,
+            (1, text_capacity, config["encoder_config"]["hidden_size"]),
+        ),
+        WORK[g.dtype],
     )
-    mask = g.n.add_input("text_mask", trt.float32, (1, 1, 1, text_capacity))
+    mask = additive_mask(g, g.n.add_input("text_mask", trt.float32, (1, 1, 1, text_capacity)))
     last = g.n.add_input("last_index", trt.int32, (1,))
     offsets = g.constant((np.arange(channels) * vocab)[None, None], np.int32)
     tokens = g.n.add_elementwise(ids, offsets, trt.ElementWiseOperation.SUM).get_output(0)
@@ -95,7 +117,9 @@ def decoder(g, config, text_capacity, audio_capacity, debug):
     )
     x = g.n.add_reduce(x, trt.ReduceOperation.SUM, 1 << 2, False).get_output(0)
     causal = g.constant(
-        np.triu(np.full((1, 1, audio_capacity, audio_capacity), -1e30, np.float32), 1)
+        np.triu(
+            np.full((1, 1, audio_capacity, audio_capacity), max(-1e30, np.finfo(g.dtype).min)), 1
+        )
     )
     for i in range(c["num_hidden_layers"]):
         b = p + f".layers.{i}"
@@ -122,16 +146,23 @@ def decoder(g, config, text_capacity, audio_capacity, debug):
         x = g.add(x, g.linear(y, a + ".o_proj", False))
         x = g.add(x, mlp(g, g.rms(x, b + ".pre_mlp_norm", c["norm_eps"]), c, b + ".mlp"))
         if debug:
-            g.output(x, f"decoder_layer_{i}")
+            output(g, x, f"decoder_layer_{i}")
     x = g.rms(x, p + ".norm", c["norm_eps"])
     if debug:
-        g.output(x, "decoder_hidden")
+        output(g, x, "decoder_hidden")
     x = g.n.add_gather(x, last, 1).get_output(0)
-    g.output(g.reshape(g.linear(x, "logits_dense", False), (1, channels, vocab)), "logits")
+    output(g, g.reshape(g.linear(x, "logits_dense", False), (1, channels, vocab)), "logits")
 
 
 def compile_engine(
-    weights, config, mode, text_capacity=256, audio_capacity=160, debug=False, verbose=False
+    weights,
+    config,
+    mode,
+    text_capacity=256,
+    audio_capacity=160,
+    debug=False,
+    verbose=False,
+    precision="fp32",
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -139,7 +170,7 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights)
+    g = Graph(network, weights, DTYPES[precision])
     if mode == "encoder":
         encoder(g, config, text_capacity, debug)
     elif mode == "decoder":
@@ -192,10 +223,10 @@ def build(request, writer):
         raise NotImplementedError("dia does not support max_prefill_tokens")
     if (
         request.task not in {"text_to_speech", "audio_generation"}
-        or request.precision != "fp32"
+        or request.precision not in DTYPES
         or request.backend != "trt"
     ):
-        raise ValueError("dia requires FP32 speech synthesis with backend=trt")
+        raise ValueError("dia requires fp16 or fp32 speech synthesis with backend=trt")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -230,7 +261,11 @@ def build(request, writer):
     if c["encoder_config"]["hidden_size"] != 1024 or c["decoder_config"]["hidden_size"] != 2048:
         raise ValueError("dia unsupported encoder or decoder width")
     decoder = c["decoder_config"]
-    if tuple(decoder.get(f"{token}_token_id") for token in ("bos", "eos", "pad")) != (1026, 1024, 1025):
+    if tuple(decoder.get(f"{token}_token_id") for token in ("bos", "eos", "pad")) != (
+        1026,
+        1024,
+        1025,
+    ):
         raise ValueError("dia requires the published audio BOS, EOS and PAD IDs")
     for name in ("encoder_config", "decoder_config"):
         if c[name]["hidden_act"] != "silu" or c[name]["rope_parameters"]["rope_type"] != "default":
@@ -258,7 +293,10 @@ def build(request, writer):
     writer.set_header(family="dia", task=request.task, backend=request.backend)
     weights = load_weights(root)
     for mode in ("encoder", "decoder"):
-        writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
+        writer.add_bytes(
+            mode + ".plan",
+            compile_engine(weights, c, mode, verbose=request.verbose, precision=request.precision),
+        )
     writer.add_bytes(
         "codec.plan",
         compile_codec(load_file(str(codec_root / "model.safetensors")), codec, request.verbose),
