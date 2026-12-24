@@ -89,7 +89,7 @@ def test_unsupported_requests_fail_before_loading_checkpoint(tmp_path, changes):
         build(replace(request, **changes), None)
 
 
-def run_tiny_encoder(precision):
+def run_tiny_encoder(precision, quant_ctx=None, scales_from_reference=False):
     """Build a small random encoder and return (engine features, Transformers FP32 features)."""
     import tensorrt as trt
     import torch
@@ -112,10 +112,23 @@ def run_tiny_encoder(precision):
     )
     reference = BlenderbotModel(config).eval().get_encoder()
     ids = torch.tensor([[5, 17, 0, 95, 33, 2, 61, 7, 12, 2]])
+    amax, hooks = {}, []
+    if scales_from_reference:
+        for name, module in reference.named_modules():
+            if isinstance(module, torch.nn.Linear):
+                hooks.append(
+                    module.register_forward_hook(
+                        lambda mod, inp, out, name="model.encoder." + name: amax.__setitem__(
+                            name, float(inp[0].abs().max())
+                        )
+                    )
+                )
     with torch.inference_mode():
         expected = reference(input_ids=ids, attention_mask=torch.ones_like(ids)).last_hidden_state[
             0
         ]
+    for hook in hooks:
+        hook.remove()
     weights = {
         "model.encoder." + name: value.numpy() for name, value in reference.state_dict().items()
     }
@@ -127,7 +140,9 @@ def run_tiny_encoder(precision):
         layer_norm_eps=1e-5,
         max_sequence_length=16,
     )
-    plan = build_engine(weights, cfg, precision=precision)
+    if scales_from_reference:
+        quant_ctx = quant_ctx(amax)
+    plan = build_engine(weights, cfg, precision=precision, quant_ctx=quant_ctx)
     engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(plan)
     context = engine.create_execution_context()
     tensors = {

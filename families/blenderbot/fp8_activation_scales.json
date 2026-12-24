@@ -1,0 +1,14 @@
+{
+  "blenderbot-h1280-l2-i5120": {
+    "model.encoder.layers.0.fc1": 0.04046084199632917,
+    "model.encoder.layers.0.fc2": 0.04583279575620379,
+    "model.encoder.layers.0.self_attn.k_proj": 0.023331899728093828,
+    "model.encoder.layers.0.self_attn.q_proj": 0.023331899728093828,
+    "model.encoder.layers.0.self_attn.v_proj": 0.023331899728093828,
+    "model.encoder.layers.1.fc1": 0.04316390412194388,
+    "model.encoder.layers.1.fc2": 0.05574758989470346,
+    "model.encoder.layers.1.self_attn.k_proj": 0.037866954292569845,
+    "model.encoder.layers.1.self_attn.q_proj": 0.037866954292569845,
+    "model.encoder.layers.1.self_attn.v_proj": 0.037866954292569845
+  }
+}

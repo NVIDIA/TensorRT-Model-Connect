@@ -28,8 +28,9 @@ Set `TRTMC_BLENDERBOT_MODEL_DIR`, `TRTMC_BINARY`, and `TRTMC_RUNTIME_ROOT` to th
 pinned checkpoint, native CLI, and DSO directory. The E2E compares every feature
 with the independently loaded Transformers encoder for lengths 1, 5, 13, 32,
 64, and 5, and checks token mapping and invalid requests. The FP32 case
-compares elementwise; the fp16 case bounds the cosine similarity of every token
-feature and the largest error relative to the largest reference value.
+compares elementwise; the fp16 and FP8 cases bound the cosine similarity of
+every token feature and the largest error relative to the largest reference
+value.
 
 ## Precision
 
@@ -54,3 +55,32 @@ teacher-forced on the next paragraph's first 32 tokens. fp16 has KL 7.7e-7
 107.39; the features of every paragraph have cosine similarity of at least
 0.99999 to the FP32 features, and the greedy replies to 8 chat prompts are
 identical. No output is non-finite.
+
+## FP8 quantization
+
+`--precision fp16 --quantization fp8` quantizes the original checkpoint while
+the engine is built; no FP8 weights are stored. Recipe (encoder guideline,
+ModelOpt and Edge-LLM public recipes): the query, key and value projections and
+`fc1` / `fc2` of both encoder layers are W8A8 with FP8 e4m3 weights (one scale
+per tensor, `amax / 448`, floor 2^-24) and static per-tensor input scales
+(ModelOpt `FP8_DEFAULT_CFG` max calibration over 512 WikiText-2 training
+paragraphs of at most 64 tokens, `calibrate_fp8_scales.py`, stored in
+`fp8_activation_scales.json`). The attention output projection, the
+embeddings, the norms and the attention matmuls are not quantized. The FP8
+Dequantize layers are fp16.
+
+TensorRT 11.5, one encoder call:
+
+| Build | GPU | 1 token | 32 tokens | 64 tokens | Plan |
+|---|---|---|---|---|---|
+| fp16 | B200 | 72 us | 68 us | 76 us | 95 MiB |
+| FP8 | B200 | 63 us (1.14x) | 59 us (1.15x) | 66 us (1.14x) | 61 MiB |
+| fp16 | B300 | 74 us | 69 us | 81 us | 96 MiB |
+| FP8 | B300 | 63 us (1.16x) | 63 us (1.09x) | 63 us (1.27x) | 61 MiB |
+
+On the same 128 paragraphs FP8 has KL 7.1e-4 (B300) / 7.5e-4 (B200) against
+the FP32 model, top-1 agreement 98.5% and perplexity 107.17 / 107.16 against
+107.39; the features of every paragraph have cosine similarity of at least
+0.9996 to the FP32 features, and 5 of 8 greedy chat replies are identical. No
+output is non-finite. Quantizing the attention output projection too (output
+up to about 1,200) gave KL 8.8e-4 and no speed.
