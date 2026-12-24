@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/qwen4_moe/reference/adapter.py
+  requirements: families/qwen4_moe/tests/requirements.txt
+  trust_remote_code: true
+  mode: eager
+
+# Align thinking mode explicitly across both catalog timing requests and OCRBench.
+request:
+  enable_thinking: false
+absolute:
+  - name: ocrbench
+    request: {enable_thinking: false}

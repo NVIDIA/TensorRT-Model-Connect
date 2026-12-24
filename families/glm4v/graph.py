@@ -1,16 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Family-private TensorRT graph primitives."""
+"""Family-private TensorRT graph primitives (FP32 or BF16 work tensors)."""
 
 import numpy as np
 import tensorrt as trt
 
+# Build precision -> TensorRT type of the work tensors.
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+
 
 class Graph:
-    def __init__(self, network, weights):
+    """Graph helpers. Floating-point constants use the work type of ``precision``; the RMS and
+    layer-norm statistics, the attention Softmax and every engine input and output stay FP32."""
+
+    def __init__(self, network, weights, precision="fp32", quant=None):
         self.n = network
         self.w = weights
         self.storage = []
+        self.work = WORK_TYPES[precision]
+        # Quantized projections of the text decoder (``quantization.QuantContext``) or None.
+        self.quant = quant
 
     def weight(self, name):
         if name not in self.w:
@@ -22,6 +31,20 @@ class Graph:
         return value
 
     def constant(self, value, dtype=np.float32):
+        """A constant; FP32 values become work-type constants unless ``dtype`` is ``None``
+        (always FP32)."""
+        if dtype is None:
+            dtype = np.float32
+        elif dtype is np.float32 and self.work == trt.bfloat16:
+            import ml_dtypes
+
+            value = np.asarray(value, dtype=np.float32)
+            if not value.ndim:
+                value = value.reshape(1)
+            array = np.ascontiguousarray(value.astype(ml_dtypes.bfloat16))
+            self.storage.append(array)
+            weights = trt.Weights(trt.bfloat16, array.ctypes.data, array.size)
+            return self.n.add_constant(array.shape, weights).get_output(0)
         value = np.asarray(value, dtype=dtype)
         if not value.ndim:
             value = value.reshape(1)
@@ -29,9 +52,15 @@ class Graph:
         self.storage.append(value)
         return self.n.add_constant(value.shape, value).get_output(0)
 
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
+
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            dtype = None if x.dtype == trt.float32 else np.float32
+            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32), dtype)
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -78,12 +107,16 @@ class Graph:
     def slice(self, x, start, size):
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
-    def linear(self, x, name, bias=True):
+    def linear(self, x, name, bias=True, key=None):
+        """``x @ W.T (+ b)``; FP8 when ``key`` names a quantized projection."""
         weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if self.quant is not None and key is not None and self.quant.quantized(key):
+            y = self.quant.project(self.n, x, weight, key)
+        else:
+            w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         if bias:
             y = self.add(
                 y,
@@ -94,25 +127,32 @@ class Graph:
         return y
 
     def norm(self, x, name, eps):
+        # Statistics, scale and shift in FP32.
+        work = x.dtype
+        x = self.cast(x, trt.float32)
         shape = (1,) * (len(x.shape) - 1) + (-1,)
         layer = self.n.add_normalization(
             x,
-            self.constant(self.weight(name + ".weight").reshape(shape)),
-            self.constant(self.weight(name + ".bias").reshape(shape)),
+            self.constant(self.weight(name + ".weight").reshape(shape), None),
+            self.constant(self.weight(name + ".bias").reshape(shape), None),
             1 << (len(x.shape) - 1),
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), work)
 
     def rms(self, x, name, eps):
+        # Statistics and the weight product in FP32.
+        work = x.dtype
+        x = self.cast(x, trt.float32)
         mean = self.n.add_reduce(
             self.mul(x, x), trt.ReduceOperation.AVG, 1 << (len(x.shape) - 1), True
         ).get_output(0)
         root = self.unary(self.add(mean, eps), trt.UnaryOperation.SQRT)
         shape = (1,) * (len(x.shape) - 1) + (-1,)
-        return self.mul(
-            self.div(x, root), self.constant(self.weight(name + ".weight").reshape(shape))
+        value = self.mul(
+            self.div(x, root), self.constant(self.weight(name + ".weight").reshape(shape), None)
         )
+        return self.cast(value, work)
 
     def silu(self, x):
         return self.mul(x, self.activate(x, trt.ActivationType.SIGMOID))
@@ -126,7 +166,7 @@ class Graph:
         )
 
     def output(self, x, name):
-        x = self.n.add_identity(x).get_output(0)
+        x = self.n.add_identity(self.cast(x, trt.float32)).get_output(0)
         x.name = name
         self.n.mark_output(x)
 
@@ -150,13 +190,17 @@ class Graph:
         score = self.n.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        score = self.mul(score, head_dim**-0.5)
+        # Scaled scores, mask and Softmax in FP32.
+        score = self.mul(self.cast(score, trt.float32), head_dim**-0.5)
         if mask is not None:
             score = self.add(score, mask)
         softmax = self.n.add_softmax(score)
         softmax.axes = 8
         out = self.n.add_matrix_multiply(
-            softmax.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+            self.cast(softmax.get_output(0), v.dtype),
+            trt.MatrixOperation.NONE,
+            v,
+            trt.MatrixOperation.NONE,
         ).get_output(0)
         return self.reshape(self.transpose(out, (0, 2, 1, 3)), (1, qn, heads * head_dim))
 

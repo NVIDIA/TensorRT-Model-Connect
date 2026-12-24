@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 TensorRT layers for the Marigold appearance UNet and VAE."""
+"""TensorRT layers for the Marigold appearance UNet and VAE.
+
+Every helper builds its constants in the type of its input tensor: an fp16 input gives fp16
+weights and an fp16 layer, an FP32 input FP32 ones.
+"""
 
 from __future__ import annotations
 
@@ -16,13 +20,19 @@ def _retype(network, tensor, target):
     return cast.get_output(0)
 
 
+def weight_type(tensor):
+    """The numpy type of the constants that a layer reading ``tensor`` uses."""
+    return np.float16 if tensor.dtype == trt.float16 else np.float32
+
+
 def add_constant(network, shape, values, dtype=np.float32):
     weights = trt.Weights(np.ascontiguousarray(values, dtype=dtype))
     return network.add_constant(tuple(shape), weights).get_output(0)
 
 
-def add_linear(network, inp, weight, bias, dtype=np.float32):
+def add_linear(network, inp, weight, bias):
     """Linear over the last axis. ``weight`` is [out_features, in_features]."""
+    dtype = weight_type(inp)
     weight = np.asarray(weight)
     out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
     if inp.shape[-1] != in_features or (bias is not None and bias.shape != (out_features,)):
@@ -43,8 +53,9 @@ def add_linear(network, inp, weight, bias, dtype=np.float32):
     return summed.get_output(0)
 
 
-def add_layer_norm(network, inp, gamma, beta, eps, dtype=np.float32):
+def add_layer_norm(network, inp, gamma, beta, eps):
     """Normalize over the last axis, then scale and shift."""
+    dtype = weight_type(inp)
     rank = len(tuple(inp.shape))
     axes = 1 << (rank - 1)
     width = int(np.asarray(gamma).size)
@@ -108,14 +119,15 @@ def add_attention(network, query, key, value, scale):
 
 def add_conv2d(network, inp, weight, bias, stride=(1, 1), padding=(0, 0), post_padding=None):
     """2-D convolution. ``weight`` is [out, in, kh, kw]."""
+    dtype = weight_type(inp)
     weight = np.asarray(weight)
     out_channels, input_channels, kernel_h, kernel_w = (int(v) for v in weight.shape)
     if inp.shape[1] != input_channels or (bias is not None and bias.shape != (out_channels,)):
         raise ValueError("Invalid convolution weight or bias shape")
     conv = network.add_convolution_nd(
         inp, out_channels, (kernel_h, kernel_w),
-        trt.Weights(np.ascontiguousarray(weight, dtype=np.float32)),
-        trt.Weights(np.ascontiguousarray(bias, dtype=np.float32)) if bias is not None
+        trt.Weights(np.ascontiguousarray(weight, dtype=dtype)),
+        trt.Weights(np.ascontiguousarray(bias, dtype=dtype)) if bias is not None
         else trt.Weights(),
     )
     conv.stride_nd = stride
@@ -124,8 +136,9 @@ def add_conv2d(network, inp, weight, bias, stride=(1, 1), padding=(0, 0), post_p
     return conv.get_output(0)
 
 
-def add_group_norm(network, inp, gamma, beta, groups: int, eps: float, dtype=np.float32):
+def add_group_norm(network, inp, gamma, beta, groups: int, eps: float):
     """GroupNorm over [N, C, H, W]: normalize within channel groups, then scale and shift."""
+    dtype = weight_type(inp)
     shape = tuple(int(v) for v in inp.shape)
     channels = shape[1]
     if channels % groups:

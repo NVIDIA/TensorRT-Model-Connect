@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("DacModel",),
     tasks=("audio_codec",),
     default_task="audio_codec",
-    default_precision="fp32",
+    default_precision="fp16",
 )

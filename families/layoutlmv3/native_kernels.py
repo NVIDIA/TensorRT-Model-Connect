@@ -7,27 +7,40 @@ import ctypes
 from importlib import metadata
 from pathlib import Path
 
+from tensorrt_model_connect.build import cmake_prefixes
 from tensorrt_model_connect.byok import add_kernel
 
 
 _LIBRARIES: dict[Path, ctypes.CDLL] = {}
+_LIB_NAME = "libtrtmc_model_layoutlmv3.so"
+_BYOK_NAME = "libtrtmc_byok_tvm_ffi.so"
 
 
-def _model_library():
+def _locate_libraries() -> tuple[Path, Path]:
+    for prefix in cmake_prefixes():
+        root = Path(prefix)
+        for rel in (_LIB_NAME, f"models/{_LIB_NAME}", f"bin/{_LIB_NAME}", f"lib/{_LIB_NAME}"):
+            candidate = root / rel
+            if candidate.is_file():
+                for byok_rel in (_BYOK_NAME, f"bin/{_BYOK_NAME}", f"lib/{_BYOK_NAME}"):
+                    byok_lib = root / byok_rel
+                    if byok_lib.is_file():
+                        return candidate.resolve(), byok_lib.resolve()
+                return candidate.resolve(), candidate.resolve().parent / _BYOK_NAME
     try:
         distribution = metadata.distribution("tensorrt-model-connect")
     except metadata.PackageNotFoundError as error:
         raise RuntimeError(
             "Install LayoutLMv3's matching native package before building bundles"
         ) from error
-    path = Path(distribution.locate_file("tensorrt_model_connect/bin/libtrtmc_model_layoutlmv3.so"))
+    path = Path(distribution.locate_file(f"tensorrt_model_connect/bin/{_LIB_NAME}"))
     if not path.is_file():
         raise FileNotFoundError(f"LayoutLMv3 native model library was not built: {path}")
-    return path.resolve()
+    return path.resolve(), path.resolve().parent / _BYOK_NAME
 
 
 def load_native_kernels():
-    path = _model_library()
+    path, byok_path = _locate_libraries()
     if path not in _LIBRARIES:
         library = ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
         try:
@@ -40,7 +53,7 @@ def load_native_kernels():
         if error:
             raise RuntimeError(error.decode("utf-8", errors="replace"))
         _LIBRARIES[path] = library
-    return path.parent / "libtrtmc_byok_tvm_ffi.so"
+    return byok_path
 
 
 def add_fp32_kernel(network, name, inputs, shape, extra_args=None):

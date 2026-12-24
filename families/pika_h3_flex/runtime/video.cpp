@@ -27,41 +27,45 @@ Tiles tiles(int size) {
         result.starts.push_back(result.starts.back() + 256 - result.overlaps[i]);
     return result;
 }
-class Decoder {
-  public:
-    Decoder(const Loader& loader)
-        : input_(loader.load("video.input")), head_(loader.load("video.head")) {
-        for (int i = 0; i < 36; ++i)
-            layers_.push_back(loader.load("video.layer." + std::to_string(i)));
-    }
-    F32 tile(F32& latents) {
-        auto hidden = copy_f32(
-            input_->forward({{"latents", tensor(latents.data(), {1792, 24}, DType::kFloat32)}}),
-            "result", 1797 * 2048);
-        for (auto& layer : layers_)
-            hidden = copy_f32(
-                layer->forward({{"hidden", tensor(hidden.data(), {1797, 2048}, DType::kFloat32)}}),
-                "result", 1797 * 2048);
-        const auto projected = copy_f32(
-            head_->forward({{"hidden", tensor(hidden.data(), {1797, 2048}, DType::kFloat32)}}),
-            "result", 1797 * 3072);
-        F32 result(28 * 256 * 256 * 3);
-        for (int frame = 0; frame < 28; ++frame)
-            for (int y = 0; y < 256; ++y)
-                for (int x = 0; x < 256; ++x)
-                    for (int c = 0; c < 3; ++c) {
-                        const int row = ((frame / 4) * 16 + y / 16) * 16 + x / 16;
-                        const int component = c * 1024 + (frame % 4) * 256 + (y % 16) * 16 + x % 16;
-                        result[((frame * 256 + y) * 256 + x) * 3 + c] =
-                            projected[row * 3072 + component];
-                    }
-        return result;
-    }
+using TileGrid = std::vector<std::vector<F32>>;
 
-  private:
-    std::unique_ptr<ITrtModule> input_, head_;
-    std::vector<std::unique_ptr<ITrtModule>> layers_;
-};
+void run_tile_engine(const Loader& loader, const std::string& name, const char* input_name,
+                     std::initializer_list<int64_t> shape, std::size_t output_size,
+                     TileGrid& tiles) {
+    auto engine = loader.load(name);
+    for (auto& row : tiles)
+        for (auto& tile : row)
+            tile = copy_f32(
+                engine->forward({{input_name, tensor(tile.data(), shape, DType::kFloat32)}}),
+                "result", output_size);
+}
+
+F32 unpack_tile(const F32& projected) {
+    F32 result(28 * 256 * 256 * 3);
+    for (int frame = 0; frame < 28; ++frame)
+        for (int y = 0; y < 256; ++y)
+            for (int x = 0; x < 256; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    const int row = ((frame / 4) * 16 + y / 16) * 16 + x / 16;
+                    const int component = c * 1024 + (frame % 4) * 256 + (y % 16) * 16 + x % 16;
+                    result[((frame * 256 + y) * 256 + x) * 3 + c] =
+                        projected[row * 3072 + component];
+                }
+    return result;
+}
+
+void decode_tiles(const Loader& loader, TileGrid& tiles) {
+    // Tiles are independent until blending. Run each engine for the whole
+    // chunk so only one set of device weights and context buffers is live.
+    run_tile_engine(loader, "video.input", "latents", {1792, 24}, 1797 * 2048, tiles);
+    for (int i = 0; i < 36; ++i)
+        run_tile_engine(loader, "video.layer." + std::to_string(i), "hidden", {1797, 2048},
+                        1797 * 2048, tiles);
+    run_tile_engine(loader, "video.head", "hidden", {1797, 2048}, 1797 * 3072, tiles);
+    for (auto& row : tiles)
+        for (auto& tile : row)
+            tile = unpack_tile(tile);
+}
 } // namespace
 
 internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& cfg,
@@ -69,7 +73,6 @@ internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& c
     const int height = cfg.at("height"), width = cfg.at("width");
     const auto plane = static_cast<std::size_t>(height) * width * 3;
     const auto ys = tiles(height), xs = tiles(width);
-    Decoder decoder(loader);
     internal::VideoResult result;
     result.frames.height = height;
     result.frames.width = width;
@@ -80,10 +83,11 @@ internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& c
     F32 tail;
     std::size_t output_frame = 0;
     for (int chunk = 0; chunk < 7; ++chunk) {
-        std::vector<std::vector<F32>> decoded(ys.starts.size(), std::vector<F32>(xs.starts.size()));
-        F32 input(7 * 16 * 16 * 24);
+        TileGrid decoded(ys.starts.size(), std::vector<F32>(xs.starts.size()));
         for (std::size_t i = 0; i < ys.starts.size(); ++i)
             for (std::size_t j = 0; j < xs.starts.size(); ++j) {
+                auto& input = decoded[i][j];
+                input.resize(7 * 16 * 16 * 24);
                 for (int f = 0; f < 7; ++f)
                     for (int y = 0; y < 16; ++y)
                         for (int x = 0; x < 16; ++x) {
@@ -95,8 +99,8 @@ internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& c
                             std::copy_n(latents.data() + source, 24,
                                         input.data() + ((f * 16 + y) * 16 + x) * 24);
                         }
-                decoded[i][j] = decoder.tile(input);
             }
+        decode_tiles(loader, decoded);
         F32 clip(28 * plane);
         for (std::size_t i = 0; i < ys.starts.size(); ++i)
             for (std::size_t j = 0; j < xs.starts.size(); ++j) {

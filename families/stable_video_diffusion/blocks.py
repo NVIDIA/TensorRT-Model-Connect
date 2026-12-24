@@ -17,12 +17,13 @@ from . import graph as g
 GROUPS = 32
 
 
-def resnet2d(network, x, weights, prefix: str, eps: float, work, temb_silu=None):
+def resnet2d(network, x, weights, prefix: str, eps: float, work, temb_silu=None, quant=None):
     """diffusers ResnetBlock2D with the default time-embedding addition."""
     h = g.group_norm(network, x, weights[f"{prefix}.norm1.weight"], weights[f"{prefix}.norm1.bias"],
                      GROUPS, eps, work)
     h = g.conv(network, g.silu(network, h), weights[f"{prefix}.conv1.weight"],
-               weights[f"{prefix}.conv1.bias"], work, padding=(1, 1))
+               weights[f"{prefix}.conv1.bias"], work, padding=(1, 1), quant=quant,
+               name=f"{prefix}.conv1")
     if temb_silu is not None:
         projected = g.linear(network, temb_silu, weights[f"{prefix}.time_emb_proj.weight"],
                              weights[f"{prefix}.time_emb_proj.bias"], work)
@@ -31,7 +32,8 @@ def resnet2d(network, x, weights, prefix: str, eps: float, work, temb_silu=None)
     h = g.group_norm(network, h, weights[f"{prefix}.norm2.weight"], weights[f"{prefix}.norm2.bias"],
                      GROUPS, eps, work)
     h = g.conv(network, g.silu(network, h), weights[f"{prefix}.conv2.weight"],
-               weights[f"{prefix}.conv2.bias"], work, padding=(1, 1))
+               weights[f"{prefix}.conv2.bias"], work, padding=(1, 1), quant=quant,
+               name=f"{prefix}.conv2")
     shortcut = x
     if f"{prefix}.conv_shortcut.weight" in weights:
         shortcut = g.conv(network, x, weights[f"{prefix}.conv_shortcut.weight"],
@@ -39,12 +41,14 @@ def resnet2d(network, x, weights, prefix: str, eps: float, work, temb_silu=None)
     return g.add(network, shortcut, h)
 
 
-def _temporal_resnet(network, x, weights, prefix: str, eps: float, work, temb_silu=None):
+def _temporal_resnet(network, x, weights, prefix: str, eps: float, work, temb_silu=None,
+                     quant=None):
     """diffusers TemporalResnetBlock on [B, C, F, H, W]: (3, 1, 1) convolutions over frames."""
     h = g.group_norm(network, x, weights[f"{prefix}.norm1.weight"], weights[f"{prefix}.norm1.bias"],
                      GROUPS, eps, work)
     h = g.conv(network, g.silu(network, h), weights[f"{prefix}.conv1.weight"],
-               weights[f"{prefix}.conv1.bias"], work, padding=(1, 0, 0))
+               weights[f"{prefix}.conv1.bias"], work, padding=(1, 0, 0), quant=quant,
+               name=f"{prefix}.conv1")
     if temb_silu is not None:
         projected = g.linear(network, temb_silu, weights[f"{prefix}.time_emb_proj.weight"],
                              weights[f"{prefix}.time_emb_proj.bias"], work)
@@ -53,7 +57,8 @@ def _temporal_resnet(network, x, weights, prefix: str, eps: float, work, temb_si
     h = g.group_norm(network, h, weights[f"{prefix}.norm2.weight"], weights[f"{prefix}.norm2.bias"],
                      GROUPS, eps, work)
     h = g.conv(network, g.silu(network, h), weights[f"{prefix}.conv2.weight"],
-               weights[f"{prefix}.conv2.bias"], work, padding=(1, 0, 0))
+               weights[f"{prefix}.conv2.bias"], work, padding=(1, 0, 0), quant=quant,
+               name=f"{prefix}.conv2")
     if f"{prefix}.conv_shortcut.weight" in weights:
         raise ValueError(f"{prefix} has a temporal shortcut, which this family does not build")
     return g.add(network, x, h)
@@ -79,12 +84,13 @@ def to_frame_layout(network, x):
 
 def spatio_temporal_resnet(network, x, weights, prefix: str, *, batch: int, frames: int,
                            eps: float, temporal_eps: float, spatial_is_sigmoid: bool, work,
-                           temb_silu=None):
+                           temb_silu=None, quant=None):
     """diffusers SpatioTemporalResBlock: spatial resnet, temporal resnet, AlphaBlender."""
-    spatial = resnet2d(network, x, weights, f"{prefix}.spatial_res_block", eps, work, temb_silu)
+    spatial = resnet2d(network, x, weights, f"{prefix}.spatial_res_block", eps, work, temb_silu,
+                       quant)
     spatial = to_clip_layout(network, spatial, batch, frames)
     temporal = _temporal_resnet(network, spatial, weights, f"{prefix}.temporal_res_block",
-                                temporal_eps, work, temb_silu)
+                                temporal_eps, work, temb_silu, quant)
     mixing = g.blend_constants(weights[f"{prefix}.time_mixer.mix_factor"], work,
                                spatial_is_sigmoid=spatial_is_sigmoid)
     return to_frame_layout(network, g.blend(network, spatial, temporal, mixing, work))

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from safetensors.numpy import load_file
 import tensorrt as trt
+from .quantization import FORMATS, graph_input_scales, load_activation_scales, quantize_fp8_weight
 
 
 def normalize_weights(raw):
@@ -73,10 +74,22 @@ def normalize_weights(raw):
     return result
 
 
+_TYPES = {"fp32": trt.float32, "fp16": trt.float16}
+_NUMPY = {trt.float32: np.float32, trt.float16: np.float16}
+
+
 class Graph:
-    def __init__(self, network, config, weights, debug=False):
+    def __init__(self, network, config, weights, debug=False, precision="fp32", fp8=None):
         self.n, self.c, self.w, self.debug = network, config, weights, debug
         self.storage = []
+        # Static FP8 input scale per projection (graph name); the others stay unquantized.
+        self.fp8 = dict(fp8 or {})
+        self.quantized = {}
+        # Compute type of the patch embedding, projections, attention and head convolutions.
+        # The residual stream and the normalization statistics stay FP32: the stream reaches
+        # about 5e3 on real images, where fp16 keeps only two to three significant digits.
+        self.dtype = _TYPES[precision]
+        self.residual = trt.float32
 
     def weight(self, name):
         if name not in self.w:
@@ -92,6 +105,11 @@ class Graph:
         self.storage.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
 
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
+
     def reshape(self, x, shape, transpose=None):
         layer = self.n.add_shuffle(x)
         layer.reshape_dims = shape
@@ -101,7 +119,8 @@ class Graph:
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, np.float32))
+            kind = _NUMPY.get(x.dtype, np.float32)
+            y = self.constant(np.full((1,) * len(x.shape), y, np.float32), kind)
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -114,6 +133,7 @@ class Graph:
         return self.binary(x, y, trt.ElementWiseOperation.SUB)
 
     def output(self, x, name):
+        x = self.cast(x, trt.float32)
         x = self.n.add_identity(x).get_output(0)
         x.name = name
         self.n.mark_output(x)
@@ -123,36 +143,74 @@ class Graph:
             self.output(x, name)
         return x
 
+    def fp8_input(self, x, scale):
+        """``x`` through one static FP8 Quantize/Dequantize, shared by the GEMMs reading it."""
+        key = (x.name, scale)
+        if key not in self.quantized:
+            factor = self.constant(np.array([scale], np.float32))
+            q = self.n.add_quantize(x, factor, trt.DataType.FP8).get_output(0)
+            self.quantized[key] = self.n.add_dequantize(q, factor, x.dtype).get_output(0)
+        return self.quantized[key]
+
+    def fp8_weight(self, w, dtype):
+        """FP8 e4m3 constant of ``w [out, in]`` with one scale per output channel, dequantized."""
+        packed, scale = quantize_fp8_weight(w)
+        self.storage += [packed, scale]
+        stored = self.n.add_constant(
+            packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+        ).get_output(0)
+        layer = self.n.add_dequantize(stored, self.constant(scale), dtype)
+        layer.axis = 0
+        return layer.get_output(0)
+
     def linear(self, x, name):
         w = self.weight(name + ".weight")
         rank = len(x.shape)
-        rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
-        ).get_output(0)
+        kind = _NUMPY[x.dtype]
+        if name in self.fp8:
+            rhs = self.reshape(self.fp8_weight(w, x.dtype), (1,) * (rank - 2) + w.shape)
+            y = self.n.add_matrix_multiply(
+                self.fp8_input(x, self.fp8[name]),
+                trt.MatrixOperation.NONE,
+                rhs,
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
+        else:
+            rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape), kind)
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
+            ).get_output(0)
         if name + ".bias" in self.w:
             y = self.add(
-                y, self.constant(self.weight(name + ".bias").reshape((1,) * (rank - 1) + (-1,)))
+                y,
+                self.constant(self.weight(name + ".bias").reshape((1,) * (rank - 1) + (-1,)), kind),
             )
         return y
 
     def rms(self, x, name, eps):
+        """RMS normalization in FP32, returned in the compute type."""
+        x = self.cast(x, trt.float32)
         rank = len(x.shape)
         mean = self.n.add_reduce(
             self.mul(x, x), trt.ReduceOperation.AVG, 1 << (rank - 1), True
         ).get_output(0)
         root = self.n.add_unary(self.add(mean, eps), trt.UnaryOperation.SQRT).get_output(0)
         normalized = self.binary(x, root, trt.ElementWiseOperation.DIV)
-        return self.mul(
+        y = self.mul(
             normalized,
             self.constant(self.weight(name + ".weight").reshape((1,) * (rank - 1) + (-1,))),
         )
+        return self.cast(y, self.dtype)
 
     def conv(self, x, name, transpose=False, stride=1, pad=0):
-        w = self.weight(name + ".weight")
-        bias = (
-            trt.Weights(self.weight(name + ".bias")) if name + ".bias" in self.w else trt.Weights()
-        )
+        kind = _NUMPY[x.dtype]
+        w = self.weight(name + ".weight").astype(kind)
+        self.storage.append(w)
+        bias = trt.Weights()
+        if name + ".bias" in self.w:
+            b = self.weight(name + ".bias").astype(kind)
+            self.storage.append(b)
+            bias = trt.Weights(b)
         layer = (self.n.add_deconvolution_nd if transpose else self.n.add_convolution_nd)(
             x, w.shape[1] if transpose else w.shape[0], tuple(w.shape[-2:]), trt.Weights(w), bias
         )
@@ -161,6 +219,9 @@ class Graph:
         return layer.get_output(0)
 
     def instance_norm(self, x):
+        """Instance normalization in FP32, returned in the input type."""
+        kind = x.dtype
+        x = self.cast(x, trt.float32)
         axes = (1 << 2) | (1 << 3)
         mean = self.n.add_reduce(x, trt.ReduceOperation.AVG, axes, True).get_output(0)
         centered = self.sub(x, mean)
@@ -168,7 +229,7 @@ class Graph:
             self.mul(centered, centered), trt.ReduceOperation.AVG, axes, True
         ).get_output(0)
         root = self.n.add_unary(self.add(variance, 1e-5), trt.UnaryOperation.SQRT).get_output(0)
-        return self.binary(centered, root, trt.ElementWiseOperation.DIV)
+        return self.cast(self.binary(centered, root, trt.ElementWiseOperation.DIV), kind)
 
     def silu(self, x):
         return self.mul(x, self.n.add_activation(x, trt.ActivationType.SIGMOID).get_output(0))
@@ -200,9 +261,10 @@ class Graph:
         ).get_output(0)
         concat = self.n.add_concatenation([self.mul(second, -1), first])
         concat.axis = 3
+        kind = _NUMPY[x.dtype]
         return self.add(
-            self.mul(x, self.constant(cos[None, None])),
-            self.mul(concat.get_output(0), self.constant(sin[None, None])),
+            self.mul(x, self.constant(cos[None, None], kind)),
+            self.mul(concat.get_output(0), self.constant(sin[None, None], kind)),
         )
 
     def attention(self, x, p, index, height, width):
@@ -246,12 +308,13 @@ class Graph:
         hidden = c["hidden_size"]
         h, w = height // patch, width // patch
         x = self.n.add_input("pixel_values", trt.float32, (1, 3, height, width))
-        x = self.conv(x, "model.embeddings.patch_embeddings", stride=patch)
-        x = self.reshape(x, (1, hidden, h * w), (0, 2, 1))
+        x = self.conv(self.cast(x, self.dtype), "model.embeddings.patch_embeddings", stride=patch)
+        x = self.cast(self.reshape(x, (1, hidden, h * w), (0, 2, 1)), self.residual)
+        kind = _NUMPY[self.residual]
         concat = self.n.add_concatenation(
             [
-                self.constant(self.weight("model.embeddings.cls_token")),
-                self.constant(self.weight("model.embeddings.register_tokens")),
+                self.constant(self.weight("model.embeddings.cls_token"), kind),
+                self.constant(self.weight("model.embeddings.register_tokens"), kind),
                 x,
             ]
         )
@@ -262,17 +325,14 @@ class Graph:
             y = self.attention(
                 self.rms(x, p + ".norm1", c["rms_norm_eps"]), p + ".attention", i, h, w
             )
-            x = self.add(
-                x,
-                self.mul(
-                    y, self.constant(self.weight(p + ".layer_scale1.lambda1").reshape(1, 1, -1))
-                ),
-            )
+            scale = self.weight(p + ".layer_scale1.lambda1").reshape(1, 1, -1)
+            x = self.add(x, self.mul(self.cast(y, self.residual), self.constant(scale, kind)))
             y = self.rms(x, p + ".norm2", c["rms_norm_eps"])
             y = self.mul(
                 self.silu(self.linear(y, p + ".mlp.gate_proj")), self.linear(y, p + ".mlp.up_proj")
             )
-            x = self.emit(self.add(x, self.linear(y, p + ".mlp.down_proj")), f"layer_{i}")
+            y = self.cast(self.linear(y, p + ".mlp.down_proj"), self.residual)
+            x = self.emit(self.add(x, y), f"layer_{i}")
         x = self.emit(self.rms(x, "model.norm", c["rms_norm_eps"]), "hidden")
         prefix = 1 + c["num_register_tokens"]
         x = self.n.add_slice(x, (0, prefix, 0), (1, h * w, hidden), (1, 1, 1)).get_output(0)
@@ -288,14 +348,20 @@ class Graph:
         self.output(self.conv(x, "decode_head.predictor"), "heatmaps")
 
 
-def compile_engine(config, weights, verbose=False, debug=False):
+def compile_engine(config, weights, verbose=False, debug=False, precision="fp32", fp8=None):
+    """Serialize the pose engine; ``fp8`` maps projection names to static FP8 input scales."""
+    if fp8 and precision != "fp16":
+        raise ValueError("sapiens2 FP8 quantization requires precision fp16")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, debug)
+    if fp8:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, debug, precision, fp8)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -308,12 +374,9 @@ def build(request, writer):
         raise NotImplementedError("sapiens2 does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("sapiens2 does not support max_prefill_tokens")
-    if (
-        request.task != "keypoint_detection"
-        or request.precision != "fp32"
-        or request.backend != "trt"
-    ):
-        raise ValueError("sapiens2 requires keypoint_detection, FP32 and backend=trt")
+    precision = str(request.precision).lower()
+    if request.task != "keypoint_detection" or precision not in _TYPES or request.backend != "trt":
+        raise ValueError("sapiens2 requires keypoint_detection, fp16 or FP32 and backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -327,8 +390,13 @@ def build(request, writer):
             raise NotImplementedError(f"sapiens2 does not support {field}")
     if request.image_height not in (None, 1024) or request.image_width not in (None, 768):
         raise ValueError("sapiens2 requires 1024x768 crops")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("sapiens2 does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"sapiens2 quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
+    if quantization is not None and precision != "fp16":
+        raise ValueError(f"sapiens2 quantization={quantization} requires precision fp16")
     root = Path(request.model_dir)
     from transformers import Sapiens2Config
 
@@ -349,7 +417,12 @@ def build(request, writer):
         or c["head_config"]["conv_kernel_sizes"] != [1, 1, 1]
     ):
         raise ValueError("sapiens2 unsupported patch, attention or head profile")
+    if raw.get("quantization_config") or (root / "hf_quant_config.json").exists():
+        raise ValueError("sapiens2 needs the original checkpoint, not a quantized export")
     weights = normalize_weights(load_file(str(root / "model.safetensors")))
+    fp8 = None
+    if quantization is not None:
+        fp8 = graph_input_scales(c, load_activation_scales(c))
     head = {f"upsample_layers.{i}.convolution": 4 for i in range(2)}
     head.update({f"conv_layers.{i}.convolution": 1 for i in range(3)})
     head["predictor"] = 1
@@ -378,7 +451,9 @@ def build(request, writer):
         ):
             raise ValueError(f"sapiens2 invalid crop normalization {field}")
     writer.set_header(family="sapiens2", task=request.task, backend=request.backend)
-    writer.add_bytes("pose.plan", compile_engine(c, weights, request.verbose))
+    writer.add_bytes(
+        "pose.plan", compile_engine(c, weights, request.verbose, precision=precision, fp8=fp8)
+    )
 
     writer.add_bytes("postprocess.plan", compile_postprocess(verbose=request.verbose))
     writer.add_json(

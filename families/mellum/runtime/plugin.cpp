@@ -5,11 +5,13 @@
 #include "families/mellum/runtime/tokenizer.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/internal/text.h"
+#include "trtmc/runtime/device_tensor.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cuda_runtime_api.h>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
@@ -36,6 +38,12 @@ const Tensor& output(const TensorMap& outputs, const std::string& name, std::siz
     return found->second;
 }
 
+// One K/V cache kept on the device. The engine reads `cache` and writes `present`; after each
+// step `present` is copied into `cache` on the engine stream, so no state crosses the host link.
+struct State {
+    DeviceTensor cache, present;
+};
+
 class Pipeline final : public internal::IModel, public internal::ITextContinuation {
   public:
     Pipeline(std::unique_ptr<ITrtModule> engine, std::unique_ptr<ITokenizer> tokenizer,
@@ -44,7 +52,15 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
           fields_{{"max_new_tokens", internal::ConfigKind::I64, internal::ConfigValue{int64_t{32}},
                    "Maximum generated tokens"},
                   {"do_sample", internal::ConfigKind::Bool, internal::ConfigValue{false},
-                   "Greedy decoding only"}} {}
+                   "Greedy decoding only"}} {
+        const int32_t length = cfg_.at("sequence_length"), layers = cfg_.at("layers"),
+                      heads = cfg_.at("kv_heads"), dim = cfg_.at("head_dim");
+        for (int32_t i = 0; i < layers; ++i)
+            for (const char* kind : {"k", "v"})
+                add_state(std::string("cache_") + kind + "_" + std::to_string(i),
+                          std::string("present_") + kind + "_" + std::to_string(i),
+                          {1, heads, length, dim});
+    }
     const char* task() const noexcept override { return "text_continuation"; }
     std::vector<internal::TaskInstance> task_bindings() override {
         return {
@@ -58,8 +74,6 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         if (*internal::config_get<bool>(config, fields, "do_sample"))
             throw std::invalid_argument("Mellum currently supports greedy decoding");
         const int32_t length = cfg_.at("sequence_length"), vocab = cfg_.at("vocab_size");
-        const int32_t layers = cfg_.at("layers"), heads = cfg_.at("kv_heads"),
-                      dim = cfg_.at("head_dim");
         if (max_new <= 0 || max_new > length)
             throw std::invalid_argument("Invalid Mellum generation length");
         std::vector<int32_t> ids;
@@ -74,22 +88,18 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         for (const auto id : ids)
             if (id < 0 || id >= vocab)
                 throw std::invalid_argument("Invalid Mellum token ID");
-        const auto cache_count = static_cast<std::size_t>(heads) * length * dim;
-        std::vector<std::vector<float>> keys(layers, std::vector<float>(cache_count, 0));
-        std::vector<std::vector<float>> values(layers, std::vector<float>(cache_count, 0));
+        for (auto& state : states_)
+            if (cudaMemsetAsync(state.cache.data(), 0, state.cache.nbytes(), engine_->stream()) !=
+                cudaSuccess)
+                throw std::runtime_error("Failed to clear the Mellum KV cache");
         std::vector<float> logits;
         int32_t position = 0;
         auto step = [&](int32_t token) {
             if (position >= length)
                 throw std::runtime_error("Mellum exhausted its KV profile");
-            TensorMap inputs{{"input_ids", tensor(&token, {1}, DType::kInt32)},
-                             {"position", tensor(&position, {1}, DType::kInt32)}};
-            for (int32_t i = 0; i < layers; ++i) {
-                inputs.emplace("cache_k_" + std::to_string(i),
-                               tensor(keys[i].data(), {1, heads, length, dim}, DType::kFloat32));
-                inputs.emplace("cache_v_" + std::to_string(i),
-                               tensor(values[i].data(), {1, heads, length, dim}, DType::kFloat32));
-            }
+            const TensorMap inputs{{"input_ids", tensor(&token, {1}, DType::kInt32)},
+                                   {"position", tensor(&position, {1}, DType::kInt32)}};
+            // The KV tensors are bound to device buffers; forward() returns only the logits.
             const auto predicted = engine_->forward(inputs);
             const auto& scores = output(predicted, "logits", vocab);
             const auto* data = static_cast<const float*>(scores.data);
@@ -97,13 +107,9 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
             for (const auto value : logits)
                 if (!std::isfinite(value))
                     throw std::runtime_error("Mellum logit is nonfinite");
-            for (int32_t i = 0; i < layers; ++i) {
-                const auto& key = output(predicted, "present_k_" + std::to_string(i), cache_count);
-                const auto& value =
-                    output(predicted, "present_v_" + std::to_string(i), cache_count);
-                std::copy_n(static_cast<const float*>(key.data), cache_count, keys[i].data());
-                std::copy_n(static_cast<const float*>(value.data), cache_count, values[i].data());
-            }
+            for (auto& state : states_)
+                if (!state.cache.copy_from(state.present))
+                    throw std::runtime_error("Failed to advance the Mellum KV cache");
             ++position;
         };
         for (const auto token : ids)
@@ -124,10 +130,26 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     }
 
   private:
+    void add_state(const std::string& input, const std::string& output,
+                   const std::vector<int64_t>& shape) {
+        for (const auto& name : {input, output})
+            if (engine_->tensor_shape(name) != shape ||
+                engine_->tensor_dtype(name) != DType::kFloat32)
+                throw std::runtime_error("Invalid Mellum KV tensor " + name);
+        auto& state =
+            states_.emplace_back(State{DeviceTensor(shape, DType::kFloat32, engine_->stream()),
+                                       DeviceTensor(shape, DType::kFloat32, engine_->stream())});
+        if (!state.cache.ok() || !state.present.ok())
+            throw std::runtime_error("Failed to allocate the Mellum KV cache " + input);
+        engine_->bind_external(input, state.cache.data());
+        engine_->bind_external(output, state.present.data());
+    }
+
     std::unique_ptr<ITrtModule> engine_;
     std::unique_ptr<ITokenizer> tokenizer_;
     nlohmann::json cfg_;
     std::vector<internal::ConfigField> fields_;
+    std::vector<State> states_;
 };
 } // namespace
 } // namespace trtmc::mellum

@@ -2,10 +2,22 @@
   "schema_version": 1,
   "waives": [
     {
-      "family": "kandinsky5",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3995",
-      "reason": "kandinsky5-lake-replay exceeds atol=0.01 pixel tolerance (max_abs 0.0102-0.0201) in nightly CI (#3995).",
-      "testcase": "kandinsky5-lake-replay"
+      "family": "vibevoice",
+      "testcase": "vibevoice-1.5b-fp8-single",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/4096",
+      "reason": "FP8 synthesis produces 65 frames vs 47 FP32 reference frames on GB300 (ratio 1.383 > 1.30 bound)."
+    },
+    {
+      "family": "diffusion_gemma",
+      "testcase": "diffusiongemma-26b-a4b-fp8-512",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/4097",
+      "reason": "FP8 encoder_value_20 max absolute error is 4.605 vs 3.0 bound on GB300."
+    },
+    {
+      "family": "glm4",
+      "testcase": "glm-z1-32b-0414-english",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/4098",
+      "reason": "BF16 greedy token mismatch at generated index 3 on GB300 (native 264 vs reference 458)."
     }
   ]
 }

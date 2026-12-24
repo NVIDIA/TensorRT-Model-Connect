@@ -18,7 +18,10 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/ddpm-cifar10.json").read_text())
+# One manifest per precision; each case carries its own denoiser and image bounds.
+MANIFESTS = [json.loads(path.read_text())
+             for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -34,8 +37,8 @@ def pytest_generate_tests(metafunc):
     for value in metafunc.config.getoption("--e2e-testcase"):
         cases.update(value.split(","))
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"ddpm", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"ddpm", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -44,12 +47,12 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     explicit = os.environ.get("TRTMC_DDPM_MODEL_DIR")
     if explicit:
         return Path(explicit)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+    return Path(snapshot_download(repo_id=manifest["hf_id"], revision=manifest["hf_revision"],
                                   local_files_only=True))
 
 
@@ -72,15 +75,15 @@ def _native_denoiser(plan, sample, timestep):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    manifest, case = CASES[case_name]
     import torch
     from diffusers import DDPMScheduler, UNet2DModel
 
     assert case["reference_precision"] == "fp32"
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    root = _checkpoint()
-    assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
+    root = _checkpoint(manifest)
+    assert resolve_family(load_model_metadata(root))[0] == manifest["family"]
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
     helper_build = ["cmake", "--build", str(native_build), "--target", "ddpm_e2e"]
@@ -91,9 +94,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     consumer = native_build / "ddpm_e2e"
     assert consumer.is_file()
     sample = np.random.default_rng(2026).standard_normal((1, 3, 32, 32), dtype=np.float32)
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "initial_latents": sample})
-    record_evidence("checkpoint", {"model_dir": str(root), "hf_id": MANIFEST["hf_id"],
-                                    "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("inputs", {"manifest": manifest, "case": case, "initial_latents": sample})
+    record_evidence("checkpoint", {"model_dir": str(root), "hf_id": manifest["hf_id"],
+                                    "hf_revision": manifest["hf_revision"]})
     with evidence_stage("reference"):
         model = UNet2DModel.from_pretrained(root, use_safetensors=True, local_files_only=True).cuda().eval()
         denoiser_reference = {}
@@ -115,10 +118,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert np.isfinite(reference).all()
         assert not np.array_equal(reference[0], reference[1])
     record_evidence("reference", reference)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(root, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(root, bundle, manifest["family"], manifest["task"], manifest["precision"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           quantization=manifest.get("quantization")))
     binary = Path(os.environ["TRTMC_BINARY"])
     inspected = subprocess.run([str(binary), "inspect", str(bundle)], check=True, text=True, capture_output=True)
     info = json.loads(inspected.stdout.strip().splitlines()[-1])
@@ -138,6 +142,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         plan = plan_path.read_bytes()
         for timestep, expected in denoiser_reference.items():
             actual = _native_denoiser(plan, sample, timestep)
+            print(f"{case_name}: denoiser t={timestep} max abs error {np.abs(actual - expected).max():.6g}")
             np.testing.assert_allclose(actual, expected, rtol=0, atol=case["max_denoiser_abs_error"])
     with evidence_stage("compare"):
         assert len(results) == 3
@@ -145,6 +150,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert (result["height"], result["width"], result["channels"], result["num_frames"]) == (32, 32, 3, 1)
             actual = np.asarray(result["pixels"], dtype=np.float32).reshape(32, 32, 3)
             assert np.isfinite(actual).all() and actual.min() >= 0 and actual.max() <= 1
+            print(f"{case_name}: image RMSE {np.sqrt(np.mean((actual - expected)**2)):.6g}, "
+                  f"max abs error {np.abs(actual - expected).max():.6g}")
             assert np.sqrt(np.mean((actual - expected)**2)) <= case["max_image_rmse"]
             np.testing.assert_allclose(actual, expected, rtol=0, atol=case["max_image_abs_error"])
         assert results[0] == results[2]

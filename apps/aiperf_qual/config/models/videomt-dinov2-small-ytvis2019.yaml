@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/videomt/reference/adapter.py
+  requirements: families/videomt/requirements.txt
+
+# VidEoMT predicts 40 YTVIS-2019 classes (not ADE20K-150): validate mask parity on 20 COCO images.
+absolute: [videomt_mask_parity]
+benchmarks:
+  videomt_mask_parity:
+    suite: videomt-mask-parity
+    metric: family_parity
+    gate:
+      checker: families.videomt.reference.validation:check_mask_agreement
+      min_pixel_accuracy: 0.99
+      min_miou: 0.95
+    suite_definition:
+      suite: videomt-coco-20
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 20}
+      fields: {image: image_path}
+performance:
+  suite: {from_benchmark: videomt-mask-parity}

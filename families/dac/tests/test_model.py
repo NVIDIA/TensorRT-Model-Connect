@@ -7,7 +7,7 @@ from families.dac.model import build, Graph
 
 def test_rejects_unsupported_profiles(tmp_path):
     for extra, message in (
-        ({"precision": "fp16"}, "FP32"),
+        ({"precision": "bf16"}, "fp16 or FP32"),
         ({"max_sequence_length": 512}, "text, image"),
     ):
         values = dict(

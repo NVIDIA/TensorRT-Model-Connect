@@ -11,9 +11,30 @@ from .config import band_edges
 
 
 class Graph:
-    def __init__(self, network, weights, config, frames):
+    """Offline voice isolation network.
+
+    ``precision`` sets the type of the band encoders, attention and feed-forward layers,
+    the Mamba input, convolution and step projections and decoder heads (``fp32`` or
+    ``fp16``). Layer-norm statistics, the exclusive self-attention projection, the selective
+    scan, the Mamba output projections and the engine input and output stay float32 in
+    both precisions. ``quant`` (``quantization.Fp8Projections``) runs the Mamba ``in_proj``
+    and ``out_proj`` projections it lists in FP8.
+    """
+
+    def __init__(self, network, weights, config, frames, precision="fp32", quant=None):
         self.n, self.w, self.c, self.frames = network, weights, config, frames
+        self.quant = quant
         self.storage, self.used = [], set()
+        self.work = trt.float16 if precision == "fp16" else trt.float32
+
+    @staticmethod
+    def numpy_type(x):
+        return np.float16 if x.dtype == trt.float16 else np.float32
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
 
     def constant(self, value, dtype=np.float32):
         value = np.asarray(value, dtype=dtype)
@@ -35,7 +56,7 @@ class Graph:
 
     def binary(self, a, b, kind):
         if not isinstance(b, trt.ITensor):
-            b = self.constant(np.full((1,) * len(a.shape), b, np.float32))
+            b = self.constant(np.full((1,) * len(a.shape), b, np.float32), self.numpy_type(a))
         return self.n.add_elementwise(a, b, kind).get_output(0)
 
     def add(self, a, b):
@@ -76,23 +97,32 @@ class Graph:
 
     def linear(self, x, key, out_width, bias=True):
         value = self.weight(key + ".weight", (out_width, x.shape[-1]))
-        w = self.constant(value.reshape((1,) * (len(x.shape) - 2) + value.shape))
+        if self.quant is not None and key in self.quant:
+            if bias:
+                raise ValueError(f"voice_isolator FP8 projection {key} has no bias")
+            return self.quant.linear(self.n, x, key)
+        dtype = self.numpy_type(x)
+        w = self.constant(value.reshape((1,) * (len(x.shape) - 2) + value.shape), dtype)
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         if bias:
             b = self.weight(key + ".bias", (out_width,))
-            y = self.add(y, self.constant(b.reshape((1,) * (len(x.shape) - 1) + (out_width,))))
+            y = self.add(
+                y, self.constant(b.reshape((1,) * (len(x.shape) - 1) + (out_width,)), dtype)
+            )
         return y
 
     def norm(self, x, key):
         width = x.shape[-1]
         shape = (1,) * (len(x.shape) - 1) + (width,)
+        # Float32 statistics, scale and bias; the result in the type of x.
+        work, x = x.dtype, self.cast(x, trt.float32)
         scale = self.constant(self.weight(key + ".weight", (width,)).reshape(shape))
         bias = self.constant(self.weight(key + ".bias", (width,)).reshape(shape))
         layer = self.n.add_normalization_v2(x, scale, bias, 1 << (len(x.shape) - 1))
         layer.epsilon = 1e-5
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), work)
 
     def reduce(self, x, kind, axis, keep=True):
         return self.n.add_reduce(x, kind, 1 << axis, keep).get_output(0)
@@ -104,8 +134,8 @@ class Graph:
             np.arange(length, dtype=np.float32),
             10000.0 ** (-np.arange(half, dtype=np.float32) / half),
         )
-        cos = self.constant(np.cos(angles)[None, None])
-        sin = self.constant(np.sin(angles)[None, None])
+        cos = self.constant(np.cos(angles)[None, None], self.numpy_type(x))
+        sin = self.constant(np.sin(angles)[None, None], self.numpy_type(x))
         a = self.slice(x, (0, 0, 0, 0), (batch, heads, length, half))
         b = self.slice(x, (0, 0, 0, half), (batch, heads, length, half))
         return self.concat(
@@ -122,13 +152,14 @@ class Graph:
         if time:
             projected = self.linear(x, key + ".qkv", 3 * width)
         else:
-            w = self.constant(self.weight(key + ".in_proj_weight", (3 * width, width))[None])
+            dtype = self.numpy_type(x)
+            w = self.constant(self.weight(key + ".in_proj_weight", (3 * width, width))[None], dtype)
             projected = self.n.add_matrix_multiply(
                 x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
             ).get_output(0)
             projected = self.add(
                 projected,
-                self.constant(self.weight(key + ".in_proj_bias", (3 * width,))[None, None]),
+                self.constant(self.weight(key + ".in_proj_bias", (3 * width,))[None, None], dtype),
             )
         chunks = [
             self.transpose(
@@ -158,6 +189,11 @@ class Graph:
             "both",
             "time" if time else "band",
         ):
+            # The projection off the value direction stays float32.
+            work, output, values = (
+                output.dtype,
+                *(self.cast(v, trt.float32) for v in (output, values)),
+            )
             dot = self.reduce(self.mul(output, values), trt.ReduceOperation.SUM, 3)
             norm = self.binary(
                 self.reduce(self.mul(values, values), trt.ReduceOperation.SUM, 3),
@@ -165,7 +201,7 @@ class Graph:
                 trt.ElementWiseOperation.MAX,
             )
             coefficient = self.binary(dot, norm, trt.ElementWiseOperation.DIV)
-            output = self.sub(output, self.mul(coefficient, values))
+            output = self.cast(self.sub(output, self.mul(coefficient, values)), work)
         output = self.reshape(self.transpose(output, (0, 2, 1, 3)), (batch, length, width))
         return self.linear(output, key + (".proj" if time else ".out_proj"), width)
 
@@ -184,12 +220,17 @@ class Graph:
         return self.add(x, self.linear(y, key + (".ffn.3" if time else ".linear2"), width))
 
     def scan(self, u, delta, b, c, key):
+        """Selective scan in float32; the result in float32."""
         batch, frames, inner = u.shape
         states = self.c["mamba_state"]
         loop = self.n.add_loop()
         count = self.constant(np.array(frames, dtype=np.int32), np.int32)
         loop.add_trip_limit(count, trt.TripLimit.COUNT)
-        inputs = [loop.add_iterator(value, 1).get_output(0) for value in (u, delta, b, c)]
+        # Each step casts its own slice to float32 (a cast before the iterators fails to compile).
+        inputs = [
+            self.cast(loop.add_iterator(value, 1).get_output(0), trt.float32)
+            for value in (u, delta, b, c)
+        ]
         ut, dt, bt, ct = inputs
         zero = self.n.add_fill((batch, inner, states), trt.FillOperation.LINSPACE, trt.float32)
         zero.set_input(1, self.constant(np.array(0, dtype=np.float32)))
@@ -212,6 +253,8 @@ class Graph:
         return collected.get_output(0)
 
     def mamba(self, x, key):
+        """Projections up to the scan in the type of ``x``; the gated scan output, the output
+        projection and the result in float32 (they exceed the float16 range)."""
         batch, frames, width = x.shape
         inner = self.c["mamba_expand"] * width
         states, rank = self.c["mamba_state"], math.ceil(width / 16)
@@ -220,8 +263,9 @@ class Graph:
         z = self.slice(xz, (0, 0, inner), (batch, frames, inner))
         columns = self.reshape(self.transpose(u, (0, 2, 1)), (batch, inner, frames, 1))
         kernel = self.c["mamba_conv"]
-        weight = self.weight(key + ".conv1d.weight", (inner, 1, kernel))
-        bias = self.weight(key + ".conv1d.bias", (inner,))
+        dtype = self.numpy_type(x)
+        weight = self.weight(key + ".conv1d.weight", (inner, 1, kernel)).astype(dtype)
+        bias = self.weight(key + ".conv1d.bias", (inner,)).astype(dtype)
         self.storage.extend([weight, bias])
         conv = self.n.add_convolution_nd(
             columns, inner, (kernel, 1), trt.Weights(weight[..., None]), trt.Weights(bias)
@@ -237,6 +281,7 @@ class Graph:
         c = self.slice(projected, (0, 0, rank + states), (batch, frames, states))
         delta = self.activate(self.linear(dt, key + ".dt_proj", inner), trt.ActivationType.SOFTPLUS)
         y = self.scan(u, delta, b, c, key)
+        u, z = self.cast(u, trt.float32), self.cast(z, trt.float32)
         skip = self.constant(self.weight(key + ".D", (inner,))[None, None])
         y = self.mul(self.add(y, self.mul(u, skip)), self.silu(z))
         return self.linear(y, key + ".out_proj", width, False)
@@ -246,12 +291,17 @@ class Graph:
         return self.n.add_gather(x, indices, 1).get_output(0)
 
     def bidirectional(self, x, key):
-        forward = self.add(self.mamba(x, key + ".forward_blocks"), x)
-        backward = self.add(self.reverse(self.mamba(self.reverse(x), key + ".backward_blocks")), x)
-        projected = self.linear(
-            self.concat([forward, backward], 2), key + ".output_proj", self.c["width"]
+        # The Mamba outputs exceed the float16 range; their sum with x, the output projection
+        # and the layer-norm statistics stay float32, only the normalized result returns to
+        # the type of x.
+        wide = self.cast(x, trt.float32)
+        forward = self.add(self.mamba(x, key + ".forward_blocks"), wide)
+        backward = self.add(
+            self.reverse(self.mamba(self.reverse(x), key + ".backward_blocks")), wide
         )
-        return self.add(x, self.norm(projected, key + ".norm"))
+        joined = self.concat([forward, backward], 2)
+        projected = self.linear(joined, key + ".output_proj", self.c["width"])
+        return self.add(x, self.cast(self.norm(projected, key + ".norm"), x.dtype))
 
     def network(self):
         edges, frames, width = band_edges(self.c), self.frames, self.c["width"]
@@ -261,11 +311,16 @@ class Graph:
         for i, (start, end) in enumerate(edges):
             part = self.slice(spectrum, (0, start, 0, 0), (1, end - start, frames, 2))
             part = self.reshape(self.transpose(part, (0, 2, 1, 3)), (1, frames, 2 * (end - start)))
+            part = self.cast(part, self.work)
             part = self.linear(self.norm(part, f"encoders.{i}.0"), f"encoders.{i}.1", width)
             encoded.append(self.reshape(part, (1, 1, frames, width)))
+        features = self.concat(encoded, 1)
         features = self.add(
-            self.concat(encoded, 1),
-            self.constant(self.weight("band_embedding", (bands, width))[None, :, None]),
+            features,
+            self.constant(
+                self.weight("band_embedding", (bands, width))[None, :, None],
+                self.numpy_type(features),
+            ),
         )
         for i, kind in enumerate(self.c["block_types"]):
             key = f"blocks.{i}"
@@ -290,9 +345,10 @@ class Graph:
         condition = self.weight("denoise_decoder.condition.weight", (2 * width, 2))[
             :, 0
         ] + self.weight("denoise_decoder.condition.bias", (2 * width,))
+        dtype = self.numpy_type(features)
         features = self.add(
-            self.mul(features, self.constant((1 + condition[:width])[None, None, None])),
-            self.constant(condition[width:][None, None, None]),
+            self.mul(features, self.constant((1 + condition[:width])[None, None, None], dtype)),
+            self.constant(condition[width:][None, None, None], dtype),
         )
         outputs = []
         for i, (start, end) in enumerate(edges):
@@ -306,7 +362,7 @@ class Graph:
             )
             value = self.linear(value, key + ".3", 4 * (end - start))
             outputs.append(self.reshape(value, (1, frames, end - start, 4)))
-        raw = self.transpose(self.concat(outputs, 2), (0, 2, 1, 3))
+        raw = self.cast(self.transpose(self.concat(outputs, 2), (0, 2, 1, 3)), trt.float32)
         raw.name = "raw"
         self.n.mark_output(raw)
         unused = set(self.w) - self.used
@@ -314,14 +370,14 @@ class Graph:
             raise ValueError(f"voice_isolator unused checkpoint tensors: {sorted(unused)}")
 
 
-def compile_engine(weights, config, frames=801, verbose=False):
+def compile_engine(weights, config, frames=801, verbose=False, precision="fp32", quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights, config, frames)
+    graph = Graph(network, weights, config, frames, precision, quant)
     graph.network()
     plan = builder.build_serialized_network(network, options)
     if plan is None:

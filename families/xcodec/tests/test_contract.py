@@ -35,14 +35,14 @@ def test_weight_norm_rejects_zero_direction():
         weight_normalized_kernel(np.ones((2, 1, 1)), np.zeros((2, 3, 4)), 0)
 
 
-@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
 def test_rejects_unqualified_precision_before_loading_checkpoint(precision):
     from types import SimpleNamespace
 
     from families.xcodec.model import build
 
     request = SimpleNamespace(task="audio_codec", backend="trt", precision=precision)
-    with pytest.raises(ValueError, match="FP32 audio_codec"):
+    with pytest.raises(ValueError, match="fp16 or FP32 audio_codec"):
         build(request, None)
 
 

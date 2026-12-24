@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import tensorrt as trt
 
-from .checkpoint import BF16, load_weights
+from .checkpoint import BF16, load_weights, quantized_tensors
 from .config import ModelConfig, read_json
 from .graph import add_profiles, define_network
 from .tokenizer import validated_tokenizer
@@ -54,7 +54,9 @@ def _eos_ids(directory: Path, cfg: ModelConfig) -> list[int]:
     return ids
 
 
-def _build_plan(cfg: ModelConfig, weights: dict[str, np.ndarray], max_cache: int, verbose: bool):
+def _build_plan(
+    cfg: ModelConfig, weights: dict[str, np.ndarray], max_cache: int, verbose: bool, quant=None
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -62,7 +64,9 @@ def _build_plan(cfg: ModelConfig, weights: dict[str, np.ndarray], max_cache: int
     config.builder_optimization_level = 1
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     config.clear_flag(trt.BuilderFlag.TF32)
-    graph = define_network(network, cfg, weights, max_cache)
+    if quant is not None:
+        quant.configure(config)
+    graph = define_network(network, cfg, weights, max_cache, quant)
     chunk = add_profiles(builder, config, max_cache)
     plan = builder.build_serialized_network(network, config)
     del graph
@@ -84,8 +88,11 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("Olmo 3 does not support FP32 layer selection or MTP")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("olmo3 does not support max_prefill_tokens")
-    if request.quantization not in (None, "none"):
-        raise ValueError("Olmo 3 does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"Olmo 3 quantization must be none or fp8, not {quantization!r}")
+    if quantization != "none" and request.precision != "bf16":
+        raise ValueError("Olmo 3 FP8 quantization requires bf16 precision")
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames)):
         raise ValueError("Olmo 3 accepts text only")
     directory = Path(request.model_dir)
@@ -97,8 +104,20 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("Olmo 3 max_sequence_length exceeds the checkpoint's context capacity")
     tokenizer_bytes = validated_tokenizer(directory / "tokenizer.json", cfg.vocab_size)
     eos_ids = _eos_ids(directory, cfg)
+    quant = None
+    if quantization != "none":
+        quantized = quantized_tensors(directory)
+        if quantized:
+            raise ValueError(
+                "Olmo 3 checkpoint is already quantized; FP8 self-quantization needs the "
+                f"original BF16 checkpoint (found {quantized[0]})"
+            )
     weights = load_weights(directory, cfg, _STORAGE[request.precision])
-    plan, chunk = _build_plan(cfg, weights, max_cache, request.verbose)
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(cfg, weights["model.norm.weight"], quantization)
+    plan, chunk = _build_plan(cfg, weights, max_cache, request.verbose, quant)
     del weights
 
     writer.set_header(family="olmo3", task=request.task, backend=request.backend)

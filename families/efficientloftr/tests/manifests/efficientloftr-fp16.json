@@ -1,0 +1,19 @@
+{
+  "name": "efficientloftr-middlebury-aloe-fp16",
+  "hf_id": "zju-community/efficientloftr",
+  "hf_revision": "face1a79050ffa3e9da28720d1cf93aaf2e8f421",
+  "family": "efficientloftr",
+  "task": "images_to_keypoint_matches",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "efficientloftr-middlebury-aloe-fp16.bundle",
+  "testcases": [
+    {
+      "name": "efficientloftr-middlebury-aloe-fp16",
+      "premerge": true,
+      "min_match_overlap": 0.98,
+      "pixel_atol": 1,
+      "score_atol": 0.05
+    }
+  ]
+}

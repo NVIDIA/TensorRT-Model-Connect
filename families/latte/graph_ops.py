@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 network operations for the Latte pipeline."""
+"""Strongly typed network operations for the Latte pipeline."""
 
 from __future__ import annotations
 
@@ -17,11 +17,22 @@ class Graph:
         self._owners: list[np.ndarray] = []
 
     def constant(self, values, dtype: trt.DataType = trt.float32) -> trt.ITensor:
-        array = np.ascontiguousarray(values, dtype=np.float32 if dtype == trt.float32 else np.int32)
-        if dtype == trt.float32 and not np.isfinite(array).all():
-            raise ValueError("non-finite FP32 network constant")
+        """A network constant of ``dtype``: FP32, FP16, BF16 (an FP32 constant cast) or INT32."""
+        if dtype == trt.int32:
+            array = np.ascontiguousarray(values, dtype=np.int32)
+        else:
+            array = np.ascontiguousarray(values, dtype=np.float32)
+            if not np.isfinite(array).all():
+                raise ValueError("non-finite floating-point network constant")
+            if dtype == trt.float16:
+                if np.abs(array).max(initial=0.0) > np.finfo(np.float16).max:
+                    raise ValueError("network constant overflows FP16")
+                array = array.astype(np.float16)
+            elif dtype not in (trt.float32, trt.bfloat16):
+                raise TypeError(f"unsupported network constant type {dtype}")
         self._owners.append(array)
-        return self.network.add_constant(array.shape, trt.Weights(array)).get_output(0)
+        tensor = self.network.add_constant(array.shape, trt.Weights(array)).get_output(0)
+        return self.cast(tensor, trt.bfloat16) if dtype == trt.bfloat16 else tensor
 
     def scalar(self, value: float, like: trt.ITensor) -> trt.ITensor:
         rank = len(like.shape)
@@ -215,6 +226,32 @@ class Graph:
         if bias is None:
             return output
         return self.add(output, self.constant(bias.reshape(1, out_channels, 1, 1), tensor.dtype))
+
+    def fused_attention(
+        self,
+        query: trt.ITensor,
+        key: trt.ITensor,
+        value: trt.ITensor,
+        bias: trt.ITensor | None = None,
+    ) -> trt.ITensor:
+        """TensorRT attention (softmax over ``query @ key.T``) in the query type.
+
+        ``query`` is already scaled. Key and value with batch one are broadcast to the
+        query batch, as the fused attention needs equal batches.
+        """
+        if key.shape[0] != query.shape[0]:
+            shape = (query.shape[0], *key.shape[1:])
+            stride = (0,) + (1,) * (len(shape) - 1)
+            start = (0,) * len(shape)
+            key = self.network.add_slice(key, start, shape, stride).get_output(0)
+            value = self.network.add_slice(value, start, shape, stride).get_output(0)
+        layer = self.network.add_attention(
+            query, key, value, trt.AttentionNormalizationOp.SOFTMAX, False
+        )
+        layer.decomposable = True
+        if bias is not None:
+            layer.mask = self.cast(bias, query.dtype)
+        return layer.get_output(0)
 
     def resize_nearest_nd(self, tensor: trt.ITensor, output_shape: tuple[int, ...]) -> trt.ITensor:
         layer = self.network.add_resize(tensor)

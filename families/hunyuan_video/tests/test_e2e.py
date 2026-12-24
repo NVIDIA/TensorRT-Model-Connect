@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned five-frame FP32 video pipeline through native Task and CLI frames."""
+"""Pinned five-frame video pipeline (bf16 and fp32 builds) through native Task and CLI frames."""
 
 import gc
 import json
@@ -15,7 +15,18 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/fast-hunyuan.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+# The fp32 manifest names the checkpoint; every manifest pins the same one.
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "fast-hunyuan")
+assert all(
+    (m["hf_id"], m["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+    for m in MANIFESTS
+)
+CASES = {case["name"]: case for manifest in MANIFESTS for case in manifest["testcases"]}
+CASE_MANIFEST = {case["name"]: manifest for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -31,8 +42,9 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"hunyuan_video", MANIFEST["name"], case["name"]}):
+    for case in CASES.values():
+        owners = {"hunyuan_video", CASE_MANIFEST[case["name"]]["name"], case["name"]}
+        if models and not models.intersection(owners):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -177,7 +189,7 @@ def check_small_math():
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from PIL import Image
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    case, manifest = CASES[case_name], CASE_MANIFEST[case_name]
     assert case["reference_precision"] == "fp32"
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "hunyuan_video"
@@ -198,7 +210,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         np.random.default_rng(seed).standard_normal((1, 16, 2, 8, 8)).astype(np.float32)
         for seed in case["seeds"]
     ]
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case))
+    record_evidence("inputs", dict(manifest=manifest, case=case))
     record_evidence(
         "checkpoint",
         dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
@@ -209,20 +221,21 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         np.fromfile(expected[0], np.float32), np.fromfile(expected[-1], np.float32)
     )
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                image_height=MANIFEST["image_height"],
-                image_width=MANIFEST["image_width"],
-                video_num_frames=MANIFEST["video_num_frames"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                image_height=manifest["image_height"],
+                image_width=manifest["image_width"],
+                video_num_frames=manifest["video_num_frames"],
+                quantization=manifest.get("quantization"),
             )
         )
     requests = []
@@ -262,7 +275,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         frames = np.fromfile(tmp_path / item["file"], np.float32)
         ref = np.fromfile(path, np.float32)
         assert frames.shape == ref.shape == (5 * 64 * 64 * 3,) and np.isfinite(frames).all()
+        print(f"{case_name}: largest pixel error {float(np.abs(frames - ref).max()):.4g}")
         np.testing.assert_allclose(frames, ref, atol=case["pixel_atol"], rtol=case["pixel_rtol"])
+        if "pixel_mean_atol" in case:
+            # Reduced-precision cases also bound the average error, which a
+            # per-pixel bound alone would not catch.
+            mean_error = float(np.abs(frames - ref).mean())
+            print(f"{case_name}: mean pixel error {mean_error:.4g}")
+            assert mean_error <= case["pixel_mean_atol"], (mean_error, case["pixel_mean_atol"])
         observed.append(frames)
     np.testing.assert_array_equal(observed[0], observed[-1])
     with evidence_stage("cli"):

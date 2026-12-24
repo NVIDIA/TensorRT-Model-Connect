@@ -88,8 +88,17 @@ def resolve(root):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
+    """Serialize the backbone engine; ``precision`` is the work precision of the encoder.
+
+    The input pixels and the four output maps stay float32 in every precision. ``quant``
+    (a ``quantization.QuantContext``) routes its projections through FP8 Q/DQ.
+    """
     import torch
+
+    if precision not in ("fp16", "fp32"):
+        raise NotImplementedError(f"rf_detr builds fp16 or fp32, got {precision!r}")
+    work = np.float16 if precision == "fp16" else np.float32
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -97,6 +106,8 @@ def build_engine(weights, cfg, *, verbose=False):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     width, heads, size, patch, windows = (
         cfg[k]
         for k in ("hidden_size", "num_attention_heads", "input_size", "patch_size", "num_windows")
@@ -107,8 +118,13 @@ def build_engine(weights, cfg, *, verbose=False):
     length = 1 + local * local
 
     def constant(values):
-        values = np.ascontiguousarray(values, dtype=np.float32)
+        values = np.ascontiguousarray(values, dtype=work)
         return network.add_constant(values.shape, values).get_output(0)
+
+    def cast(source, dtype):
+        if source.dtype == dtype:
+            return source
+        return network.add_cast(source, dtype).get_output(0)
 
     def shuffle(source, shape, transpose=None):
         layer = network.add_shuffle(source)
@@ -121,7 +137,15 @@ def build_engine(weights, cfg, *, verbose=False):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        matmul = quant.matmul(prefix) if quant is not None else None
+        return g.add_linear(
+            network,
+            source,
+            weights[prefix + ".weight"],
+            weights[prefix + ".bias"],
+            dtype=work,
+            matmul=matmul,
+        )
 
     def norm(source, prefix):
         return g.add_layer_norm(
@@ -130,15 +154,17 @@ def build_engine(weights, cfg, *, verbose=False):
             weights[prefix + ".weight"],
             weights[prefix + ".bias"],
             cfg["layer_norm_eps"],
+            dtype=work,
         )
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
     embedded = g.add_conv2d(
         network,
-        pixels,
+        cast(pixels, trt.float16 if precision == "fp16" else trt.float32),
         weights["embeddings.patch_embeddings.projection.weight"],
         weights["embeddings.patch_embeddings.projection.bias"],
         stride=(patch, patch),
+        dtype=work,
     )
     hidden = shuffle(embedded, (1, width, grid * grid), (0, 2, 1))
     position = weights["embeddings.position_embeddings"]
@@ -196,7 +222,8 @@ def build_engine(weights, cfg, *, verbose=False):
         hidden = g.add_sum(network, hidden, multiply(projected, constant(scale)))
         source = norm(hidden, prefix + ".norm2")
         source = linear(
-            g.add_gelu(network, linear(source, prefix + ".mlp.fc1")), prefix + ".mlp.fc2"
+            g.add_gelu(network, linear(source, prefix + ".mlp.fc1"), dtype=work),
+            prefix + ".mlp.fc2",
         )
         scale = weights[prefix + ".layer_scale2.lambda1"].reshape(1, 1, width)
         hidden = g.add_sum(network, hidden, multiply(source, constant(scale)))
@@ -208,7 +235,7 @@ def build_engine(weights, cfg, *, verbose=False):
             patches = shuffle(
                 patches, (1, windows, windows, local, local, width), (0, 1, 3, 2, 4, 5)
             )
-            output = shuffle(patches, (1, grid, grid, width), (0, 3, 1, 2))
+            output = cast(shuffle(patches, (1, grid, grid, width), (0, 3, 1, 2)), trt.float32)
             output.name = f"stage{index + 1}"
             network.mark_output(output)
     plan = builder.build_serialized_network(network, settings)
@@ -220,8 +247,9 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("rf_detr supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("rf_detr supports unquantized fp32")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if request.precision not in ("fp16", "fp32") or quantization not in (None, "fp8"):
+        raise NotImplementedError("rf_detr supports fp16 or fp32, unquantized or fp8")
     if request.dynamic_kv_cache:
         raise NotImplementedError("rf_detr does not support dynamic_kv_cache")
     if (
@@ -252,6 +280,16 @@ def build(request, writer):
     }
     if not weights:
         raise ValueError("rf_detr checkpoint has no DINOv2 backbone weights")
+    quant = None
+    if quantization is not None:
+        from .quantization import quant_context
+
+        quant = quant_context(weights, cfg, quantization)
     writer.set_header(family="rf_detr", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(
+            weights, cfg, verbose=request.verbose, precision=request.precision, quant=quant
+        ),
+    )
     writer.add_json("runtime.json", runtime)

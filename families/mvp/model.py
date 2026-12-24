@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bidirectional Mvp encoder with dynamic, unpadded token input."""
+"""Bidirectional MVP encoder (fp16 or fp32) with dynamic, unpadded token input."""
 
 import json
 import math
@@ -11,6 +11,9 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+
+# Graph precision -> NumPy type of the stored floating-point constants.
+WORK_TYPES = {"fp16": np.float16, "fp32": np.float32}
 
 
 def resolve(root, max_sequence_length=None):
@@ -58,7 +61,9 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, precision="fp32", verbose=False):
+    """Serialize the encoder plan; ``precision`` is the graph type, the output stays float32."""
+    dtype = WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -86,14 +91,16 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype
+        )
 
     def embed(source, prefix, rows):
         table = weights[prefix + ".weight"]
         if table.shape != (rows, width):
             raise ValueError(f"mvp invalid embedding shape: {prefix}")
         return network.add_gather(
-            g.add_constant(network, table.shape, table), source, 0
+            g.add_constant(network, table.shape, table, dtype), source, 0
         ).get_output(0)
 
     def split_heads(source):
@@ -109,7 +116,7 @@ def build_engine(weights, cfg, *, verbose=False):
     embedding = base + ".embed_tokens" if base + ".embed_tokens.weight" in weights else shared
     hidden = embed(ids, embedding, cfg["vocab_size"])
     if cfg.get("scale_embedding", False):
-        scale = g.add_constant(network, (1, 1, 1), np.asarray(math.sqrt(width)))
+        scale = g.add_constant(network, (1, 1, 1), np.asarray(math.sqrt(width)), dtype)
         hidden = network.add_elementwise(hidden, scale, trt.ElementWiseOperation.PROD).get_output(0)
     hidden = g.add_sum(
         network,
@@ -134,7 +141,7 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(1 / math.sqrt(head_dim)))
+        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(1 / math.sqrt(head_dim)), dtype)
         scores = network.add_elementwise(scores, scale, trt.ElementWiseOperation.PROD).get_output(0)
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
@@ -146,13 +153,19 @@ def build_engine(weights, cfg, *, verbose=False):
         combined.reshape_dims = (0, 0, width)
         attention = linear(combined.get_output(0), prefix + ".self_attn.out_proj")
         hidden = norm(g.add_sum(network, hidden, attention), prefix + ".self_attn_layer_norm")
-        inner = g.add_gelu(network, linear(hidden, prefix + ".fc1"))
+        inner = g.add_gelu(network, linear(hidden, prefix + ".fc1"), dtype)
         hidden = norm(
             g.add_sum(network, hidden, linear(inner, prefix + ".fc2")), prefix + ".final_layer_norm"
         )
+    if hidden.dtype != trt.float32:
+        # The fp16 graph returns float32 features, so the runtime contract is unchanged.
+        hidden = network.add_cast(hidden, trt.float32).get_output(0)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
-    plan = builder.build_serialized_network(network, settings)
+    try:
+        plan = builder.build_serialized_network(network, settings)
+    finally:
+        g.release(network)
     if plan is None:
         raise RuntimeError("mvp engine build failed")
     return bytes(plan)
@@ -161,8 +174,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("mvp supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("mvp supports unquantized fp32")
+    if request.precision not in WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("mvp supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -192,7 +205,10 @@ def build(request, writer):
         )
         weights = {name: value.float().numpy() for name, value in tensors.items()}
     writer.set_header(family="mvp", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+    )
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},

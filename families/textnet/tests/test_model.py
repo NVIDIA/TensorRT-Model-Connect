@@ -7,7 +7,7 @@ import json
 import numpy as np
 import pytest
 
-from families.textnet.model import build, folded_batch_norm, resolve
+from families.textnet.model import build, folded_batch_norm, fused_block, resolve
 from tensorrt_model_connect import BuildRequest
 
 
@@ -99,7 +99,7 @@ def test_changed_processor_is_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"backend": "trt_rtx"},
         {"task": "image_to_class_scores"},
         {"max_batch_size": 2},
@@ -115,3 +115,58 @@ def test_unsupported_requests_fail_before_loading_checkpoint(tmp_path, changes):
     )
     with pytest.raises((ValueError, NotImplementedError)):
         build(replace(request, **changes), None)
+
+
+def _conv(source, weight, bias, stride):
+    """Direct NCHW cross-correlation with "same" padding for odd kernels (batch 1)."""
+    height, width = weight.shape[2:]
+    padded = np.pad(source, ((0, 0), ((height - 1) // 2,) * 2, ((width - 1) // 2,) * 2))
+    rows = (source.shape[1] - 1) // stride + 1
+    cols = (source.shape[2] - 1) // stride + 1
+    out = np.zeros((weight.shape[0], rows, cols))
+    for y in range(rows):
+        for x in range(cols):
+            patch = padded[:, y * stride : y * stride + height, x * stride : x * stride + width]
+            out[:, y, x] = np.tensordot(weight, patch, axes=3)
+    return out + bias[:, None, None]
+
+
+def _batch_norm(rng, weights, name, channels):
+    weights[name + ".weight"] = rng.uniform(0.5, 1.5, channels).astype(np.float32)
+    weights[name + ".bias"] = rng.normal(size=channels).astype(np.float32)
+    weights[name + ".running_mean"] = rng.normal(size=channels).astype(np.float32)
+    weights[name + ".running_var"] = rng.uniform(0.5, 2, channels).astype(np.float32)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "stride", "in_channels", "out_channels"),
+    [([3, 3], 1, 4, 4), ([3, 1], 1, 4, 4), ([1, 3], 1, 4, 4), ([3, 3], 2, 4, 6), ([3, 1], 1, 3, 5)],
+)
+def test_fused_block_equals_sum_of_branches(kernel, stride, in_channels, out_channels):
+    rng = np.random.default_rng(3)
+    weights = {}
+    branches = [("main_conv", "main_batch_norm", tuple(kernel))]
+    if kernel[1] != 1:
+        branches.append(("vertical_conv", "vertical_batch_norm", (kernel[0], 1)))
+    if kernel[0] != 1:
+        branches.append(("horizontal_conv", "horizontal_batch_norm", (1, kernel[1])))
+    for convolution, normalization, shape in branches:
+        weights[f"b.{convolution}.weight"] = rng.normal(
+            size=(out_channels, in_channels, *shape)
+        ).astype(np.float32)
+        _batch_norm(rng, weights, f"b.{normalization}", out_channels)
+    identity = stride == 1 and in_channels == out_channels
+    if identity:
+        _batch_norm(rng, weights, "b.rbr_identity", out_channels)
+    source = rng.normal(size=(in_channels, 7, 6))
+    expected = 0
+    for convolution, normalization, _ in branches:
+        scale, bias = folded_batch_norm(weights, f"b.{normalization}", 1e-5)
+        weight = weights[f"b.{convolution}.weight"] * scale[:, None, None, None]
+        expected = expected + _conv(source, weight, bias, stride)
+    if identity:
+        scale, bias = folded_batch_norm(weights, "b.rbr_identity", 1e-5)
+        expected = expected + source * scale[:, None, None] + bias[:, None, None]
+    weight, bias = fused_block(weights, "b", kernel, stride, in_channels, 1e-5)
+    assert weight.shape == (out_channels, in_channels, *kernel)
+    np.testing.assert_allclose(_conv(source, weight, bias, stride), expected, atol=1e-4)

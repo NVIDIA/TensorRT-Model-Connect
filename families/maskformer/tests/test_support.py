@@ -27,4 +27,4 @@ def test_checkpoint_ownership(model_type, architecture, expected):
     if expected:
         assert support.tasks == ("image_to_semantic_segmentation",)
         assert support.default_task == "image_to_semantic_segmentation"
-        assert support.default_precision == "fp32"
+        assert support.default_precision == "fp16"

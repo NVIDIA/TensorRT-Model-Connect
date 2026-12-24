@@ -13,7 +13,13 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/sapiens2-pose-1b.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+assert len({manifest["hf_revision"] for manifest in MANIFESTS}) == 1
+MANIFEST = MANIFESTS[0]
 
 
 def pytest_generate_tests(metafunc):
@@ -29,8 +35,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"sapiens2", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"sapiens2", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -142,6 +148,8 @@ def reference(root, requests, case, tmp_path):
 
 
 def compare(actual, expected, case):
+    """Keypoints whose reference score reaches ``keypoint_min_score`` (default: all) must lie
+    within ``keypoint_atol`` source pixels; every score within ``score_atol`` + ``score_rtol``."""
     assert actual["height"] == expected["height"] and actual["width"] == expected["width"]
     assert len(actual["instances"]) == len(expected["instances"])
     for observed, wanted in zip(actual["instances"], expected["instances"]):
@@ -149,11 +157,23 @@ def compare(actual, expected, case):
         assert [p["label"] for p in observed["keypoints"]] == [
             p["label"] for p in wanted["keypoints"]
         ]
+        checked = [
+            i
+            for i, p in enumerate(wanted["keypoints"])
+            if p["score"] >= case.get("keypoint_min_score", -np.inf)
+        ]
+        assert len(checked) >= case.get("keypoint_min_count", 0)
+        points = np.array([[p["x"], p["y"]] for p in observed["keypoints"]])
+        reference = np.array([[p["x"], p["y"]] for p in wanted["keypoints"]])
+        error = np.abs(points - reference).max(axis=1)
+        print(
+            f"keypoint error max {error[checked].max():.4g} over {len(checked)} checked, "
+            f"{error.max():.4g} over all; score error max "
+            f"{max(abs(p['score'] - q['score']) for p, q in zip(observed['keypoints'], wanted['keypoints'])):.4g}",
+            flush=True,
+        )
         np.testing.assert_allclose(
-            [[p["x"], p["y"]] for p in observed["keypoints"]],
-            [[p["x"], p["y"]] for p in wanted["keypoints"]],
-            atol=case["keypoint_atol"],
-            rtol=0,
+            points[checked], reference[checked], atol=case["keypoint_atol"], rtol=0
         )
         np.testing.assert_allclose(
             [p["score"] for p in observed["keypoints"]],
@@ -167,21 +187,28 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.sapiens2.tests.math_check import check_stages, check_postprocess
     from PIL import Image
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32" and case["score_threshold"] == 0.0
     check_stages()
     check_postprocess()
     root = checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "sapiens2_e2e", "sapiens2_frontend"]
+    helper_build = [
+        "cmake",
+        "--build",
+        str(native_build),
+        "--target",
+        "sapiens2_e2e",
+        "sapiens2_frontend",
+    ]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
-    assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
+    assert resolve_family(load_model_metadata(root))[0] == manifest["family"]
     assert (runtime / "libtrtmc_model_sapiens2.so").is_file()
     requests = fixtures()
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case, regions=[r for _, r in requests]))
+    record_evidence("inputs", dict(manifest=manifest, case=case, regions=[r for _, r in requests]))
     record_evidence(
         "checkpoint",
         dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
@@ -210,22 +237,25 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             front.write_text(json.dumps(spec))
             out = tmp_path / f"pixels-{i}-{j}.f32"
             subprocess.run(
-                [str(native_build / "sapiens2_frontend"), str(front), str(out)], check=True, timeout=60
+                [str(native_build / "sapiens2_frontend"), str(front), str(out)],
+                check=True,
+                timeout=60,
             )
             native = np.fromfile(out, dtype=np.float32).reshape(1, 3, 1024, 768)
             np.testing.assert_allclose(
                 native, pixels[j : j + 1], atol=case["preprocess_atol"], rtol=0
             )
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     inputs = tmp_path / "requests.json"

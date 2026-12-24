@@ -142,7 +142,7 @@ def build(request, writer):
     ):
         raise ValueError("Unsupported CLVP checkpoint geometry or token IDs")
     model.float().eval()
-    voice, diffusion_voice = default_voice()
+    voice, diffusion_voice = default_voice(root)
     text = torch.full((1, 8), 14, dtype=torch.int32)
     speech = torch.full((1, 16), 83, dtype=torch.int32)
     mel = torch.zeros((1, 100, 69))
@@ -189,7 +189,7 @@ def build(request, writer):
         )
         del model
         conditioner, denoiser = load_diffusion(
-            load_weights(checkpoint_path("diffusion_decoder.pth"))
+            load_weights(checkpoint_path("diffusion_decoder.pth", root))
         )
         writer.add_bytes(
             "conditioner.plan",
@@ -225,7 +225,7 @@ def build(request, writer):
             ),
         )
         del denoiser
-        vocoder = load_vocoder(load_weights(checkpoint_path("vocoder.pth"))["model_g"])
+        vocoder = load_vocoder(load_weights(checkpoint_path("vocoder.pth", root))["model_g"])
         writer.add_bytes(
             "vocoder.plan",
             _engine(

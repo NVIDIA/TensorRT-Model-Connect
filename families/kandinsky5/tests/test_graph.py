@@ -68,7 +68,13 @@ def test_rotary_export_retains_publisher_precision(tmp_path, monkeypatch):
     ).eval()
     graph = DenoisingGraph(source)
     graph.visual_grid = (1, 2, 2)
-    inputs = (torch.randn(1, 4, 4, 4), torch.randn(1, 3, 8), torch.randn(1, 8), torch.ones(1))
+    inputs = (
+        torch.randn(1, 4, 4, 4),
+        torch.randn(1, 3, 8),
+        torch.randn(1, 8),
+        torch.ones(1),
+        torch.arange(2, dtype=torch.int32),
+    )
 
     class OnnxReady(Exception):
         pass
@@ -81,13 +87,20 @@ def test_rotary_export_retains_publisher_precision(tmp_path, monkeypatch):
         export_plan(
             graph,
             inputs,
-            ("sample", "conditioning", "pooled", "timestep"),
+            ("sample", "conditioning", "pooled", "timestep", "visual_positions"),
             "prediction",
             tmp_path,
             mode="denoiser",
         )
 
     model = onnx.shape_inference.infer_shapes(onnx.load(tmp_path / "graph.onnx"))
+    depends_on_visual_positions = {"visual_positions"}
+    visual_trigonometry = set()
+    for node in model.graph.node:
+        if depends_on_visual_positions.intersection(node.input):
+            depends_on_visual_positions.update(node.output)
+            visual_trigonometry.add(node.op_type)
+    assert {"Sin", "Cos"} <= visual_trigonometry
     producers = {output: node for node in model.graph.node for output in node.output}
     tensors = {x.name: x.type.tensor_type.elem_type for x in model.graph.value_info}
     rotary_products = []

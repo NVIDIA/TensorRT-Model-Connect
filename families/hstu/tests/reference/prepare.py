@@ -11,7 +11,7 @@ import tempfile
 import urllib.request
 
 FAMILY = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(FAMILY.parents[2]))
+sys.path.insert(0, str(FAMILY.parents[1]))
 
 
 def main() -> None:
@@ -23,7 +23,8 @@ def main() -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="dlrmv3.", dir=destination.parent) as tmp:
         raw = Path(tmp) / "non_sparse.ckpt"
-        with urllib.request.urlopen(DEFAULT_URL, timeout=600) as response, open(raw, "wb") as handle:
+        req = urllib.request.Request(DEFAULT_URL, headers={"User-Agent": "trtmc-hstu-prepare/1.0"})
+        with urllib.request.urlopen(req, timeout=600) as response, open(raw, "wb") as handle:
             shutil.copyfileobj(response, handle)
         convert(raw, destination)
 

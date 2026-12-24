@@ -16,8 +16,23 @@ class FixedTimeProjection(torch.nn.Module):
         return self.embedding
 
 
+class GroupNormFP32(torch.nn.Module):
+    """GroupNorm of an fp16 graph with FP32 statistics and affine parameters."""
+
+    def __init__(self, norm):
+        super().__init__()
+        self.num_groups, self.eps = norm.num_groups, norm.eps
+        self.register_buffer("weight", norm.weight.detach().to(torch.float32))
+        self.register_buffer("bias", norm.bias.detach().to(torch.float32))
+
+    def forward(self, x):
+        return torch.nn.functional.group_norm(
+            x.to(torch.float32), self.num_groups, self.weight, self.bias, self.eps
+        ).to(x.dtype)
+
+
 class GenerationGraph(torch.nn.Module):
-    def __init__(self, model, scheduler):
+    def __init__(self, model, scheduler, dtype=torch.float32):
         super().__init__()
         scheduler.set_timesteps(1)
         timestep = scheduler.timesteps[0]
@@ -34,15 +49,24 @@ class GenerationGraph(torch.nn.Module):
         with torch.inference_mode():
             embedding = model.time_proj(timestep.reshape(1)).to(torch.float32)
         model.time_proj = FixedTimeProjection(embedding)
+        # fp16 runs the UNet layers in fp16; engine I/O, the boundary scalings and the
+        # GroupNorm statistics stay FP32.
+        self.dtype = dtype
+        if dtype != torch.float32:
+            model.to(dtype)
+            for module in list(model.modules()):
+                for name, child in list(module.named_children()):
+                    if isinstance(child, torch.nn.GroupNorm):
+                        setattr(module, name, GroupNormFP32(child))
 
     def forward(self, initial_latents, class_id):
         sample = initial_latents * self.sigma
         prediction = self.model(
-            sample / self.denominator,
+            (sample / self.denominator).to(self.dtype),
             torch.zeros((1,), dtype=torch.float32),
             class_labels=class_id.to(torch.int64),
             return_dict=False,
-        )[0]
+        )[0].to(torch.float32)
         # The official one-step scheduler uses zero noise after denoising.
         denoised = (self.out * prediction + self.skip * sample).clamp(-1, 1)
         return (denoised / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 1)

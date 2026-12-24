@@ -13,27 +13,45 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights, config, debug):
+    """DAC encode or decode network.
+
+    ``precision`` sets the type of the encoder and decoder convolutions and Snake
+    activations (``fp32`` or ``fp16``). The residual vector quantizer, its projections and
+    the engine input and output stay float32 in both precisions.
+    """
+
+    def __init__(self, network, weights, config, debug, precision="fp32"):
         self.n, self.w, self.c, self.debug = network, weights, config, debug
         self.storage = []
+        self.work = trt.float16 if precision == "fp16" else trt.float32
 
-    def weight(self, name):
+    def weight(self, name, dtype=np.float32):
         if name not in self.w:
             raise ValueError(f"dac checkpoint is missing {name}")
-        value = np.ascontiguousarray(self.w[name], dtype=np.float32)
+        value = np.ascontiguousarray(self.w[name], dtype=dtype)
         if not np.isfinite(value).all():
-            raise ValueError(f"dac checkpoint contains nonfinite {name}")
+            raise ValueError(f"dac checkpoint contains nonfinite {name} in {np.dtype(dtype).name}")
         self.storage.append(value)
         return value
 
-    def constant(self, value, dtype=np.float32):
+    @staticmethod
+    def numpy_type(x):
+        return np.float16 if x.dtype == trt.float16 else np.float32
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
+
+    def constant(self, value, dtype=None):
+        """A constant of ``value`` in ``dtype`` (default: the type of ``value``)."""
         value = np.ascontiguousarray(value, dtype=dtype)
         self.storage.append(value)
         return self.n.add_constant(value.shape, value).get_output(0)
 
     def binary(self, a, b, op):
         if not isinstance(b, trt.ITensor):
-            b = self.constant(np.full((1,) * len(a.shape), b, np.float32))
+            b = self.constant(np.full((1,) * len(a.shape), b, self.numpy_type(a)))
         return self.n.add_elementwise(a, b, op).get_output(0)
 
     def add(self, a, b):
@@ -56,7 +74,10 @@ class Graph:
         return layer.get_output(0)
 
     def output(self, value, name):
+        """Mark ``value`` as an output; half-precision values leave as FP32."""
         value = self.n.add_identity(value).get_output(0)
+        if value.dtype in (trt.float16, trt.bfloat16):
+            value = self.cast(value, trt.float32)
         value.name = name
         self.n.mark_output(value)
 
@@ -66,14 +87,16 @@ class Graph:
         return layer.get_output(0)
 
     def conv(self, x, name, stride=1, padding=0, dilation=1, deconv=False):
-        w = self.weight(name + ".weight")
+        """Convolution in the type of ``x``."""
+        dtype = self.numpy_type(x)
+        w = self.weight(name + ".weight", dtype)
         create = self.n.add_deconvolution_nd if deconv else self.n.add_convolution_nd
         layer = create(
             x,
             w.shape[1] if deconv else w.shape[0],
             (w.shape[-1], 1),
             trt.Weights(w[..., None]),
-            trt.Weights(self.weight(name + ".bias")),
+            trt.Weights(self.weight(name + ".bias", dtype)),
         )
         layer.stride_nd = (stride, 1)
         layer.padding_nd = (padding, 0)
@@ -82,7 +105,7 @@ class Graph:
         return layer.get_output(0)
 
     def snake(self, x, name):
-        alpha = self.constant(self.weight(name + ".alpha")[..., None])
+        alpha = self.constant(self.weight(name + ".alpha", self.numpy_type(x))[..., None])
         sine = self.n.add_unary(self.mul(x, alpha), trt.UnaryOperation.SIN).get_output(0)
         reciprocal = self.n.add_unary(self.add(alpha, 1e-9), trt.UnaryOperation.RECIP).get_output(0)
         return self.add(x, self.mul(reciprocal, self.mul(sine, sine)))
@@ -130,12 +153,13 @@ class Graph:
 
     def encode(self):
         x = self.n.add_input("input_values", trt.float32, (1, 1, -1, 1))
-        x = self.conv(x, "encoder.conv1", padding=3)
+        x = self.conv(self.cast(x, self.work), "encoder.conv1", padding=3)
         for i, stride in enumerate(self.c["downsampling_ratios"]):
             x = self.block(x, f"encoder.block.{i}", stride, False)
             if self.debug:
                 self.output(self.reshape(x, (1, x.shape[1], -1)), f"encoder_{i}")
         x = self.conv(self.snake(x, "encoder.snake1"), "encoder.conv2", padding=1)
+        x = self.cast(x, trt.float32)
         if self.debug:
             self.output(self.reshape(x, (1, self.c["hidden_size"], -1)), "encoder_hidden")
         codes = []
@@ -182,24 +206,26 @@ class Graph:
             quantized = vectors if quantized is None else self.add(quantized, vectors)
         if self.debug:
             self.output(self.reshape(quantized, (1, self.c["hidden_size"], -1)), "quantized")
-        x = self.conv(quantized, "decoder.conv1", padding=3)
+        x = self.conv(self.cast(quantized, self.work), "decoder.conv1", padding=3)
         for i, stride in enumerate(self.c["upsampling_ratios"]):
             x = self.block(x, f"decoder.block.{i}", stride, True)
             if self.debug:
                 self.output(self.reshape(x, (1, x.shape[1], -1)), f"decoder_{i}")
         x = self.conv(self.snake(x, "decoder.snake1"), "decoder.conv2", padding=3)
-        x = self.n.add_activation(x, trt.ActivationType.TANH).get_output(0)
+        x = self.n.add_activation(self.cast(x, trt.float32), trt.ActivationType.TANH).get_output(0)
         self.output(self.reshape(x, (1, -1)), "audio_values")
 
 
-def compile_engine(weights, config, max_samples, mode, verbose=False, debug=False):
+def compile_engine(
+    weights, config, max_samples, mode, verbose=False, debug=False, precision="fp32"
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights, config, debug)
+    graph = Graph(network, weights, config, debug, precision)
     hop = math.prod(config["downsampling_ratios"])
     profile = builder.create_optimization_profile()
     if mode == "encode":
@@ -245,15 +271,21 @@ def validate(config, processor):
         raise ValueError("dac unsupported audio preprocessing")
 
 
+# fp16 (the default) runs the encoder and decoder convolutions in float16; fp32 runs every
+# layer in float32. The quantizer stays float32 in both.
+PRECISIONS = ("fp16", "fp32")
+
+
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("dac does not support dynamic_kv_cache")
+    precision = str(request.precision).lower()
     if (
         request.task != "audio_codec"
         or request.backend not in {"trt", "trt_rtx"}
-        or request.precision != "fp32"
+        or precision not in PRECISIONS
     ):
-        raise ValueError("dac supports FP32 audio_codec on TensorRT")
+        raise ValueError("dac supports fp16 or FP32 audio_codec on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -283,7 +315,8 @@ def build(request, writer):
     writer.set_header(family="dac", task=request.task, backend=request.backend)
     for mode in ("encode", "decode"):
         writer.add_bytes(
-            mode + ".plan", compile_engine(weights, config, 65536, mode, request.verbose)
+            mode + ".plan",
+            compile_engine(weights, config, 65536, mode, request.verbose, precision=precision),
         )
     writer.add_json(
         "runtime.json",
@@ -297,6 +330,6 @@ def build(request, writer):
             "max_samples": 65536,
             # Tokens belong to this pair of plans, never to an unverified
             # upstream revision label. Copies of the bundle retain this ID.
-            "codec_id": "dac-44khz-fp32:bundle-v1:" + uuid.uuid4().hex,
+            "codec_id": f"dac-44khz-{precision}:bundle-v1:" + uuid.uuid4().hex,
         },
     )

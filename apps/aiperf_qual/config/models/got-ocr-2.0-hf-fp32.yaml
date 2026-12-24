@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/got_ocr2/reference/adapter.py
+  requirements: families/got_ocr2/requirements.txt
+  precision: fp32
+  mode: eager
+
+absolute:
+  - name: ocrbench_text
+    request:
+      prompt: ""
+      max_new_tokens: 128
+      temperature: 0.0

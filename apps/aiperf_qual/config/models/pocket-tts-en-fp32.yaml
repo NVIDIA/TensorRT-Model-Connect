@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/pocket_tts/reference/adapter.py
+  requirements: families/pocket_tts/requirements.txt
+  precision: fp32
+  mode: eager

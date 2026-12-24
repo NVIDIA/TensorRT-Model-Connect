@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/llada2_moe/reference/adapter.py
+  requirements: families/llada2_moe/requirements.txt
+  trust_remote_code: true
+  precision: fp32
+  mode: eager
+
+# LLaDA2.1-mini's bundle accepts 1-32 prompt tokens (shorter than MMLU-0shot prompts);
+# qualify deterministic masked-diffusion continuation parity over trtmc_task within the 32-token budget.
+absolute: [llada2_continuation_parity]
+benchmarks:
+  llada2_continuation_parity:
+    suite: llada2-continuation-parity
+    metric: text_parity
+    gate: {max_distance: 0.05}
+    suite_definition:
+      suite: llada2-short-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: hello
+            request: {prompt: "Hello, how are you?", max_new_tokens: 16, generation_mode: quality}
+          - id: capital
+            request: {prompt: "The capital of Japan is", max_new_tokens: 16, generation_mode: quality}
+          - id: sky
+            request: {prompt: "The sky is blue because", max_new_tokens: 16, generation_mode: quality}
+          - id: math
+            request: {prompt: "Two plus two equals", max_new_tokens: 16, generation_mode: quality}
+      selection: {method: first, count: 4}
+performance:
+  suite: {from_benchmark: llada2-continuation-parity}

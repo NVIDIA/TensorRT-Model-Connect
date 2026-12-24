@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 graph for timm-backed DAB-DETR."""
+"""Strongly typed TensorRT graph for timm-backed DAB-DETR.
+
+The ResNet-50 backbone, the input projection and the encoder run in the work precision
+(fp16 or fp32). The decoder with its anchor boxes, the box refinement and the class head
+always run in float32: a decoder built in fp16 gives wrong detections (see the README). The
+engine input and outputs are float32 in both precisions.
+"""
 
 import numpy as np
 import tensorrt as trt
@@ -10,16 +16,30 @@ from .weights import BACKBONE, RESNET50, batch_norm_affine
 
 E = trt.ElementWiseOperation
 U = trt.UnaryOperation
+FP32 = np.dtype(np.float32)
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, work_dtype=np.float32, quant_ctx=None):
         self.network = network
         self.weights = weights
+        # FP8 Q/DQ routing of the recipe projections (quantization.QuantContext), or None.
+        self.quant_ctx = quant_ctx
+        self.work_dtype = np.dtype(work_dtype)
+        if self.work_dtype not in (np.dtype(np.float16), FP32):
+            raise ValueError(f"DAB-DETR work dtype must be float16 or float32, got {work_dtype}")
+        # Float constants and weights take this dtype; outputs() switches it per region.
+        self.dtype = FP32
 
-    def constant(self, data, dtype=np.float32):
-        array = np.asarray(data, dtype=dtype, order="C")
+    def constant(self, data, dtype=None):
+        array = np.asarray(data, dtype=self.dtype if dtype is None else dtype, order="C")
         return self.network.add_constant(array.shape, array).get_output(0)
+
+    def cast(self, tensor, dtype):
+        target = trt.float16 if np.dtype(dtype) == np.float16 else trt.float32
+        if tensor.dtype == target:
+            return tensor
+        return self.network.add_cast(tensor, target).get_output(0)
 
     def elt(self, left, right, op):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -49,10 +69,17 @@ class Graph:
         return value
 
     def linear(self, tensor, name, width):
-        weight = self.constant(self.weight(f"{name}.weight", (width, tensor.shape[-1])))
-        product = self.network.add_matrix_multiply(
-            tensor, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        weight = self.weight(f"{name}.weight", (width, tensor.shape[-1]))
+        if self.quant_ctx is not None and self.quant_ctx.should_quantize(name):
+            activation = self.quant_ctx.quantize_input(self.network, tensor, name)
+            product = self.quant_ctx.matmul(self.network, activation, name)
+        else:
+            product = self.network.add_matrix_multiply(
+                tensor,
+                trt.MatrixOperation.NONE,
+                self.constant(weight),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
         return self.elt(product, self.constant(self.weight(f"{name}.bias", (width,))[None]), E.SUM)
 
     def norm(self, tensor, name):
@@ -61,6 +88,8 @@ class Graph:
         bias = self.constant(self.weight(f"{name}.bias", (width,))[None])
         layer = self.network.add_normalization_v2(tensor, scale, bias, 1 << 1)
         layer.epsilon = 1e-5
+        if tensor.dtype == trt.float16 and hasattr(layer, "compute_precision"):
+            layer.compute_precision = trt.float32
         return layer.get_output(0)
 
     def conv(self, tensor, name, width, kernel, stride=1, padding=0, batch_norm=None):
@@ -70,7 +99,9 @@ class Graph:
             if batch_norm is None
             else np.zeros(width, dtype=np.float32)
         )
-        layer = self.network.add_convolution_nd(tensor, width, (kernel, kernel), weight, bias)
+        layer = self.network.add_convolution_nd(
+            tensor, width, (kernel, kernel), weight.astype(self.dtype), bias.astype(self.dtype)
+        )
         layer.stride_nd = (stride, stride)
         layer.padding_nd = (padding, padding)
         output = layer.get_output(0)
@@ -297,10 +328,16 @@ class Graph:
 
     def outputs(self, pixels, cfg):
         hidden = cfg.hidden
-        features = self.backbone(pixels, hidden)
+        work = self.work_dtype
+        self.dtype = work
+        features = self.backbone(self.cast(pixels, work), hidden)
         rows = self.reshape(features, (-1, hidden), (0, 2, 3, 1))
+        self.dtype = FP32
         position = self.spatial_position(features, cfg)
-        memory = self.encode(rows, position, cfg)
+        self.dtype = work
+        memory = self.encode(rows, self.cast(position, work), cfg)
+        self.dtype = FP32
+        memory = self.cast(memory, FP32)
 
         queries = self.constant(np.zeros((cfg.num_queries, hidden), dtype=np.float32))
         anchors = self.weight("model.query_refpoint_embeddings.weight", (cfg.num_queries, 4))

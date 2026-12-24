@@ -1,0 +1,22 @@
+{
+  "name": "wav2vec2-conformer-rope-large-960h-ft-fp8",
+  "hf_id": "facebook/wav2vec2-conformer-rope-large-960h-ft",
+  "hf_revision": "6b36ef01c6443c67ae7ed0822876d091ab50e4aa",
+  "bundle": "wav2vec2-conformer-fp8.bundle",
+  "family": "wav2vec2_conformer",
+  "task": "transcription",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1024,
+  "testcases": [
+    {
+      "name": "conformer-rope-large-ctc-fp8",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_output_tokens": 1024,
+      "max_word_error_rate": 0.25,
+      "max_frame_kl": 0.01
+    }
+  ]
+}

@@ -96,7 +96,7 @@ def _window_attention(g, windows, weights, prefix, heads: int, window: int, mask
         heads,
         area,
     )
-    scores = g.add(scores, g.constant(bias))
+    scores = g.add(scores, g.like(bias, scores))
     if mask is not None:
         scores = g.add(scores, mask)
     context = g.matmul(g.softmax(scores, 3), value)
@@ -219,7 +219,11 @@ def build_swin(g, pixels, weights, swin):
     for stage, depth in enumerate(swin.depths):
         height, width = g.dim(x, 1), g.dim(x, 2)
         padded_h, padded_w = g.ceil_to(height, window), g.ceil_to(width, window)
-        mask = shifted_window_mask(g, padded_h, padded_w, window, shift) if depth > 1 else None
+        mask = (
+            g.to_work(shifted_window_mask(g, padded_h, padded_w, window, shift))
+            if depth > 1
+            else None
+        )
         geometry = (height, width, padded_h, padded_w, mask)
         for block in range(depth):
             x = _block(

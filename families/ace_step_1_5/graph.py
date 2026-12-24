@@ -14,6 +14,7 @@ import tensorrt as trt
 from safetensors import safe_open
 
 from .model import validate_weight_headers
+from .quantization import fp8_linear
 
 BF16 = trt.bfloat16
 FP32 = trt.float32
@@ -65,8 +66,15 @@ def read_silence_latent(path: Path, frames: int, channels: int) -> np.ndarray:
 
 
 class Graph:
-    def __init__(self, weights: dict[str, np.ndarray], verbose: bool):
+    def __init__(
+        self,
+        weights: dict[str, np.ndarray],
+        verbose: bool,
+        fp8_scales: dict[str, float] | None = None,
+    ):
         self.weights = weights
+        # Static FP8 input scale of each quantized projection; other projections stay BF16.
+        self.fp8_scales = dict(fp8_scales or {})
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -77,6 +85,9 @@ class Graph:
         self.config.clear_flag(trt.BuilderFlag.TF32)
         self.config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 24 << 30)
         self.anchors: list[np.ndarray] = []
+        if self.fp8_scales:
+            # Keep layer and kernel names in the plan to check the FP8 GEMMs.
+            self.config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
 
     def validate_bindings(
         self,
@@ -176,6 +187,10 @@ class Graph:
         if weight.ndim != 2 or weight.shape[1] != x.shape[-1]:
             raise ValueError(f"invalid ACE-Step 1.5 linear weight shape: {name}")
         width = weight.shape[0]
+        if name in self.fp8_scales:
+            if bias:
+                raise ValueError(f"ACE-Step 1.5 FP8 projection must not have a bias: {name}")
+            return fp8_linear(self, x, weight, self.fp8_scales[name])
         if bias:
             value = self.weights[name + ".bias"]
             if value.shape != (width,):
@@ -212,8 +227,10 @@ class Graph:
         gate = self.cast(self.linear(x, name + ".gate_proj"), FP32)
         sigmoid = self.net.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         up = self.cast(self.linear(x, name + ".up_proj"), FP32)
-        gated = self.mul(self.mul(gate, sigmoid), up)
-        return self.cast(self.linear(gated, name + ".down_proj"), x.dtype)
+        # SiLU and the product stay FP32 and are rounded once to the work type, as the BF16
+        # reference feeds down_proj; an FP32 down_proj GEMM was half of the DiT step time.
+        gated = self.cast(self.mul(self.mul(gate, sigmoid), up), x.dtype)
+        return self.linear(gated, name + ".down_proj")
 
     def gather_embedding(self, ids, table):
         return self.net.add_gather(table, ids, 0).get_output(0)

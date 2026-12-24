@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/pp_ocrv6_rec/reference/adapter.py
+  requirements: families/pp_ocrv6_rec/requirements.txt
+
+absolute:
+  - name: ocrbench_text
+    # Fit wide OCRBench crops within the bundle's 48x320 maximum column budget on both sides.
+    letterbox: {image: [320, 48]}
+    request:
+      prompt: ""
+      max_new_tokens: null

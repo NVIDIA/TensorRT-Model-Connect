@@ -1,0 +1,18 @@
+{
+  "name": "mvp-fp16",
+  "hf_id": "RUCAIBox/mvp",
+  "hf_revision": "c1d9aeb879f3079101f716f1f6e7109fdd18b4e9",
+  "family": "mvp",
+  "task": "text_to_token_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "mvp-fp16.bundle",
+  "testcases": [
+    {
+      "name": "mvp-fp16",
+      "premerge": true,
+      "max_relative_l2": 0.05
+    }
+  ]
+}

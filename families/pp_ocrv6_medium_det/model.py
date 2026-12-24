@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a dynamic-shape FP32 TensorRT detector from safetensors."""
+"""Build a dynamic-shape fp16 (default, optionally FP8) or FP32 TensorRT detector."""
 
 import json
 from pathlib import Path
@@ -22,17 +22,39 @@ def _read_config(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
 
 
-def _build_engine(weights, verbose):
+def _engine_weights(weights, precision):
+    """Cast convolution parameters; batch norms stay FP32 until folded."""
+    import numpy as np
+
+    if precision == "fp32":
+        return weights
+    norms = {key.rsplit(".", 1)[0] for key in weights if key.endswith(".running_mean")}
+    return {
+        key: value if key.rsplit(".", 1)[0] in norms else value.astype(np.float16)
+        for key, value in weights.items()
+    }
+
+
+def _build_engine(weights, verbose, precision="fp16", quantization=None):
     import tensorrt as trt
 
     from .graph import build_probability_map
+    from .quantization import QuantizedWeights, quantize_fp8
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, -1, -1))
     constants = []
-    probability = build_probability_map(network, pixels, weights, constants)
+    # Input pixels and the output probability map stay FP32; an fp16 engine casts at both ends.
+    hidden = pixels if precision == "fp32" else network.add_cast(pixels, trt.float16).get_output(0)
+    engine_weights = _engine_weights(weights, precision)
+    if quantization == "fp8":
+        # Weight scales come from the FP32 checkpoint, not the fp16 copy.
+        engine_weights = QuantizedWeights(engine_weights, quantize_fp8(weights, precision))
+    probability = build_probability_map(network, hidden, engine_weights, constants)
+    if precision != "fp32":
+        probability = network.add_cast(probability, trt.float32).get_output(0)
     probability.name = "probability"
     network.mark_output(probability)
     profile = builder.create_optimization_profile()
@@ -42,6 +64,9 @@ def _build_engine(weights, verbose):
     if config.add_optimization_profile(profile) < 0:
         raise RuntimeError("could not register the detector image profile")
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quantization == "fp8":
+        # Keep per-layer tactic names so the FP8 convolutions can be inspected.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
@@ -56,13 +81,18 @@ def build(request, writer):
         raise NotImplementedError("pp_ocrv6_medium_det does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("pp_ocrv6_medium_det does not support max_prefill_tokens")
-    if request.precision != "fp32":
-        raise ValueError("pp_ocrv6_medium_det supports only fp32")
+    precision = request.precision.lower()
+    if precision not in ("fp16", "fp32"):
+        raise ValueError("pp_ocrv6_medium_det supports fp16 and fp32")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, "fp8"):
+        raise ValueError("pp_ocrv6_medium_det supports quantization fp8 or none")
+    if quantization == "fp8" and precision != "fp16":
+        raise ValueError("pp_ocrv6_medium_det FP8 needs precision fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.max_sequence_length not in (None, 1)
         or request.video_num_frames is not None
@@ -71,7 +101,7 @@ def build(request, writer):
         or request.image_width not in (None, 0)
     ):
         raise ValueError(
-            "pp_ocrv6_medium_det requires an unquantized, dynamic-resolution image profile"
+            "pp_ocrv6_medium_det requires a single-image, dynamic-resolution image profile"
         )
 
     model_dir = Path(request.model_dir)
@@ -91,6 +121,6 @@ def build(request, writer):
     for key, value in weights.items():
         if not np.isfinite(value).all():
             raise ValueError(f"expected finite weights for {key}")
-    plan = _build_engine(weights, request.verbose)
+    plan = _build_engine(weights, request.verbose, precision, quantization)
     writer.set_header(family="pp_ocrv6_medium_det", task=request.task, backend=request.backend)
     writer.add_bytes("detector.plan", plan)

@@ -15,7 +15,7 @@ from families.diffusion_gemma.tests.original_reference import (
     precision_dtype,
     self_conditioning,
 )
-from families.diffusion_gemma.tests.test_e2e import CASES, MANIFEST, reference_reusable
+from families.diffusion_gemma.tests.test_e2e import CASE_MANIFESTS, CASES, MANIFEST, reference_reusable
 
 
 @pytest.mark.parametrize("precision", ["bf16", "fp32"])
@@ -104,7 +104,7 @@ def test_reference_reuse_rejects_other_workload_identities(tmp_path, mutation):
 
 
 def test_selected_fp32_case_preserves_the_original_qualification_workload():
-    assert set(CASES) == {"diffusiongemma-26b-a4b-fp32-512"}
+    assert set(CASES) == {"diffusiongemma-26b-a4b-fp32-512", "diffusiongemma-26b-a4b-fp8-512"}
     assert MANIFEST["precision"] == "fp32" and MANIFEST["max_sequence_length"] == 512
     assert MANIFEST["hf_id"] == "google/diffusiongemma-26B-A4B-it"
     assert MANIFEST["hf_revision"] == "f7f5b7f5fa82ffc52addd066915886d497f5517b"
@@ -115,3 +115,12 @@ def test_selected_fp32_case_preserves_the_original_qualification_workload():
     assert case["expected_answer"] == "Paris"
     assert case["max_new_tokens"] == 256 and case["seed"] == 19
     assert case["premerge"] is True
+
+
+def test_fp8_case_runs_the_same_workload_on_an_fp8_bundle():
+    manifest = CASE_MANIFESTS["diffusiongemma-26b-a4b-fp8-512"]
+    assert manifest["quantization"] == "fp8"
+    for key in ("precision", "max_sequence_length", "hf_id", "hf_revision", "family", "task", "tensor_parallel_size"):
+        assert manifest[key] == MANIFEST[key], key
+    assert manifest["testcases"][0] == {**MANIFEST["testcases"][0], "name": "diffusiongemma-26b-a4b-fp8-512"}
+    assert CASE_MANIFESTS["diffusiongemma-26b-a4b-fp32-512"] == MANIFEST

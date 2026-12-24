@@ -1,0 +1,25 @@
+{
+  "name": "cohere-transcribe-2.0-fp8",
+  "hf_id": "CohereLabs/cohere-transcribe-2.0",
+  "hf_revision": "9a3e4a35285e4d7a390bd632bc6a90c871fc7531",
+  "bundle": "cohere-transcribe-2.0-fp8.bundle",
+  "family": "cohere_asr_v2",
+  "task": "speech_transcription",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "cohere-transcribe-2.0-fp8-en-verbatim",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "source_language": "en",
+      "transcript_mode": "verbatim",
+      "max_output_tokens": 506,
+      "max_word_error_rate": 0.05,
+      "require_exact_transcript": false,
+      "max_teacher_forced_kl": 0.002
+    }
+  ]
+}

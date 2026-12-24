@@ -12,7 +12,7 @@ _transcription = family_support(
     tasks=("speech_transcription",),
     default_task="speech_transcription",
     default_precision="bf16",
-    variants=(Variant(precision="bf16"),),
+    variants=(Variant(precision="bf16"), Variant(precision="bf16", quantization="fp8")),
 )
 
 

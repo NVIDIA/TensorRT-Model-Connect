@@ -17,9 +17,16 @@ from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 TESTS = Path(__file__).resolve().parent
 REPOSITORY = TESTS.parents[2]
-MANIFEST = json.loads((TESTS / "manifests/pp-ocrv5-server-det.json").read_text(encoding="utf-8"))
-FAMILY = MANIFEST["family"]
-CASES = [case["name"] for case in MANIFEST["testcases"]]
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((TESTS / "manifests").glob("*.json"))
+]
+FAMILY = MANIFESTS[0]["family"]
+CASE_MANIFESTS = {
+    case["name"]: manifest for manifest in MANIFESTS for case in manifest["testcases"]
+}
+CASES = list(CASE_MANIFESTS)
+MANIFEST_NAMES = {manifest["name"] for manifest in MANIFESTS}
 
 
 def _selection(cfg):
@@ -51,10 +58,10 @@ def pytest_generate_tests(metafunc):
     selected = [
         name
         for name in CASES
-        if (not models or models.intersection((name, FAMILY, MANIFEST["name"])))
+        if (not models or models.intersection((name, FAMILY, CASE_MANIFESTS[name]["name"])))
         and (not cases or name in cases)
     ]
-    if not selected and (models | cases).intersection({FAMILY, MANIFEST["name"], *CASES}):
+    if not selected and (models | cases).intersection({FAMILY, *MANIFEST_NAMES, *CASES}):
         raise pytest.UsageError(f"explicit E2E selection matches no {FAMILY} case: {sorted(cases)}")
     if not models and not cases:
         selected = [
@@ -68,29 +75,42 @@ def pytest_generate_tests(metafunc):
 def checkpoint():
     from huggingface_hub import snapshot_download
 
-    location = snapshot_download(
-        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-    )
+    ((repo_id, revision),) = {
+        (manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS
+    }
+    location = snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True)
     return Path(location)
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
+def bundles(checkpoint, tmp_path_factory):
     from tensorrt_model_connect import BuildRequest, build
 
-    target = tmp_path_factory.mktemp("detector-bundle") / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=checkpoint,
-            output_path=target,
-            family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
-    )
-    assert target.is_file()
-    return target
+    built = {}
+
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("detector-bundle") / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=checkpoint,
+                    output_path=target,
+                    family=FAMILY,
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            assert target.is_file()
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return bundle
+
+
+@pytest.fixture
+def bundle(case_name, bundles):
+    return bundles(CASE_MANIFESTS[case_name])
 
 
 def _draw_input(path, case):
@@ -155,7 +175,9 @@ def _run_json(binary, runtime_root, bundle_path, image):
 
 
 def _reference(checkpoint_path, image, output):
-    assert MANIFEST["reference_environment"] == "isolated", "expected an isolated reference"
+    assert all(manifest["reference_environment"] == "isolated" for manifest in MANIFESTS), (
+        "expected an isolated reference"
+    )
     python = prepared_python(REPOSITORY, FAMILY, dict(os.environ))
     env = os.environ.copy()
     env.pop("PYTHONHOME", None)
@@ -202,18 +224,21 @@ def _check(name, actual, operator, expected, passed):
 # Three GB300 FP32 inputs produced nine exact boxes and score errors below 2e-7.
 # On the same outputs, a five-pixel shift reduced IoU to at most 0.83 and a
 # 0.02 score change failed the confidence check in every case.
-MIN_IOU = 0.95
-MAX_SCORE_ERROR = 0.015
+# fp16 moves the probability map near the 0.3 threshold, so a box edge can move by
+# one or two pixels and its mean score by a few hundredths; a five-pixel shift
+# still fails the fp16 IoU bound.
+TOLERANCES = {"fp32": (0.95, 0.015), "fp16": (0.90, 0.06)}
 
 
-def _match_boxes(native, reference):
+def _match_boxes(native, reference, precision="fp32"):
+    min_iou, max_score_error = TOLERANCES[precision]
     candidates = [
         [
             j
             for j, expected in enumerate(reference)
             if actual["label"] == expected["label"]
-            and abs(actual["score"] - expected["score"]) <= MAX_SCORE_ERROR
-            and _iou(actual["box"], expected["box"]) >= MIN_IOU
+            and abs(actual["score"] - expected["score"]) <= max_score_error
+            and _iou(actual["box"], expected["box"]) >= min_iou
         ]
         for actual in native
     ]
@@ -246,12 +271,13 @@ def _match_boxes(native, reference):
     return assigned
 
 
-def _comparison(native, reference):
+def _comparison(native, reference, precision="fp32"):
+    min_iou, max_score_error = TOLERANCES[precision]
     checks = [
         _check("detection_count", len(native), "==", len(reference), len(native) == len(reference)),
         _check("detected_text_regions", len(native), ">=", 3, len(native) >= 3),
     ]
-    assignments = _match_boxes(native, reference)
+    assignments = _match_boxes(native, reference, precision)
     unmatched_native = (i for i in range(len(native)) if i not in assignments)
     unmatched_reference = sorted(set(range(len(reference))) - set(assignments.values()))
     # Pair the remaining boxes only to show the failing metrics in the report.
@@ -264,13 +290,13 @@ def _comparison(native, reference):
         label = detection["label"]
         checks.extend(
             (
-                _check(f"box_{index}_iou", iou, ">=", MIN_IOU, iou >= MIN_IOU),
+                _check(f"box_{index}_iou", iou, ">=", min_iou, iou >= min_iou),
                 _check(
                     f"box_{index}_score_error",
                     delta,
                     "<=",
-                    MAX_SCORE_ERROR,
-                    delta <= MAX_SCORE_ERROR,
+                    max_score_error,
+                    delta <= max_score_error,
                 ),
                 _check(
                     f"box_{index}_class_id", label, "==", match["label"], label == match["label"]
@@ -294,9 +320,14 @@ def test_e2e(case_name, checkpoint, bundle, tmp_path):
     image = tmp_path / "input.png"
     size, lines = _draw_input(image, case_name.rsplit("-", 1)[1])
     record_evidence("inputs", {"image": image, "visible_text": list(lines)})
+    manifest = CASE_MANIFESTS[case_name]
     record_evidence(
         "checkpoint",
-        {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"], "precision": "fp32"},
+        {
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+        },
     )
     binary = _required_path(os.getenv("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.getenv("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
@@ -310,7 +341,7 @@ def test_e2e(case_name, checkpoint, bundle, tmp_path):
         x1, y1, x2, y2 = item["box"]
         assert 0 <= x1 < x2 <= size[0] and 0 <= y1 < y2 <= size[1]
         assert item["label"] == 0 and math.isfinite(item["score"]) and 0.0 <= item["score"] <= 1.0
-    checks = _comparison(native, reference)
+    checks = _comparison(native, reference, manifest["precision"])
     if evidence_enabled():
         native_json = tmp_path / "native-boxes.json"
         native_json.write_text(json.dumps(native, indent=2), encoding="utf-8")
@@ -334,7 +365,7 @@ def test_e2e(case_name, checkpoint, bundle, tmp_path):
 
 def test_explicit_testcase_matches_a_collected_case(request):
     models, requested = _selection(request.config)
-    own_names = {FAMILY, MANIFEST["name"], *CASES}
+    own_names = {FAMILY, *MANIFEST_NAMES, *CASES}
     if not requested or (models and not models.intersection(own_names)):
         return
     collected = {

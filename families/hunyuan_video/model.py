@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Family-owned FP32 TensorRT graph construction for Hunyuan Video."""
+"""Family-owned TensorRT graph construction for Hunyuan Video."""
 
 import tensorrt as trt
 from .graph import Graph
@@ -10,7 +10,17 @@ from .transformer import transformer
 
 
 def compile_engine(
-    weights, c, mode, height=8, frames=2, debug=False, verbose=False, capacity=111, crop=95
+    weights,
+    c,
+    mode,
+    height=8,
+    frames=2,
+    debug=False,
+    verbose=False,
+    capacity=111,
+    crop=95,
+    precision="fp32",
+    quant=None,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -18,7 +28,14 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights)
+    if quant is not None:
+        # Kernel names in the plan show that the FP8 products really run in FP8.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    # bf16 builds run the linear layers and convolutions of the text encoders, the
+    # transformer and the VAE in bf16; norms, attention, positional math and the
+    # flow step stay fp32.
+    bf16 = precision == "bf16" and mode in ("llama", "clip", "transformer", "vae")
+    g = Graph(network, weights, trt.bfloat16 if bf16 else trt.float32, quant)
     if mode == "vae":
         vae(g, c, height, frames, debug)
     elif mode == "llama":
@@ -123,26 +140,30 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("hunyuan_video does not support dynamic_kv_cache")
+    precision = request.precision.lower()
     if (
         request.task != "image_generation"
-        or request.precision != "fp32"
+        or precision not in ("bf16", "fp32")
         or request.backend != "trt"
     ):
-        raise ValueError("hunyuan_video requires FP32 image_generation with backend=trt")
+        raise ValueError("hunyuan_video requires bf16 or fp32 image_generation with backend=trt")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("hunyuan_video supports one video without parallel sharding")
+    quantization = (request.quantization or "none").lower()
     if (
-        request.quantization not in (None, "none")
+        quantization not in ("none", "fp8")
         or request.fp32_layers
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "hunyuan_video does not support quantization, precision overrides or MTP"
+            "hunyuan_video supports quantization none or fp8, and no precision overrides or MTP"
         )
+    if quantization == "fp8" and precision != "bf16":
+        raise ValueError("hunyuan_video FP8 builds require bf16 precision")
     if request.max_sequence_length not in (None, 16):
         raise ValueError(
             "hunyuan_video requires 16 conditioning positions after the prompt template"
@@ -236,8 +257,19 @@ def build(request, writer):
     ):
         weights = component_weights(root, name)
         capacity = 111 if mode == "llama" else 77 if mode == "clip" else 16
+        quant = None
+        if quantization == "fp8" and mode == "transformer":
+            from .quantization import make_quant_context
+
+            quant = make_quant_context(weights, configs[name])
         plan = compile_engine(
-            weights, configs[name], mode, capacity=capacity, verbose=request.verbose
+            weights,
+            configs[name],
+            mode,
+            capacity=capacity,
+            verbose=request.verbose,
+            precision=precision,
+            quant=quant,
         )
         with writer.open_section(mode + ".plan") as section:
             section.write(memoryview(plan))

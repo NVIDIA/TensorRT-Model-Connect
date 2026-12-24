@@ -15,15 +15,18 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 TESTS = Path(__file__).parent
-MANIFEST = json.loads((TESTS / "manifests/efficientloftr.json").read_text(encoding="utf-8"))
-FAMILY = MANIFEST["family"]
-TASKS = frozenset({MANIFEST["task"]})
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((TESTS / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+FAMILY = "efficientloftr"
 HEIGHT, WIDTH = 480, 640
 
 
 def pytest_generate_tests(metafunc):
     if "case_name" in metafunc.fixturenames:
-        metafunc.parametrize("case_name", [MANIFEST["testcases"][0]["name"]])
+        metafunc.parametrize("case_name", sorted(CASES))
 
 
 def _select(config, case_name):
@@ -35,6 +38,7 @@ def _select(config, case_name):
             if value.strip()
         }
 
+    manifest = CASES[case_name][0]
     models = split("--e2e-model")
     listed = config.getoption("--e2e-models-file")
     if listed:
@@ -44,7 +48,9 @@ def _select(config, case_name):
             if row.strip() and not row.lstrip().startswith("#")
         )
     cases = split("--e2e-testcase")
-    if not (models or cases) or (models and models.isdisjoint({FAMILY, case_name})):
+    if not (models or cases) or (
+        models and models.isdisjoint({FAMILY, manifest["name"], case_name})
+    ):
         pytest.skip("select EfficientLoFTR E2E explicitly")
     if cases and case_name not in cases:
         pytest.skip("another E2E case was selected")
@@ -102,10 +108,47 @@ def _reference(root, files):
     )
 
 
+def _side_rows(rows, side):
+    """Rows of one image keyed by the grid position of that image's matched point."""
+    return {int(row[4 + side]): row for row in rows}
+
+
+def _compare_sets(actual, reference, case):
+    """Bounds for 16-bit builds.
+
+    A grid position agrees when both runs match it and its matched point lies within
+    ``pixel_atol`` (a near-tie can move a match to the neighbouring cell, 8 pixels away).
+    At least ``min_match_overlap`` of all matched positions must agree, and agreeing
+    positions keep their score within ``score_atol``.
+    """
+    agreeing = 0
+    union = 0
+    worst_score = 0.0
+    for side in (0, 1):
+        found = _side_rows(actual, side)
+        expected = _side_rows(reference, side)
+        union += len(found.keys() | expected.keys())
+        columns = slice(2 * side, 2 * side + 2)
+        for position in found.keys() & expected.keys():
+            shift = np.abs(found[position][columns] - expected[position][columns]).max()
+            if shift > case["pixel_atol"]:
+                continue
+            agreeing += 1
+            if side == 0:
+                worst_score = max(
+                    worst_score, abs(float(found[position][6] - expected[position][6]))
+                )
+    overlap = agreeing / union
+    record_evidence("match_overlap", {"overlap": overlap, "max_score_error": worst_score})
+    assert overlap >= case["min_match_overlap"], overlap
+    assert worst_score <= case["score_atol"], worst_score
+
+
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from huggingface_hub import snapshot_download
 
     _select(pytestconfig, case_name)
+    MANIFEST, case = CASES[case_name]
     with evidence_stage("checkpoint"):
         model_dir = Path(
             snapshot_download(
@@ -173,9 +216,18 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("reference", reference)
         record_evidence("native_matches", destination)
         record_evidence("reference_matches", reference)
-        record_evidence("thresholds", {"pixel_atol": 1, "score_atol": 0.002, "minimum_matches": 20})
         assert result["first_count"] == result["second_count"] == candidates
-        assert actual.shape == reference.shape and np.isfinite(actual).all()
+        assert np.isfinite(actual).all() and len(actual) >= 20
+        if "min_match_overlap" in case:
+            # fp16 moves a few near-tie matches; bound the overlap and the shared rows.
+            record_evidence(
+                "thresholds",
+                {key: case[key] for key in ("min_match_overlap", "pixel_atol", "score_atol")},
+            )
+            _compare_sets(actual, reference, case)
+            return
+        record_evidence("thresholds", {"pixel_atol": 1, "score_atol": 0.002, "minimum_matches": 20})
+        assert actual.shape == reference.shape
         np.testing.assert_array_equal(actual[:, 4:6], reference[:, 4:6])
         np.testing.assert_allclose(actual[:, :4], reference[:, :4], atol=1, rtol=0)
         np.testing.assert_allclose(actual[:, 6], reference[:, 6], atol=0.002, rtol=0)

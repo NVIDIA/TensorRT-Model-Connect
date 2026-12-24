@@ -14,10 +14,16 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/cd-imagenet64-l2-fp32.json").read_text())
+# One manifest per precision. The FP32 case bounds come from the defaults below; a case
+# may set its own ("max_abs_pixel_error", "max_mean_abs_error", "min_psnr_db").
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+MANIFEST = MANIFESTS[0]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+BOUNDS = {"max_abs_pixel_error": 0.002, "max_mean_abs_error": 0.001, "min_psnr_db": 45.0}
+assert len({(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS}) == 1
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     names = set()
     for option in ("--e2e-model", "--e2e-testcase"):
         for raw in config.getoption(option) or []:
@@ -30,7 +36,7 @@ def selected(config, case):
             if line.strip() and not line.lstrip().startswith("#")
         )
     return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+        names & {manifest["family"], manifest["name"], case["name"]}
     )
 
 
@@ -69,20 +75,27 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("consistency") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("consistency") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return bundle
 
 
 @pytest.fixture(scope="module")
@@ -99,15 +112,15 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest, case = CASES[case_name]
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest)
     pipeline = request.getfixturevalue("reference")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
@@ -149,16 +162,19 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             latents=torch.from_numpy(noise).cuda(),
             output_type="np",
         ).images[0]
-    record_evidence(
-        "thresholds", {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
-    )
+    bounds = {name: case.get(name, value) for name, value in BOUNDS.items()}
+    record_evidence("thresholds", bounds)
     with evidence_stage("compare"):
         assert metadata == {"height": 64, "width": 64, "channels": 3}
         assert np.isfinite(actual).all() and np.isfinite(expected).all()
-        np.testing.assert_allclose(actual, expected, atol=0.002, rtol=0)
         error = actual.astype(np.float64) - expected.astype(np.float64)
-        assert np.abs(error).mean() <= 0.001
         psnr = -10 * np.log10(max(np.square(error).mean(), 1e-30))
-        assert psnr >= 45.0
+        print(
+            f"consistency_model {case_name}: max abs {np.abs(error).max():.6g}, "
+            f"mean abs {np.abs(error).mean():.6g}, PSNR {psnr:.2f} dB"
+        )
+        np.testing.assert_allclose(actual, expected, atol=bounds["max_abs_pixel_error"], rtol=0)
+        assert np.abs(error).mean() <= bounds["max_mean_abs_error"]
+        assert psnr >= bounds["min_psnr_db"]
     record_evidence("native", {"pixels": str(destination) + ".f32"})
     record_evidence("reference", {"shape": list(expected.shape), "psnr_db": float(psnr)})

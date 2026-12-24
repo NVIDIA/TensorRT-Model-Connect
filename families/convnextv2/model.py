@@ -1,15 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the FP32 ConvNeXt V2 classifier as a strongly typed TensorRT network."""
+"""Build the ConvNeXt V2 classifier as a strongly typed TensorRT network (fp16 or FP32)."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 from .checkpoint import CLASSES, DEPTHS, IMAGE_SIZE, STEM, WIDTHS, load_weights, read_metadata
+
+PRECISIONS = ("fp16", "fp32")
 
 if TYPE_CHECKING:
     from tensorrt_model_connect.build import BuildRequest
@@ -19,8 +19,9 @@ if TYPE_CHECKING:
 def build(request: BuildRequest, writer: BundleWriter) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("convnextv2 does not support dynamic_kv_cache")
-    if request.task != "image_to_class_scores" or request.precision.lower() != "fp32":
-        raise ValueError("ConvNeXt V2 requires image_to_class_scores at FP32 precision")
+    precision = request.precision.lower()
+    if request.task != "image_to_class_scores" or precision not in PRECISIONS:
+        raise ValueError("ConvNeXt V2 requires image_to_class_scores at fp16 or FP32 precision")
 
     if (
         request.backend != "trt"
@@ -42,71 +43,88 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
 
     metadata = read_metadata(request.model_dir)
     weights = load_weights(request.model_dir)
-    plan = _build_engine(weights, request.verbose)
+    plan = _build_engine(weights, request.verbose, precision=precision)
     writer.set_header(family="convnextv2", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", metadata)
 
 
-def _build_engine(weights, verbose):
+def _build_engine(weights, verbose, precision="fp16"):
+    """Serialized plan in ``precision`` (fp16 or fp32); pixels and logits stay FP32.
+
+    fp16 runs the convolutions, layer norms, GELU and residual stream in fp16. The
+    Global Response Normalization statistics, the pooling, the final layer norm and the
+    classifier stay FP32; a weight beyond the fp16 range fails the build.
+    """
+    if precision not in PRECISIONS:
+        raise ValueError(f"ConvNeXt V2 precision must be fp16 or fp32, got {precision!r}")
     import tensorrt as trt
 
     from . import graph
 
+    dtype = trt.float16 if precision == "fp16" else trt.float32
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     # TensorRT 11 networks are strongly typed by default.
     network = builder.create_network()
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
-    config.clear_flag(trt.BuilderFlag.TF32)
+    if dtype == trt.float32:
+        config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
 
     def parameters(prefix):
         return weights[f"{prefix}.weight"], weights[f"{prefix}.bias"]
+
+    keep = []
 
     def convolution(value, prefix, *, stride=1, padding=0, groups=1):
         kernel, bias = parameters(prefix)
         # A linear layer over channels is exactly a 1x1 convolution on NCHW.
         if kernel.ndim == 2:
             kernel = kernel[:, :, None, None]
-        layer = network.add_convolution_nd(
-            value, kernel.shape[0], kernel.shape[2:], np.ascontiguousarray(kernel), bias
-        )
+        work_dtype = value.dtype
+        kernel = graph.host_array(kernel, work_dtype)
+        bias = graph.host_array(bias, work_dtype)
+        keep.extend((kernel, bias))
+        layer = network.add_convolution_nd(value, kernel.shape[0], kernel.shape[2:], kernel, bias)
         if layer is None:
             raise RuntimeError(f"TensorRT rejected convolution {prefix}")
         layer.stride_nd = (stride, stride)
         layer.padding_nd = (padding, padding)
         layer.num_groups = groups
-        return graph.output(layer)
+        return graph.output(layer, work_dtype)
 
     def layer_norm(value, prefix, epsilon=1e-6):
         gain, bias = parameters(prefix)
         layer = network.add_normalization_v2(
             value,
-            graph.constant(network, gain.reshape(1, -1, 1, 1)),
-            graph.constant(network, bias.reshape(1, -1, 1, 1)),
+            graph.constant(network, gain.reshape(1, -1, 1, 1), value.dtype),
+            graph.constant(network, bias.reshape(1, -1, 1, 1), value.dtype),
             1 << 1,
         )
         if layer is None:
             raise RuntimeError(f"TensorRT rejected LayerNorm {prefix}")
         layer.epsilon = epsilon
-        return graph.output(layer)
+        return graph.output(layer, value.dtype)
 
     mul = trt.ElementWiseOperation.PROD
     add = trt.ElementWiseOperation.SUM
 
     def gelu(value):
-        scaled = graph.elementwise(network, value, graph.scalar(network, 2**-0.5), mul)
-        erf = graph.output(network.add_unary(scaled, trt.UnaryOperation.ERF))
-        gate = graph.elementwise(network, erf, graph.scalar(network, 1), add)
-        half = graph.elementwise(network, value, graph.scalar(network, 0.5), mul)
+        def scalar(number):
+            return graph.scalar(network, number, value.dtype)
+
+        scaled = graph.elementwise(network, value, scalar(2**-0.5), mul)
+        erf = graph.output(network.add_unary(scaled, trt.UnaryOperation.ERF), value.dtype)
+        gate = graph.elementwise(network, erf, scalar(1), add)
+        half = graph.elementwise(network, value, scalar(0.5), mul)
         return graph.elementwise(network, half, gate, mul)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, IMAGE_SIZE, IMAGE_SIZE))
     if pixels is None:
         raise RuntimeError("TensorRT rejected the ConvNeXt V2 input")
-    hidden = convolution(pixels, f"{STEM}.patch_embeddings", stride=4)
+    hidden = convolution(graph.cast(network, pixels, dtype), f"{STEM}.patch_embeddings", stride=4)
     hidden = layer_norm(hidden, f"{STEM}.layernorm")
     for stage, (width, depth) in enumerate(zip(WIDTHS, DEPTHS, strict=True)):
         prefix = f"convnextv2.encoder.stages.{stage}"
@@ -123,6 +141,8 @@ def _build_engine(weights, verbose):
             hidden = convolution(hidden, f"{block}.pwconv2")
             hidden = graph.elementwise(network, shortcut, hidden, add)
 
+    # Pooling, the final layer norm and the classifier run in FP32.
+    hidden = graph.cast(network, hidden, trt.float32)
     hidden = graph.reduce(network, hidden, trt.ReduceOperation.AVG, graph.SPATIAL_AXES)
     hidden = layer_norm(hidden, "convnextv2.layernorm", epsilon=1e-12)
     classifier = convolution(hidden, "classifier")

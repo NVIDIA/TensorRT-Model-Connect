@@ -208,6 +208,7 @@ def pinned_revision(name: str, revision: str | None) -> str | None:
 
 def selection_environment(environment: Environment, model: Mapping[str, Any], item: Mapping[str, Any]) -> dict[str, str]:
     """TRTMC_ACCURACY_* settings of the plugin's problem selection (identical for both sides)."""
+    tokenizer, revision = tokenizer_source(model)
     environ = {"HF_DATASETS_CACHE": str(environment["hf_datasets_cache"]),
                # One selection per settings: the plan's, read back by both sides' AIPerf runs.
                "TRTMC_ACCURACY_CACHE": str(Path(environment["hf_datasets_cache"]) / "trtmc-accuracy-selections"),
@@ -216,8 +217,8 @@ def selection_environment(environment: Environment, model: Mapping[str, Any], it
                # no template); plain completions add at most a BOS token.
                "TRTMC_ACCURACY_TEMPLATE_MARGIN": "128" if item.get("endpoint") == "chat" else "8",
                "TRTMC_ACCURACY_SEED": str(SELECTION_SEED),
-               "TRTMC_ACCURACY_TOKENIZER": tokenizer_source(model)[0]}
-    revision = pinned_revision(*tokenizer_source(model))
+               "TRTMC_ACCURACY_TOKENIZER": tokenizer}
+    revision = pinned_revision(tokenizer, revision)
     if revision:
         environ["TRTMC_ACCURACY_TOKENIZER_REVISION"] = str(revision)
     if model["reference"].get("trust_remote_code"):
@@ -248,7 +249,16 @@ def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, 
             definition = {**definition, "source": {**definition["source"], "python": python}}
         suite = build_suite(definition, environment)
         samples = suite.samples
-        if item.get("truncate_tokens"):  # the same text on both sides, whatever each side's own cut
+        if item.get("pretokenize"):  # pretokenized-only runtimes: identical token_ids on both sides
+            limit = int(item["truncate_tokens"]) if item.get("truncate_tokens") else None
+            samples = _pretokenized(
+                model,
+                samples,
+                limit,
+                environment=environment,
+                tokenizer_class=item.get("tokenizer_class"),
+            )
+        elif item.get("truncate_tokens"):  # the same text on both sides, whatever each side's own cut
             samples = _head_truncated(model, samples, int(item["truncate_tokens"]))
         if item.get("fit_prompt"):  # text prompts on a generation bundle: the shipped length decides
             samples = _fitted(model, samples, int(item.get("min_new_tokens", 16)))
@@ -262,10 +272,12 @@ def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, 
     from trtmc_aiperf_plugins.benchmarks import problems
     from . import retention
 
-    tok_name, tok_rev = tokenizer_source(model)
-    retention.note_checkpoint_repo_touched(tok_name, revision=tok_rev)
-    chosen = problems(item["plugin"], item.get("tasks"), int(item.get("n_shots", 0)),
-                      selection_environment(environment, model, item))
+    selection = selection_environment(environment, model, item)
+    retention.note_checkpoint_repo_touched(
+        selection.get("TRTMC_ACCURACY_TOKENIZER"), revision=selection.get("TRTMC_ACCURACY_TOKENIZER_REVISION")
+    )
+    chosen = problems(item["plugin"], item.get("tasks"), int(item.get("n_shots", 0)), selection)
+
     def _problem_generation_size(problem: Any) -> int | None:
         raw = getattr(problem, "generation_size", None)
         if raw is None:
@@ -407,13 +419,154 @@ def _head_truncated(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any
     if limit <= 0:  # a negative slice would keep most of the text, an empty one all of it away
         raise ValueError(f"no room for document tokens: limit {limit} (max_sequence_length {length or 'unset'}, "
                          f"{PAIR_MARGIN_TOKENS} tokens of margin)")
+
+    def _fit_decoded(original: str, token_ids: list[int], count: int) -> str:
+        decoded = tokenizer.decode(token_ids[:count], skip_special_tokens=True)
+        if not length:
+            return decoded
+        if len(tokenizer(decoded, add_special_tokens=True)["input_ids"]) <= length:
+            return decoded
+        # Character/protein tokenizers (e.g. ESMC) insert inter-token spaces on decode(), doubling token count.
+        if " " not in original:
+            compact = "".join(decoded.split())
+            if compact and len(tokenizer(compact, add_special_tokens=True)["input_ids"]) <= length:
+                return compact
+        lo, hi, best = 1, count, ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = tokenizer.decode(token_ids[:mid], skip_special_tokens=True)
+            if " " not in original:
+                candidate = "".join(candidate.split())
+            if candidate and len(tokenizer(candidate, add_special_tokens=True)["input_ids"]) <= length:
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if not best:
+            raise ValueError(f"truncated prompt cannot fit max_sequence_length={length}")
+        return best
+
     result = []
     for sample in samples:
         request = dict(sample["request"])
         if isinstance(request.get("prompt"), str):
-            ids = tokenizer(request["prompt"], add_special_tokens=False)["input_ids"]
+            original = request["prompt"]
+            ids = tokenizer(original, add_special_tokens=False)["input_ids"]
             if len(ids) > limit:
-                request["prompt"] = tokenizer.decode(ids[:limit], skip_special_tokens=True)
+                request["prompt"] = _fit_decoded(original, list(ids), limit)
+        result.append({**sample, "request": request, "request_sha": request_sha(request)})
+    return result
+
+
+def _pretokenize_via_reference_python(
+    model: Mapping[str, Any],
+    prompts: Sequence[str],
+    effective: int | None,
+    environment: Environment,
+    tokenizer_class: str | None = None,
+) -> list[list[int]]:
+    """Tokenize prompts inside the model's reference Python venv when its tokenizer needs family packages
+    (such as rjieba or sacremoses) absent from the orchestrator environment."""
+    from .services import _serve_env, reference_python
+
+    python = reference_python(environment, dict(model))
+    if not python:
+        raise RuntimeError("reference Python environment unavailable for pretokenization")
+    source, revision = tokenizer_source(model)
+    trust = bool(model.get("reference", {}).get("trust_remote_code"))
+    payload = json.dumps(
+        {
+            "source": source,
+            "revision": revision,
+            "trust_remote_code": trust,
+            "max_length": effective,
+            "prompts": list(prompts),
+            "tokenizer_class": tokenizer_class,
+        }
+    )
+    script = (
+        "import json, sys\n"
+        "import transformers\n"
+        "cfg = json.loads(sys.stdin.read())\n"
+        "src, rev, trust = cfg['source'], cfg['revision'], cfg['trust_remote_code']\n"
+        "cls_name = cfg.get('tokenizer_class')\n"
+        "if cls_name:\n"
+        "    cls = getattr(transformers, cls_name)\n"
+        "    tok = cls.from_pretrained(src, revision=rev, trust_remote_code=trust)\n"
+        "else:\n"
+        "    tok = transformers.AutoTokenizer.from_pretrained(src, revision=rev, trust_remote_code=trust)\n"
+        "kw = {'add_special_tokens': True}\n"
+        "if cfg['max_length'] is not None:\n"
+        "    kw.update(truncation=True, max_length=int(cfg['max_length']))\n"
+        "out = [[int(t) for t in tok(p, **kw)['input_ids']] for p in cfg['prompts']]\n"
+        "print(json.dumps(out))\n"
+    )
+    env = _serve_env(environment)
+    if not model.get("reference", {}).get("offline"):
+        env.pop("HF_HUB_OFFLINE", None)
+    completed = subprocess.run(
+        [python, "-c", script],
+        input=payload,
+        capture_output=True,
+        text=True,
+        cwd=environment.path("repo"),
+        env=env,
+        timeout=300,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"reference pretokenization failed ({completed.returncode}): {completed.stderr[-500:]}"
+        )
+    return json.loads(completed.stdout)
+
+
+def _pretokenized(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]],
+                  limit: int | None = None, *,
+                  environment: Environment | None = None,
+                  tokenizer_class: str | None = None) -> list[dict[str, Any]]:
+    """Replace ``prompt`` with ``token_ids`` from the checkpoint tokenizer, capped to the bundle's
+    ``max_sequence_length`` (and ``limit`` when set), so pretokenized-only runtimes and native references
+    run on identical token IDs."""
+    length = int(model["candidate"].get("max_sequence_length") or 0)
+    effective = min(limit, length) if (limit and length) else (limit or length or None)
+    if effective is not None and effective <= 0:
+        raise ValueError(f"pretokenize requires a positive sequence limit (got {effective})")
+    prompts = [
+        sample["request"]["prompt"]
+        for sample in samples
+        if isinstance(sample["request"].get("prompt"), str) and "token_ids" not in sample["request"]
+    ]
+    encoded_list: list[list[int]] | None = None
+    tokenizer: Any = None
+    if tokenizer_class and environment is not None:
+        encoded_list = _pretokenize_via_reference_python(
+            model, prompts, effective, environment, tokenizer_class=tokenizer_class
+        )
+    else:
+        try:
+            tokenizer = _candidate_tokenizer(model)
+        except Exception:
+            if environment is None or not model.get("reference", {}).get("requirements"):
+                raise
+            encoded_list = _pretokenize_via_reference_python(model, prompts, effective, environment)
+    result = []
+    encoded_idx = 0
+    for sample in samples:
+        request = dict(sample["request"])
+        if isinstance(request.get("prompt"), str) and "token_ids" not in request:
+            prompt = request.pop("prompt")
+            if encoded_list is not None:
+                ids = [int(token) for token in encoded_list[encoded_idx]]
+                encoded_idx += 1
+            else:
+                kwargs: dict[str, Any] = {"add_special_tokens": True}
+                if effective is not None:
+                    kwargs.update(truncation=True, max_length=effective)
+                ids = [int(token) for token in tokenizer(prompt, **kwargs)["input_ids"]]
+            if not ids:
+                raise ValueError(f"tokenizer produced empty token_ids for sample {sample.get('sample_id')!r}")
+            request["token_ids"] = ids
         result.append({**sample, "request": request, "request_sha": request_sha(request)})
     return result
 

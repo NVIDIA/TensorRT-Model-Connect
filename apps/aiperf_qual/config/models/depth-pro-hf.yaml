@@ -12,6 +12,7 @@ benchmarks:
     suite: geometry-parity
     suite_definition: coco-val2017-geometry-50
     metric: family_parity
+    request: {num_tokens: null}
     gate:
       checker: families.depth_pro.reference.validation:check_depth_pro_geometry
       keep_artifacts: true

@@ -21,7 +21,7 @@ def test_legacy_checkpoint_resolves_to_its_ocr_owner(architecture):
     assert family == "lighton_ocr"
     assert support.tasks == ("images_text_to_text",)
     assert support.default_task == "images_text_to_text"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
 
 
 def test_native_lighton_identity_is_supported():

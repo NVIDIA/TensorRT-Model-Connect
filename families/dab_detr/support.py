@@ -8,8 +8,8 @@ from tensorrt_model_connect.model_support import FamilySupport, Variant
 _SUPPORT = FamilySupport(
     tasks=("image_to_boxes",),
     default_task="image_to_boxes",
-    default_precision="fp32",
-    variants=(Variant("fp32"),),
+    default_precision="fp16",
+    variants=(Variant("fp16"), Variant("fp32"), Variant("fp16", quantization="fp8")),
 )
 
 

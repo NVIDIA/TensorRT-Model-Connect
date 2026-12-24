@@ -17,9 +17,17 @@ from tensorrt_model_connect.model_support import resolve_model
 from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 
 _ROOT = Path(__file__).parent
-_NAME = "acestep-1-5-turbo-bf16"
-_MANIFEST = json.loads((_ROOT / "manifests" / f"{_NAME}.json").read_text(encoding="utf-8"))
-_CASES = {case["name"]: case for case in _MANIFEST["testcases"]}
+_MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((_ROOT / "manifests").glob("*.json"))
+    )
+}
+_CASES = {case["name"]: case for manifest in _MANIFESTS.values() for case in manifest["testcases"]}
+_CASE_MANIFEST = {
+    case["name"]: name for name, manifest in _MANIFESTS.items() for case in manifest["testcases"]
+}
 _EMPTY_LYRIC = "# Languages\nen\n\n# Lyric\n<|endoftext|>"
 
 
@@ -55,12 +63,12 @@ def _require_selected(case_name: str, request) -> None:
         case_param = callspec.params.get("case_name")
         if isinstance(case_param, str) and case_param:
             collected.add(case_param)
-    own_names = {"ace_step_1_5", _NAME, *_CASES}
+    own_names = {"ace_step_1_5", *_MANIFESTS, *_CASES}
     active_own = (set(_CASES) & collected) if collected else set(_CASES)
     matched_cases = {
         name
         for name in active_own
-        if (not families or bool(families & {"ace_step_1_5", _NAME, name}))
+        if (not families or bool(families & {"ace_step_1_5", _CASE_MANIFEST[name], name}))
         and (not cases or name in cases)
     }
     requested_own = cases & set(_CASES)
@@ -117,26 +125,27 @@ def _format_caption(prompt: str) -> str:
 
 @pytest.fixture(scope="module")
 def bundle_cache(tmp_path_factory):
-    return {"tmp_path_factory": tmp_path_factory, "built": None}
+    return {"tmp_path_factory": tmp_path_factory, "built": {}}
 
 
-def _get_checkpoint_and_bundle(cache):
-    if cache["built"] is None:
-        root = resolve_model(_MANIFEST["hf_id"], _MANIFEST["hf_revision"])
-        bundle = cache["tmp_path_factory"].mktemp("ace-step-1-5-bundle") / _MANIFEST["bundle"]
+def _get_checkpoint_and_bundle(cache, manifest):
+    if manifest["name"] not in cache["built"]:
+        root = resolve_model(manifest["hf_id"], manifest["hf_revision"])
+        bundle = cache["tmp_path_factory"].mktemp("ace-step-1-5-bundle") / manifest["bundle"]
         build(
             BuildRequest(
                 model_dir=root,
                 output_path=bundle,
                 family="ace_step_1_5",
-                task=_MANIFEST["task"],
-                precision=_MANIFEST["precision"],
-                tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
-                max_sequence_length=_MANIFEST["max_sequence_length"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
             )
         )
-        cache["built"] = (root, bundle)
-    return cache["built"]
+        cache["built"][manifest["name"]] = (root, bundle)
+    return cache["built"][manifest["name"]]
 
 
 def _run_checked(command, *, timeout: int) -> subprocess.CompletedProcess[str]:
@@ -439,7 +448,8 @@ def test_e2e(case_name, bundle_cache, request, tmp_path, monkeypatch):
     import soundfile as sf
     import torch
 
-    checkpoint, bundle = _get_checkpoint_and_bundle(bundle_cache)
+    manifest = _MANIFESTS[_CASE_MANIFEST[case_name]]
+    checkpoint, bundle = _get_checkpoint_and_bundle(bundle_cache, manifest)
     case = _CASES[case_name]
     source = _ROOT / "data" / case["prompt_file"]
     prompt = source.read_text(encoding="utf-8").removesuffix("\n")
@@ -451,7 +461,7 @@ def test_e2e(case_name, bundle_cache, request, tmp_path, monkeypatch):
     record_evidence(
         "inputs", {"caption_file": probe_caption, "prompt": prompt, "seed": seed, "seconds": 30}
     )
-    record_evidence("manifest", _MANIFEST)
+    record_evidence("manifest", manifest)
     record_evidence("thresholds", limits)
 
     native_path = tmp_path / "native.wav"

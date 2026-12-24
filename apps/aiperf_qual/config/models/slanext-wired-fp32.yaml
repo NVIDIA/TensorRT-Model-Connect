@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/slanext/reference/adapter.py
+  requirements: families/slanext/tests/requirements.txt
+
+# Validate HTML table-structure recognition parity on 20 seeded COCO images with empty prompts.
+absolute: [table_structure_parity]
+benchmarks:
+  table_structure_parity:
+    suite: slanext-table-structure-parity
+    metric: family_parity
+    gate:
+      checker: families.slanext.reference.validation:check_table_structure_parity
+    suite_definition:
+      suite: slanext-coco-20
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 20}
+      fields: {image: image_path}
+      request: {prompt: ""}
+performance:
+  suite: {from_benchmark: slanext-table-structure-parity}

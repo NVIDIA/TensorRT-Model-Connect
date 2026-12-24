@@ -11,8 +11,8 @@ import tempfile
 def build(request, writer):
     if request.task != "class_id_to_image":
         raise ValueError("consistency_model supports class_id_to_image")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("consistency_model builds backend=trt with precision=fp32")
+    if request.backend != "trt" or request.precision not in ("fp16", "fp32"):
+        raise NotImplementedError("consistency_model builds backend=trt with precision fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("consistency_model does not support dynamic_kv_cache")
     if (
@@ -22,7 +22,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("consistency_model builds one image on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("consistency_model builds unquantized FP32")
+        raise NotImplementedError("consistency_model builds unquantized fp16 or FP32")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError(
             "consistency_model accepts class-conditioned image generation requests"
@@ -73,7 +73,11 @@ def build(request, writer):
         writer.add_bytes(
             "model.plan",
             graph.export_plan(
-                graph.GenerationGraph(model, pipeline.scheduler),
+                graph.GenerationGraph(
+                    model,
+                    pipeline.scheduler,
+                    torch.float16 if request.precision == "fp16" else torch.float32,
+                ),
                 Path(temporary),
                 verbose=bool(request.verbose),
             ),

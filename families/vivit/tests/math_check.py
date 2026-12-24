@@ -3,7 +3,7 @@
 """Nondegenerate upstream tubelet, encoder and class-head comparisons."""
 
 
-def check_stages():
+def check_stages(precision="fp32"):
     import torch
     import tensorrt as trt
     from transformers import VivitConfig, VivitForVideoClassification
@@ -41,7 +41,12 @@ def check_stages():
     model.vivit.layernorm.register_forward_hook(hook("hidden"))
     logger = trt.Logger(trt.Logger.WARNING)
     runtime = trt.Runtime(logger)
-    engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, debug=True))
+    # fp16 engines are compared on their logits only; the stages stay an fp32 check.
+    debug = precision == "fp32"
+    tolerance = 5e-5 if debug else 1e-2
+    engine = runtime.deserialize_cuda_engine(
+        compile_engine(config.to_dict(), weights, debug=debug, precision=precision)
+    )
     assert engine is not None
     context = engine.create_execution_context()
     for seed in (11, 13):
@@ -61,7 +66,7 @@ def check_stages():
                 assert context.set_tensor_address(name, outputs[name].data_ptr())
         assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
         torch.cuda.synchronize()
-        assert outputs.keys() == expected.keys()
+        assert outputs.keys() == (expected.keys() if debug else {"logits"})
         for name, value in outputs.items():
             print(name, seed, float((value - expected[name]).abs().max()), flush=True)
-            torch.testing.assert_close(value, expected[name], atol=5e-5, rtol=5e-5)
+            torch.testing.assert_close(value, expected[name], atol=tolerance, rtol=tolerance)

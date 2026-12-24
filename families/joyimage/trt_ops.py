@@ -25,9 +25,6 @@ import tensorrt as trt
 BF16 = trt.bfloat16
 FP32 = trt.float32
 
-# Additive mask value for excluded attention keys. Finite, so a BF16 score plus the mask stays finite.
-MASKED_SCORE = -1.0e9
-
 
 @dataclass
 class Graph:
@@ -261,6 +258,55 @@ def linear(
     return cast(graph, result, graph.compute)
 
 
+def linear_fp8(
+    graph: Graph,
+    tensor: trt.ITensor,
+    weight: np.ndarray,
+    bias: np.ndarray | None,
+    input_scale: float,
+) -> trt.ITensor:
+    """FP8 (e4m3) ``tensor @ weight.T (+ bias)`` with a static per-tensor activation scale.
+
+    The weight is quantized here with the scale ``max(abs(weight)) / 448``. Both operands
+    are dequantized to BF16, so TensorRT runs one FP8 GEMM that writes BF16; the bias is
+    added in BF16.
+    """
+    from .quantization import quantize_fp8_weight
+
+    if graph.compute != BF16:
+        raise ValueError("FP8 projections need a BF16 graph")
+    if not math.isfinite(input_scale) or input_scale <= 0:
+        raise ValueError("FP8 activation scale must be positive and finite")
+    out_features, in_features = weight.shape
+    rank = len(tensor.shape)
+    if int(tensor.shape[-1]) != in_features:
+        raise ValueError(f"linear expects {in_features} input features, got {tensor.shape[-1]}")
+    network = graph.network
+    quantized, weight_scale = quantize_fp8_weight(weight)
+    graph.anchors.append(quantized)
+    activation_scale = constant(graph, np.asarray(input_scale, dtype=np.float32))
+    activation = network.add_quantize(cast(graph, tensor, BF16), activation_scale, trt.fp8)
+    activation = network.add_dequantize(activation.get_output(0), activation_scale, BF16)
+    stored = network.add_constant(
+        (1,) * (rank - 2) + (out_features, in_features),
+        trt.Weights(trt.fp8, quantized.ctypes.data, quantized.size),
+    ).get_output(0)
+    kernel = network.add_dequantize(
+        stored, constant(graph, np.asarray(weight_scale, dtype=np.float32)), BF16
+    )
+    result = network.add_matrix_multiply(
+        activation.get_output(0),
+        trt.MatrixOperation.NONE,
+        kernel.get_output(0),
+        trt.MatrixOperation.TRANSPOSE,
+    ).get_output(0)
+    if bias is not None:
+        result = add(
+            graph, result, constant_compute(graph, np.reshape(bias, (1,) * (rank - 1) + (-1,)))
+        )
+    return result
+
+
 def div(graph: Graph, left: trt.ITensor, right: trt.ITensor) -> trt.ITensor:
     return _elementwise(graph, left, right, trt.ElementWiseOperation.DIV)
 
@@ -340,10 +386,14 @@ def attention(
     """Scaled dot-product attention on ``[1, heads, sequence, head_dim]`` tensors.
 
     TensorRT's attention layer applies no score scaling, so the query is pre-scaled by
-    ``1 / sqrt(head_dim)``. ``mask`` is an additive mask broadcastable to the scores.
+    ``1 / sqrt(head_dim)``. ``mask`` is a boolean mask broadcastable to the scores; ``True``
+    keeps a key. TensorRT runs a boolean key mask inside its fused attention kernel, while an
+    additive float mask made it compute every score matrix explicitly.
     """
     if causal and mask is not None:
         raise ValueError("causal attention does not take an explicit mask")
+    if mask is not None and mask.dtype != trt.bool:
+        raise TypeError("attention masks must be boolean")
     head_dim = int(query.shape[-1])
     scaled = mul_scalar(graph, query, 1.0 / math.sqrt(head_dim))
     layer = graph.network.add_attention(
@@ -351,7 +401,7 @@ def attention(
     )
     layer.decomposable = True
     if mask is not None:
-        layer.mask = cast(graph, mask, query.dtype)
+        layer.mask = mask
     return layer.get_output(0)
 
 

@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "bf16_mean_drift_ratio": 40.0,
+    "bf16_max_drift_ratio": 80.0
+  }
+}

@@ -6,22 +6,34 @@
 import numpy as np
 import tensorrt as trt
 
+from . import graph as g
 
-def build_decoder(weights, cfg, length, verbose=False):
+
+def build_decoder(weights, cfg, length, verbose=False, *, precision="fp32"):
+    """Decoder in ``precision``; RMS-norm statistics, rotary angles and the mask stay float32.
+
+    The engine reads float32 image rows and writes float32 logits for every precision.
+    """
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    dtype = g.PRECISIONS[precision]
     width = cfg["hidden_size"]
     heads = cfg["num_attention_heads"]
     kv_heads = cfg["num_key_value_heads"]
     dim = cfg["head_dim"]
 
-    def const(value, shape=None):
-        value = np.ascontiguousarray(value, dtype=np.float32)
-        return net.add_constant(tuple(value.shape) if shape is None else shape, value).get_output(0)
+    def const(value, shape=None, typed=False):
+        """A float32 constant, or one in the compute type when ``typed``."""
+        value = np.asarray(value, dtype=np.float32)
+        shape = tuple(value.shape) if shape is None else shape
+        return g.add_constant(net, shape, value, dtype=dtype if typed else np.float32)
+
+    def cast(x, to=None):
+        return g.cast(net, x, dtype if to is None else to)
 
     def op(left, right, kind):
         return net.add_elementwise(left, right, kind).get_output(0)
@@ -35,17 +47,21 @@ def build_decoder(weights, cfg, length, verbose=False):
     def linear(x, key):
         value = weights[key + ".weight"]
         return net.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, const(value), trt.MatrixOperation.TRANSPOSE
+            x, trt.MatrixOperation.NONE, const(value, typed=True), trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
 
     def norm(x, key):
+        x = cast(x, trt.float32)
         square = mul(x, x)
         mean = net.add_reduce(square, trt.ReduceOperation.AVG, 2, True).get_output(0)
         rsqrt = net.add_unary(
             add(mean, const(np.array([[cfg["rms_norm_eps"]]]))), trt.UnaryOperation.SQRT
         ).get_output(0)
-        return mul(
-            op(x, rsqrt, trt.ElementWiseOperation.DIV), const(weights[key + ".weight"], (1, width))
+        return cast(
+            mul(
+                op(x, rsqrt, trt.ElementWiseOperation.DIV),
+                const(weights[key + ".weight"], (1, width)),
+            )
         )
 
     frequencies = 1 / (cfg["rope_theta"] ** (np.arange(0, dim, 2, dtype=np.float32) / dim))
@@ -72,7 +88,7 @@ def build_decoder(weights, cfg, length, verbose=False):
         repeated.axis = 1
         reshaped = net.add_shuffle(repeated.get_output(0))
         reshaped.reshape_dims = (1, 1, length, dim)
-        tables.append(reshaped.get_output(0))
+        tables.append(cast(reshaped.get_output(0)))
     cosine, sine = tables
 
     def split(x, nheads):
@@ -95,11 +111,14 @@ def build_decoder(weights, cfg, length, verbose=False):
 
     ids = net.add_input("input_ids", trt.int32, (length,))
     valid = net.add_input("attention_mask", trt.int32, (length,))
-    hidden = net.add_gather(const(weights["model.embed_tokens.weight"]), ids, 0).get_output(0)
-    image_rows = net.add_input("image_rows", trt.float32, (length, width))
-    image_mask = net.add_input("image_mask", trt.float32, (length, 1))
+    table = const(weights["model.embed_tokens.weight"], typed=True)
+    hidden = net.add_gather(table, ids, 0).get_output(0)
+    image_rows = cast(net.add_input("image_rows", trt.float32, (length, width)))
+    image_mask = cast(net.add_input("image_mask", trt.float32, (length, 1)))
     hidden = add(
-        mul(hidden, op(const(np.ones((1, 1))), image_mask, trt.ElementWiseOperation.SUB)),
+        mul(
+            hidden, op(const(np.ones((1, 1)), typed=True), image_mask, trt.ElementWiseOperation.SUB)
+        ),
         image_rows,
     )
     valid_float = net.add_cast(valid, trt.float32).get_output(0)
@@ -116,6 +135,11 @@ def build_decoder(weights, cfg, length, verbose=False):
             (1, 1, 1, length, length),
         ),
     )
+    if dtype != trt.float32:
+        # -1e9 and its sums do not fit 16-bit types; any bias at or below -30000 still
+        # gives masked scores a zero softmax weight.
+        floor = const(np.full((1, 1, 1, 1, 1), -30000.0))
+        mask = cast(op(mask, floor, trt.ElementWiseOperation.MAX))
 
     def grouped(x, groups):
         layer = net.add_shuffle(x)
@@ -134,7 +158,8 @@ def build_decoder(weights, cfg, length, verbose=False):
         scores = net.add_matrix_multiply(
             query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = add(mul(scores, const(np.array([1 / np.sqrt(dim)]), (1, 1, 1, 1, 1))), mask)
+        scale = const(np.array([1 / np.sqrt(dim)]), (1, 1, 1, 1, 1), typed=True)
+        scores = add(mul(scores, scale), mask)
         probability = net.add_softmax(scores)
         probability.axes = 16
         attended = net.add_matrix_multiply(
@@ -156,7 +181,7 @@ def build_decoder(weights, cfg, length, verbose=False):
     hidden = norm(hidden, "model.norm")
     last = net.add_input("last_index", trt.int32, (1,))
     selected = net.add_gather(hidden, last, 0).get_output(0)
-    output = linear(selected, "lm_head")
+    output = cast(linear(selected, "lm_head"), trt.float32)
     output.name = "logits"
     net.mark_output(output)
     plan = builder.build_serialized_network(net, options)

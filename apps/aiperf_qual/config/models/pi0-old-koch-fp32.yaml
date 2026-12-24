@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  requirements: families/lerobot_pi05/tests/requirements.txt
+  prepare: families/pi0/reference/prepare.py
+  adapter: families/pi0/reference/adapter.py
+  mode: eager
+
+benchmarks:
+  action_chunk_parity:
+    suite_definition:
+      suite: koch-observations-6
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/pi0/reference/inputs.py
+      selection: {method: first, count: 6}
+    gate: {max_error_of_range: 0.001}
+performance:
+  suite: {from_benchmark: action-chunk-parity}

@@ -10,6 +10,7 @@
 #include <ATen/Context.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/impl/LocalDispatchKeySet.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -35,6 +36,12 @@ cudaStream_t execution_stream() {
     if (found == streams.end())
         found = streams.emplace(device, c10::cuda::getStreamFromPool(false, device)).first;
     return found->second.stream();
+}
+
+void release_transformer_cache() {
+    // The transformer engines have finished and handed their outputs back to
+    // the host. Return unused ATen memory before TensorRT creates media contexts.
+    c10::cuda::CUDACachingAllocator::emptyCache();
 }
 } // namespace trtmc::pika_h3_flex
 

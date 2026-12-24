@@ -25,8 +25,9 @@ def group_norm(g, x, p, groups):
 
 
 def conv(g, x, p, causal=True):
-    weight = g.weight(p + ".weight")
-    bias = g.weight(p + ".bias")
+    bf16 = g.gemm == trt.bfloat16
+    weight = g.weight(p + ".weight", keep=not bf16)
+    bias = g.weight(p + ".bias", keep=not bf16)
     kt, kh, kw = weight.shape[2:]
     if causal and (kt > 1 or kh > 1 or kw > 1):
         b, c, t, h, w = x.shape
@@ -38,7 +39,11 @@ def conv(g, x, p, causal=True):
         )
         pad.mode = trt.SampleMode.CLAMP
         x = pad.get_output(0)
-    return g.n.add_convolution_nd(x, weight.shape[0], weight.shape[2:], weight, bias).get_output(0)
+    # In bf16 builds the convolution runs in bf16; its result is fp32 again.
+    y = g.n.add_convolution_nd(
+        g.cast(x, g.gemm), weight.shape[0], weight.shape[2:], g.kernel(weight), g.kernel(bias)
+    ).get_output(0)
+    return g.cast(y, trt.float32)
 
 
 def resnet(g, x, p, groups):

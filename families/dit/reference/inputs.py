@@ -16,7 +16,7 @@ CASES = (
     ("volcano", 42),
     ("macaw", 73),
     ("golden retriever", 33),
-    ("jellyfish", 107),
+    ("macaw", 107),
     ("coral reef", 973),
     ("espresso", 967),
 )

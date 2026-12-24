@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/ernie4_5_vl_moe/reference/adapter.py
+  requirements: families/ernie4_5_vl_moe/requirements.txt
+  mode: eager
+
+# Letterbox OCRBench images to 392x392 so visual tokens fit comfortably inside the 512-token bundle context.
+absolute:
+  - name: ocrbench
+    letterbox: {image: [392, 392]}
+    request:
+      max_new_tokens: 64
+      thinking_mode: false
+      enable_thinking: null
+      use_chat_template: null

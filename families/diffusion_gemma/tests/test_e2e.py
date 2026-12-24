@@ -22,7 +22,31 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 FAMILY = "diffusion_gemma"
 ROOT = Path(__file__).resolve().parent
 MANIFEST = json.loads((ROOT / "manifests/diffusiongemma-26b-a4b-fp32-512.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: case for manifest in MANIFESTS for case in manifest["testcases"]}
+CASE_MANIFESTS = {case["name"]: manifest for manifest in MANIFESTS for case in manifest["testcases"]}
+assert len(CASES) == sum(len(manifest["testcases"]) for manifest in MANIFESTS)
+# Gates of the unquantized FP32 bundle against the FP32 reference. A quantized
+# case replaces them with ``thresholds/<case>.json``.
+DEFAULT_THRESHOLDS = {
+    "relative_rms": 0.01,
+    "logits_relative_rms": 0.01,
+    "maximum_absolute_error": 0.125,
+    "logits_maximum_absolute_error": 1.0,
+    "argmax_agreement": 0.95,
+    # Mean KL(reference || native) over the canvas tokens of each decoder step;
+    # None skips it.
+    "logits_mean_kl": None,
+}
+
+
+def case_thresholds(case_name: str) -> dict:
+    path = ROOT / "thresholds" / f"{case_name}.json"
+    if not path.is_file():
+        return dict(DEFAULT_THRESHOLDS)
+    overrides = json.loads(path.read_text())["threshold_overrides"]
+    assert set(overrides) <= set(DEFAULT_THRESHOLDS), overrides
+    return {**DEFAULT_THRESHOLDS, **overrides}
 
 
 def _csv(values) -> set[str]:
@@ -44,12 +68,12 @@ def pytest_generate_tests(metafunc) -> None:
     explicit = bool(models or cases)
     selected = [
         name for name in CASES
-        if (not models or {FAMILY, MANIFEST["name"], name} & models)
+        if (not models or {FAMILY, CASE_MANIFESTS[name]["name"], name} & models)
         and (not cases or name in cases)
     ]
     direct_paths = {ROOT.resolve(), ROOT.parent.resolve(), Path(__file__).resolve()}
     direct = any(Path(str(value).split("::", 1)[0]).resolve() in direct_paths for value in config.args)
-    requested_family = bool(models & {FAMILY, MANIFEST["name"]})
+    requested_family = bool(models & ({FAMILY} | {manifest["name"] for manifest in MANIFESTS}))
     requested_case = any(value.startswith((FAMILY, "diffusiongemma-")) for value in cases)
     if explicit and not selected and (direct or requested_family or requested_case):
         raise pytest.UsageError(f"No diffusion_gemma E2E testcase matches the explicit selectors: {sorted(models | cases)}")
@@ -136,15 +160,31 @@ def reference_reusable(reference: Path, recorded: dict, *, checkpoint: Path,
     )
 
 
-def compare_observations(native: Path, reference: Path) -> dict:
+def _mean_kl(reference, native) -> float:
+    """Mean KL(softmax(reference) || softmax(native)) over the last axis."""
+    import numpy as np
+
+    def log_softmax(values):
+        values = values.astype(np.float64).reshape(-1, values.shape[-1])
+        values = values - values.max(axis=-1, keepdims=True)
+        return values - np.log(np.exp(values).sum(axis=-1, keepdims=True))
+
+    want, got = log_softmax(reference), log_softmax(native)
+    return float(np.mean(np.sum(np.exp(want) * (want - got), axis=-1)))
+
+
+def compare_observations(native: Path, reference: Path, thresholds: dict | None = None) -> dict:
     """Gate values, token choices, and the complete immutable encoder prefix.
 
     BF16 kernels may group reductions differently. The gates bound their
     accumulated error while rejecting shape errors, nonfinite values, shuffled
     logits, omitted self-conditioning, and changed encoder caches. Thresholds
-    are fixed here and are also exercised against deliberately wrong outputs.
+    are fixed here (FP8 cases: ``thresholds/<case>.json``) and are also
+    exercised against deliberately wrong outputs.
     """
     import numpy as np
+
+    thresholds = dict(DEFAULT_THRESHOLDS if thresholds is None else thresholds)
 
     actual = json.loads((native / "metadata.json").read_text())
     expected = json.loads((reference / "metadata.json").read_text())
@@ -171,14 +211,20 @@ def compare_observations(native: Path, reference: Path) -> dict:
         reference_rms = float(np.sqrt(np.mean(want.astype(np.float64) ** 2)))
         relative_rms = rms / max(reference_rms, 1e-6)
         maximum = float(np.max(np.abs(difference)))
-        assert relative_rms <= 0.01, (name, relative_rms)
-        limit = 1.0 if name.endswith("raw_logits") else 0.125
+        logits = name.endswith("raw_logits")
+        limit = thresholds["logits_relative_rms" if logits else "relative_rms"]
+        assert relative_rms <= limit, (name, relative_rms, limit)
+        limit = thresholds["logits_maximum_absolute_error" if logits else "maximum_absolute_error"]
         assert maximum <= limit, (name, maximum, limit)
         result = {"relative_rms": relative_rms, "maximum_absolute_error": maximum}
         if name.endswith("raw_logits"):
             agreement = float(np.mean(got.argmax(axis=-1) == want.argmax(axis=-1)))
-            assert agreement >= 0.95, (name, agreement)
+            assert agreement >= thresholds["argmax_agreement"], (name, agreement)
             result["argmax_agreement"] = agreement
+            if thresholds["logits_mean_kl"] is not None:
+                kl = _mean_kl(want, got)
+                assert kl <= thresholds["logits_mean_kl"], (name, kl, thresholds["logits_mean_kl"])
+                result["mean_kl"] = kl
         metrics[name] = result
     return metrics
 
@@ -190,7 +236,7 @@ def test_checkpoint_native_and_reference_e2e(case_name: str, tmp_path: Path) -> 
     from transformers import AutoTokenizer
 
     case = CASES[case_name]
-    manifest = MANIFEST
+    manifest = CASE_MANIFESTS[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
     checkpoint = _checkpoint(manifest)
     record_evidence("checkpoint", {
@@ -217,6 +263,7 @@ def test_checkpoint_native_and_reference_e2e(case_name: str, tmp_path: Path) -> 
                 task=manifest["task"], precision=manifest["precision"],
                 max_sequence_length=manifest["max_sequence_length"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             ))
     record_evidence("bundle", {
         "path": str(bundle), "size_bytes": bundle.stat().st_size,
@@ -275,7 +322,7 @@ def test_checkpoint_native_and_reference_e2e(case_name: str, tmp_path: Path) -> 
         "tensors": sorted(recorded["tensors"]), "reused": reuse,
     })
     with evidence_stage("compare"):
-        metrics = compare_observations(native, reference)
+        metrics = compare_observations(native, reference, case_thresholds(case_name))
     record_evidence("comparisons", metrics)
     (artifacts / "reference-metrics.json").write_text(json.dumps(metrics, indent=2))
     generation_request = artifacts / "generation-request.json"

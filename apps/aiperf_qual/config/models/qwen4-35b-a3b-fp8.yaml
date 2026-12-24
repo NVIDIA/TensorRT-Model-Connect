@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/qwen4_moe_fp8/reference/adapter.py
+  requirements: families/qwen4_moe_fp8/tests/requirements.txt
+  trust_remote_code: true
+  mode: eager
+
+# Bound image visual tokens so OCRBench requests fit within the bundle's 256-token sequence capacity.
+absolute:
+  - name: ocrbench
+    letterbox: {image: [320, 320]}
+    request:
+      enable_thinking: false
+      max_new_tokens: 32
+      temperature: 0.0

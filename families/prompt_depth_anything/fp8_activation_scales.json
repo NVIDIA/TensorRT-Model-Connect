@@ -1,0 +1,28 @@
+{
+  "prompt_depth_anything-h384-l12-n6-p14-s756-w3.2969e+00": {
+    "backbone.encoder.layer.0.mlp.fc1": 0.1244298986026219,
+    "backbone.encoder.layer.0.mlp.fc2": 0.038311191967555454,
+    "backbone.encoder.layer.1.mlp.fc1": 0.05366565925734384,
+    "backbone.encoder.layer.1.mlp.fc2": 0.025046629565102712,
+    "backbone.encoder.layer.10.mlp.fc1": 0.0732068419456482,
+    "backbone.encoder.layer.10.mlp.fc2": 0.009613700211048126,
+    "backbone.encoder.layer.11.mlp.fc1": 0.04016677822385516,
+    "backbone.encoder.layer.11.mlp.fc2": 0.015154049864837102,
+    "backbone.encoder.layer.2.mlp.fc1": 0.07772108486720494,
+    "backbone.encoder.layer.2.mlp.fc2": 0.045378374201910834,
+    "backbone.encoder.layer.3.mlp.fc1": 0.0637812146118709,
+    "backbone.encoder.layer.3.mlp.fc2": 0.00855454323547227,
+    "backbone.encoder.layer.4.mlp.fc1": 0.06439043368612017,
+    "backbone.encoder.layer.4.mlp.fc2": 0.009426452219486237,
+    "backbone.encoder.layer.5.mlp.fc1": 0.06718151909964425,
+    "backbone.encoder.layer.5.mlp.fc2": 0.009936260325568063,
+    "backbone.encoder.layer.6.mlp.fc1": 0.07193381445748466,
+    "backbone.encoder.layer.6.mlp.fc2": 0.010860250464507512,
+    "backbone.encoder.layer.7.mlp.fc1": 0.041205142225537984,
+    "backbone.encoder.layer.7.mlp.fc2": 0.01008119753428868,
+    "backbone.encoder.layer.8.mlp.fc1": 0.04741629106657846,
+    "backbone.encoder.layer.8.mlp.fc2": 0.014954122049467904,
+    "backbone.encoder.layer.9.mlp.fc1": 0.044546357222965786,
+    "backbone.encoder.layer.9.mlp.fc2": 0.013500461620943887
+  }
+}

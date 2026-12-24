@@ -1,0 +1,35 @@
+{
+  "name": "moe-7b-1b-active-shared-experts-fp8",
+  "hf_id": "ibm-research/moe-7b-1b-active-shared-experts",
+  "hf_revision": "6194d7218c3e792b939b535f5640f9c32be9b442",
+  "family": "granitemoeshared",
+  "task": "text_continuation",
+  "reference_precision": "bf16",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "bundle": "moe-7b-1b-active-shared-experts-fp8.bundle",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "moe-7b-1b-active-shared-experts-fp8-maximum",
+      "premerge": true,
+      "prompt_file": "maximum.txt",
+      "max_new_tokens": 8,
+      "answer_text": "max(numbers)",
+      "min_prompt_tokens": 1,
+      "teacher_forced_prompt_file": "format.txt",
+      "teacher_forced_tokens": 96
+    },
+    {
+      "name": "moe-7b-1b-active-shared-experts-fp8-chunked-format",
+      "premerge": true,
+      "prompt_file": "format.txt",
+      "max_new_tokens": 8,
+      "answer_text": "f\"",
+      "min_prompt_tokens": 129,
+      "teacher_forced_prompt_file": "format.txt",
+      "teacher_forced_tokens": 96
+    }
+  ]
+}

@@ -1,12 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned Ling3 MoE parity through native incremental text continuation."""
+"""Pinned Ling3 MoE parity through native incremental text continuation.
+
+Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (FP8 bundles, whose
+rounding can flip a near tie) passes when every generated token is within that margin of the
+FP32 model's largest logit given the prompt and the bundle's own earlier tokens, and when the
+bundle's engines, teacher-forced on ``teacher_forced_texts``, stay within
+``teacher_forced_kl_max`` mean KL divergence of the FP32 model.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 from functools import cache
 from pathlib import Path
@@ -209,7 +218,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             for key, value in case.items()
             if any(
                 word in key
-                for word in ("error", "cosine", "atol", "rtol", "snr", "rmse", "max_abs")
+                for word in ("error", "cosine", "atol", "rtol", "snr", "rmse", "max_abs", "margin")
             )
         },
     )
@@ -239,27 +248,32 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert runner.is_file()
     reference_input = tmp_path / "reference-input.json"
     reference_output = tmp_path / "reference-output.json"
-    reference_input.write_text(json.dumps(case))
-    with evidence_stage("reference"):
-        python = _reference_python()
-        record_evidence(
-            "reference_environment", {"python": str(python), "transformers_version": "4.57.6"}
-        )
-        completed = subprocess.run(
-            [
-                str(python),
-                str(TEST_ROOT / "reference.py"),
-                str(directory),
-                str(reference_input),
-                str(reference_output),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=int(case.get("runtime_timeout_s", 3600)),
-        )
-        assert completed.returncode == 0, completed.stderr + completed.stdout
-        expected = json.loads(reference_output.read_text())
+
+    def reference(payload):
+        reference_input.write_text(json.dumps(payload))
+        with evidence_stage("reference"):
+            python = _reference_python()
+            record_evidence(
+                "reference_environment", {"python": str(python), "transformers_version": "4.57.6"}
+            )
+            completed = subprocess.run(
+                [
+                    str(python),
+                    str(TEST_ROOT / "reference.py"),
+                    str(directory),
+                    str(reference_input),
+                    str(reference_output),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=int(case.get("runtime_timeout_s", 3600)),
+            )
+            assert completed.returncode == 0, completed.stderr + completed.stdout
+            return json.loads(reference_output.read_text())
+
+    margin = case.get("logit_margin")
+    expected = None if margin is not None else reference(case)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(directory, bundle, manifest)
@@ -291,8 +305,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert completed.returncode == 0, completed.stderr + completed.stdout
     payload = json.loads(completed.stdout.splitlines()[-1])
     record_evidence("inputs", {"requests": requests})
-    record_evidence("thresholds", {"tokens_and_text": "exact equality for every prompt"})
     record_evidence("native", {"generations": payload})
+    if margin is not None:
+        eos = json.loads((directory / "config.json").read_text())["eos_token_id"]
+        gaps = reference(dict(case, native=payload, forced_tokens=manifest["max_sequence_length"]))
+        forced = torch.load(str(reference_output) + ".pt")
+        with evidence_stage("comparison"):
+            kl = _engine_kl(bundle, forced) if forced else None
+        _near_greedy(tmp_path, case, payload, gaps, margin, eos, kl)
+        return
+    record_evidence("thresholds", {"tokens_and_text": "exact equality for every prompt"})
     record_evidence("reference", {"mode": "hf_transformers", "generations": expected})
     with evidence_stage("comparison"):
         assert payload == expected
@@ -314,6 +336,150 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         ],
     )
     print(f"Ling3 exact native greedy generations: {payload!r}", flush=True)
+
+
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_kl(bundle: Path, forced: list[dict]) -> float:
+    """Mean KL(Transformers FP32 || bundle) over teacher-forced token sequences.
+
+    The bundle's engines run like the native runtime: one token per step through the
+    embedding, every layer (KDA state and convolution taps, or the MLA cache, carried from
+    step to step) and the head.
+    """
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    names = ["embedding.plan", *(f"layer.{i}.plan" for i in range(config["layers"])), "head.plan"]
+    engines = [runtime.deserialize_cuda_engine(_read_section(bundle, name)) for name in names]
+    contexts = [engine.create_execution_context() for engine in engines]
+    stream = torch.cuda.current_stream()
+    carried = {
+        "mla": (("present_k", "cache_k"), ("present_v", "cache_v")),
+        "kda": (("present_state", "state"),)
+        + tuple((f"present_conv_{c}", f"conv_{c}") for c in "qkv"),
+    }
+
+    def buffers(engine):
+        result = {}
+        for index in range(engine.num_io_tensors):
+            name = engine.get_tensor_name(index)
+            dtype = torch.int32 if engine.get_tensor_dtype(name) == trt.int32 else torch.float32
+            shape = tuple(engine.get_tensor_shape(name))
+            result[name] = torch.zeros(shape, dtype=dtype, device="cuda")
+        return result
+
+    def run(index, tensors):
+        for name, tensor in tensors.items():
+            contexts[index].set_tensor_address(name, tensor.data_ptr())
+        assert contexts[index].execute_async_v3(stream.cuda_stream)
+
+    total, count = 0.0, 0
+    for sequence in forced:
+        io = [buffers(engine) for engine in engines]
+        log_probs = []
+        for position, token in enumerate(sequence["ids"][:-1]):
+            io[0]["input_ids"].fill_(token)
+            run(0, io[0])
+            hidden = io[0]["result"]
+            for layer, kind in enumerate(config["layer_types"], start=1):
+                tensors = io[layer]
+                tensors["hidden"].copy_(hidden)
+                if "position" in tensors:
+                    tensors["position"].fill_(position)
+                run(layer, tensors)
+                for present, state in carried[kind]:
+                    tensors[state].copy_(tensors[present])
+                hidden = tensors["result"]
+            io[-1]["hidden"].copy_(hidden)
+            run(len(engines) - 1, io[-1])
+            log_probs.append(torch.log_softmax(io[-1]["logits"].reshape(-1), -1))
+        actual = torch.stack(log_probs)
+        assert torch.isfinite(actual).all()
+        expected = sequence["log_probs"].cuda()
+        total += float((expected.exp() * (expected - actual)).sum())
+        count += actual.shape[0]
+    return total / count
+
+
+def _near_greedy(tmp_path, case, payload, reference, margin, eos, kl):
+    """Every generated token within ``margin`` of the FP32 model's greedy logit, and the
+    teacher-forced KL within ``teacher_forced_kl_max``."""
+    gaps = [gap for item in reference for gap in item["logit_gaps"]]
+    stops = all(
+        len(item["token_ids"]) == case["max_new_tokens"] or item["token_ids"][-1] == eos
+        for item in payload
+    )
+    texts = all(
+        item["text"] == expected["text"] and item["text"].strip()
+        for item, expected in zip(payload, reference, strict=True)
+    )
+    bound = case.get("teacher_forced_kl_max")
+    assert bound is None or case.get("teacher_forced_texts"), "KL bound needs teacher_forced_texts"
+    print(
+        f"Ling3 largest greedy logit gap {max(gaps):.4g} (bound {margin}), teacher-forced KL "
+        f"{kl} (bound {bound}): {payload!r}",
+        flush=True,
+    )
+    record_evidence("reference", {"mode": "hf_transformers_logit_gaps", "gaps": reference})
+    _record_comparison(
+        tmp_path,
+        "greedy-logit-gaps",
+        payload,
+        reference,
+        [
+            {
+                "name": "greedy_logit_gap",
+                "actual": max(gaps),
+                "operator": "<=",
+                "expected": margin,
+                "passed": max(gaps) <= margin,
+            },
+            *(
+                []
+                if bound is None
+                else [
+                    {
+                        "name": "teacher_forced_kl",
+                        "actual": kl,
+                        "operator": "<=",
+                        "expected": bound,
+                        "passed": kl <= bound,
+                    }
+                ]
+            ),
+            {
+                "name": "stops_at_cap_or_eos",
+                "actual": int(stops),
+                "operator": "==",
+                "expected": 1,
+                "passed": stops,
+            },
+            {
+                "name": "text_is_the_token_decoding",
+                "actual": int(texts),
+                "operator": "==",
+                "expected": 1,
+                "passed": texts,
+            },
+        ],
+    )
+    with evidence_stage("comparison"):
+        assert max(gaps) <= margin, f"greedy logit gap {max(gaps):.4g} > {margin}"
+        if bound is not None:
+            assert kl is not None and kl <= bound, f"teacher-forced KL {kl} > {bound}"
+        assert stops
+        assert texts
 
 
 def test_native_tokenizer(case_name):

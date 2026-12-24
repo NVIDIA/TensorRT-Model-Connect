@@ -9,9 +9,17 @@ import tensorrt as trt
 from .support import BACKBONE
 
 
+def _numpy_type(tensor):
+    return np.float16 if tensor.dtype == trt.float16 else np.float32
+
+
 def _conv(network, x, weights, key, *, stride=1, padding=0, groups=1, transpose=False):
     kernel = weights[key + ".weight"]
     bias = weights.get(key + ".bias")
+    # FP8 builds pass ``quantization.QuantizedWeights``, which carries the FP8 convolutions.
+    quant = getattr(weights, "quant", None)
+    if quant is not None and quant.should_quantize(key):
+        return quant.convolution(network, x, key, bias, stride=stride, padding=padding)
     output_channels = kernel.shape[1 if transpose else 0]
     add = network.add_deconvolution_nd if transpose else network.add_convolution_nd
     layer = add(
@@ -19,7 +27,7 @@ def _conv(network, x, weights, key, *, stride=1, padding=0, groups=1, transpose=
         output_channels,
         kernel.shape[2:],
         trt.Weights(kernel),
-        trt.Weights(bias) if bias is not None else trt.Weights(),
+        trt.Weights(bias) if bias is not None else trt.Weights(x.dtype),
     )
     layer.name = key
     layer.stride_nd = (stride, stride)
@@ -43,9 +51,10 @@ def _normalized_conv(
     norm = key + "." + norm_name
     scale = weights[norm + ".weight"] / np.sqrt(weights[norm + ".running_var"] + 1e-5)
     shift = weights[norm + ".bias"] - weights[norm + ".running_mean"] * scale
+    scale, shift = scale.astype(_numpy_type(x)), shift.astype(_numpy_type(x))
     constants.extend((scale, shift))
     layer = network.add_scale_nd(
-        x, trt.ScaleMode.CHANNEL, trt.Weights(shift), trt.Weights(scale), trt.Weights(), 1
+        x, trt.ScaleMode.CHANNEL, trt.Weights(shift), trt.Weights(scale), trt.Weights(x.dtype), 1
     )
     x = layer.get_output(0)
     return _activation(network, x, trt.ActivationType.RELU) if relu else x

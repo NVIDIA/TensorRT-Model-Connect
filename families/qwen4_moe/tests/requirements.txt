@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Pinned Transformers reference release for Qwen4-35B-A3B BF16.
+transformers==5.26.0
+jinja2
+ml-dtypes
+xgrammar
+numpy>=1.24,<2.5

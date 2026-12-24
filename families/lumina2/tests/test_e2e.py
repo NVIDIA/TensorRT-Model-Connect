@@ -16,8 +16,8 @@ import pytest
 from tools.e2e_evidence import record_evidence
 
 FAMILY = "lumina2"
-CASE = "lumina-image-2.0"
 ROOT = Path(__file__).parent
+CASES = tuple(sorted(path.stem for path in (ROOT / "manifests").glob("*.json")))
 
 
 ELSEWHERE = "lumina2-other-family"
@@ -40,15 +40,18 @@ def pytest_generate_tests(metafunc):
         )
     cases = _names(config.getoption("--e2e-testcase") or [])
     if not models and not cases:
-        params = [pytest.param(CASE, marks=pytest.mark.skip(reason="select the Lumina 2 E2E case"))]
-    elif models and not models.intersection({FAMILY, CASE}):
+        skip = pytest.mark.skip(reason="select a Lumina 2 E2E case")
+        params = [pytest.param(case, marks=skip) for case in CASES]
+    elif models and not models.intersection({FAMILY, *CASES}):
         params = []
-    elif CASE in cases or not cases:
-        params = [CASE]
-    elif models:
-        raise pytest.UsageError("Lumina 2 selectors matched no case")
     else:
-        params = [ELSEWHERE]
+        params = [
+            case for case in CASES
+            if (not cases or case in cases) and (not models or FAMILY in models or case in models)
+        ]
+        if not params and models:
+            raise pytest.UsageError("Lumina 2 selectors matched no case")
+        params = params or [ELSEWHERE]
     metafunc.parametrize("case_name", params)
 
 
@@ -140,6 +143,7 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
         model_dir=model, output_path=bundle, family=FAMILY, task=manifest["task"],
         precision=manifest["precision"], image_height=height, image_width=width,
         tensor_parallel_size=manifest["tensor_parallel_size"],
+        quantization=manifest.get("quantization"),
     ))
 
     shape = (1, 16, height // 8, width // 8)
@@ -168,9 +172,10 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
     record_evidence("reference", {"image": reference_path})
     assert native.shape == reference.shape == defective.shape == (height, width, 3)
 
-    # One full 1024² RGB case on Blackwell measured 46.81 dB for the
-    # native path and 18.47 dB with CFG normalization disabled.
-    minimum = 32.0
+    # Each case sets its own bound. One full 1024² RGB case on Blackwell
+    # measured 46.81 dB for the FP32 native path and 18.47 dB with CFG
+    # normalization disabled.
+    minimum = float(case["min_psnr_db"])
     psnr = _psnr(native, reference)
     record_evidence("reference_comparison", {
         "label": "Lumina-Image 2.0 text-to-image",

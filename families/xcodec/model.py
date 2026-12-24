@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Build the native X-Codec encode and decode plans."""
+"""Build the native X-Codec encode and decode plans (fp16 by default, or FP32)."""
 
 from pathlib import Path
 import uuid
@@ -16,9 +16,15 @@ from .profile import (
 )
 
 
+# fp16 (the default) runs the convolutions and the HuBERT transformer in float16; fp32 runs
+# every layer in float32. The quantizer stays float32 in both.
+PRECISIONS = ("fp16", "fp32")
+
+
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != ("audio_codec", "trt", "fp32"):
-        raise ValueError("X-Codec requires the FP32 audio_codec Task on TensorRT")
+    precision = str(request.precision).lower()
+    if (request.task, request.backend) != ("audio_codec", "trt") or precision not in PRECISIONS:
+        raise ValueError("X-Codec requires the fp16 or FP32 audio_codec Task on TensorRT")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -49,7 +55,7 @@ def build(request, writer):
     weights = load_file(root / "model.safetensors")
 
     writer.set_header(family="xcodec", task=request.task, backend=request.backend)
-    for mode, serialized in compile_engines(weights, request.verbose):
+    for mode, serialized in compile_engines(weights, request.verbose, precision):
         writer.add_bytes(f"{mode}.plan", serialized)
     writer.add_json(
         "runtime.json",
@@ -61,6 +67,6 @@ def build(request, writer):
             "codebook_size": CODEBOOK_SIZE,
             "hop_length": HOP,
             "max_samples": MAX_SAMPLES,
-            "codec_id": "xcodec-hubert-general-fp32:v1:" + uuid.uuid4().hex,
+            "codec_id": f"xcodec-hubert-general-{precision}:v1:" + uuid.uuid4().hex,
         },
     )

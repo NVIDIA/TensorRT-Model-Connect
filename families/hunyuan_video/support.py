@@ -6,5 +6,5 @@ describe = family_support(
     pipeline_classes=("HunyuanVideoPipeline",),
     tasks=("image_generation",),
     default_task="image_generation",
-    default_precision="fp32",
+    default_precision="bf16",
 )

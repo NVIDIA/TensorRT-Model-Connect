@@ -21,21 +21,31 @@ from .selection import selection
 FAMILY = "dab_detr"
 TASKS = frozenset({"image_to_boxes"})
 TEST_ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((TEST_ROOT / "manifests/dab-detr-resnet-50.json").read_text())
-(CASE,) = MANIFEST["testcases"]
-CASE_NAME = CASE["name"]
+MANIFESTS = [
+    json.loads(path.read_text()) for path in sorted((TEST_ROOT / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+CASE_NAME = "dab-detr-resnet-50"
+MIN_IOU = 0.95
+MAX_SCORE_DIFF = 0.03
 
 
 def pytest_generate_tests(metafunc):
     if "case_name" not in metafunc.fixturenames:
         return
     models, cases = selection(metafunc.config)
-    own_names = {FAMILY, MANIFEST["name"], CASE_NAME}
-    selected = (not models or bool(own_names & models)) and (not cases or CASE_NAME in cases)
+    own_names = {FAMILY} | {manifest["name"] for manifest in MANIFESTS} | set(CASES)
+    selected = [
+        name
+        for name, (manifest, _) in sorted(CASES.items())
+        if (not models or bool(models & {FAMILY, manifest["name"], name}))
+        and (not cases or name in cases)
+    ]
     if not selected and own_names & models:
-        raise pytest.UsageError(f"Selection for {FAMILY} must include testcase {CASE_NAME}")
-    params = [CASE_NAME] if selected and (models or cases) else []
-    metafunc.parametrize("case_name", params)
+        raise pytest.UsageError(
+            f"Selection for {FAMILY} must include a testcase of {sorted(CASES)}"
+        )
+    metafunc.parametrize("case_name", selected if models or cases else [])
 
 
 def test_other_model_selection_excludes_this_family():
@@ -182,7 +192,7 @@ def _iou(left, right):
     return float(intersection.prod() / union) if union > 0 else 0.0
 
 
-def _compare(native, reference):
+def _compare(native, reference, min_iou=MIN_IOU, max_score_diff=MAX_SCORE_DIFF):
     checks = [_check("count", "Detection count", len(native), "==", len(reference))]
     remaining = set(range(len(reference)))
     for index, candidate in enumerate(native):
@@ -200,14 +210,14 @@ def _compare(native, reference):
         checks.extend(
             (
                 _check(
-                    f"iou_{index}", "Box IoU", _iou(candidate["box"], target["box"]), ">=", 0.95
+                    f"iou_{index}", "Box IoU", _iou(candidate["box"], target["box"]), ">=", min_iou
                 ),
                 _check(
                     f"score_{index}",
                     "Absolute score error",
                     abs(candidate["score"] - target["score"]),
                     "<=",
-                    0.03,
+                    max_score_diff,
                 ),
             )
         )
@@ -219,24 +229,24 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from huggingface_hub import snapshot_download
     from PIL import Image
 
-    assert case_name == CASE_NAME
+    manifest, case = CASES[case_name]
     model_dir = Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
+            repo_id=manifest["hf_id"],
+            revision=manifest["hf_revision"],
             local_files_only=True,
         )
     )
     binary = _required_path("TRTMC_BINARY")
     runtime_root = _required_path("TRTMC_RUNTIME_ROOT")
     native_build = _required_path("TRTMC_NATIVE_BUILD_DIR")
-    bundle = tmp_path / MANIFEST["bundle"]
-    image_path = TEST_ROOT / CASE["test_image"]
+    bundle = tmp_path / manifest["bundle"]
+    image_path = TEST_ROOT / case["test_image"]
     with Image.open(image_path) as source:
         image = source.convert("RGB")
     record_evidence("inputs", {"image": image_path})
     record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+        "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
     )
     with evidence_stage("build"):
         build(
@@ -244,10 +254,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 model_dir=model_dir,
                 output_path=bundle,
                 family=FAMILY,
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                quantization=manifest.get("quantization"),
             )
         )
     with evidence_stage("native"):
@@ -271,17 +282,21 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 {"title": "Sample 1 / reference", "image": reference_overlay},
             ],
         )
-        checks = _compare(native, reference)
+        bounds = {
+            "min_iou": case.get("min_iou", MIN_IOU),
+            "max_score_diff": case.get("max_score_diff", MAX_SCORE_DIFF),
+        }
+        checks = _compare(native, reference, **bounds)
         for language, detections in sdk.items():
             record_evidence(f"sdk_{language}", detections)
-            for check in _compare(detections, reference):
+            for check in _compare(detections, reference, **bounds):
                 check["name"] = f"{language}_{check['name']}"
                 check["label"] = f"SDK {language} — {check['label']}"
                 checks.append(check)
         record_evidence(
             "reference_comparison",
             {
-                "label": "DAB-DETR ResNet-50",
+                "label": f"DAB-DETR ResNet-50 ({case_name})",
                 "scope": "independent_reference",
                 "enforced": True,
                 "native": native_overlay,

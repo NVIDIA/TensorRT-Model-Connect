@@ -33,7 +33,7 @@ def test_convolution_capacity_has_no_padding():
 
 def test_unsupported_profiles_fail_before_loading(tmp_path):
     request = BuildRequest(tmp_path, tmp_path / "out.bundle", "wav2vec2_conformer", "transcription", "fp32")
-    for update in ({"precision": "bf16"}, {"task": "text_generation"}, {"tensor_parallel_size": 2},
+    for update in ({"precision": "bf16"}, {"precision": "int8"}, {"task": "text_generation"}, {"tensor_parallel_size": 2},
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **update), None)

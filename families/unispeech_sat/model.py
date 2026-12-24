@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from .graph import export_embedding_graph
+from .graph import PRECISIONS, export_embedding_graph
 from .support import ARCHITECTURE, TASK
 
 
@@ -43,11 +43,17 @@ def _check_config(directory):
         raise ValueError("UniSpeech-SAT requires 16 kHz waveform input without normalization")
 
 
-def _build_plan(checkpoint, directory, verbose):
+def _build_plan(checkpoint, directory, verbose, precision="fp32", quant=None):
     import tensorrt as trt
 
     graph_path = directory / "xvector.onnx"
-    export_embedding_graph(checkpoint, graph_path, OPT_SAMPLES)
+    if quant is None:
+        export_embedding_graph(checkpoint, graph_path, OPT_SAMPLES, precision)
+    else:
+        from .quantization import ONNX_OPSET
+
+        export_embedding_graph(checkpoint, graph_path, OPT_SAMPLES, precision, ONNX_OPSET)
+        quant.quantize_graph(graph_path)
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -59,6 +65,11 @@ def _build_plan(checkpoint, directory, verbose):
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names for kernel inspection; the dual-GEMM route is turned off for FP8.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if "peep:match_dual_gemm" in getattr(config, "all_build_routes", ""):
+            config.build_route = "-peep:match_dual_gemm=off"
     profile = builder.create_optimization_profile()
     profile.set_shape("waveform", (1, MIN_SAMPLES), (1, OPT_SAMPLES), (1, MAX_SAMPLES))
     config.add_optimization_profile(profile)
@@ -71,15 +82,15 @@ def _build_plan(checkpoint, directory, verbose):
 def build(request, writer):
     if request.task != TASK:
         raise ValueError(f"UniSpeech-SAT requires the {TASK} task")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("UniSpeech-SAT requires the FP32 TensorRT backend")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in PRECISIONS:
+        raise NotImplementedError("UniSpeech-SAT requires the TensorRT backend with fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("unispeech_sat does not support dynamic_kv_cache")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.max_sequence_length is not None
         or request.image_height is not None
@@ -87,12 +98,27 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("UniSpeech-SAT supports one unquantized utterance on one GPU")
+        raise NotImplementedError("UniSpeech-SAT supports one utterance on one GPU")
+    quantization = None if request.quantization in (None, "none") else str(request.quantization)
+    if quantization not in (None, "fp8"):
+        raise NotImplementedError(
+            f"unispeech_sat supports quantization fp8 or none, not {quantization}"
+        )
+    if quantization is not None and precision != "fp16":
+        # FP8 is measured and tested on the fp16 graph only (see the README).
+        raise NotImplementedError("unispeech_sat quantization=fp8 builds on the fp16 graph")
 
     checkpoint = Path(request.model_dir)
     _check_config(checkpoint)
+    quant = None
+    if quantization is not None:
+        from . import quantization as quantization_module
+
+        quantization_module.refuse_quantized_checkpoint(checkpoint)
+        state = quantization_module.load_state(checkpoint)
+        quant = quantization_module.quant_context(state, quantization)
     with tempfile.TemporaryDirectory(prefix="trtmc-unispeech-sat-") as directory:
-        engine = _build_plan(checkpoint, Path(directory), bool(request.verbose))
+        engine = _build_plan(checkpoint, Path(directory), bool(request.verbose), precision, quant)
     writer.set_header(family="unispeech_sat", task=request.task, backend=request.backend)
     writer.add_bytes("speaker.plan", engine)
     writer.add_json(

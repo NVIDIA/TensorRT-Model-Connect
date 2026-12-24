@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Conformer acoustics, native duration expansion boundary and HiFi-GAN."""
+"""Conformer acoustics, native duration expansion boundary and HiFi-GAN.
+
+The decoder and vocoder build in fp16 by default (``Fp16Graph``: fp16 weights and
+compute, layer norms in fp32, fp32 inputs and outputs) and the acoustic model always
+builds in fp32, so the predicted durations and the frame count match the fp32 model.
+"""
 
 from pathlib import Path
 import torch
@@ -34,7 +39,40 @@ class DecoderGraph(torch.nn.Module):
         return self.postnet(self.decoder(hidden, None, return_dict=True)[0])[1]
 
 
-def export_plan(module, inputs, names, outputs, directory: Path, max_length, *, verbose=False):
+class _Fp32LayerNorm(torch.nn.Module):
+    """LayerNorm that takes its statistics and affine term in fp32 inside an fp16 graph."""
+
+    def __init__(self, norm):
+        super().__init__()
+        self.shape, self.eps = norm.normalized_shape, norm.eps
+        self.weight = torch.nn.Parameter(norm.weight.detach().float(), requires_grad=False)
+        self.bias = torch.nn.Parameter(norm.bias.detach().float(), requires_grad=False)
+
+    def forward(self, value):
+        normalized = torch.nn.functional.layer_norm(
+            value.float(), self.shape, self.weight, self.bias, self.eps
+        )
+        return normalized.to(value.dtype)
+
+
+class Fp16Graph(torch.nn.Module):
+    """Run ``module`` in fp16 behind fp32 inputs and outputs; layer norms stay fp32."""
+
+    def __init__(self, module):
+        super().__init__()
+        self.module = module.half()
+        for name, child in list(self.module.named_modules()):
+            if isinstance(child, torch.nn.LayerNorm):
+                parent, _, leaf = name.rpartition(".")
+                setattr(self.module.get_submodule(parent), leaf, _Fp32LayerNorm(child))
+
+    def forward(self, value):
+        return self.module(value.half()).float()
+
+
+def export_plan(
+    module, inputs, names, outputs, directory: Path, max_length, *, verbose=False, device="cpu"
+):
     import tensorrt as trt
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -44,8 +82,8 @@ def export_plan(module, inputs, names, outputs, directory: Path, max_length, *, 
         axes["audio"] = {1: "samples"}
     with torch.inference_mode():
         torch.onnx.export(
-            module.cpu().eval(),
-            inputs,
+            module.to(device).eval(),
+            tuple(value.to(device) for value in inputs),
             str(path),
             input_names=list(names),
             output_names=list(outputs),

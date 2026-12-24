@@ -27,12 +27,21 @@ def layer_tensor_name(stem: str, layer: int) -> str:
     return f"{stem}_{layer}"
 
 
+def quantized_name(key: str) -> str:
+    """``model.layers.N.mlp.up_proj`` -> ``layer.N.w_up`` (the scale-file name)."""
+    from .quantization import STEMS
+
+    _, _, layer, stem = key.split(".", 3)
+    return f"layer.{layer}.{STEMS.get(stem, stem)}"
+
+
 class _Graph:
     """Network plus the host arrays its raw-pointer constants reference."""
 
-    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType) -> None:
+    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType, quant=None) -> None:
         self.net = network
         self.work = work
+        self.quant = quant
         self._keep: list[np.ndarray] = []
 
     def const(self, array: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -71,6 +80,15 @@ class _Graph:
         rank = len(x.shape)
         w = self.const(weight, (1,) * (rank - 2) + tuple(weight.shape))
         return self.net.add_matrix_multiply(x, _NONE, w, _TRANSPOSE).get_output(0)
+
+    def projection(self, x: trt.ITensor, weights: dict[str, np.ndarray], key: str) -> trt.ITensor:
+        """``x @ W.T`` for checkpoint projection ``key``, FP8 when the quantization lists it."""
+        weight = weights[f"{key}.weight"]
+        if self.quant is not None:
+            name = quantized_name(key)
+            if self.quant.quantized(name):
+                return self.quant.linear(self.net, x, weight, name)
+        return self.linear(x, weight)
 
     def rms_norm(self, x: trt.ITensor, gamma: np.ndarray, eps: float, axis: int) -> trt.ITensor:
         """``(gamma * x / sqrt(mean(x^2) + eps)).to(dtype)`` with FP32 statistics."""
@@ -188,9 +206,9 @@ def _attention(
     head_dim = cfg.head_dim
     width = heads * head_dim
 
-    q = g.rms_norm(g.linear(hidden, w[f"{p}.q_proj.weight"]), w[f"{p}.q_norm.weight"], cfg.rms_norm_eps, 1)
-    k = g.rms_norm(g.linear(hidden, w[f"{p}.k_proj.weight"]), w[f"{p}.k_norm.weight"], cfg.rms_norm_eps, 1)
-    v = g.linear(hidden, w[f"{p}.v_proj.weight"])
+    q = g.rms_norm(g.projection(hidden, w, f"{p}.q_proj"), w[f"{p}.q_norm.weight"], cfg.rms_norm_eps, 1)
+    k = g.rms_norm(g.projection(hidden, w, f"{p}.k_proj"), w[f"{p}.k_norm.weight"], cfg.rms_norm_eps, 1)
+    v = g.projection(hidden, w, f"{p}.v_proj")
     q = _rope(g, q, heads, head_dim, tables, position_rows, head_dim)
     k = _rope(g, k, kv_heads, head_dim, tables, position_rows, head_dim)
 
@@ -218,15 +236,15 @@ def _attention(
     attention.mask = _mask_4d(g, mask)
     context = _heads_to_rows(g, attention.get_output(0), width)
 
-    return g.linear(context, w[f"{p}.o_proj.weight"]), k, v
+    return g.projection(context, w, f"{p}.o_proj"), k, v
 
 
-def _swiglu(g: _Graph, x: trt.ITensor, gate: np.ndarray, up: np.ndarray, down: np.ndarray) -> trt.ITensor:
-    gate_values = g.cast(g.linear(x, gate), trt.float32)
-    up_values = g.cast(g.linear(x, up), trt.float32)
+def _swiglu(g: _Graph, x: trt.ITensor, w: dict[str, np.ndarray], p: str) -> trt.ITensor:
+    gate_values = g.cast(g.projection(x, w, f"{p}.gate_proj"), trt.float32)
+    up_values = g.cast(g.projection(x, w, f"{p}.up_proj"), trt.float32)
     activated = g.cast(g.silu(gate_values), g.work)
     product = g.ew(g.cast(activated, trt.float32), up_values, _EW.PROD)
-    return g.linear(g.cast(product, g.work), down)
+    return g.projection(g.cast(product, g.work), w, f"{p}.down_proj")
 
 
 def _last_row(g: _Graph, rows: trt.ITensor, width: int) -> trt.ITensor:
@@ -243,10 +261,14 @@ def define_network(
     cfg: ModelConfig,
     weights: dict[str, np.ndarray],
     max_cache: int,
+    quant=None,
 ) -> _Graph:
-    """Populate the network. The returned graph owns build-time constant arrays."""
+    """Populate the network. The returned graph owns build-time constant arrays.
+
+    ``quant`` (a ``quantization.QuantContext``) makes the listed projections FP8.
+    """
     work = trt.bfloat16 if weights["model.embed_tokens.weight"].dtype == BF16 else trt.float32
-    g = _Graph(network, work)
+    g = _Graph(network, work, quant)
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
     additive_mask = network.add_input("attention_mask", trt.float32, (-1, -1))
@@ -275,13 +297,7 @@ def define_network(
             g.rms_norm(attention, weights[f"{p}.post_attention_layernorm.weight"], cfg.rms_norm_eps, 1),
             _EW.SUM,
         )
-        ff = _swiglu(
-            g,
-            hidden,
-            weights[f"{p}.mlp.gate_proj.weight"],
-            weights[f"{p}.mlp.up_proj.weight"],
-            weights[f"{p}.mlp.down_proj.weight"],
-        )
+        ff = _swiglu(g, hidden, weights, f"{p}.mlp")
         hidden = g.ew(
             hidden,
             g.rms_norm(ff, weights[f"{p}.post_feedforward_layernorm.weight"], cfg.rms_norm_eps, 1),

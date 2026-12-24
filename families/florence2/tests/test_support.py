@@ -21,7 +21,7 @@ def test_florence2_base_checkpoint_has_one_owner(florence2_base_config):
     family, support = resolve_family(ModelMetadata(florence2_base_config, {}))
     assert family == "florence2"
     assert support.default_task == "images_text_to_text"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 @pytest.mark.parametrize("invalid", [{"text_config": None}, {"vision_config": []}])

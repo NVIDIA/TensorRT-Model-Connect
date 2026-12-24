@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# OmniGenPipeline requires <img><|image_1|></img> placeholders in the prompt for input images.
+reference:
+  adapter: families/omnigen/reference/adapter.py
+  mode: eager
+  options: {height: 512, width: 512}
+
+# OmniGen's Task bakes 512x512 output geometry and requires 512x512 RGB input images.
+request:
+  height: null
+  width: null
+
+supplementary:
+  - check: edit_similarity
+    suite:
+      suite: magicbrush-dev-100-512
+      version: 1
+      base: catalog
+      source:
+        kind: hf_dataset
+        dataset: osunlp/MagicBrush
+        split: dev
+        revision: 1d8d4629150d18ca50afab66391866f2085be989
+        data_files: {dev: data/dev-*.parquet}
+        image_column: source_img
+        prompt_column: instruction
+        label_column: target_img
+        label_image: true
+        where: {turn_index: 1}
+      selection: {method: stride, count: 100}
+      letterbox: {image: [512, 512]}
+      fields: {image: image_path, prompt: prompt}
+    clip_model: openai/clip-vit-large-patch14
+    clip_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41
+    dino_model: facebook/dino-vits16
+    dino_revision: abe3b354cb6a9b6f146096b14a4a9d7eecbcb4bd
+    gate: {margin: 1.0}

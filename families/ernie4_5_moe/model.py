@@ -12,12 +12,42 @@ import tensorrt as trt
 from .streaming import PlanWriter
 
 
-def load_weights(directory, cfg):
+# Projection weights stored as bf16 in a bf16 build. The router, its correction
+# bias and the norms stay fp32.
+_BF16_SUFFIXES = (
+    ".self_attn.q_proj.weight",
+    ".self_attn.k_proj.weight",
+    ".self_attn.v_proj.weight",
+    ".self_attn.o_proj.weight",
+    ".mlp.gate_proj.weight",
+    ".mlp.up_proj.weight",
+    ".mlp.down_proj.weight",
+    ".mlp.shared_experts.gate_proj.weight",
+    ".mlp.shared_experts.up_proj.weight",
+    ".mlp.shared_experts.down_proj.weight",
+)
+PRECISIONS = ("bf16", "fp32")
+
+
+def _is_bf16_weight(key):
+    return key in ("model.embed_tokens.weight", "lm_head.weight") or key.endswith(_BF16_SUFFIXES)
+
+
+def load_weights(directory, cfg, precision="fp32"):
+    """Checkpoint tensors in the graph layout.
+
+    In a bf16 build the projection weights, the embedding, ``lm_head`` and the expert stacks
+    are ``np.uint16`` arrays holding the bf16 bits of the checkpoint; the rest is fp32.
+    """
+    import torch
     from safetensors import safe_open
 
+    if precision not in PRECISIONS:
+        raise ValueError(f"ERNIE precision must be one of {PRECISIONS}, not {precision!r}")
+    bf16 = precision == "bf16"
     index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
     # Pack original expert tensors directly into their graph layout. Avoid a
-    # second complete fp32 checkpoint while retaining every original tensor.
+    # second complete copy of the experts while retaining every original tensor.
     with ExitStack() as stack:
         files = {
             name: stack.enter_context(
@@ -26,25 +56,33 @@ def load_weights(directory, cfg):
             for name in set(index.values())
         }
 
-        def read(key):
-            return files[index[key]].get_tensor(key).float().numpy()
+        def read(key, sixteen=False):
+            tensor = files[index[key]].get_tensor(key)
+            if sixteen:
+                return tensor.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+            return tensor.float().numpy()
 
-        weights = {key: read(key) for key in index if ".mlp.experts." not in key}
+        weights = {
+            key: read(key, bf16 and _is_bf16_weight(key))
+            for key in index
+            if ".mlp.experts." not in key
+        }
         experts, middle, width = (
             cfg["num_experts"],
             cfg["moe_intermediate_size"],
             cfg["hidden_size"],
         )
+        dtype = np.uint16 if bf16 else np.float32
         for layer in range(cfg["num_hidden_layers"]):
             if layer not in cfg["_sparse_layers"]:
                 continue
             prefix = f"model.layers.{layer}.mlp.experts"
-            up = np.empty((experts, 2 * middle, width), dtype=np.float32)
-            down = np.empty((experts, width, middle), dtype=np.float32)
+            up = np.empty((experts, 2 * middle, width), dtype=dtype)
+            down = np.empty((experts, width, middle), dtype=dtype)
             for expert in range(experts):
-                up[expert, :middle] = read(f"{prefix}.{expert}.gate_proj.weight")
-                up[expert, middle:] = read(f"{prefix}.{expert}.up_proj.weight")
-                down[expert] = read(f"{prefix}.{expert}.down_proj.weight")
+                up[expert, :middle] = read(f"{prefix}.{expert}.gate_proj.weight", bf16)
+                up[expert, middle:] = read(f"{prefix}.{expert}.up_proj.weight", bf16)
+                down[expert] = read(f"{prefix}.{expert}.down_proj.weight", bf16)
             weights[prefix + ".gate_up"] = up
             weights[prefix + ".down"] = down
     if "lm_head.weight" not in weights and cfg["tie_word_embeddings"]:
@@ -52,26 +90,55 @@ def load_weights(directory, cfg):
     return weights
 
 
-def build_engine(weights, cfg, length, stream, verbose=False):
+def build_engine(weights, cfg, length, stream, verbose=False, quant=None, *, precision="fp32"):
+    """Build the one-token decode engine.
+
+    ``precision`` ``bf16`` runs the projections, the experts and ``lm_head`` as bf16 GEMMs
+    (``weights`` from ``load_weights(..., "bf16")``); the residual stream, the norms, the
+    router, attention and the KV cache stay fp32 in both precisions. ``quant`` is the FP8
+    expert context of a quantized build; its Dequantize and expert matmuls run in ``precision``.
+    """
     import torch
     from transformers import Ernie4_5_MoeConfig
     from transformers.models.ernie4_5_moe.modeling_ernie4_5_moe import Ernie4_5_MoeRotaryEmbedding
 
+    if precision not in PRECISIONS:
+        raise ValueError(f"ERNIE precision must be one of {PRECISIONS}, not {precision!r}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keeps per-layer tactic names in the plan so the FP8 GEMMs can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     width, heads, kv, dim = (
         cfg[k] for k in ("hidden_size", "num_attention_heads", "num_key_value_heads", "head_dim")
     )
     top = cfg["num_experts_per_tok"]
     middle = cfg["moe_intermediate_size"]
 
+    # TensorRT reads constant weights when the engine is built; keep them alive until then.
+    keep_alive = []
+    constants = {}
+
     def const(value):
+        if isinstance(value, np.ndarray) and value.dtype == np.uint16:
+            value = np.ascontiguousarray(value)
+            keep_alive.append(value)
+            data = trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+            return net.add_constant(value.shape, data).get_output(0)
         value = np.ascontiguousarray(value, dtype=np.float32)
-        return net.add_constant(value.shape, value).get_output(0)
+        keep_alive.append(value)
+        return net.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def weight(key):
+        """One constant per checkpoint array (the tied embedding and lm_head share one)."""
+        value = weights[key]
+        if id(value) not in constants:
+            constants[id(value)] = const(value)
+        return constants[id(value)]
 
     def op(a, b, kind):
         return net.add_elementwise(a, b, kind).get_output(0)
@@ -82,18 +149,23 @@ def build_engine(weights, cfg, length, stream, verbose=False):
     def mul(a, b):
         return op(a, b, trt.ElementWiseOperation.PROD)
 
+    def cast(x, dtype):
+        return x if x.dtype == dtype else net.add_cast(x, dtype).get_output(0)
+
     def reshape(x, shape):
         layer = net.add_shuffle(x)
         layer.reshape_dims = shape
         return layer.get_output(0)
 
-    def linear(x, key):
-        return net.add_matrix_multiply(
-            x,
-            trt.MatrixOperation.NONE,
-            const(weights[key + ".weight"]),
-            trt.MatrixOperation.TRANSPOSE,
+    def matmul(x, w):
+        """``x @ w^T`` in the type of ``w`` (fp32 or bf16), returned as fp32."""
+        product = net.add_matrix_multiply(
+            cast(x, w.dtype), trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+        return cast(product, trt.float32)
+
+    def linear(x, key):
+        return matmul(x, weight(key + ".weight"))
 
     def norm(x, key):
         axis = len(x.shape) - 1
@@ -111,6 +183,33 @@ def build_engine(weights, cfg, length, stream, verbose=False):
     def silu(x):
         return mul(x, net.add_activation(x, trt.ActivationType.SIGMOID).get_output(0))
 
+    zeros = np.zeros(2, dtype=np.int32)
+    keep_alive.append(zeros)
+    zeros = net.add_constant((2,), trt.Weights(zeros)).get_output(0)
+
+    def expert_starts(expert_ids):
+        """Slice start ``(expert, 0, 0)`` of each selected expert, shared by both stacks."""
+        starts = []
+        for slot in range(top):
+            expert = net.add_slice(expert_ids, (slot,), (1,), (1,)).get_output(0)
+            starts.append(net.add_concatenation([expert, zeros]).get_output(0))
+        return starts
+
+    def selected(stack, starts):
+        """The selected experts ``[top, out, in]`` of a constant stack, one dynamic slice each.
+
+        Slices read only the chosen experts; a Gather over the stack is slower for these
+        large constants.
+        """
+        rows = []
+        for start in starts:
+            pick = net.add_slice(stack, (0, 0, 0), (1, *stack.shape[1:]), (1, 1, 1))
+            pick.set_input(1, start)
+            rows.append(pick.get_output(0))
+        joined = net.add_concatenation(rows)
+        joined.axis = 0
+        return joined.get_output(0)
+
     token = net.add_input("input_ids", trt.int32, (1,))
     position = net.add_input("position", trt.int32, (1,))
     indices = net.add_constant((length,), np.arange(length, dtype=np.int32)).get_output(0)
@@ -121,7 +220,9 @@ def build_engine(weights, cfg, length, stream, verbose=False):
         mul(net.add_cast(future, trt.float32).get_output(0), const(np.array([-1e9]))),
         (1, 1, 1, 1, length),
     )
-    hidden = net.add_gather(const(weights["model.embed_tokens.weight"]), token, 0).get_output(0)
+    hidden = cast(
+        net.add_gather(weight("model.embed_tokens.weight"), token, 0).get_output(0), trt.float32
+    )
     rotary = Ernie4_5_MoeRotaryEmbedding(Ernie4_5_MoeConfig(**cfg))
     with torch.no_grad():
         cosine, sine = rotary(torch.empty(1, length, width), torch.arange(length)[None, :])
@@ -211,23 +312,36 @@ def build_engine(weights, cfg, length, stream, verbose=False):
         total = net.add_reduce(scores, trt.ReduceOperation.SUM, 2, True).get_output(0)
         total = op(total, const(np.array([[cfg["moe_norm_min"]]])), trt.ElementWiseOperation.MAX)
         scores = reshape(op(scores, total, trt.ElementWiseOperation.DIV), (top, 1, 1))
-        up = net.add_gather(
-            const(weights[prefix + ".mlp.experts.gate_up"]), expert_ids, 0
-        ).get_output(0)
-        down = net.add_gather(
-            const(weights[prefix + ".mlp.experts.down"]), expert_ids, 0
-        ).get_output(0)
-        projected = net.add_matrix_multiply(
-            reshape(normal, (1, 1, width)),
-            trt.MatrixOperation.NONE,
-            up,
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
+        starts = expert_starts(expert_ids)
+        fp8 = None if quant is None else quant.experts.get(layer)
+        compute = trt.bfloat16 if precision == "bf16" else trt.float32
+        if fp8 is None:
+            up = selected(weight(prefix + ".mlp.experts.gate_up"), starts)
+        else:
+            up = quant.dequantize_weight(
+                net,
+                selected(quant.weight_grid(net, fp8["gate_up"]), starts),
+                fp8["gate_up"],
+                compute,
+            )
+        if fp8 is None or fp8["down"] is None:
+            down = selected(weight(prefix + ".mlp.experts.down"), starts)
+        else:
+            down = quant.dequantize_weight(
+                net, selected(quant.weight_grid(net, fp8["down"]), starts), fp8["down"], compute
+            )
+        inner_input = reshape(normal, (1, 1, width))
+        if fp8 is not None:
+            inner_input = quant.activation(
+                net, cast(inner_input, compute), fp8["gate_up"].input_scale
+            )
+        projected = matmul(inner_input, up)
         gate = net.add_slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1)).get_output(0)
         value = net.add_slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1)).get_output(0)
-        result = net.add_matrix_multiply(
-            mul(silu(gate), value), trt.MatrixOperation.NONE, down, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        inner = mul(silu(gate), value)
+        if fp8 is not None and fp8["down"] is not None:
+            inner = quant.activation(net, cast(inner, compute), fp8["down"].input_scale)
+        result = matmul(inner, down)
         merged = net.add_reduce(mul(result, scores), trt.ReduceOperation.SUM, 1, False).get_output(
             0
         )
@@ -239,6 +353,7 @@ def build_engine(weights, cfg, length, stream, verbose=False):
     net.mark_output(logits)
     if not builder.build_serialized_network_to_stream(net, options, PlanWriter(stream)):
         raise RuntimeError("ERNIE engine build failed")
+    keep_alive.clear()
 
 
 def build(request, writer):
@@ -247,11 +362,10 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("ernie4_5_moe does not support dynamic_kv_cache")
     if (
-        request.precision != "fp32"
+        request.precision not in PRECISIONS
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.dynamic_kv_cache
         or request.image_height is not None
@@ -259,14 +373,23 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("Ernie4_5_Moe supports one fp32 sequence with a fixed KV profile")
+        raise NotImplementedError(
+            "Ernie4_5_Moe supports one bf16 or fp32 sequence with a fixed KV profile"
+        )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("ernie4_5_moe does not support max_prefill_tokens")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(
+            f"Ernie4_5_Moe supports quantization none or fp8, not {quantization!r}"
+        )
     directory = Path(request.model_dir)
     from transformers import Ernie4_5_MoeConfig
 
     reference_config = Ernie4_5_MoeConfig.from_pretrained(directory)
     cfg = reference_config.to_dict()
+    if cfg.get("quantization_config") is not None:
+        raise ValueError("ERNIE MoE prequantized checkpoints are not supported")
     cfg["num_experts"] = reference_config.num_experts
     cfg["num_experts_per_tok"] = reference_config.num_experts_per_tok
     cfg["head_dim"] = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
@@ -289,7 +412,15 @@ def build(request, writer):
     tokenizer = AutoTokenizer.from_pretrained(directory)
     writer.set_header(family="ernie4_5_moe", task=request.task, backend=request.backend)
     with writer.open_section("model.plan") as section:
-        build_engine(load_weights(directory, cfg), cfg, length, section, request.verbose)
+        weights = load_weights(directory, cfg, request.precision)
+        quant = None
+        if quantization == "fp8":
+            from .quantization import quantize_ernie4_5_moe_fp8
+
+            quant = quantize_ernie4_5_moe_fp8(cfg, weights)
+        build_engine(
+            weights, cfg, length, section, request.verbose, quant, precision=request.precision
+        )
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",

@@ -195,6 +195,25 @@ def _resolve_shard_files(model_dir: Path, required_keys: set[str]) -> dict[Path,
     )
 
 
+def checkpoint_tensor_names(model_dir: Path) -> set[str]:
+    """Names of every tensor in the checkpoint (single file or sharded), from the headers only."""
+    from safetensors import safe_open
+
+    single = model_dir / "model.safetensors"
+    if single.is_file():
+        with safe_open(str(single), framework="numpy") as source:
+            return set(source.keys())
+    index = model_dir / "model.safetensors.index.json"
+    if index.is_file():
+        weight_map = read_json(index).get("weight_map")
+        if not isinstance(weight_map, dict):
+            raise ValueError("cohere_asr_v2: model.safetensors.index.json missing weight_map")
+        return set(weight_map)
+    raise FileNotFoundError(
+        "cohere_asr_v2: checkpoint has neither model.safetensors nor model.safetensors.index.json"
+    )
+
+
 def load_weights(
     model_dir: Path, spec: ModelSpec, *, precision: str = "bf16"
 ) -> dict[str, np.ndarray]:

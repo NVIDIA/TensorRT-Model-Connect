@@ -49,12 +49,15 @@ void validate_plan(const ITrtModule& module, const TensorInfo& input, const Tens
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                    Config config)
     : encoder_(std::move(encoder)), decoder_(std::move(decoder)), config_(std::move(config)) {
-    constexpr std::string_view prefix = "xcodec-hubert-general-fp32:v1:";
-    const bool identity =
-        config_.codec_id.size() == prefix.size() + 32 &&
-        config_.codec_id.compare(0, prefix.size(), prefix) == 0 &&
-        std::all_of(config_.codec_id.begin() + prefix.size(), config_.codec_id.end(),
-                    [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+    // The builder writes the precision of the plans into the identity prefix.
+    const auto valid_identity = [this](std::string_view prefix) {
+        return config_.codec_id.size() == prefix.size() + 32 &&
+               config_.codec_id.compare(0, prefix.size(), prefix) == 0 &&
+               std::all_of(config_.codec_id.begin() + prefix.size(), config_.codec_id.end(),
+                           [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+    };
+    const bool identity = valid_identity("xcodec-hubert-general-fp16:v1:") ||
+                          valid_identity("xcodec-hubert-general-fp32:v1:");
     if (!encoder_ || !decoder_ || !encoder_->ok() || !decoder_->ok() ||
         config_.sample_rate != 16000 || config_.codebooks != 8 || config_.codebook_size != 1024 ||
         config_.hop != 320 || config_.max_samples != 65536 || !identity)

@@ -18,7 +18,8 @@
       "num_inference_steps": 30,
       "cfg_trunc_ratio": 0.25,
       "guidance_scale": 4.0,
-      "seed": 410
+      "seed": 410,
+      "min_psnr_db": 32.0
     }
   ]
 }

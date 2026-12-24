@@ -15,7 +15,8 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/upernet-swin-small.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +33,8 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"upernet", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if model_filters and not model_filters.intersection({"upernet", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -42,12 +43,12 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     path = os.environ.get("TRTMC_UPERNET_MODEL_DIR")
     if path:
         return Path(path)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+    return Path(snapshot_download(repo_id=manifest["hf_id"], revision=manifest["hf_revision"],
                                   local_files_only=True))
 
 
@@ -100,15 +101,15 @@ def _evidence_outputs(outputs):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    manifest, case = CASES[case_name]
     import numpy as np
 
     from families.upernet.tests.graph_check import check_graph
 
     assert case["reference_precision"] == "fp32"
     check_graph()
-    root = _checkpoint()
-    assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
+    root = _checkpoint(manifest)
+    assert resolve_family(load_model_metadata(root))[0] == manifest["family"]
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
     helper_build = ["cmake", "--build", str(native_build), "--target", "upernet_e2e"]
@@ -118,17 +119,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     consumer = native_build / "upernet_e2e"
     assert consumer.is_file()
     images = _images(case["image_sizes"])
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"model_dir": str(root), "hf_id": MANIFEST["hf_id"],
-                                   "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"model_dir": str(root), "hf_id": manifest["hf_id"],
+                                   "hf_revision": manifest["hf_revision"]})
     with evidence_stage("reference"):
         expected = _reference(root, images)
     record_evidence("reference", _evidence_outputs(expected))
     assert not np.array_equal(expected[0]["mask"], expected[1]["mask"])
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(root, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(root, bundle, manifest["family"], manifest["task"], manifest["precision"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"]))
     requests = []
     for index, image in enumerate(images):
         path = tmp_path / f"image{index}.f32"

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Sparse MoE router, parameter-input BF16 expert engine, combiner, and binary writer."""
+"""Sparse MoE router, resident BF16 routed experts, combiner, and expert stack writer."""
 
 from __future__ import annotations
 
@@ -17,9 +17,6 @@ if TYPE_CHECKING:
     import tensorrt as trt
 
     from .trt_ops import TrtGraph
-
-EXPERT_MAGIC = b"Q4E1"
-
 
 def route_experts(
     g: TrtGraph,
@@ -74,35 +71,60 @@ def route_experts(
     return hidden, top_ids, weights, shared_out, inject
 
 
-def routed_expert(
-    g: TrtGraph, tokens: trt.ITensor, config: Qwen4MoeTextConfig
+def routed_experts(
+    g: TrtGraph,
+    tokens: trt.ITensor,
+    selected: trt.ITensor,
+    gate_up: trt.ITensor,
+    down: trt.ITensor,
+    config: Qwen4MoeTextConfig,
+    *,
+    batched: bool,
 ) -> trt.ITensor:
-    """Shared parameter-input BF16 SwiGLU expert engine (fused gate_up_proj + down_proj)."""
+    """Selected BF16 SwiGLU expert outputs ``[rows, top_k, hidden]`` from resident expert stacks.
+
+    ``gate_up`` ``[experts, 2 * inter, hidden]`` and ``down`` ``[experts, hidden, inter]`` are the
+    checkpoint's BF16 stacks of one layer. ``batched=False`` gathers each row's selected expert
+    matrices before the GEMMs, which reads ``rows * top_k`` matrices: the fast layout for one
+    decode row. ``batched=True`` runs every expert on every row as one batched GEMM per
+    projection, which reads each expert once whatever the row count, then takes each row's
+    selected outputs: the fast layout for prompt chunks. Both keep the FP32 GEMMs, the FP32 SiLU
+    product rounded to BF16 before ``down_proj``, and the BF16 expert outputs.
+    """
     import tensorrt as trt
+
     h_size = config.hidden_size
     inter = config.moe_intermediate_size
+    top_k = config.num_experts_per_tok
     if tokens.dtype != trt.bfloat16 or tuple(tokens.shape)[1:] != (h_size,):
         raise ValueError(f"Expected BF16 expert input tokens of width {h_size}")
 
-    gate_up_w = g.n.add_input("gate_up_proj", trt.bfloat16, (2 * inter, h_size))
-    down_w = g.n.add_input("down_proj", trt.bfloat16, (h_size, inter))
+    def matmul(lhs: trt.ITensor, rhs: trt.ITensor) -> trt.ITensor:
+        return g.n.add_matrix_multiply(
+            g.cast(lhs, trt.float32),
+            trt.MatrixOperation.NONE,
+            g.cast(rhs, trt.float32),
+            trt.MatrixOperation.TRANSPOSE,
+        ).get_output(0)
 
-    gate_up = g.n.add_matrix_multiply(
-        g.cast(tokens, trt.float32),
-        trt.MatrixOperation.NONE,
-        g.cast(gate_up_w, trt.float32),
-        trt.MatrixOperation.TRANSPOSE,
-    ).get_output(0)
-    gate = g.columns(gate_up, 0, inter)
-    up = g.columns(gate_up, inter, 2 * inter)
-    act = g.mul(g.silu(gate, out_dtype=trt.float32), up)
-    down = g.n.add_matrix_multiply(
-        g.cast(g.cast(act, trt.bfloat16), trt.float32),
-        trt.MatrixOperation.NONE,
-        g.cast(down_w, trt.float32),
-        trt.MatrixOperation.TRANSPOSE,
-    ).get_output(0)
-    return g.cast(down, trt.bfloat16)
+    def swiglu(gate_up_out: trt.ITensor) -> trt.ITensor:
+        gate = g.columns(gate_up_out, 0, inter)
+        up = g.columns(gate_up_out, inter, 2 * inter)
+        return g.cast(g.mul(g.silu(gate, out_dtype=trt.float32), up), trt.bfloat16)
+
+    if batched:
+        # [1, rows, hidden] x [experts, hidden, 2 * inter] -> [experts, rows, 2 * inter].
+        act = swiglu(matmul(g.reshape(tokens, (1, -1, h_size)), gate_up))
+        outputs = g.permute(g.cast(matmul(act, down), trt.bfloat16), (1, 0, 2))
+        picked = g.n.add_gather(outputs, selected, 1)
+        picked.num_elementwise_dims = 1  # row n takes its own top-k experts
+        return picked.get_output(0)
+
+    ids = g.reshape(selected, (-1,))
+    rows = g.reshape(g.concat([g.reshape(tokens, (-1, 1, h_size))] * top_k, axis=1), (-1, 1, h_size))
+    act = swiglu(matmul(rows, g.gather(gate_up, ids, 0)))
+    result = g.cast(matmul(act, g.gather(down, ids, 0)), trt.bfloat16)
+    return g.reshape(result, (-1, top_k, h_size))
 
 
 def combine_experts(
@@ -134,27 +156,31 @@ def combine_experts(
     return inject_block(g, hyper, mixed, inject, config)
 
 
-def write_layer_experts(
+def write_layer_expert_stacks(
     checkpoint: SafetensorsCheckpoint,
     writer,
     layer_idx: int,
     config: Qwen4MoeTextConfig,
 ) -> None:
-    """Stream each BF16 routed expert of ``layer_idx`` into ``expert.<layer>.<id>.bin``."""
+    """Write the BF16 ``gate_up_proj`` then ``down_proj`` stacks of ``layer_idx`` to one section.
+
+    The runtime uploads each section to the GPU once and binds it as the ``gate_up_proj`` and
+    ``down_proj`` inputs of the MoE engines.
+    """
     n_experts = config.num_experts
     h_size = config.hidden_size
     inter = config.moe_intermediate_size
     prefix = f"model.language_model.layers.{layer_idx}.mlp.experts"
-    gate_up = checkpoint.tensor(
-        f"{prefix}.gate_up_proj", ml_dtypes.bfloat16, (n_experts, 2 * inter, h_size)
+    stacks = (
+        checkpoint.tensor(f"{prefix}.gate_up_proj", ml_dtypes.bfloat16, (n_experts, 2 * inter, h_size)),
+        checkpoint.tensor(f"{prefix}.down_proj", ml_dtypes.bfloat16, (n_experts, h_size, inter)),
     )
-    down = checkpoint.tensor(
-        f"{prefix}.down_proj", ml_dtypes.bfloat16, (n_experts, h_size, inter)
-    )
-    for expert_id in range(n_experts):
-        gu_bytes = np.ascontiguousarray(gate_up[expert_id]).view(np.uint8)
-        dn_bytes = np.ascontiguousarray(down[expert_id]).view(np.uint8)
-        with writer.open_section(f"expert.{layer_idx}.{expert_id}.bin") as out:
-            out.write(EXPERT_MAGIC)
-            out.write(memoryview(gu_bytes).cast("B"))
-            out.write(memoryview(dn_bytes).cast("B"))
+    with writer.open_section(expert_section(layer_idx)) as out:
+        for stack in stacks:
+            for expert_id in range(n_experts):
+                out.write(memoryview(np.ascontiguousarray(stack[expert_id]).view(np.uint8)).cast("B"))
+
+
+def expert_section(layer_idx: int) -> str:
+    """Bundle section holding the routed expert stacks of one decoder layer."""
+    return f"experts.{layer_idx}.bin"

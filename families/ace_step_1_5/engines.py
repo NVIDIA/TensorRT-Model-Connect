@@ -113,7 +113,9 @@ def _modulate(g: Graph, h, scale, shift):
     return g.add(g.mul(h, g.add(g.scalar(scale, 1), scale)), shift)
 
 
-def build_flow(root, section, lyric_length: int, verbose: bool) -> None:
+def build_flow(
+    root, section, lyric_length: int, verbose: bool, fp8_scales: dict[str, float] | None = None
+) -> None:
     weights = read_weights(root / "acestep-v15-turbo/model.safetensors", flow_shapes())
     silence = read_silence_latent(
         root / "acestep-v15-turbo/silence_latent.pt", LATENT_FRAMES, ACOUSTIC_CHANNELS
@@ -124,7 +126,7 @@ def build_flow(root, section, lyric_length: int, verbose: bool) -> None:
     unpatch_bias = weights["decoder.proj_out.1.bias"]
     out_table = weights["decoder.scale_shift_table"]
 
-    g = Graph(weights, verbose)
+    g = Graph(weights, verbose, fp8_scales)
     latent = g.net.add_input("latents", FP32, (1, LATENT_FRAMES, ACOUSTIC_CHANNELS))
     sigma = g.net.add_input("sigma", FP32, (1, 1))
     delta = g.net.add_input("delta", FP32, (1, 1, 1))
@@ -237,6 +239,9 @@ def _snake(g: Graph, x, name: str):
 def build_decoder(root, section, verbose: bool) -> None:
     weights = read_weights(root / "vae/diffusion_pytorch_model.safetensors", decoder_shapes())
     g = Graph(weights, verbose)
+    # TF32 convolutions: 5x faster than strict FP32 and the waveform stays within cosine
+    # 0.9999998 of it (an FP16 decoder was faster still but only within 0.99997).
+    g.config.set_flag(trt.BuilderFlag.TF32)
     latents = g.net.add_input("latents", FP32, (1, LATENT_FRAMES, ACOUSTIC_CHANNELS))
     x = g.reshape(g.transpose(latents, (0, 2, 1)), (1, ACOUSTIC_CHANNELS, 1, LATENT_FRAMES))
     x = _convolve(g, x, "decoder.conv1", pad=3)

@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""AltCLIP vision transformer and normalized visual projection."""
+"""AltCLIP vision transformer and normalized visual projection.
+
+Precision: fp16 (the default) runs the 24 encoder layers in float16 (the layer norms
+take their statistics in float32); the patch convolution, the class and position
+embeddings, the pre-layer norm, the class-row post-layer norm, the visual projection, the
+L2 normalization and the engine I/O stay float32. fp32 runs every layer in float32 with
+TF32 off.
+"""
 
 import json
 import math
@@ -11,6 +18,8 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+
+_WORK_TYPES = {"fp32": (np.float32, trt.float32), "fp16": (np.float16, trt.float16)}
 
 
 def resolve(root):
@@ -87,12 +96,17 @@ def resolve(root):
     }
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp16"):
+    if precision not in _WORK_TYPES:
+        raise NotImplementedError(f"altclip builds fp16 or fp32, not {precision}")
+    work_np, work_trt = _WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
+    # TF32 would round every float32 product to a 10-bit mantissa; the fp32 build is the
+    # checkpoint's own float32 network.
     settings.clear_flag(trt.BuilderFlag.TF32)
     width, heads, size, patch = (
         cfg[k] for k in ("hidden_size", "num_attention_heads", "image_size", "patch_size")
@@ -109,10 +123,15 @@ def build_engine(weights, cfg, *, verbose=False):
             cfg["layer_norm_eps"],
         )
 
-    def linear(source, prefix):
+    def linear(source, prefix, dtype=work_np):
         return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias")
+            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias"), dtype
         )
+
+    def cast(source, dtype):
+        if source.dtype == dtype:
+            return source
+        return network.add_cast(source, dtype).get_output(0)
 
     def shuffle(source, shape, transpose=None):
         layer = network.add_shuffle(source)
@@ -142,7 +161,7 @@ def build_engine(weights, cfg, *, verbose=False):
     hidden = g.add_sum(
         network, combined.get_output(0), g.add_constant(network, (1, length, width), positions)
     )
-    hidden = norm(hidden, "vision_model.pre_layrnorm")
+    hidden = cast(norm(hidden, "vision_model.pre_layrnorm"), work_trt)
     depth = {int(k.split(".")[3]) for k in weights if k.startswith("vision_model.encoder.layers.")}
     if depth != set(range(cfg["num_hidden_layers"])):
         raise ValueError("altclip encoder depth disagrees with checkpoint")
@@ -160,7 +179,9 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = multiply(scores, g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)))
+        scores = multiply(
+            scores, g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5), work_np)
+        )
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
         context = network.add_matrix_multiply(
@@ -173,12 +194,12 @@ def build_engine(weights, cfg, *, verbose=False):
             linear(shuffle(context, (1, length, width)), prefix + ".self_attn.out_proj"),
         )
         inner = linear(norm(hidden, prefix + ".layer_norm2"), prefix + ".mlp.fc1")
-        scaled = multiply(inner, g.add_constant(network, (1, 1, 1), np.asarray(1.702)))
+        scaled = multiply(inner, g.add_constant(network, (1, 1, 1), np.asarray(1.702), work_np))
         gate = network.add_activation(scaled, trt.ActivationType.SIGMOID).get_output(0)
         hidden = g.add_sum(network, hidden, linear(multiply(inner, gate), prefix + ".mlp.fc2"))
     cls = network.add_slice(hidden, (0, 0, 0), (1, 1, width), (1, 1, 1)).get_output(0)
-    pooled = norm(shuffle(cls, (1, width)), "vision_model.post_layernorm")
-    projected = linear(pooled, "visual_projection")
+    pooled = norm(cast(shuffle(cls, (1, width)), trt.float32), "vision_model.post_layernorm")
+    projected = linear(pooled, "visual_projection", np.float32)
     if tuple(projected.shape) != (1, cfg["projection_dim"]):
         raise ValueError("altclip projection shape disagrees with checkpoint metadata")
     squared = multiply(projected, projected)
@@ -198,8 +219,11 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_embedding" or request.backend != "trt":
         raise ValueError("altclip supports image_to_embedding on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("altclip supports unquantized fp32")
+    precision = str(request.precision).lower()
+    if precision not in _WORK_TYPES:
+        raise NotImplementedError(f"altclip builds fp16 or fp32; got {request.precision}")
+    if request.quantization not in (None, "none"):
+        raise NotImplementedError("altclip supports quantization none")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -229,7 +253,9 @@ def build(request, writer):
     )
     weights = {key: value.float().numpy() for key, value in tensors.items()}
     writer.set_header(family="altclip", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan", build_engine(weights, cfg, verbose=request.verbose, precision=precision)
+    )
     writer.add_json("runtime.json", runtime)
     writer.add_json(
         "image_input_limits.json", {"max_decoded_pixels": 16_000_000, "max_decode_bytes": 512 << 20}

@@ -6,7 +6,7 @@ _describe = family_support(
     pipeline_classes=("Cosmos2VideoToWorldPipeline",),
     tasks=("initial_image_text_to_video",),
     default_task="initial_image_text_to_video",
-    default_precision="fp32",
+    default_precision="bf16",
 )
 
 

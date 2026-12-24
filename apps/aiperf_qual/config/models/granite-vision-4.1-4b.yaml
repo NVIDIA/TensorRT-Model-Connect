@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  requirements: families/granite4_vision/requirements.txt
+
+# Granite 4 Vision's runtime accepts 384x384 RGB images with temperature=1.0 and top_k=1 (greedy).
+absolute:
+  - name: ocrbench
+    letterbox: {image: [384, 384]}
+    request: {temperature: 1.0, top_k: 1, top_p: 1.0}

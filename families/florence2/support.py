@@ -20,5 +20,5 @@ def describe(metadata):
         and vision.get("model_type") == "davit"
         and vision.get("depths") == [1, 1, 9, 1]
     ):
-        return FamilySupport(("images_text_to_text",), "images_text_to_text", "fp32")
+        return FamilySupport(("images_text_to_text",), "images_text_to_text", "fp16")
     return None

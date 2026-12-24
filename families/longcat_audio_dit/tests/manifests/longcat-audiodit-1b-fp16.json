@@ -1,0 +1,32 @@
+{
+  "name": "longcat-audiodit-1b-fp16",
+  "family": "longcat_audio_dit",
+  "task": "text_to_audio",
+  "hf_id": "ruixiangma/LongCat-AudioDiT-1B-Diffusers",
+  "hf_revision": "f4c063ea37f262ba5e6129ebd80095a6d6a9de4d",
+  "bundle": "longcat-audio-fp16.bundle",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "longcat-audio-fp16-unguided",
+      "prompt": "  A DOG \"BARKS\"  ",
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "seed": 7,
+      "max_absolute_error": 0.01,
+      "min_signal_to_noise_db": 28.0,
+      "premerge": true
+    },
+    {
+      "name": "longcat-audio-fp16-guided",
+      "prompt": "Soft rain falling on a window",
+      "num_steps": 3,
+      "guidance_scale": 4.0,
+      "seed": 13,
+      "max_absolute_error": 0.5,
+      "min_signal_to_noise_db": 10.0,
+      "premerge": true
+    }
+  ]
+}

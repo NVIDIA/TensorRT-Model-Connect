@@ -152,3 +152,26 @@ def test_invalid_vae_scaling_is_rejected(value):
     with pytest.raises(ValueError, match="scaling factor"):
         config._scaling_factor({"scaling_factor": value})
     assert config._scaling_factor({}) > 0
+
+
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
+def test_unsupported_precision_is_rejected_before_reading_weights(tmp_path, precision):
+    request = SimpleNamespace(
+        task="image_generation",
+        backend="trt",
+        dynamic_kv_cache=False,
+        precision=precision,
+        tensor_parallel_size=1,
+        context_parallel_size=1,
+        max_batch_size=1,
+        quantization=None,
+        fp32_layers=(),
+        max_sequence_length=None,
+        video_num_frames=None,
+        mtp_seq_len=None,
+        image_height=512,
+        image_width=512,
+        model_dir=tmp_path,
+    )
+    with pytest.raises(NotImplementedError, match="fp16 or fp32"):
+        model.build(request, None)

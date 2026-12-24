@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a strongly typed FP32 VidEoMT single-frame segmentation bundle."""
+"""Build a strongly typed VidEoMT single-frame segmentation bundle (fp16 or fp32)."""
 
 from __future__ import annotations
 
 from pathlib import Path
+
+import numpy as np
 
 from . import config as config_module
 from . import weights as weights_module
@@ -13,8 +15,14 @@ from .config import VideomtConfig
 
 _TASK = "image_to_semantic_segmentation"
 
+# Work type of the transformer and heads per build precision. fp16 (the default) keeps
+# float32 engine I/O, embeddings, layer-norm statistics and score composition (graph.py).
+_WORK_DTYPES = {"fp16": np.float16, "fp32": np.float32}
 
-def _build_engine(weights, config: VideomtConfig, *, verbose: bool) -> bytes:
+
+def _build_engine(
+    weights, config: VideomtConfig, *, verbose: bool, precision: str = "fp16"
+) -> bytes:
     import tensorrt as trt
 
     from .graph import build_network
@@ -26,7 +34,9 @@ def _build_engine(weights, config: VideomtConfig, *, verbose: bool) -> bytes:
         "pixel_values", trt.float32, (1, 3, config.image_size, config.image_size)
     )
     # Keep GraphBuilder alive until serialization finishes so every trt.Weights buffer stays valid.
-    graph_holder, scores = build_network(network, pixels, weights, config)
+    graph_holder, scores = build_network(
+        network, pixels, weights, config, work=_WORK_DTYPES[precision]
+    )
     scores.name = "semantic_scores"
     network.mark_output(scores)
 
@@ -49,10 +59,8 @@ def build(request, writer) -> None:
     if request.backend != "trt":
         raise ValueError("videomt supports only backend=trt")
     precision = str(request.precision).lower()
-    if precision != "fp32":
-        raise ValueError(
-            f"videomt builds the float32 checkpoint at fp32 only, got precision={precision}"
-        )
+    if precision not in _WORK_DTYPES:
+        raise ValueError(f"videomt builds fp16 or fp32, got precision={precision}")
     if request.quantization not in {None, "none"}:
         raise NotImplementedError("videomt does not support quantization")
     if request.fp32_layers:
@@ -84,7 +92,10 @@ def build(request, writer) -> None:
                 f"{name}={value} is not supported"
             )
     plan = _build_engine(
-        weights_module.load(model_dir, config), config, verbose=bool(request.verbose)
+        weights_module.load(model_dir, config),
+        config,
+        verbose=bool(request.verbose),
+        precision=precision,
     )
 
     writer.set_header(family="videomt", task=request.task, backend=request.backend)

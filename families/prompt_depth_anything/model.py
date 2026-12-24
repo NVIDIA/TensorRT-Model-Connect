@@ -47,18 +47,20 @@ def _require(tensors: dict, name: str) -> np.ndarray:
     return np.asarray(tensors[name], dtype=np.float32)
 
 
-def _project(network, x, tensors, name, work_np):
+def _project(network, x, tensors, name, work_np, quant=None):
+    """One backbone projection (checkpoint name without ``.weight``), FP8 if ``quant`` says."""
+    matmul = None if quant is None else quant.matmul(name)
+    weight = None if matmul is not None else _require(tensors, f"{name}.weight")
     return graph_ops.add_linear(
-        network,
-        x,
-        _require(tensors, f"{name}.weight"),
-        _require(tensors, f"{name}.bias"),
-        dtype=work_np,
+        network, x, weight, _require(tensors, f"{name}.bias"), dtype=work_np, matmul=matmul
     )
 
 
-def _backbone(network, image, tensors, cfg, work_np):
-    """DINOv2 ViT. Returns the hidden states at the configured tap layers."""
+def _backbone(network, image, tensors, cfg, work_np, quant=None):
+    """DINOv2 ViT. Returns the hidden states at the configured tap layers.
+
+    ``quant`` (a ``PromptDepthAnythingQuantContext``) routes its projections through FP8 Q/DQ.
+    """
     hidden = cfg["hidden_size"]
     heads = cfg["num_attention_heads"]
     head_dim = cfg["head_dim"]
@@ -67,6 +69,9 @@ def _backbone(network, image, tensors, cfg, work_np):
     eps = cfg["layer_norm_eps"]
     tokens = 1 + grid * grid
 
+    # The patch embedding, class token and position add stay float32 at every precision and
+    # the hidden state is rounded once, at the first layer's input (the dinov2 family measured
+    # fp16 embeddings as a large share of the fp16 error).
     conv = network.add_convolution_nd(
         image,
         hidden,
@@ -74,13 +79,13 @@ def _backbone(network, image, tensors, cfg, work_np):
         trt.Weights(
             np.ascontiguousarray(
                 _require(tensors, "backbone.embeddings.patch_embeddings.projection.weight"),
-                dtype=work_np,
+                dtype=np.float32,
             )
         ),
         trt.Weights(
             np.ascontiguousarray(
                 _require(tensors, "backbone.embeddings.patch_embeddings.projection.bias"),
-                dtype=work_np,
+                dtype=np.float32,
             )
         ),
     )
@@ -93,7 +98,7 @@ def _backbone(network, image, tensors, cfg, work_np):
         network,
         (1, 1, hidden),
         _require(tensors, "backbone.embeddings.cls_token").reshape(1, 1, hidden),
-        dtype=work_np,
+        dtype=np.float32,
     )
     sequence = network.add_concatenation([cls_token, flat.get_output(0)])
     sequence.axis = 1
@@ -126,8 +131,10 @@ def _backbone(network, image, tensors, cfg, work_np):
     states = graph_ops.add_sum(
         network,
         states,
-        graph_ops.add_constant(network, (1, tokens, hidden), position, dtype=work_np),
+        graph_ops.add_constant(network, (1, tokens, hidden), position, dtype=np.float32),
     )
+    if work_np != np.float32:
+        states = network.add_cast(states, trt.float16).get_output(0)
 
     scale = 1.0 / math.sqrt(head_dim)
     taps: dict[int, object] = {}
@@ -182,9 +189,9 @@ def _backbone(network, image, tensors, cfg, work_np):
             dtype=work_np,
         )
         inner = graph_ops.add_gelu(
-            network, _project(network, normed, tensors, f"{prefix}.mlp.fc1", work_np)
+            network, _project(network, normed, tensors, f"{prefix}.mlp.fc1", work_np, quant)
         )
-        outer = _project(network, inner, tensors, f"{prefix}.mlp.fc2", work_np)
+        outer = _project(network, inner, tensors, f"{prefix}.mlp.fc2", work_np, quant)
         outer = _layer_scale(network, outer, tensors, f"{prefix}.layer_scale2", work_np)
         states = graph_ops.add_sum(network, outer, residual)
 
@@ -373,15 +380,11 @@ def _head(network, fused, tensors, cfg, work_np):
     return graph_ops.add_sigmoid(network, hidden)
 
 
-def _build_network(network, tensors: dict, cfg: dict, work_np, work_trt):
+def _build_network(network, tensors: dict, cfg: dict, work_np, work_trt, quant=None):
     pixel_values = network.add_input(
         "pixel_values", trt.float32, (1, 3, cfg["image_size"], cfg["image_size"])
     )
-    image = pixel_values
-    if image.dtype != work_trt:
-        image = network.add_cast(image, work_trt).get_output(0)
-
-    taps = _backbone(network, image, tensors, cfg, work_np)
+    taps = _backbone(network, pixel_values, tensors, cfg, work_np, quant)
     features = _reassemble(network, taps, tensors, cfg, work_np)
 
     # Spatial size of each tap after its reassemble factor, needed because the
@@ -499,14 +502,32 @@ def resolve(root):
     return cfg, runtime
 
 
-def build_engine(tensors, cfg, *, verbose=False):
+# Work type per build precision. fp16 (the default) keeps float32 engine I/O, embeddings and
+# layer-norm statistics.
+_WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
+
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
+def build_engine(tensors, cfg, *, precision="fp16", verbose=False, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
-    _build_network(network, tensors, cfg, np.float32, trt.float32)
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if quant_ctx.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(
+            settings, "all_build_routes", ""
+        ):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            # The route is set only when this TensorRT build lists the knob.
+            settings.build_route = f"-{_DUAL_GEMM_KNOB}=off"
+    work_np, work_trt = _WORK_TYPES[precision]
+    _build_network(network, tensors, cfg, work_np, work_trt, quant_ctx)
     plan = builder.build_serialized_network(network, settings)
     if plan is None:
         raise RuntimeError("prompt_depth_anything engine build failed")
@@ -516,8 +537,13 @@ def build_engine(tensors, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "monocular_depth" or request.backend != "trt":
         raise ValueError("prompt_depth_anything supports monocular_depth on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("prompt_depth_anything supports unquantized fp32")
+    precision = str(request.precision).lower()
+    if precision not in _WORK_TYPES:
+        raise NotImplementedError(f"prompt_depth_anything builds fp16 or fp32, got {precision}")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"prompt_depth_anything supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("prompt_depth_anything does not support dynamic_kv_cache")
     if (
@@ -543,5 +569,17 @@ def build(request, writer):
     if _count_encoder_layers(tensors) != cfg["num_hidden_layers"]:
         raise ValueError("prompt_depth_anything checkpoint encoder depth disagrees with metadata")
     writer.set_header(family="prompt_depth_anything", task=request.task, backend=request.backend)
-    writer.add_bytes("engine.plan", build_engine(tensors, cfg, verbose=request.verbose))
+    # fp8: the backbone projections are quantized from the original checkpoint, one at a time,
+    # with the stored activation scales. FP8 weights are never stored.
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import quantize_prompt_depth_anything
+
+        quant_ctx = quantize_prompt_depth_anything(tensors, cfg, "fp8")
+    writer.add_bytes(
+        "engine.plan",
+        build_engine(
+            tensors, cfg, precision=precision, verbose=request.verbose, quant_ctx=quant_ctx
+        ),
+    )
     writer.add_json("runtime.json", runtime)

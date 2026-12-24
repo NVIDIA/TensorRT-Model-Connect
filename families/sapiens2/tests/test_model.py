@@ -6,10 +6,10 @@ from families.sapiens2.model import Graph, build
 
 
 def test_profile_rejections(tmp_path):
-    with pytest.raises(ValueError, match="FP32"):
+    with pytest.raises(ValueError, match="fp16 or FP32"):
         build(
             BuildRequest(
-                tmp_path, tmp_path / "test.bundle", "sapiens2", "keypoint_detection", "fp16"
+                tmp_path, tmp_path / "test.bundle", "sapiens2", "keypoint_detection", "bf16"
             ),
             None,
         )

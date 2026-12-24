@@ -6,10 +6,9 @@
 Builds ``OneFormerForUniversalSegmentation`` checkpoints with a Swin backbone,
 for example ``shi-labs/oneformer_cityscapes_swin_large``, as one TensorRT
 engine for the ``image_to_semantic_segmentation`` Task: batch 1, dynamic image
-height and width, fp32 with TF32 disabled. The engine is conditioned on the
-semantic task prompt and returns the stride-4 semantic score map; the runtime
-preprocesses the image and resizes the scores to it. An fp16 engine is not
-offered: it loses Swin-L stage-3 accuracy (see the family README).
+height and width, fp16 (the default) or fp32 with TF32 disabled. The engine is
+conditioned on the semantic task prompt and returns the stride-4 semantic score
+map; the runtime preprocesses the image and resizes the scores to it.
 """
 
 from __future__ import annotations
@@ -51,12 +50,20 @@ def task_token_ids(model_dir: Path, length: int) -> list[int]:
     return ids
 
 
-def build_network(network, config: OneFormerConfig, weights, task_ids, debug=()):
-    """Populate ``network``; ``debug`` names extra outputs used by the family's parity checks."""
-    g = Graph(network)
+PRECISIONS = {"fp16": trt.float16, "fp32": trt.float32}
+
+
+def build_network(
+    network, config: OneFormerConfig, weights, task_ids, debug=(), precision: str = "fp32"
+):
+    """Populate ``network``; ``debug`` names extra outputs used by the family's parity checks.
+
+    The input and every output stay float32 whatever the work type ``precision``.
+    """
+    g = Graph(network, PRECISIONS[precision])
     pixels = network.add_input(INPUT, trt.float32, (1, 3, -1, -1))
     dim_t = sine_dim_t(config.hidden_dim // 2)
-    features = build_swin(g, pixels, weights, config.swin)
+    features = build_swin(g, g.to_work(pixels), weights, config.swin)
     levels, mask_features = build_pixel_decoder(g, features, weights, config, dim_t)
     logits, masks = build_transformer(g, levels, mask_features, task_ids, weights, config, dim_t)
     outputs = {OUTPUT: semantic_scores(g, logits, masks, config)}
@@ -70,7 +77,7 @@ def build_network(network, config: OneFormerConfig, weights, task_ids, debug=())
     )
     available.update({f"pixel_decoder_level{index}": level for index, level in enumerate(levels)})
     for name in debug:
-        outputs[name] = available[name]
+        outputs[name] = g.cast(available[name], trt.float32)
     for name, tensor in outputs.items():
         tensor.name = name
         network.mark_output(tensor)
@@ -89,11 +96,12 @@ def build_engine(
     max_width: int,
     verbose: bool = False,
     debug=(),
+    precision: str = "fp32",
 ) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    graph = build_network(network, config, weights, task_ids, debug)
+    graph = build_network(network, config, weights, task_ids, debug, precision)
     trt_config = builder.create_builder_config()
     trt_config.builder_optimization_level = 3
     trt_config.clear_flag(trt.BuilderFlag.TF32)
@@ -110,7 +118,7 @@ def build_engine(
     trt_config.add_optimization_profile(profile)
     if verbose:
         print(
-            f"[trtmc build] oneformer: fp32, image {MIN_IMAGE_SIDE}..{max_height} x "
+            f"[trtmc build] oneformer: {precision}, image {MIN_IMAGE_SIDE}..{max_height} x "
             f"{MIN_IMAGE_SIDE}..{max_width}, opt {opt[2]}x{opt[3]}",
             file=sys.stderr,
         )
@@ -139,8 +147,9 @@ def build(request, writer) -> None:
         raise ValueError(f"oneformer supports only task={TASK}")
     if request.backend != "trt":
         raise ValueError("oneformer supports only backend=trt")
-    if str(request.precision).lower() != "fp32":
-        raise ValueError(f"oneformer supports only precision fp32, got {request.precision!r}")
+    precision = str(request.precision).lower()
+    if precision not in PRECISIONS:
+        raise ValueError(f"oneformer supports precision fp16 or fp32, got {request.precision!r}")
     if request.max_sequence_length not in {None, 1}:
         raise NotImplementedError("oneformer supports only max_sequence_length=1")
     if request.max_batch_size != 1:
@@ -178,6 +187,7 @@ def build(request, writer) -> None:
         max_height=max_height,
         max_width=max_width,
         verbose=bool(request.verbose),
+        precision=precision,
     )
     writer.set_header(family="oneformer", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

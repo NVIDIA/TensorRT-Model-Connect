@@ -17,10 +17,14 @@ def build(request, writer):
         raise NotImplementedError("unlimited_ocr does not support dynamic_kv_cache")
     if (request.max_batch_size != 1 or request.tensor_parallel_size != 1
             or request.context_parallel_size != 1
-            or request.quantization not in (None, "none") or request.fp32_layers
+            or request.quantization not in (None, "none", "fp8") or request.fp32_layers
             or request.image_height or request.image_width or request.video_num_frames
             or request.mtp_seq_len):
-        raise ValueError("Unlimited-OCR requires single-request fixed-capacity unquantized inference")
+        raise ValueError(
+            "Unlimited-OCR requires single-request fixed-capacity inference, "
+            "unquantized or quantization=fp8"
+        )
+    fp8 = request.quantization == "fp8"
 
     import ml_dtypes  # noqa: F401  # Register BF16 storage with NumPy.
     import torch
@@ -41,6 +45,9 @@ def build(request, writer):
         path, local_files_only=True, trust_remote_code=False, dtype=torch.float32,
         attn_implementation="eager", output_loading_info=True,
     )
+    if fp8 and (getattr(checkpoint.config, "quantization_config", None)
+                or (path / "hf_quant_config.json").is_file()):
+        raise ValueError("Unlimited-OCR fp8 quantizes the original bf16 checkpoint itself")
     if loading["missing_keys"] or loading["mismatched_keys"]:
         raise ValueError(f"Unlimited-OCR checkpoint is incomplete: {loading}")
     config = checkpoint.config.text_config
@@ -86,7 +93,7 @@ def build(request, writer):
     gc.collect()
     with safe_open(path / next(iter(shards)), framework="np") as weights:
         with writer.open_section("decoder.plan") as output:
-            write_plan(output, weights, config, max_length, request.verbose)
+            write_plan(output, weights, config, max_length, request.verbose, fp8=fp8)
         for name, key in (
             ("embedding.bin", "model.embed_tokens.weight"),
             ("newline.bin", "model.image_newline"),

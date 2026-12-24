@@ -16,11 +16,12 @@ from . import config as c
 
 
 class Graph:
-    def __init__(self, network, weights, dtype=np.float32):
+    def __init__(self, network, weights, dtype=np.float32, quant=None):
         self.network = network
         self.weights = weights
         self.constants = []
         self.dtype = dtype
+        self.quant = quant
 
     def constant(self, data, dtype=None):
         array = np.ascontiguousarray(data, dtype=self.dtype if dtype is None else dtype)
@@ -75,9 +76,13 @@ class Graph:
             left, trt.MatrixOperation.NONE, right, right_op).get_output(0)
 
     def linear(self, value, name, *, bias=True, transpose=True):
-        matrix_name = name + ".weight" if transpose else name
-        matrix = self.constant(self.weights[matrix_name][None])
-        result = self.matmul(value, matrix, transpose=transpose)
+        matmul = self.quant.matmul(name) if self.quant is not None and transpose else None
+        if matmul is not None:
+            result = matmul(self.network, value)
+        else:
+            matrix_name = name + ".weight" if transpose else name
+            matrix = self.constant(self.weights[matrix_name][None])
+            result = self.matmul(value, matrix, transpose=transpose)
         if bias:
             result = self.add(result, self.constant(self.weights[name + ".bias"][None, None]))
         return result
@@ -231,7 +236,10 @@ def _score(graph):
     graph.output(graph.shuffle(logit, (1,)), "logit")
 
 
-def build_plan(weights, *, video, verbose, precision="fp32"):
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
+def build_plan(weights, *, video, verbose, precision="fp32", quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -239,7 +247,14 @@ def build_plan(weights, *, video, verbose, precision="fp32"):
     options.builder_optimization_level = 3
     if precision == "fp32":
         options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights, np.float16 if precision == "fp16" else np.float32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if quant.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(options, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            # The route is set only when this TensorRT build lists the knob.
+            options.build_route = f"-{_DUAL_GEMM_KNOB}=off"
+    graph = Graph(network, weights, np.float16 if precision == "fp16" else np.float32, quant)
     (_video if video else _score)(graph)
     plan = builder.build_serialized_network(network, options)
     if plan is None:

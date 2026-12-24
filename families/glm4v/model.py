@@ -10,6 +10,7 @@ from safetensors import safe_open
 import tensorrt as trt
 
 from .graph import Graph
+from .quantization import QUANTIZATIONS, text_quantization
 
 
 def coordinates(side, merge):
@@ -65,6 +66,7 @@ def vision(g, config, size, debug):
     pixels = g.n.add_input(
         "pixel_values", trt.float32, (count, c.get("in_channels", 3) * temporal * patch * patch)
     )
+    pixels = g.cast(pixels, g.work)
     w = g.weight(p + ".patch_embed.proj.weight").reshape(h, -1)
     x = g.n.add_matrix_multiply(
         pixels, trt.MatrixOperation.NONE, g.constant(w), trt.MatrixOperation.TRANSPOSE
@@ -133,7 +135,7 @@ def text(g, config, capacity, size, debug):
     ids = g.n.add_input("input_ids", trt.int32, (1, capacity))
     indices = g.n.add_input("image_indices", trt.int32, (1, capacity))
     position_ids = g.n.add_input("position_ids", trt.int32, (3, capacity))
-    features = g.n.add_input("image_features", trt.float32, (1, count, h))
+    features = g.cast(g.n.add_input("image_features", trt.float32, (1, count, h)), g.work)
     last = g.n.add_input("last_index", trt.int32, (1,))
     embedded = g.n.add_gather(g.constant(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(
         0
@@ -169,7 +171,7 @@ def text(g, config, capacity, size, debug):
         return g.reshape(values, (1, capacity, 1, rot))
 
     cos, sin = interleave(cos_parts), interleave(sin_parts)
-    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
+    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1), None)
 
     def rotate(q, n_heads):
         q = g.reshape(q, (1, capacity, n_heads, dim))
@@ -187,18 +189,20 @@ def text(g, config, capacity, size, debug):
 
     for i in range(c["num_hidden_layers"]):
         b = f"{p}.layers.{i}"
+        key = f"layer.{i}."
         normed = g.rms(x, b + ".input_layernorm", c["rms_norm_eps"])
-        q = rotate(g.linear(normed, b + ".self_attn.q_proj"), heads)
-        k = rotate(g.linear(normed, b + ".self_attn.k_proj"), kv)
-        v = g.linear(normed, b + ".self_attn.v_proj")
-        y = g.linear(g.attention(q, k, v, heads, kv, dim, causal), b + ".self_attn.o_proj", False)
+        q = rotate(g.linear(normed, b + ".self_attn.q_proj", key=key + "w_q"), heads)
+        k = rotate(g.linear(normed, b + ".self_attn.k_proj", key=key + "w_k"), kv)
+        v = g.linear(normed, b + ".self_attn.v_proj", key=key + "w_v")
+        y = g.attention(q, k, v, heads, kv, dim, causal)
+        y = g.linear(y, b + ".self_attn.o_proj", False, key + "w_o")
         x = g.add(x, g.rms(y, b + ".post_self_attn_layernorm", c["rms_norm_eps"]))
         y = g.rms(x, b + ".post_attention_layernorm", c["rms_norm_eps"])
-        gate_up = g.linear(y, b + ".mlp.gate_up_proj", False)
+        gate_up = g.linear(y, b + ".mlp.gate_up_proj", False, key + "w_gate_up")
         inter = c["intermediate_size"]
         gate = g.slice(gate_up, (0, 0, 0), (1, capacity, inter))
         up = g.slice(gate_up, (0, 0, inter), (1, capacity, inter))
-        y = g.linear(g.mul(g.silu(gate), up), b + ".mlp.down_proj", False)
+        y = g.linear(g.mul(g.silu(gate), up), b + ".mlp.down_proj", False, key + "w_down")
         x = g.add(x, g.rms(y, b + ".post_mlp_layernorm", c["rms_norm_eps"]))
         if debug:
             g.output(x, f"text_layer_{i}")
@@ -207,17 +211,30 @@ def text(g, config, capacity, size, debug):
     g.output(g.linear(x, "lm_head", False), "logits")
 
 
-def compile_engine(weights, config, capacity, size, mode, verbose=False, debug=False):
+def compile_engine(
+    weights,
+    config,
+    capacity,
+    size,
+    mode,
+    verbose=False,
+    debug=False,
+    precision="fp32",
+    quant=None,
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights)
+    # The graph keeps the constant buffers alive until the plan is serialized.
+    graph = Graph(network, weights, precision, quant if mode == "text" else None)
     if mode == "vision":
         vision(graph, config, size, debug)
     elif mode == "text":
+        if quant is not None:
+            quant.configure(options)
         text(graph, config, capacity, size, debug)
     else:
         raise ValueError("glm4v unknown engine")
@@ -267,9 +284,9 @@ def build(request, writer):
     if (
         request.task != "images_text_to_text"
         or request.backend not in {"trt", "trt_rtx"}
-        or request.precision != "fp32"
+        or request.precision not in {"bf16", "fp32"}
     ):
-        raise ValueError("glm4v supports FP32 images_text_to_text on TensorRT")
+        raise ValueError("glm4v supports bf16 and FP32 images_text_to_text on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -277,12 +294,16 @@ def build(request, writer):
     ):
         raise ValueError("glm4v supports batch one without parallel sharding")
     if (
-        request.quantization not in {None, "none"}
-        or request.fp32_layers
+        request.fp32_layers
         or request.mtp_seq_len is not None
         or request.video_num_frames is not None
     ):
-        raise ValueError("glm4v does not support quantization, mixed precision, MTP or video")
+        raise ValueError("glm4v does not support mixed precision, MTP or video")
+    quantization = None if request.quantization in {None, "none"} else request.quantization
+    if quantization not in {None, *QUANTIZATIONS}:
+        raise ValueError(f"glm4v quantization must be none or fp8, not {quantization!r}")
+    if quantization is not None and request.precision != "bf16":
+        raise ValueError("glm4v quantization requires --precision bf16")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("glm4v does not support max_prefill_tokens")
     if request.image_height not in {None, 224} or request.image_width not in {None, 224}:
@@ -322,13 +343,24 @@ def build(request, writer):
     if processor.get("resample", 3) != 3 or processor.get("rescale_factor", 1 / 255) != 1 / 255:
         raise ValueError("glm4v unsupported resize or rescaling")
     weights = load_weights(root)
+    quant = None
+    if quantization is not None:
+        norm = weights["model.language_model.norm.weight"]
+        quant = text_quantization(config, norm, quantization)
     writer.set_header(family="glm4v", task=request.task, backend=request.backend)
-    writer.add_bytes(
-        "vision.plan", compile_engine(weights, config, 256, 224, "vision", request.verbose)
-    )
-    writer.add_bytes(
-        "text.plan", compile_engine(weights, config, 256, 224, "text", request.verbose)
-    )
+    for mode in ("vision", "text"):
+        plan = compile_engine(
+            weights,
+            config,
+            256,
+            224,
+            mode,
+            request.verbose,
+            precision=request.precision,
+            quant=quant if mode == "text" else None,
+        )
+        writer.add_bytes(f"{mode}.plan", plan)
+        del plan
     writer.add_json("tokenizer.json", runtime_tokenizer(root))
     writer.add_json(
         "runtime.json",

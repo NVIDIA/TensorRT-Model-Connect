@@ -15,7 +15,8 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/timesfm-2.5-200m.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+MANIFEST = MANIFESTS[0]
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +33,8 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"timesfm2_5", MANIFEST["name"], case["name"]}):
+    for manifest, case in [(manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]]:
+        if model_filters and not model_filters.intersection({"timesfm2_5", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -82,7 +83,8 @@ def _reference(model_dir, series, capacity):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    manifest, case = next((manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]
+                          if case["name"] == case_name)
     import numpy as np
     from families.timesfm2_5.tests.math_check import check_forecast_graph
 
@@ -99,21 +101,22 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     consumer = native_build / "timesfm2_5_e2e"
     assert consumer.is_file()
     series = _series()
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case,
+    record_evidence("inputs", {"manifest": manifest, "case": case,
                               "series": [values.tolist() for values in series]})
-    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
-                                    "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest["hf_id"],
+                                    "hf_revision": manifest["hf_revision"]})
     with evidence_stage("reference"):
-        expected = _reference(model_dir, series, MANIFEST["max_sequence_length"])
+        expected = _reference(model_dir, series, manifest["max_sequence_length"])
     assert expected[0]["values"] != expected[1]["values"]
     np.testing.assert_allclose(expected[2]["values"], 0, atol=1e-6, rtol=0)
     np.testing.assert_allclose(expected[3]["values"], 7, atol=1e-6, rtol=0)
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
-                           MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(model_dir, bundle, manifest["family"], manifest["task"],
+                           manifest["precision"], max_sequence_length=manifest["max_sequence_length"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           quantization=manifest.get("quantization")))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps([{"values": values.tolist(), "explicit_observed": i == 1}
                                    for i, values in enumerate(series)]))
@@ -125,8 +128,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     record_evidence("native", actual)
     with evidence_stage("compare"):
         assert len(actual) == len(expected)
+        # FP32 bundles bound the absolute error; fp16 and FP8 bundles bound the error of each
+        # series relative to max(1, its largest reference value).
+        relative = "max_relative_error" in case
+        error = 0.0
         for native, reference in zip(actual, expected):
             assert native["shape"] == reference["shape"]
             assert len(native["values"]) == reference["shape"][0]
-            np.testing.assert_allclose(native["values"], reference["values"], atol=case["max_abs_error"], rtol=0)
+            delta = float(np.max(np.abs(np.subtract(native["values"], reference["values"]))))
+            if relative:
+                delta /= max(1.0, float(np.max(np.abs(reference["values"]))))
+            error = max(error, delta)
+        bound = case["max_relative_error"] if relative else case["max_abs_error"]
+        print(f"TimesFM 2.5 forecast parity: {'relative' if relative else 'absolute'} error {error:.4g} (bound {bound})")
+        assert error <= bound
         assert actual[0] == actual[-1]

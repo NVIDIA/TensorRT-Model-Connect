@@ -1,0 +1,34 @@
+{
+  "name": "glm4.1v-9b-thinking-bf16",
+  "hf_id": "zai-org/GLM-4.1V-9B-Thinking",
+  "hf_revision": "3c1471e51dc811b589d4d12b1c1c7c1c941267c2",
+  "family": "glm4v",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "image_height": 224,
+  "image_width": 224,
+  "trust_remote_code": false,
+  "bundle": "glm4.1v-9b-thinking-bf16.bundle",
+  "testcases": [
+    {
+      "name": "glm4.1v-9b-thinking-bf16",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "use_chat_template": true,
+      "image_path": "data/checker.png",
+      "prompt": "Describe this image in one sentence.",
+      "logit_margin": 1.0,
+      "vision_cosine_min": 0.998,
+      "teacher_forced_kl_mean": 0.002,
+      "prompts": [
+        "Describe this image in one sentence.",
+        "Describe this image in one sentence.",
+        "What colors are visible?",
+        "Describe this image in one sentence."
+      ]
+    }
+  ]
+}

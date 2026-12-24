@@ -1,10 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned Nanbeige4.3-3B text continuation E2E through the C/C++ SDKs and native CLI."""
+"""Pinned Nanbeige4.3-3B text continuation E2E through the C/C++ SDKs and native CLI.
+
+The BF16 bundle must reproduce the Transformers BF16 greedy tokens exactly. The
+FP8 bundle (``quantization`` in its manifest) must give the expected answer;
+Transformers BF16, forced through the native tokens, must rank each of them
+within ``near_tie_logit_tolerance`` of its top logit; and the bundle's engine,
+teacher-forced along a Transformers greedy continuation, must stay within
+``teacher_forced_kl_mean`` (``thresholds/<case>.json``).
+"""
 
 import json
 import os
+import struct
 import subprocess
 from pathlib import Path
 
@@ -16,6 +25,8 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/nanbeige4.3-3b.json").read_text(encoding="utf-8"))
 CASE = MANIFEST["testcases"][0]
+FP8_MANIFEST = json.loads((ROOT / "manifests/nanbeige4.3-3b-fp8.json").read_text(encoding="utf-8"))
+FP8_CASES = {case["name"]: case for case in FP8_MANIFEST["testcases"]}
 
 
 def _collected_other_e2e_cases(items, case_name: str) -> set[str]:
@@ -32,7 +43,7 @@ def _collected_other_e2e_cases(items, case_name: str) -> set[str]:
     return cases
 
 
-def _require_selected(case_name: str, request) -> None:
+def _require_selected(case_name: str, request, manifest: dict = MANIFEST) -> None:
     config = request.config
     testcase_filters = {
         item.strip()
@@ -55,7 +66,7 @@ def _require_selected(case_name: str, request) -> None:
         )
     if not model_filters and not testcase_filters and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("Nanbeige E2E has no explicit selection")
-    own_ids = {MANIFEST["family"], MANIFEST["name"], case_name}
+    own_ids = {manifest["family"], manifest["name"], case_name}
     if model_filters and not model_filters & own_ids:
         pytest.skip(f"{case_name} was not selected")
     if testcase_filters and case_name not in testcase_filters:
@@ -165,12 +176,21 @@ def _answer_before_eos(raw_tok, token_ids: list[int], eos_id: int) -> str | None
 
 
 def _reference(
-    directory: Path, prompts: list[str], count: int
-) -> tuple[list[tuple[list[int], str, list[int]]], int]:
+    directory: Path,
+    prompts: list[str],
+    count: int,
+    forced: list[list[int]] | None = None,
+    teacher: tuple[str, int] | None = None,
+) -> tuple[list[tuple[list[int], str, list[int]]], int, dict]:
     """Independent BF16 eager PyTorch reference using upstream Transformers Llama layers.
 
     Loads only checkpoint data (config.json, tokenizer.json, and safetensors weight shards)
     without executing checkpoint-supplied Python (trust_remote_code=False).
+
+    For quantized cases, ``forced`` (native ids per prompt) adds their logit gaps
+    (top logit minus the logit of each forced token, the model forced through the
+    preceding ones), and ``teacher`` (prompt text, token count) adds a greedy
+    continuation of that length (EOS suppressed) with its log-probabilities.
     """
     import gc
 
@@ -288,7 +308,56 @@ def _reference(
                 )
                 assert text == raw_tok.decode(ids, skip_special_tokens=True)
                 results.append((ids, text, prompt_ids))
-        return results, eos_id
+
+            def full_logits(token_ids: list[int], reference=model):
+                hidden = reference.model.embed_tokens(torch.tensor([token_ids], device="cuda"))
+                cache_position = torch.arange(len(token_ids), device="cuda")
+                position_ids = cache_position.unsqueeze(0)
+                causal_mask = create_causal_mask(
+                    config=llama_cfg,
+                    inputs_embeds=hidden,
+                    attention_mask=None,
+                    cache_position=cache_position,
+                    past_key_values=None,
+                    position_ids=position_ids,
+                )
+                position_embeddings = reference.model.rotary_emb(hidden, position_ids=position_ids)
+                for loop_idx in range(num_loops):
+                    for layer in reference.model.layers:
+                        hidden = layer(
+                            hidden,
+                            attention_mask=causal_mask,
+                            position_embeddings=position_embeddings,
+                            position_ids=position_ids,
+                        )
+                    if not skip_loop_final_norm or loop_idx + 1 == num_loops:
+                        hidden = reference.model.norm(hidden)
+                return _mask_padding_logits(reference.lm_head(hidden[0]).float(), tok_vocab)
+
+            extras: dict = {}
+            if forced is not None:
+                extras["gaps"] = []
+                for (_, _, prompt_ids), native in zip(results, forced, strict=True):
+                    start = len(prompt_ids) - 1
+                    logits = full_logits(prompt_ids + native)[start : start + len(native)]
+                    chosen = logits.gather(1, torch.tensor(native, device="cuda")[:, None])[:, 0]
+                    extras["gaps"].append((logits.max(-1).values - chosen).tolist())
+            if teacher is not None:
+                text, tf_count = teacher
+                prompt_ids = raw_tok.encode(text, add_special_tokens=True).ids
+                tokens: list[int] = []
+                for _ in range(tf_count):
+                    logits = full_logits(prompt_ids + tokens)[-1]
+                    logits[eos_id] = float("-inf")
+                    tokens.append(int(torch.argmax(logits).item()))
+                start = len(prompt_ids) - 1
+                logits = full_logits(prompt_ids + tokens)[start : start + tf_count]
+                extras["teacher_forced"] = {
+                    "prompt_ids": prompt_ids,
+                    "tokens": tokens,
+                    "log_probs": torch.log_softmax(logits, -1).cpu(),
+                }
+        return results, eos_id, extras
     finally:
         del state_dict, model
         gc.collect()
@@ -406,6 +475,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
                 (long_ref_ids, long_ref_text, long_prompt_ids),
             ),
             eos_id,
+            _,
         ) = _reference(directory, [prompt, long_prompt], case["max_new_tokens"])
         assert len(long_prompt_ids) > PREFILL_CHUNK, (
             f"long_prompt must exceed PREFILL_CHUNK ({PREFILL_CHUNK}), got {len(long_prompt_ids)}"
@@ -891,3 +961,230 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         )
         assert native_cpp_long["token_ids"] == long_ref_ids
         assert native_cpp_long["text"] == long_ref_text
+
+
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_kl(bundle: Path, reference: dict, tokenizer_vocab: int) -> float:
+    """Mean KL(Transformers BF16 || engine) along the teacher-forced continuation.
+
+    The bundle's engine runs like the native runtime: profile 0 prefills the
+    prompt in chunks, profile 1 decodes one row, the KV caches are updated in
+    place and attention reads the valid rows rounded up to 32.
+    """
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(
+        _read_section(bundle, "engine.plan")
+    )
+    stream = torch.cuda.Stream()
+    contexts = []
+    for profile in (0, 1):
+        context = engine.create_execution_context()
+        context.set_optimization_profile_async(profile, stream.cuda_stream)
+        contexts.append(context)
+    capacity = config["capacity"]
+    kv_shape = (1, config["kv_heads"], capacity, config["head_dim"])
+    caches = {
+        f"{kind}_{layer}": torch.zeros(kv_shape, dtype=torch.bfloat16, device="cuda")
+        for layer in range(config["kv_layers"])
+        for kind in ("k", "v")
+    }
+    logits = torch.empty(1, config["vocab_size"], dtype=torch.float32, device="cuda")
+    length = 0
+
+    def step(ids: list[int], profile: int):
+        nonlocal length
+        valid = length + len(ids)
+        tensors = {
+            "token_id": torch.tensor(ids, dtype=torch.int32, device="cuda"),
+            "position_id": torch.arange(length, valid, dtype=torch.int32, device="cuda"),
+            "cache_write_indices": torch.tensor([length], dtype=torch.int32, device="cuda"),
+            "key_value_lengths": torch.tensor([valid], dtype=torch.int32, device="cuda"),
+            "key_positions": torch.arange(
+                min((valid + 31) // 32 * 32, capacity), dtype=torch.int32, device="cuda"
+            ),
+            "logits": logits,
+        }
+        for name, cache in caches.items():
+            tensors[f"cache_{name}"] = tensors[f"present_{name}"] = cache
+        context = contexts[profile]
+        for name in ("token_id", "position_id", "key_positions"):
+            context.set_input_shape(name, tuple(tensors[name].shape))
+        for name, tensor in tensors.items():
+            context.set_tensor_address(name, tensor.data_ptr())
+        stream.wait_stream(torch.cuda.current_stream())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        length = valid
+        return _mask_padding_logits(logits[0].clone(), tokenizer_vocab)
+
+    prompt, tokens = reference["prompt_ids"], reference["tokens"]
+    for start in range(0, len(prompt), config["chunk"]):
+        rows = [step(prompt[start : start + config["chunk"]], 0)]
+    for token in tokens[:-1]:
+        rows.append(step([token], 1))
+    actual = torch.log_softmax(torch.stack(rows), -1)
+    expected = reference["log_probs"].cuda()
+    assert torch.isfinite(actual[:, :tokenizer_vocab]).all()
+    terms = expected.exp() * (expected - actual)
+    return float(terms[:, :tokenizer_vocab].sum(-1).mean())
+
+
+def _chat_prompt(question: str) -> str:
+    """``question`` in the layout of the fixture prompts (BOS is added by the tokenizer)."""
+    return f"user\n{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+@pytest.mark.parametrize("case_name", sorted(FP8_CASES))
+def test_quantized_e2e(case_name: str, request, tmp_path: Path) -> None:
+    _require_selected(case_name, request, FP8_MANIFEST)
+    case = FP8_CASES[case_name]
+
+    import torch
+    from tokenizers import Tokenizer
+
+    from tensorrt_model_connect import BuildRequest, build
+
+    assert FP8_MANIFEST["trust_remote_code"] is False
+    assert (FP8_MANIFEST["hf_id"], FP8_MANIFEST["hf_revision"]) == (
+        MANIFEST["hf_id"],
+        MANIFEST["hf_revision"],
+    )
+    assert torch.cuda.is_available(), "selected Nanbeige E2E requires CUDA"
+    build_dir = _native_dir()
+    runtime = Path(os.environ.get("TRTMC_RUNTIME_ROOT", "")).resolve()
+    assert (runtime / "libtrtmc_model_nanbeige.so").is_file()
+    consumer_cpp = (build_dir / "test_nanbeige_sdk_cpp").resolve()
+    assert consumer_cpp.is_file(), f"Build test_nanbeige_sdk_cpp target: {consumer_cpp}"
+
+    with evidence_stage("checkpoint"):
+        directory = _resolve_checkpoint()
+    record_evidence(
+        "checkpoint", {"id": FP8_MANIFEST["hf_id"], "revision": FP8_MANIFEST["hf_revision"]}
+    )
+    fixture = json.loads((ROOT / "data" / case["input_fixture"]).read_text(encoding="utf-8"))
+    prompts = [fixture["prompt"], fixture["long_prompt"]]
+    expected_answer = fixture["expected_answer"]
+    record_evidence(
+        "inputs",
+        {
+            "prompt": prompts[0],
+            "long_prompt": prompts[1],
+            "teacher_forced_prompt": case["teacher_forced_prompt"],
+            "teacher_forced_tokens": case["teacher_forced_tokens"],
+        },
+    )
+
+    bundle = tmp_path / FP8_MANIFEST["bundle"]
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                model_dir=directory,
+                output_path=bundle,
+                family=FP8_MANIFEST["family"],
+                task=FP8_MANIFEST["task"],
+                precision=FP8_MANIFEST["precision"],
+                quantization=FP8_MANIFEST["quantization"],
+                max_sequence_length=FP8_MANIFEST["max_sequence_length"],
+                tensor_parallel_size=FP8_MANIFEST["tensor_parallel_size"],
+            )
+        )
+    with evidence_stage("runtime"):
+        natives = []
+        for prompt in prompts:
+            command = [
+                str(consumer_cpp),
+                str(bundle),
+                str(runtime),
+                "text",
+                prompt,
+                f"max_new_tokens={case['max_new_tokens']}",
+            ]
+            natives.append(_run_json(command))
+            record_evidence("commands", {"argv": command})
+    with evidence_stage("reference"):
+        results, eos_id, extras = _reference(
+            directory,
+            prompts,
+            case["max_new_tokens"],
+            forced=[native["token_ids"] for native in natives],
+            teacher=(_chat_prompt(case["teacher_forced_prompt"]), case["teacher_forced_tokens"]),
+        )
+    raw_tok = Tokenizer.from_file(str(directory / "tokenizer.json"))
+    with evidence_stage("compare"):
+        kl = _engine_kl(bundle, extras["teacher_forced"], raw_tok.get_vocab_size())
+    thresholds = json.loads(
+        (ROOT / "thresholds" / f"{case_name}.json").read_text(encoding="utf-8")
+    )["threshold_overrides"]
+    gaps = [gap for case_gaps in extras["gaps"] for gap in case_gaps]
+    largest_gap = max(gaps) if gaps else float("inf")
+    answers = [_answer_before_eos(raw_tok, native["token_ids"], eos_id) for native in natives]
+    answered = int(all(answer == expected_answer for answer in answers))
+    record_evidence("native", {"short": natives[0], "long": natives[1]})
+    record_evidence(
+        "reference",
+        {"mode": "hf_transformers", "token_ids": [ids for ids, _, _ in results]},
+    )
+    record_evidence("teacher_forced", {"kl_mean": kl, "gaps": extras["gaps"]})
+    native_path = tmp_path / "native_fp8.json"
+    reference_path = tmp_path / "reference_bf16.json"
+    native_path.write_text(json.dumps(natives, ensure_ascii=False), encoding="utf-8")
+    reference_path.write_text(
+        json.dumps([{"token_ids": ids, "text": text} for ids, text, _ in results]),
+        encoding="utf-8",
+    )
+    scope = "independent_reference"
+    checks = (
+        ("expected_answer", "Short and multi-chunk prompts answer the question", answered, "==", 1),
+        (
+            "largest_gap",
+            "Largest BF16 logit gap of a native token",
+            largest_gap,
+            "<=",
+            thresholds["near_tie_logit_tolerance"],
+        ),
+        (
+            "teacher_forced_kl",
+            "Engine KL to BF16 on a teacher-forced continuation",
+            kl,
+            "<=",
+            thresholds["teacher_forced_kl_mean"],
+        ),
+    )
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "FP8 C++ SDK greedy continuation against Transformers BF16 (Nanbeige4.3-3B)",
+            "scope": scope,
+            "enforced": True,
+            "native": native_path,
+            "reference": reference_path,
+            "checks": [
+                {
+                    "name": name,
+                    "label": label,
+                    "scope": scope,
+                    "actual": actual,
+                    "operator": operator,
+                    "expected": expected,
+                    "passed": actual == expected if operator == "==" else actual <= expected,
+                }
+                for name, label, actual, operator, expected in checks
+            ],
+        },
+    )
+    with evidence_stage("comparison"):
+        assert answered, {"answers": answers, "expected": expected_answer}
+        assert gaps and largest_gap <= thresholds["near_tie_logit_tolerance"], {"gaps": gaps}
+        assert kl <= thresholds["teacher_forced_kl_mean"], {"teacher_forced_kl_mean": kl}

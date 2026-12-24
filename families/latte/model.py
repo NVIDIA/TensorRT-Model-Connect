@@ -11,8 +11,11 @@ from types import SimpleNamespace
 
 from .checkpoint import TEXT_ENCODER, Weights, validate_checkpoint
 
+# The first entry is the default precision; FP32 builds the original all-FP32 engines.
+PRECISIONS = ("fp16", "fp32")
 
-def _write_plan(writer, section, define, verbose):
+
+def _write_plan(writer, section, define, verbose, optimization_level=1):
     import tensorrt as trt
 
     from .graph_ops import Graph
@@ -23,7 +26,7 @@ def _write_plan(writer, section, define, verbose):
     graph = Graph(network)
     define(graph)
     config = builder.create_builder_config()
-    config.builder_optimization_level = 1
+    config.builder_optimization_level = optimization_level
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 << 30)
     plan = builder.build_serialized_network(network, config)
@@ -34,14 +37,14 @@ def _write_plan(writer, section, define, verbose):
 
 
 def build(request, writer) -> None:
-    if (request.family, request.task, request.backend, request.precision) != (
+    if (request.family, request.task, request.backend) != (
         "latte",
         "text_to_video",
         "trt",
-        "fp32",
-    ):
+    ) or request.precision not in PRECISIONS:
         raise ValueError(
-            "Latte requires family=latte, task=text_to_video, backend=trt and precision=fp32"
+            "Latte requires family=latte, task=text_to_video, backend=trt and precision "
+            + " or ".join(PRECISIONS)
         )
     if (
         request.max_batch_size != 1
@@ -94,11 +97,16 @@ def build(request, writer) -> None:
             lambda graph: text_encoder_builder.build_text_encoder_network(graph, text, t5, 120),
             request.verbose,
         )
+        # The T5 encoder and the VAE decoder stay FP32 in every precision: the T5-XXL
+        # feed-forward overflows FP16, and both run once per prompt or frame.
         _write_plan(
             writer,
             "transformer.plan",
-            lambda graph: transformer_builder.build_transformer_network(graph, dit),
+            lambda graph: transformer_builder.build_transformer_network(
+                graph, dit, request.precision
+            ),
             request.verbose,
+            optimization_level=1 if request.precision == "fp32" else 3,
         )
         _write_plan(
             writer,

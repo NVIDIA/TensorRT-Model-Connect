@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Native Fuyu bf16 hits a Float/BFloat16 matmul mismatch in upstream Transformers; run native in fp32.
+reference:
+  precision: fp32

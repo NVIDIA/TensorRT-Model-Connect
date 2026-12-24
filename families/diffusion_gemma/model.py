@@ -61,8 +61,9 @@ def build(request, writer):
         raise ValueError("diffusion_gemma requires FP32 compute precision")
     if (request.tensor_parallel_size, request.context_parallel_size, request.max_batch_size) != (1, 1, 1):
         raise ValueError("diffusion_gemma supports TP1, CP1, and batch size 1")
-    if request.quantization not in {None, "none"}:
-        raise ValueError("diffusion_gemma does not implement quantization")
+    quantization = request.quantization or "none"
+    if quantization not in {"none", "fp8"}:
+        raise ValueError(f"diffusion_gemma quantization must be none or fp8, not {quantization!r}")
     if request.dynamic_kv_cache:
         raise NotImplementedError("diffusion_gemma does not support dynamic_kv_cache")
     if request.fp32_layers or request.mtp_seq_len is not None:
@@ -71,6 +72,11 @@ def build(request, writer):
         raise ValueError("diffusion_gemma text continuation does not accept media build options")
 
     directory = Path(request.model_dir)
+    if quantization != "none" and (directory / "hf_quant_config.json").is_file():
+        raise ValueError(
+            "diffusion_gemma checkpoint is already quantized; FP8 self-quantization needs the "
+            "original BF16 checkpoint"
+        )
     config = Config.from_dir(directory)
     generation = _generation_config(directory, config)
     capacity = request.max_sequence_length if request.max_sequence_length is not None else 512
@@ -78,6 +84,12 @@ def build(request, writer):
         raise ValueError("diffusion_gemma sequence capacity must fit a prompt and the complete diffusion canvas")
     tokenizer = (directory / "tokenizer.json").read_bytes()
     checkpoint = Checkpoint(directory, config)
+    scales = None
+    if quantization == "fp8":
+        from .quantization import load_activation_scales
+
+        # Refuse a checkpoint without calibrated scales before reading its weights.
+        scales = load_activation_scales(config.text_config, checkpoint.output()["norm.weight"])
     checkpoint.validate()
     from .graph import build_embedding_engine, build_layer_engine, build_output_engine, build_qkv_engine
 
@@ -94,6 +106,7 @@ def build(request, writer):
         "canvas_length": config.canvas_length,
         "max_sequence_length": capacity,
         "precision": request.precision,
+        "quantization": quantization,
         "generation_config": generation,
         "unsupported_token_ids": sorted({
             config.raw[key] for key in ("image_token_id", "boi_token_id", "eoi_token_id")
@@ -114,7 +127,13 @@ def build(request, writer):
         print(f"diffusion_gemma: building transformer layer {index + 1}/{config.text_config['num_hidden_layers']}", flush=True)
         weights = checkpoint.layer(index)
         writer.add_bytes(f"qkv_{index}.plan", build_qkv_engine(config.text_config, weights, index, **options))
-        writer.add_bytes(f"layer_{index}.plan", build_layer_engine(config.text_config, weights, index, **options))
+        layer_quantization = None
+        if scales is not None:
+            from .quantization import layer_quantization as quantization_of
+
+            layer_quantization = quantization_of(scales, index)
+        writer.add_bytes(f"layer_{index}.plan", build_layer_engine(
+            config.text_config, weights, index, quantization=layer_quantization, **options))
         del weights
         gc.collect()
     print("diffusion_gemma: building output and soft self-conditioning engine", flush=True)

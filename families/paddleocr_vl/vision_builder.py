@@ -8,7 +8,22 @@ import tensorrt as trt
 from . import graph as g
 
 
-def build_vision(weights, cfg, height, width, verbose=False, *, rotary_theta=10000.0):
+def build_vision(
+    weights,
+    cfg,
+    height,
+    width,
+    verbose=False,
+    *,
+    rotary_theta=10000.0,
+    precision="fp32",
+    quant=None,
+):
+    """Vision encoder and merger in ``precision``; layer-norm statistics stay float32.
+
+    The engine reads float32 pixels and writes float32 image features for every precision.
+    ``quant`` (a ``quantization.QuantContext``) makes the encoder projections it lists FP8.
+    """
     from .vision_positions import position_tables
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -17,6 +32,9 @@ def build_vision(weights, cfg, height, width, verbose=False, *, rotary_theta=100
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(options)
+    dtype = g.PRECISIONS[precision]
     hidden_size = cfg.hidden_size
     heads = cfg.num_attention_heads
     dim = hidden_size // heads
@@ -34,11 +52,18 @@ def build_vision(weights, cfg, height, width, verbose=False, *, rotary_theta=100
     )
 
     def const(value):
-        value = np.ascontiguousarray(value, dtype=np.float32)
-        return net.add_constant(value.shape, value).get_output(0)
+        value = np.asarray(value, dtype=np.float32)
+        return g.add_constant(net, value.shape, value, dtype=dtype)
 
     def linear(x, name):
-        return g.add_linear(net, x, weights[name + ".weight"], weights[name + ".bias"])
+        weight = weights[name + ".weight"]
+        matmul = None
+        if quant is not None and quant.quantized(name):
+            # The FP16 weight is only read to quantize it; the plan holds FP8 bytes.
+            def matmul(network, value):
+                return quant.project(network, value, weight, name)
+
+        return g.add_linear(net, x, weight, weights[name + ".bias"], dtype=dtype, matmul=matmul)
 
     def norm(x, name, eps):
         return g.add_layer_norm(net, x, weights[name + ".weight"], weights[name + ".bias"], eps)
@@ -73,10 +98,11 @@ def build_vision(weights, cfg, height, width, verbose=False, *, rotary_theta=100
     pixels = net.add_input("pixel_values", trt.float32, (1, 3, height, width))
     embedded = g.add_conv2d(
         net,
-        pixels,
+        g.cast(net, pixels, dtype),
         weights[prefix + ".embeddings.patch_embedding.weight"],
         weights[prefix + ".embeddings.patch_embedding.bias"],
         stride=(patch, patch),
+        dtype=dtype,
     )
     flat = net.add_shuffle(embedded)
     flat.reshape_dims = (hidden_size, count)
@@ -105,7 +131,9 @@ def build_vision(weights, cfg, height, width, verbose=False, *, rotary_theta=100
         flat.reshape_dims = (count, hidden_size)
         hidden = g.add_sum(net, hidden, linear(flat.get_output(0), layer + ".self_attn.out_proj"))
         inner = linear(norm(hidden, layer + ".layer_norm2", cfg.layer_norm_eps), layer + ".mlp.fc1")
-        hidden = g.add_sum(net, hidden, linear(g.add_gelu_tanh(net, inner), layer + ".mlp.fc2"))
+        hidden = g.add_sum(
+            net, hidden, linear(g.add_gelu_tanh(net, inner, dtype), layer + ".mlp.fc2")
+        )
     hidden = norm(hidden, prefix + ".post_layernorm", cfg.layer_norm_eps)
     hidden = norm(hidden, "mlp_AR.pre_norm", 1e-5)
     grouped = net.add_shuffle(hidden)
@@ -116,7 +144,7 @@ def build_vision(weights, cfg, height, width, verbose=False, *, rotary_theta=100
     hidden = net.add_activation(
         linear(merged.get_output(0), "mlp_AR.linear_1"), trt.ActivationType.GELU_ERF
     ).get_output(0)
-    hidden = linear(hidden, "mlp_AR.linear_2")
+    hidden = g.cast(net, linear(hidden, "mlp_AR.linear_2"), trt.float32)
     hidden.name = "image_features"
     net.mark_output(hidden)
     plan = builder.build_serialized_network(net, options)

@@ -312,8 +312,13 @@ class Graph:
         self.network.mark_output(tensor)
 
 
-def build_engine(populate, *, precision: str, verbose: bool, profile=None) -> trt.IHostMemory:
-    """Build one strongly typed engine whose layers ``populate(graph)`` adds."""
+def build_engine(populate, *, precision: str, verbose: bool, profile=None,
+                 detailed: bool = False) -> trt.IHostMemory:
+    """Build one strongly typed engine whose layers ``populate(graph)`` adds.
+
+    ``detailed`` keeps the layer and kernel names in the plan (quantized builds: shows the
+    FP8 GEMMs to the engine inspector).
+    """
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(
@@ -322,6 +327,8 @@ def build_engine(populate, *, precision: str, verbose: bool, profile=None) -> tr
     config.builder_optimization_level = 3
     # FP32 tensors are real FP32: TF32 would round them to 10 mantissa bits.
     config.clear_flag(trt.BuilderFlag.TF32)
+    if detailed:
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     graph = Graph(network, precision)
     populate(graph)
     if profile is not None:

@@ -1,10 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from tensorrt_model_connect.model_support import FamilySupport
+from tensorrt_model_connect.model_support import FamilySupport, Variant
 
 
 def describe(metadata):
     if metadata.model_type == "rf_detr" and metadata.architectures == ("RfDetrForObjectDetection",):
-        return FamilySupport(("image_to_spatial_features",), "image_to_spatial_features", "fp32")
+        return FamilySupport(
+            ("image_to_spatial_features",),
+            "image_to_spatial_features",
+            "fp16",
+            variants=(Variant("fp16"), Variant("fp32")),
+        )
     return None

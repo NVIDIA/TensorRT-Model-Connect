@@ -76,14 +76,14 @@ def test_rejects_configuration_the_graph_cannot_represent(tmp_path, overrides):
         read_config(tmp_path)
 
 
-@pytest.mark.parametrize("precision", ["fp16", "bf16"])
-def test_native_build_rejects_narrowing(precision):
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
+def test_native_build_rejects_other_precisions(precision):
     from types import SimpleNamespace
 
     from families.conditional_detr.model import build
 
     request = SimpleNamespace(task="image_to_boxes", backend="trt", precision=precision)
-    with pytest.raises(ValueError, match="requires fp32"):
+    with pytest.raises(ValueError, match="requires fp16 or fp32"):
         build(request, None)
 
 

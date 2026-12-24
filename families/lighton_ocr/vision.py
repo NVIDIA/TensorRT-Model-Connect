@@ -8,7 +8,7 @@ from __future__ import annotations
 import numpy as np
 import tensorrt as trt
 
-from .graph import Graph, create_network, serialize
+from .graph import PRECISIONS, Graph, create_network, serialize
 
 
 def vision_rope_tables(config):
@@ -62,23 +62,22 @@ def _merge_patches(graph, features, patch_grid, config):
     return graph.reshape(grid, (-1, hidden * merge * merge))
 
 
-def build_vision_engine(config, weights, *, verbose=False):
+def build_vision_engine(config, weights, *, precision="fp32", verbose=False):
     """One image's complete vision encoder and multimodal projector."""
     vision = config.vision_config
     logger, builder, network, settings = create_network(verbose)
-    graph = Graph(network, weights)
-    image = network.add_input("pixel_values", trt.float32, (1, 3, -1, -1))
+    graph = Graph(network, weights, PRECISIONS[precision])
+    image = graph.cast(network.add_input("pixel_values", trt.float32, (1, 3, -1, -1)), graph.dtype)
     positions = network.add_input("vision_position_ids", trt.int32, (-1,))
     patch = vision["patch_size"]
-    kernel = np.ascontiguousarray(weights["patch_conv.weight"], dtype=np.float32)
-    graph.buffers.append(kernel)
+    kernel = graph.typed_weights(np.asarray(weights["patch_conv.weight"], dtype=np.float32), graph.dtype)
     convolution = network.add_convolution_nd(image, vision["hidden_size"], (patch, patch), kernel,
                                               trt.Weights())
     convolution.stride_nd = (patch, patch)
     patch_grid = convolution.get_output(0)
     hidden = graph.reshape(graph.transpose(patch_grid, (0, 2, 3, 1)), (-1, vision["hidden_size"]))
     hidden = graph.norm(hidden, "ln_pre", 1e-5)
-    tables = tuple(graph.const(value) for value in vision_rope_tables(vision))
+    tables = tuple(graph.const(value, graph.dtype) for value in vision_rope_tables(vision))
     for index in range(vision["num_hidden_layers"]):
         hidden = _vision_layer(graph, hidden, positions, vision, index, tables)
     hidden = graph.norm(hidden, "vision_projection.norm", config.text_config["rms_norm_eps"])
@@ -86,7 +85,7 @@ def build_vision_engine(config, weights, *, verbose=False):
     hidden = graph.linear(hidden, "vision_projection.patch_merger.merging_layer")
     hidden = graph.gelu(graph.linear(hidden, "vision_projection.linear_1"))
     hidden = graph.linear(hidden, "vision_projection.linear_2")
-    graph.mark(hidden, "image_features")
+    graph.mark(graph.cast(hidden, trt.float32), "image_features")
     minimum = patch * config.spatial_merge_size
     maximum = vision["image_size"]
     optimal_height, optimal_width = min(448, maximum), min(672, maximum)

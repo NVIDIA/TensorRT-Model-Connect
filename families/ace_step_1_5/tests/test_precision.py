@@ -212,15 +212,16 @@ def test_sliding_window_attention_matches_fp32_oracle_row_by_row():
 
 
 @pytest.mark.gpu
-def test_biased_linear_and_swiglu_preserve_fp32_cancellation():
+def test_biased_linear_keeps_fp32_and_swiglu_rounds_like_the_reference():
     import tensorrt as trt
     import torch
 
     from families.ace_step_1_5.graph import BF16, FP32, Graph
 
     # (1 + 1/256) + (-1) == 1/256 in FP32; premature BF16 rounding of the dot product gives 0.
-    # SwiGLU: exact BF16 gate=[1.0, 16.0], up=[1.0, 187/4096]; silu(1.0) rounds to 187/256 in BF16
-    # and cancels channel 1 to 0 unless SiLU, product, and down_proj stay in FP32.
+    # SwiGLU: exact BF16 gate=[1.0, 16.0], up=[1.0, 187/4096]. SiLU and the product stay FP32 and
+    # are rounded once to BF16 for down_proj, as in the BF16 reference MLP: both channels round to
+    # 187/256, so down_proj=[1, -1] gives 0 as in the reference (an FP32 down_proj gives 6e-4).
     weights = {
         "proj.weight": np.array([[1.0, 1.0 / 256.0]], dtype=ml_dtypes.bfloat16),
         "proj.bias": np.array([-1.0], dtype=ml_dtypes.bfloat16),
@@ -243,8 +244,10 @@ def test_biased_linear_and_swiglu_preserve_fp32_cancellation():
     actual_m = _run(g_mlp, out_m, x)
     silu_1 = 1.0 / (1.0 + np.exp(-1.0))
     silu_16 = 16.0 / (1.0 + np.exp(-16.0))
-    expected_m = silu_1 - silu_16 * (187.0 / 4096.0)
-    np.testing.assert_allclose(actual_m, np.array([[[expected_m]]], dtype=np.float32), atol=2e-5)
+    gated = np.array([silu_1, silu_16 * (187.0 / 4096.0)], dtype=np.float32)
+    gated = gated.astype(ml_dtypes.bfloat16).astype(np.float32)
+    assert gated[0] == gated[1] == 187.0 / 256.0
+    np.testing.assert_allclose(actual_m, np.zeros((1, 1, 1), dtype=np.float32), atol=1e-6)
 
     g2 = Graph(weights, False)
     inp2 = g2.net.add_input("in", FP32, (1, 1, 2))

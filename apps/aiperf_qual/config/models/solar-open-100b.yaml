@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  requirements: families/solar_open/requirements.txt
+
+# The Solar-Open-100B bundle compiles with max_sequence_length=72 (shorter than MMLU-0shot prompts);
+# qualify deterministic greedy continuation parity over trtmc_task within the 72-token budget.
+absolute: [solar_open_continuation_parity]
+benchmarks:
+  solar_open_continuation_parity:
+    suite: solar-open-continuation-parity
+    metric: text_parity
+    gate: {max_distance: 0.05}
+    suite_definition:
+      suite: solar-open-short-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: capital
+            request: {prompt: "The capital of France is", max_new_tokens: 8, temperature: 0.0}
+          - id: gravity
+            request: {prompt: "Isaac Newton formulated the laws of", max_new_tokens: 8, temperature: 0.0}
+          - id: ocean
+            request: {prompt: "The Pacific Ocean is the largest", max_new_tokens: 8, temperature: 0.0}
+          - id: light
+            request: {prompt: "The speed of light in vacuum is", max_new_tokens: 8, temperature: 0.0}
+      selection: {method: first, count: 4}
+performance:
+  suite: {from_benchmark: solar-open-continuation-parity}

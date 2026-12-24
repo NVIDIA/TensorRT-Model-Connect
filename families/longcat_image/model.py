@@ -7,6 +7,8 @@ import json
 from contextlib import ExitStack
 from pathlib import Path
 
+from .quantization import SUPPORTED, nvfp4_names, recipe
+
 
 _PREFIX = (
     "<|im_start|>system\nAs an image editing expert, first analyze the content and attributes of the input "
@@ -132,7 +134,13 @@ def _tokenizer(root):
     return document, prefix, suffix
 
 
-def _build_component(writer, name, directory, define, verbose):
+def _optimization_level(name):
+    # The denoiser runs twice per sampling step; level 3 finds faster kernels for it with
+    # identical output. The other plans run once per request and keep the quicker level-1 build.
+    return 3 if name == "denoiser" else 1
+
+
+def _build_component(writer, name, directory, define, verbose, fp8_scales=None, nvfp4=()):
     import tensorrt as trt
 
     from .graph import Graph
@@ -142,12 +150,16 @@ def _build_component(writer, name, directory, define, verbose):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
-    config.builder_optimization_level = 1
+    config.builder_optimization_level = _optimization_level(name)
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 * 2**30)
+    if fp8_scales:
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     with ExitStack() as readers:
-        graph = Graph(network, Weights(directory, readers))
+        graph = Graph(network, Weights(directory, readers), fp8_scales, nvfp4)
         define(graph)
+        if unused := sorted(set(graph.fp8_scales) - graph.fp8_used):
+            raise RuntimeError(f"LongCat {name} plan left {len(unused)} FP8 projections unused, e.g. {unused[:3]}")
         plan = builder.build_serialized_network(network, config)
         if plan is None:
             raise RuntimeError(f"TensorRT could not build the LongCat {name} plan")
@@ -162,8 +174,8 @@ def build(request, writer):
         raise ValueError("LongCat requires single-image, single-device builds")
     if request.dynamic_kv_cache:
         raise NotImplementedError("longcat_image does not support dynamic_kv_cache")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("LongCat does not support quantization or selected FP32 layers")
+    if request.quantization not in (None, "none", *SUPPORTED) or request.fp32_layers:
+        raise ValueError("LongCat supports quantization fp8, nvfp4 or none and no selected FP32 layers")
     if request.video_num_frames is not None or request.mtp_seq_len is not None or request.graph_transform is not None:
         raise ValueError("LongCat does not support video, MTP or graph transforms")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -181,6 +193,14 @@ def build(request, writer):
     tokenizer, prefix, suffix = _tokenizer(root)
 
     from . import conditioning, denoiser, vae
+
+    # The BF16 denoiser weights are quantized while its plan is built; the calibrated
+    # activation scales come from the family (see quantization.py).
+    fp8_scales, nvfp4 = None, ()
+    if request.quantization in SUPPORTED:
+        fp8_scales = recipe(json.loads((root / "transformer/config.json").read_text(encoding="utf-8")))
+        if request.quantization == "nvfp4":
+            nvfp4 = nvfp4_names(fp8_scales)
 
     vision_h, vision_w = (round(side / 56) * 28 for side in (height, width))
     vision_length = (vision_h // 28) * (vision_w // 28)
@@ -201,4 +221,5 @@ def build(request, writer):
         ("decoder", "vae", lambda g: vae.build_decoder(g, height, width)),
     )
     for name, directory, define in components:
-        _build_component(writer, name, root / directory, define, request.verbose)
+        _build_component(writer, name, root / directory, define, request.verbose,
+                         *((fp8_scales, nvfp4) if name == "denoiser" else ()))

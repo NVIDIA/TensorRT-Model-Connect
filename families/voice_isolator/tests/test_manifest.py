@@ -11,7 +11,11 @@ def test_offline_manifest_selects_its_pinned_checkpoint():
 
     plan = community_gpu_ci.family_plan(repository, "voice_isolator")
 
-    assert plan.testcases == ("voice-isolator-v1-offline-fp32",)
+    assert plan.testcases == (
+        "voice-isolator-v1-offline-fp16",
+        "voice-isolator-v1-offline-fp32",
+        "voice-isolator-v1-offline-fp8",
+    )
     assert plan.checkpoints == (
         ("inworld/voice-isolator", "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970"),
     )

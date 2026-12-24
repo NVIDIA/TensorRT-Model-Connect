@@ -16,9 +16,11 @@ class Encoder(torch.nn.Module):
         )
 
     def forward(self, pixels):
+        # The engine inputs and outputs stay FP32 for every build precision.
+        pixels = pixels.to(self.text_embeddings.dtype)
         image = self.model.get_image_features(pixels).pooler_output
         embeddings = torch.cat((image, self.text_embeddings), dim=1)
-        return self.model.language_model.encoder(inputs_embeds=embeddings).last_hidden_state
+        return self.model.language_model.encoder(inputs_embeds=embeddings).last_hidden_state.float()
 
 
 class Decoder(torch.nn.Module):
@@ -33,10 +35,10 @@ class Decoder(torch.nn.Module):
         hidden = self.decoder(
             input_ids=ids,
             attention_mask=self.mask,
-            encoder_hidden_states=encoder_states,
+            encoder_hidden_states=encoder_states.to(self.mask.dtype),
             use_cache=False,
         ).last_hidden_state
-        return self.head(hidden.index_select(1, step))
+        return self.head(hidden.index_select(1, step)).float()
 
 
 def build_plan(module, inputs, names, output, directory, verbose):

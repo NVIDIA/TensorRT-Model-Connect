@@ -12,6 +12,7 @@ import tensorrt as trt
 from safetensors import safe_open
 
 from . import config as config_module
+from . import quantization as quantization_module
 from . import text_encoder_builder, unet_builder, vae_builder
 
 
@@ -35,6 +36,8 @@ def _compile(populate, *, precision: str, verbose: bool, configure=None) -> byte
     builder_config.clear_flag(trt.BuilderFlag.TF32)
     work_np = np.float16 if precision == "fp16" else np.float32
     work_trt = trt.float16 if precision == "fp16" else trt.float32
+    if configure is not None:
+        configure(builder_config)
     populate(network, work_np, work_trt)
     plan = builder.build_serialized_network(network, builder_config)
     if plan is None:
@@ -66,14 +69,14 @@ def build_text_encoder_engine(
 
 def build_unet_engine(weights, cfg, *, precision, verbose=False, quant=None) -> bytes:
     if quant is not None and precision != "fp16":
-        raise NotImplementedError("stable_diffusion FP8 quantization requires precision=fp16")
+        raise NotImplementedError("lcm fp8 quantization requires precision=fp16")
     return _compile(
         lambda network, work_np, work_trt: unet_builder.build_unet(
             network, weights, cfg, work_np, work_trt, quant=quant
         ),
         precision=precision,
         verbose=verbose,
-        configure=None,
+        configure=quantization_module.configure_build if quant is not None else None,
     )
 
 
@@ -121,21 +124,26 @@ def build(request, writer):
         raise ValueError("LCM requires image_generation with backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lcm does not support dynamic_kv_cache")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", *quantization_module.SUPPORTED_QUANTIZATIONS):
+        raise NotImplementedError(f"lcm supports quantization none or fp8, got {quantization!r}")
+    precision = str(request.precision).lower()
     if (
-        request.precision != "fp32"
+        precision not in ("fp16", "fp32")
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.dynamic_kv_cache
         or request.max_sequence_length is not None
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("LCM supports one fp32 text-to-image request")
+        raise NotImplementedError("LCM supports one fp16 or fp32 text-to-image request")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("lcm does not support max_prefill_tokens")
+    if quantization != "none" and precision != "fp16":
+        raise NotImplementedError(f"lcm {quantization} quantization requires precision=fp16")
     height = request.image_height or 512
     width = request.image_width or 512
     if height != width or height < 64 or height % 64:
@@ -148,6 +156,9 @@ def build(request, writer):
         raise ValueError("LCM requires an 8x VAE decoder")
     if cfg["text_encoder"]["hidden_act"] not in ("gelu", "quick_gelu"):
         raise ValueError("Unsupported LCM CLIP activation")
+    if quantization != "none":
+        # Refuse an uncalibrated model or size before any weight is read.
+        quantization_module.load_activation_scales(quantization_module.scale_key(cfg))
     from diffusers import LCMScheduler
 
     scheduler = LCMScheduler.from_pretrained(directory / "scheduler")
@@ -185,26 +196,32 @@ def build(request, writer):
         build_text_encoder_engine(
             _load_component(directory, "text_encoder", "model.safetensors"),
             cfg["text_encoder"],
-            precision="fp32",
+            precision=precision,
             verbose=request.verbose,
         ),
     )
+    unet_weights = _load_component(directory, "unet", "diffusion_pytorch_model.safetensors")
+    quant = None
+    if quantization != "none":
+        quant = quantization_module.unet_quant_context(unet_weights, cfg, quantization=quantization)
     writer.add_bytes(
         "unet.plan",
         build_unet_engine(
-            _load_component(directory, "unet", "diffusion_pytorch_model.safetensors"),
+            unet_weights,
             cfg["unet"],
-            precision="fp32",
+            precision=precision,
             verbose=request.verbose,
+            quant=quant,
         ),
     )
+    del unet_weights, quant
     writer.add_bytes(
         "vae.plan",
         build_vae_engine(
             _load_component(directory, "vae", "diffusion_pytorch_model.safetensors"),
             cfg["vae"],
             height // 8,
-            precision="fp32",
+            precision=precision,
             verbose=request.verbose,
         ),
     )

@@ -18,12 +18,14 @@ if TYPE_CHECKING:
 
 
 def build(request: BuildRequest, writer: BundleWriter) -> None:
-    if (request.task, request.backend, request.precision) != (
-        "conditional_text_generation",
-        "trt",
-        "fp32",
+    if (
+        request.task != "conditional_text_generation"
+        or request.backend != "trt"
+        or request.precision not in ("fp16", "fp32")
     ):
-        raise ValueError("PLBART requires conditional_text_generation, the trt backend, and fp32")
+        raise ValueError(
+            "PLBART requires conditional_text_generation, the trt backend, and fp16 or fp32"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("plbart does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -50,8 +52,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     from .graph import build_decoder, build_encoder
 
     writer.set_header(family="plbart", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", build_encoder(config, weights, bool(request.verbose)))
-    writer.add_bytes("engine.plan", build_decoder(config, weights, bool(request.verbose)))
+    verbose = bool(request.verbose)
+    writer.add_bytes("encoder.plan", build_encoder(config, weights, verbose, request.precision))
+    writer.add_bytes("engine.plan", build_decoder(config, weights, verbose, request.precision))
     writer.add_json(
         "runtime.json",
         {

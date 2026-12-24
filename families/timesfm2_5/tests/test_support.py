@@ -11,4 +11,5 @@ def test_timesfm2_5_owner():
     family, support = resolve_family(metadata)
     assert family == "timesfm2_5"
     assert support.default_task == "time_series_forecast"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "timesfm"}, model_index={})) is None

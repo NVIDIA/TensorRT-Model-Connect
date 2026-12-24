@@ -23,7 +23,12 @@ def test_poolformer_support_resolves_classifier_checkpoint() -> None:
     assert family == "poolformer"
     assert support.tasks == ("image_to_class_scores",)
     assert support.default_task == "image_to_class_scores"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert [(variant.precision, variant.quantization) for variant in support.variants] == [
+        ("fp16", None),
+        ("fp32", None),
+        ("fp16", "fp8"),
+    ]
 
 
 @pytest.mark.parametrize(

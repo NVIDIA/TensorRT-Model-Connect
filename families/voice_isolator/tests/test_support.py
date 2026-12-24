@@ -14,7 +14,7 @@ def test_official_snapshot_identity_resolves_to_audio_to_audio():
     assert describe(metadata) == support
     assert support.tasks == ("audio_to_audio",)
     assert support.default_task == "audio_to_audio"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_unrelated_or_incomplete_snapshots_are_not_claimed():

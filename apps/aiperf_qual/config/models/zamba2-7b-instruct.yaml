@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Transformers 5.22.2 fixes the hybrid_layer_count weight-tying defect in Zamba2Model.get_layers().
+reference:
+  requirements: families/zamba2/requirements.txt

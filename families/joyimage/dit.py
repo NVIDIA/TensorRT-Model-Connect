@@ -68,9 +68,11 @@ def load_config(directory: Path) -> DenoiserConfig:
     )
 
 
-def _linear(graph, x, weights, name, out_features):
+def _linear(graph, x, weights, name, out_features, fp8_scales=None):
     weight = take(weights, name + ".weight", (out_features, int(x.shape[-1])))
     bias = take(weights, name + ".bias", (out_features,))
+    if fp8_scales and name in fp8_scales:
+        return ops.linear_fp8(graph, x, weight, bias, fp8_scales[name])
     return ops.linear(graph, x, weight, bias)
 
 
@@ -114,9 +116,9 @@ def _rotate(graph, value, cos, sin):
     return ops.cast(graph, ops.reshape(graph, paired, (batch, seq, heads, width)), graph.compute)
 
 
-def _project_attention(graph, config, weights, name, stream, spatial_rotary):
+def _project_attention(graph, config, weights, name, stream, spatial_rotary, fp8_scales):
     hidden = config.hidden
-    qkv = _linear(graph, stream, weights, name + "_qkv", 3 * hidden)
+    qkv = _linear(graph, stream, weights, name + "_qkv", 3 * hidden, fp8_scales)
     shape = (1, int(stream.shape[1]), config.heads, config.head_dim)
     query, key, value = (
         ops.reshape(graph, ops.slice_axis(graph, qkv, 2, i * hidden, hidden), shape)
@@ -134,7 +136,7 @@ def _project_attention(graph, config, weights, name, stream, spatial_rotary):
     return query, key, value
 
 
-def _block(graph, config, weights, name, image, text, emb, spatial_rotary, mask):
+def _block(graph, config, weights, name, image, text, emb, spatial_rotary, mask, fp8_scales):
     attention = name + ".attn"
     im = _modulation(graph, config, weights, name + ".img_mod", emb)
     tm = _modulation(graph, config, weights, name + ".txt_mod", emb)
@@ -145,6 +147,7 @@ def _block(graph, config, weights, name, image, text, emb, spatial_rotary, mask)
         attention + ".img_attn",
         _normalize_and_modulate(graph, image, *im[:2]),
         spatial_rotary,
+        fp8_scales,
     )
     text_qkv = _project_attention(
         graph,
@@ -153,6 +156,7 @@ def _block(graph, config, weights, name, image, text, emb, spatial_rotary, mask)
         attention + ".txt_attn",
         _normalize_and_modulate(graph, text, *tm[:2]),
         None,
+        fp8_scales,
     )
     joint = [
         ops.transpose(graph, ops.concat(graph, [iv, tv], 1), (0, 2, 1, 3))
@@ -178,30 +182,37 @@ def _block(graph, config, weights, name, image, text, emb, spatial_rotary, mask)
             weights,
             f"{attention}.{stream_name}_attn_proj",
             config.hidden,
+            fp8_scales,
         )
         stream = ops.add(graph, stream, ops.mul(graph, projected, mod[2]))
         ffn = _normalize_and_modulate(graph, stream, mod[3], mod[4])
-        ffn = _linear(graph, ffn, weights, f"{name}.{stream_name}_mlp.net.0.proj", config.mlp_dim)
+        ffn = _linear(
+            graph,
+            ffn,
+            weights,
+            f"{name}.{stream_name}_mlp.net.0.proj",
+            config.mlp_dim,
+            fp8_scales,
+        )
         ffn = _linear(
             graph,
             ops.gelu_tanh(graph, ffn),
             weights,
             f"{name}.{stream_name}_mlp.net.2",
             config.hidden,
+            fp8_scales,
         )
         updated.append(ops.add(graph, stream, ops.mul(graph, ffn, mod[5])))
     return tuple(updated)
 
 
 def _text_mask(graph, text_length, image_tokens, text_tokens):
+    """Boolean key mask: every image token and the first ``text_length`` text tokens."""
     offsets = ops.constant(graph, np.arange(text_tokens, dtype=np.int32))
-    keep = graph.network.add_elementwise(
+    text_mask = graph.network.add_elementwise(
         offsets, text_length, trt.ElementWiseOperation.LESS
     ).get_output(0)
-    zeros = ops.constant(graph, np.zeros(text_tokens, dtype=np.float32))
-    blocked = ops.constant(graph, np.full(text_tokens, ops.MASKED_SCORE, dtype=np.float32))
-    text_mask = graph.network.add_select(keep, zeros, blocked).get_output(0)
-    image_mask = ops.constant(graph, np.zeros(image_tokens, dtype=np.float32))
+    image_mask = ops.constant(graph, np.ones(image_tokens, dtype=np.bool_))
     return ops.reshape(
         graph,
         ops.concat(graph, [image_mask, text_mask], 0),
@@ -218,12 +229,20 @@ def build_plan(
     latent_width: int,
     text_tokens: int,
     verbose: bool,
+    fp8_scales: dict[str, float] | None = None,
 ) -> None:
-    """Read `[target, reference]` CHW latents and return target-only CHW velocity."""
+    """Read `[target, reference]` CHW latents and return target-only CHW velocity.
+
+    ``fp8_scales`` maps projection names to static activation scales; those projections run
+    as FP8 GEMMs (see ``quantization.py``).
+    """
     patch_h, patch_w = latent_height // 2, latent_width // 2
     image_tokens = 2 * patch_h * patch_w
     channels = config.channels
     graph = ops.create_graph(verbose=verbose, workspace_bytes=8 << 30, optimization_level=3)
+    if fp8_scales:
+        # Keep kernel names in the plan so the FP8 GEMMs can be checked with the inspector.
+        graph.config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     network = graph.network
     latent = network.add_input("latents", ops.FP32, (2, channels, latent_height, latent_width))
     timestep = network.add_input("timestep", ops.FP32, (1,))
@@ -249,8 +268,10 @@ def build_plan(
         ops.constant(graph, func(angles).reshape(1, image_tokens, 1, -1))
         for func in (np.cos, np.sin)
     )
-    mask = _text_mask(graph, text_length, image_tokens, text_tokens)
     for index in range(config.layers):
+        # One mask per block: TensorRT 11.5 failed to compile the denoiser when all 40
+        # attention layers shared one boolean mask tensor.
+        mask = _text_mask(graph, text_length, image_tokens, text_tokens)
         image, text = _block(
             graph,
             config,
@@ -261,6 +282,7 @@ def build_plan(
             emb,
             spatial_rotary,
             mask,
+            fp8_scales,
         )
     image = ops.slice_axis(graph, image, 1, 0, image_tokens // 2)
     velocity = _linear(

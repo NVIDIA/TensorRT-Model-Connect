@@ -4,3 +4,10 @@
 reference:
   # Match the family E2E reference's slow (Pillow) image processor.
   options: {processor_kwargs: {use_fast: false}}
+
+absolute:
+  - name: ocrbench
+    request:
+      max_new_tokens: 32
+      do_sample: false
+      use_chat_template: null

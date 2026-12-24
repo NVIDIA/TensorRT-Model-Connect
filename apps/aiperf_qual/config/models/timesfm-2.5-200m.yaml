@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/timesfm2_5/reference/adapter.py
+  requirements: families/timesfm2_5/requirements.txt
+  options: {max_sequence_length: 128}
+
+# TimesFM 2.5 builds with 128-step univariate history and 128-step horizon.
+absolute:
+  - name: etth1
+    window: {columns: [OT], context_length: 128, prediction_length: 128, stride: 24, frequency: 0}

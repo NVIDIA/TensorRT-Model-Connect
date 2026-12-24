@@ -9,6 +9,11 @@ VAE decoder. ``runtime.json`` carries the shapes, the conditioning
 normalization, the Karras sigma range and the pipeline's call defaults; the
 runtime owns preprocessing, noise, the Euler sampler and guidance.
 
+``quantization="fp8"`` (with ``fp16``) builds the temporal convolutions, the down- and
+upsampling convolutions and most feed-forward layers of the UNet in FP8 with calibrated
+static activation scales (see ``quantization``); the other layers, the image encoder and
+the VAE stay as in the ``fp16`` build.
+
 Precision follows the published pipeline: ``fp16`` runs the image encoder,
 UNet and decoder in FP16 and the VAE encoder in FP32 when the VAE config sets
 ``force_upcast``, as the pipeline upcasts only the encode; ``fp32`` runs all
@@ -25,7 +30,7 @@ from pathlib import Path
 import tensorrt as trt
 from safetensors import safe_open
 
-from . import clip_builder, unet_builder, vae_builder
+from . import clip_builder, quantization, unet_builder, vae_builder
 from . import config as config_module
 
 _DEFAULT_HEIGHT = 576
@@ -54,7 +59,7 @@ def _load_weights(model_dir: Path, component: str, filename: str) -> dict:
     return weights
 
 
-def _compile(populate, *, work, verbose: bool) -> bytes:
+def _compile(populate, *, work, verbose: bool, configure=None) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -67,6 +72,8 @@ def _compile(populate, *, work, verbose: bool) -> bytes:
         builder_config.set_flag(trt.BuilderFlag.TF32)
     else:
         builder_config.clear_flag(trt.BuilderFlag.TF32)
+    if configure is not None:
+        configure(builder_config)
     populate(network)
     plan = builder.build_serialized_network(network, builder_config)
     if plan is None:
@@ -98,11 +105,16 @@ def _vae_plans(model_dir: Path, cfg: dict, height: int, width: int, frames: int,
 
 
 def _unet_plan(model_dir: Path, cfg: dict, frames: int, height: int, width: int, work,
-               verbose: bool) -> bytes:
+               verbose: bool, quant_mode: str | None = None) -> bytes:
     weights = _load_weights(model_dir, "unet", "diffusion_pytorch_model.safetensors")
+    quant = None
+    configure = None
+    if quant_mode is not None:
+        quant = quantization.unet_quant_context(weights, cfg["unet"], quantization=quant_mode)
+        configure = quantization.configure_build
     return _compile(lambda network: unet_builder.build_unet(
-        network, weights, cfg["unet"], frames, height // 8, width // 8, work), work=work,
-        verbose=verbose)
+        network, weights, cfg["unet"], frames, height // 8, width // 8, work, quant), work=work,
+        verbose=verbose, configure=configure)
 
 
 def _runtime_config(cfg: dict, *, height: int, width: int, frames: int, precision: str) -> dict:
@@ -146,9 +158,14 @@ def build(request, writer) -> None:
         raise NotImplementedError("stable_video_diffusion does not support tensor parallelism")
     if request.context_parallel_size != 1:
         raise NotImplementedError("stable_video_diffusion does not support context parallelism")
-    if request.quantization not in (None, "none"):
+    quant_mode = None if request.quantization in (None, "none") else str(request.quantization)
+    if quant_mode is not None and quant_mode not in quantization.SUPPORTED_QUANTIZATIONS:
         raise NotImplementedError(
-            f"stable_video_diffusion does not support quantization={request.quantization!r}")
+            f"stable_video_diffusion does not support quantization={request.quantization!r}; "
+            f"supported: none, {', '.join(quantization.SUPPORTED_QUANTIZATIONS)}")
+    if quant_mode is not None and precision != "fp16":
+        raise NotImplementedError(
+            f"stable_video_diffusion quantization={quant_mode} needs precision fp16")
     if request.fp32_layers:
         raise NotImplementedError("stable_video_diffusion does not support fp32_layers")
     if request.dynamic_kv_cache:
@@ -178,6 +195,7 @@ def build(request, writer) -> None:
                                             work, verbose)
     writer.add_bytes("vae_encoder.plan", encoder_plan)
     writer.add_bytes("vae_decoder.plan", decoder_plan)
-    writer.add_bytes("unet.plan", _unet_plan(model_dir, cfg, frames, height, width, work, verbose))
+    writer.add_bytes("unet.plan", _unet_plan(model_dir, cfg, frames, height, width, work, verbose,
+                                             quant_mode))
     writer.add_json("runtime.json", _runtime_config(
         cfg, height=height, width=width, frames=frames, precision=precision))

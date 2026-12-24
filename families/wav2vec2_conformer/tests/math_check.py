@@ -4,7 +4,7 @@
 """Compare every logit at several dynamic lengths against an independent eager model."""
 
 
-def check_math():
+def check_math(precision="fp32"):
     import numpy as np
     import tensorrt as trt
     import torch
@@ -28,7 +28,7 @@ def check_math():
             layer.conv_module.batch_norm.running_var.uniform_(0.4, 1.6)
     weights = {name: state[name].float().cpu().numpy() for name in required_shapes(config.to_dict())}
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
-    engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, 32))
+    engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, 32, precision=precision))
     assert engine is not None
     context = engine.create_execution_context()
     processor = Wav2Vec2FeatureExtractor(do_normalize=True, sampling_rate=16000, return_attention_mask=True)
@@ -46,4 +46,6 @@ def check_math():
         inputs = processor(audio, sampling_rate=16000, return_tensors="pt").to("cuda")
         with torch.inference_mode():
             expected = reference(**inputs).logits[0]
-        torch.testing.assert_close(output, expected, atol=5e-5, rtol=5e-5)
+        # fp16 keeps its norms in fp32; its rounding stays near 1e-3 of the logits.
+        tolerance = 5e-5 if precision == "fp32" else 1e-2
+        torch.testing.assert_close(output, expected, atol=tolerance, rtol=tolerance)

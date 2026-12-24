@@ -214,7 +214,7 @@ def _attention(graph, query, key, value, mask, past_key, past_value, index):
     return graph.linear(attended, "self_attn.o_proj"), key, value
 
 
-def _experts(graph, residual):
+def _experts(graph, residual, quantization=None):
     n, config = graph.net, graph.config
     hidden, selected = config["hidden_size"], config["top_k_experts"]
     width = config["moe_intermediate_size"]
@@ -237,21 +237,29 @@ def _experts(graph, residual):
     # The checkpoint stores concatenated gate/up rows. These are independent
     # linear maps over the same expert input, with identical model semantics.
     gate_up = graph.weights["experts.gate_up_proj"]
-    gate_weight = graph.const(gate_up[:, :width, :], graph.dtype)
-    up_weight = graph.const(gate_up[:, width:, :], graph.dtype)
-    down = graph.weight("experts.down_proj")
     # Evaluate the expert axis with shared token inputs, then select activations.
     # Gathering weights by token first expands each [experts,width,hidden]
     # parameter to [tokens,top_k,width,hidden], including repeated experts.
     # Selecting [tokens,top_k,hidden] outputs avoids that weight replication.
     tokens = graph.unsqueeze_front(normalized)
-    gate = n.add_matrix_multiply(tokens, trt.MatrixOperation.NONE,
-                                 gate_weight, trt.MatrixOperation.TRANSPOSE).get_output(0)
-    up = n.add_matrix_multiply(tokens, trt.MatrixOperation.NONE,
-                               up_weight, trt.MatrixOperation.TRANSPOSE).get_output(0)
-    product = graph.op(graph.gelu(gate), up, trt.ElementWiseOperation.PROD)
-    outputs = n.add_matrix_multiply(product, trt.MatrixOperation.NONE,
-                                    down, trt.MatrixOperation.TRANSPOSE).get_output(0)
+    if quantization is not None:
+        # FP8 W8A8 with one scale per packed weight and input (quantization.py).
+        gate = quantization.matmul(n, tokens, gate_up[:, :width, :], quantization.gate_up_scale)
+        up = quantization.matmul(n, tokens, gate_up[:, width:, :], quantization.gate_up_scale)
+        product = graph.op(graph.gelu(gate), up, trt.ElementWiseOperation.PROD)
+        outputs = quantization.matmul(n, product, graph.weights["experts.down_proj"],
+                                      quantization.down_scale)
+    else:
+        gate_weight = graph.const(gate_up[:, :width, :], graph.dtype)
+        up_weight = graph.const(gate_up[:, width:, :], graph.dtype)
+        down = graph.weight("experts.down_proj")
+        gate = n.add_matrix_multiply(tokens, trt.MatrixOperation.NONE,
+                                     gate_weight, trt.MatrixOperation.TRANSPOSE).get_output(0)
+        up = n.add_matrix_multiply(tokens, trt.MatrixOperation.NONE,
+                                   up_weight, trt.MatrixOperation.TRANSPOSE).get_output(0)
+        product = graph.op(graph.gelu(gate), up, trt.ElementWiseOperation.PROD)
+        outputs = n.add_matrix_multiply(product, trt.MatrixOperation.NONE,
+                                        down, trt.MatrixOperation.TRANSPOSE).get_output(0)
     outputs = graph.transpose(outputs, (1, 0, 2))
     routed = n.add_gather(outputs, indices, 1)
     routed.num_elementwise_dims = 1
@@ -323,9 +331,15 @@ def build_qkv_engine(text_config, weights, layer_index, *, precision="bf16", max
     return _serialize(builder, network, config, profile, graph.buffers)
 
 
-def build_layer_engine(text_config, weights, layer_index, *, precision="bf16", max_sequence_length=1024, verbose=False):
-    """Consume Q/K/V for attention and feedforward; caller owns cache commits."""
+def build_layer_engine(text_config, weights, layer_index, *, precision="bf16", max_sequence_length=1024, verbose=False,
+                       quantization=None):
+    """Consume Q/K/V for attention and feedforward; caller owns cache commits.
+
+    ``quantization`` is a ``quantization.LayerQuantization`` for FP8 routed experts, or None.
+    """
     logger, builder, network, config = _create(precision, verbose)
+    if quantization is not None:
+        quantization.configure(config)
     graph = Graph(network, text_config, weights, precision)
     hidden = text_config["hidden_size"]
     full = text_config["layer_types"][layer_index] == "full_attention"
@@ -343,7 +357,7 @@ def build_layer_engine(text_config, weights, layer_index, *, precision="bf16", m
     residual = graph.op(value, graph.norm(attention, "post_attention_layernorm"), trt.ElementWiseOperation.SUM)
     shared = graph.mlp(graph.norm(residual, "pre_feedforward_layernorm"), "mlp")
     shared = graph.norm(shared, "post_feedforward_layernorm_1")
-    routed = _experts(graph, residual)
+    routed = _experts(graph, residual, quantization)
     combined = graph.op(shared, routed, trt.ElementWiseOperation.SUM)
     combined = graph.norm(combined, "post_feedforward_layernorm")
     output = graph.op(residual, combined, trt.ElementWiseOperation.SUM)

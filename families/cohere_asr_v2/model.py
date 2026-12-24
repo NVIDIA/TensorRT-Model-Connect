@@ -12,7 +12,7 @@ from tensorrt_model_connect.build import BuildRequest
 from tensorrt_model_connect.bundle_writer import BundleWriter
 
 from .config import PROMPT_LENGTH, ModelSpec, load_checkpoint_spec, slaney_mel_filterbank
-from .weights import load_weights
+from .weights import checkpoint_tensor_names, load_weights
 
 FAMILY = "cohere_asr_v2"
 TASK = "speech_transcription"
@@ -87,8 +87,10 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         )
     if request.backend != "trt":
         raise ValueError(f"{FAMILY}: unsupported backend {request.backend!r}; expected 'trt'")
-    if request.quantization is not None:
-        raise ValueError(f"{FAMILY}: quantization is not supported ({request.quantization!r})")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"{FAMILY} supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("cohere_asr_v2 does not support dynamic_kv_cache")
     if request.tensor_parallel_size != 1:
@@ -125,6 +127,11 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     runtime_json = _build_runtime_json(spec, pieces, special_ids, request.precision)
 
     weights = load_weights(model_dir, spec, precision=request.precision)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context
+
+        quant = make_quant_context(checkpoint_tensor_names(model_dir), spec, "fp8")
     compute_dt = BF16 if request.precision == "bf16" else FP32
     verbose = bool(request.verbose)
 
@@ -134,6 +141,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         compute=compute_dt,
         optimization_level=_DEFAULT_OPT_LEVEL,
         verbose=verbose,
+        quant=quant,
     )
     decoder_plan = build_decoder_engine(
         spec,
@@ -141,6 +149,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         compute=compute_dt,
         optimization_level=_DEFAULT_OPT_LEVEL,
         verbose=verbose,
+        quant=quant,
     )
 
     encoder_view = memoryview(encoder_plan)

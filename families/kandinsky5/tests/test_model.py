@@ -85,11 +85,17 @@ def test_build_uses_deterministic_scheduler_and_fp32_exports(tmp_path, monkeypat
     finally:
         torch.set_default_dtype(default_dtype)
 
+    pipeline.text_encoder.set_attn_implementation.assert_called_once_with("sdpa")
+    pipeline.text_encoder_2.set_attn_implementation.assert_called_once_with("sdpa")
     assert [call.kwargs["mode"] for call in export_plan.call_args_list] == [
         "text",
         "clip",
         "denoiser",
         "decoder",
     ]
-    for call in export_plan.call_args_list[2:]:
-        assert all(tensor.dtype == torch.float32 for tensor in call.args[1])
+    denoiser, decoder = export_plan.call_args_list[2:]
+    *denoiser_inputs, visual_positions = denoiser.args[1]
+    assert all(tensor.dtype == torch.float32 for tensor in denoiser_inputs)
+    assert visual_positions.dtype == torch.int32
+    assert torch.equal(visual_positions, torch.arange(64, dtype=torch.int32))
+    assert decoder.args[1][0].dtype == torch.float32

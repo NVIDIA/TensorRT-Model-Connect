@@ -48,7 +48,12 @@ def _tokenizer_bytes(model_dir):
     try:
         path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION, local_files_only=True)
     except LocalEntryNotFoundError:
-        path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION)
+        try:
+            path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION)
+        except LocalEntryNotFoundError:
+            if local_bytes is not None:
+                return local_bytes
+            raise
     tokenizer = Path(path).read_bytes()
     if local_bytes is None:
         _validate_tokenizer(tokenizer)

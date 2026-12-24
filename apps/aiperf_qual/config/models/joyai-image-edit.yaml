@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# JoyAI-Image-Edit's Task bakes output geometry and declares cfg_scale (not height/width/guidance_scale).
+request:
+  height: null
+  width: null
+  guidance_scale: null
+  cfg_scale: 4.0

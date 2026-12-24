@@ -5,10 +5,13 @@ reference:
   adapter: families/cosmos2_5/reference/adapter.py
   requirements: families/cosmos2_5/requirements.txt
   options:
+    height: 704
+    width: 960
     num_frames: 93
     controlnet_revision: 8af466a4bbd893916cb24c7b232f2d83034fb6f4
 
+# Cosmos Transfer2.5 bakes height/width (704x960) into the bundle; num_frames stays for still-image repeat.
 request:
-  height: 704
-  width: 960
+  height: null
+  width: null
   num_frames: 93

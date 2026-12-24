@@ -10,7 +10,12 @@ _classification = family_support(
     architectures=("FocalNetForImageClassification",),
     tasks=("image_to_class_scores",),
     default_task="image_to_class_scores",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+        Variant(precision="fp16", quantization="fp8"),
+    ),
 )
 
 

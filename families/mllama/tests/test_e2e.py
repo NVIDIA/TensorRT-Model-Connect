@@ -293,7 +293,8 @@ def test_e2e(case_name, request, tmp_path):
         build(BuildRequest(model_dir=checkpoint, output_path=bundle, family=FAMILY,
                            task=manifest["task"], precision=manifest["precision"],
                            max_sequence_length=manifest["max_sequence_length"],
-                           tensor_parallel_size=manifest["tensor_parallel_size"]))
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           quantization=manifest.get("quantization")))
     requests, specs = _native_requests(images, tmp_path)
     source, destination = tmp_path / "requests.json", tmp_path / "outputs.json"
     source.write_text(json.dumps(requests))

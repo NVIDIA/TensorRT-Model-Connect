@@ -1,6 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""BLIP-2 ViT, query-only Q-Former and learned-position OPT computation graphs."""
+"""BLIP-2 ViT, query-only Q-Former and learned-position OPT computation graphs.
+
+The work precision is fp16 (default) or fp32. In fp16 the weights and the
+activations between layers are fp16; the layer norms take their statistics in
+fp32, the attention scores, mask and softmax stay fp32, and the engine inputs
+and outputs stay fp32.
+"""
 
 import numpy as np
 import tensorrt as trt
@@ -8,8 +14,14 @@ import tensorrt as trt
 from . import graph as g
 
 
+WORK_TYPES = {"fp16": np.float16, "fp32": np.float32}
+
+
 class Graph:
-    def __init__(self, weights, verbose):
+    def __init__(self, weights, verbose, precision="fp32", quant=None):
+        self.quant = quant
+        self.dtype = WORK_TYPES[precision]
+        self.work = trt.float16 if self.dtype == np.float16 else trt.float32
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -18,11 +30,18 @@ class Graph:
         self.options = self.builder.create_builder_config()
         self.options.builder_optimization_level = 3
         self.options.clear_flag(trt.BuilderFlag.TF32)
+        if quant is not None:
+            quant.configure(self.options)
         self.weights = weights
 
-    def const(self, x):
-        x = np.ascontiguousarray(x, dtype=np.float32)
+    def const(self, x, dtype=None):
+        x = np.ascontiguousarray(x, dtype=self.dtype if dtype is None else dtype)
         return self.net.add_constant(x.shape, x).get_output(0)
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.net.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape):
         layer = self.net.add_shuffle(x)
@@ -35,9 +54,14 @@ class Graph:
     def mul(self, a, b):
         return self.net.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
-    def linear(self, x, name):
+    def linear(self, x, name, key=None):
+        """``x @ W^T + b``; ``key`` names a projection the quantization context may take."""
+        weight = self.weights[name + ".weight"]
+        matmul = None
+        if self.quant is not None and key is not None:
+            matmul = self.quant.matmul(key, weight)
         return g.add_linear(
-            self.net, x, self.weights[name + ".weight"], self.weights.get(name + ".bias")
+            self.net, x, weight, self.weights.get(name + ".bias"), dtype=self.dtype, matmul=matmul
         )
 
     def norm(self, x, name, eps):
@@ -59,13 +83,15 @@ class Graph:
         scores = self.net.add_matrix_multiply(
             split(q, qlen), trt.MatrixOperation.NONE, split(k, klen), trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = self.mul(scores, self.const(np.full((1, 1, 1, 1), dim**-0.5)))
+        # Scores, mask and softmax are fp32 whatever the work precision.
+        scores = self.cast(scores, trt.float32)
+        scores = self.mul(scores, self.const(np.full((1, 1, 1, 1), dim**-0.5), np.float32))
         if mask is not None:
             scores = self.add(scores, mask)
         softmax = self.net.add_softmax(scores)
         softmax.axes = 8
         context = self.net.add_matrix_multiply(
-            softmax.get_output(0),
+            self.cast(softmax.get_output(0), self.work),
             trt.MatrixOperation.NONE,
             split(v, klen),
             trt.MatrixOperation.NONE,
@@ -82,8 +108,8 @@ class Graph:
         return bytes(plan)
 
 
-def build_vision(weights, config, verbose=False):
-    graph = Graph(weights, verbose)
+def build_vision(weights, config, verbose=False, precision="fp32"):
+    graph = Graph(weights, verbose, precision)
     net = graph.net
     cfg = config["vision_config"]
     width = cfg["hidden_size"]
@@ -93,8 +119,10 @@ def build_vision(weights, config, verbose=False):
     length = patches + 1
     pixels = net.add_input("pixel_values", trt.float32, (1, 3, image, image))
     name = "vision_model.embeddings.patch_embedding"
+    kernel = np.ascontiguousarray(weights[name + ".weight"], dtype=graph.dtype)
+    bias = np.ascontiguousarray(weights[name + ".bias"], dtype=graph.dtype)
     conv = net.add_convolution_nd(
-        pixels, width, (patch, patch), weights[name + ".weight"], weights[name + ".bias"]
+        graph.cast(pixels, graph.work), width, (patch, patch), kernel, bias
     )
     conv.stride_nd = (patch, patch)
     layer = net.add_shuffle(conv.get_output(0))
@@ -154,22 +182,23 @@ def build_vision(weights, config, verbose=False):
             prefix + ".output_query.LayerNorm",
             cfg["layer_norm_eps"],
         )
-    hidden = graph.linear(hidden, "language_projection")
+    hidden = graph.cast(graph.linear(hidden, "language_projection"), trt.float32)
     hidden.name = "image_features"
     net.mark_output(hidden)
     return graph.finish()
 
 
-def build_decoder(weights, config, length, verbose=False):
-    graph = Graph(weights, verbose)
+def build_decoder(weights, config, length, verbose=False, precision="fp32", quant=None):
+    """The OPT decoder; ``quant`` (a ``quantization.QuantContext``) quantizes its projections."""
+    graph = Graph(weights, verbose, precision, quant)
     net = graph.net
     cfg = config["text_config"]
     width = cfg["hidden_size"]
     prefix = "language_model.model.decoder"
     ids = net.add_input("input_ids", trt.int32, (length,))
     valid = net.add_input("attention_mask", trt.int32, (length,))
-    image = net.add_input("image_rows", trt.float32, (length, width))
-    image_mask = net.add_input("image_mask", trt.float32, (length, 1))
+    image = graph.cast(net.add_input("image_rows", trt.float32, (length, width)), graph.work)
+    image_mask = graph.cast(net.add_input("image_mask", trt.float32, (length, 1)), graph.work)
     last = net.add_input("last_index", trt.int32, (1,))
     hidden = net.add_gather(
         graph.const(weights[prefix + ".embed_tokens.weight"]), ids, 0
@@ -184,27 +213,36 @@ def build_decoder(weights, config, length, verbose=False):
     )
     mask = graph.reshape(net.add_cast(valid, trt.float32).get_output(0), (1, 1, 1, length))
     mask = net.add_elementwise(
-        graph.const(np.ones((1, 1, 1, 1))), mask, trt.ElementWiseOperation.SUB
+        graph.const(np.ones((1, 1, 1, 1)), np.float32), mask, trt.ElementWiseOperation.SUB
     ).get_output(0)
-    mask = graph.mul(mask, graph.const(np.full((1, 1, 1, 1), -1e9)))
+    mask = graph.mul(mask, graph.const(np.full((1, 1, 1, 1), -1e9), np.float32))
     mask = graph.add(
-        mask, graph.const(np.triu(np.full((1, 1, length, length), -1e9, np.float32), k=1))
+        mask,
+        graph.const(np.triu(np.full((1, 1, length, length), -1e9, np.float32), k=1), np.float32),
     )
     for index in range(cfg["num_hidden_layers"]):
         name = prefix + f".layers.{index}"
         normalized = graph.norm(hidden, name + ".self_attn_layer_norm", 1e-5)
+        key = f"layer.{index}."
         q, k, v = [
-            graph.linear(normalized, name + ".self_attn." + x)
+            graph.linear(normalized, name + ".self_attn." + x, key + x)
             for x in ("q_proj", "k_proj", "v_proj")
         ]
         attended = graph.attention(q, k, v, cfg["num_attention_heads"], mask)
-        hidden = graph.add(hidden, graph.linear(attended, name + ".self_attn.out_proj"))
-        inner = graph.linear(graph.norm(hidden, name + ".final_layer_norm", 1e-5), name + ".fc1")
+        hidden = graph.add(
+            hidden, graph.linear(attended, name + ".self_attn.out_proj", key + "out_proj")
+        )
+        inner = graph.linear(
+            graph.norm(hidden, name + ".final_layer_norm", 1e-5), name + ".fc1", key + "fc1"
+        )
         inner = net.add_activation(inner, trt.ActivationType.RELU).get_output(0)
-        hidden = graph.add(hidden, graph.linear(inner, name + ".fc2"))
+        hidden = graph.add(hidden, graph.linear(inner, name + ".fc2", key + "fc2"))
     hidden = graph.norm(hidden, prefix + ".final_layer_norm", 1e-5)
     selected = net.add_gather(hidden, last, 0).get_output(0)
-    logits = g.add_linear(net, selected, weights[prefix + ".embed_tokens.weight"])
+    logits = g.add_linear(
+        net, selected, weights[prefix + ".embed_tokens.weight"], dtype=graph.dtype
+    )
+    logits = graph.cast(logits, trt.float32)
     logits.name = "logits"
     net.mark_output(logits)
     return graph.finish()

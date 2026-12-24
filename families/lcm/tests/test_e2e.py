@@ -20,6 +20,9 @@ from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 FAMILY = "lcm"
 TASKS = frozenset({"image_generation"})
 TEST_ROOT = Path(__file__).resolve().parent
+# One-step image PSNR against the Diffusers FP32 pipeline. A case may set its own bound
+# ("min_psnr"); this is the FP32 default.
+MIN_PSNR = 40.0
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 
 
@@ -315,6 +318,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
     from diffusers import LatentConsistencyModelPipeline
 
     _, manifest, case = CASES[case_name]
+    min_psnr = float(case.get("min_psnr", MIN_PSNR))
     with evidence_stage("checkpoint"):
         directory = _model_dir(manifest)
         record_evidence("checkpoint", _checkpoint_identity(manifest, directory))
@@ -354,7 +358,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
     )
     record_evidence(
         "thresholds",
-        {"one_step_psnr_min": 40, "four_step_repeat": "decoded 8-bit PNG pixel equality"},
+        {
+            "one_step_psnr_min": min_psnr,
+            "four_step_repeat": "decoded 8-bit PNG pixel equality",
+        },
     )
     record_evidence(
         "reference",
@@ -409,7 +416,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
         assert np.isfinite(sdk).all()
         sdk_mse = float(np.mean((sdk - expected) ** 2))
         sdk_psnr = float("inf") if sdk_mse == 0 else -10 * math.log10(sdk_mse)
-        assert sdk_psnr >= 40, f"LCM SDK image PSNR {sdk_psnr}"
+        print(f"LCM SDK one-step image PSNR={sdk_psnr:.3f}")
+        assert sdk_psnr >= min_psnr, f"LCM SDK image PSNR {sdk_psnr}"
     _record_comparison(
         tmp_path,
         "sdk-one-step-image",
@@ -418,10 +426,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
         [
             {
                 "name": "psnr_below_limit",
-                "actual": int(sdk_psnr < 40),
+                "actual": int(sdk_psnr < min_psnr),
                 "operator": "==",
                 "expected": 0,
-                "passed": sdk_psnr >= 40,
+                "passed": sdk_psnr >= min_psnr,
             },
         ],
     )
@@ -470,7 +478,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
         },
     )
     with evidence_stage("comparison"):
-        assert psnr >= 40, f"LCM one-step image PSNR {psnr}"
+        assert psnr >= min_psnr, f"LCM one-step image PSNR {psnr}"
     with evidence_stage("comparison"):
         np.testing.assert_array_equal(images[1], images[2])
     with evidence_stage("comparison"):
@@ -483,10 +491,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch):
         [
             {
                 "name": "psnr_below_limit",
-                "actual": int(psnr < 40),
+                "actual": int(psnr < min_psnr),
                 "operator": "==",
                 "expected": 0,
-                "passed": psnr >= 40,
+                "passed": psnr >= min_psnr,
             },
         ],
     )

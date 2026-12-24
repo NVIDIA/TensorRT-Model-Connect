@@ -8,6 +8,8 @@ from safetensors import safe_open
 
 from .config import validate_config
 
+PRECISIONS = ("fp16", "fp32")
+
 
 def _load_checkpoint(checkpoint):
     with safe_open(checkpoint, framework="np") as reader:
@@ -25,17 +27,22 @@ def _load_checkpoint(checkpoint):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("voice_isolator does not support dynamic_kv_cache")
-    if request.task != "audio_to_audio" or request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("voice_isolator supports only fp32 audio_to_audio on TensorRT")
+    precision = str(request.precision).lower()
+    if request.task != "audio_to_audio" or request.backend != "trt" or precision not in PRECISIONS:
+        raise ValueError("voice_isolator supports fp16 or FP32 audio_to_audio on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
     ):
         raise ValueError("voice_isolator supports batch one without parallel sharding")
+    quantization = None if request.quantization in {None, "none"} else request.quantization
+    if quantization not in {None, "fp8"}:
+        raise ValueError(f"voice_isolator supports quantization fp8 or none; got {quantization!r}")
+    if quantization == "fp8" and precision != "fp16":
+        raise ValueError("voice_isolator FP8 needs precision fp16")
     if (
-        request.quantization not in {None, "none"}
-        or request.fp32_layers
+        request.fp32_layers
         or request.mtp_seq_len is not None
         or request.max_sequence_length is not None
         or request.image_height is not None
@@ -43,13 +50,18 @@ def build(request, writer):
         or request.video_num_frames is not None
     ):
         raise ValueError(
-            "voice_isolator does not support quantization, mixed precision, MTP or text/image/video profiles"
+            "voice_isolator does not support mixed precision, MTP or text/image/video profiles"
         )
     checkpoint = Path(request.model_dir) / "denoiser.safetensors"
     config, weights = _load_checkpoint(checkpoint)
     from .graph import compile_engine
 
-    plan = compile_engine(weights, config, 801, request.verbose)
+    quant = None
+    if quantization == "fp8":
+        from .quantization import fp8_projections
+
+        quant = fp8_projections(config, weights, quantization, precision)
+    plan = compile_engine(weights, config, 801, request.verbose, precision, quant)
     writer.set_header(family="voice_isolator", task=request.task, backend=request.backend)
     writer.add_bytes("isolate.plan", plan)
     writer.add_json(

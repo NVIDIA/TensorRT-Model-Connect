@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Moonshine frame normalization, local encoder attention and speech decoder."""
+"""Moonshine frame normalization, local encoder attention and speech decoder.
+
+The transformer layers run in the work precision of the build (float16 by default, or
+float32); the encoder front end, the masks, the attention scores and softmax, the
+layer-norm statistics, the encoder output, the final projection to the vocabulary and the
+engine I/O stay float32. ``quant`` (a ``MoonshineQuantContext``) routes the projections it
+names through FP8 Q/DQ.
+"""
 
 import numpy as np
 import tensorrt as trt
@@ -14,8 +21,12 @@ def local_mask(length, left, right):
     return np.where(allowed, 0, -1e9).astype(np.float32).reshape(1, 1, length, length)
 
 
+_WORK = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
 class Graph:
-    def __init__(self, weights, verbose):
+    def __init__(self, weights, verbose, precision="fp32", quant=None):
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -25,6 +36,21 @@ class Graph:
         self.options.builder_optimization_level = 3
         self.options.clear_flag(trt.BuilderFlag.TF32)
         self.weights = weights
+        self.work, self.work_np = _WORK[precision]
+        self.quant = quant
+        if quant is not None:
+            # Keep layer names so the plan inspector shows which kernels run.
+            self.options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+            if quant.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(
+                self.options, "all_build_routes", ""
+            ):
+                # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+                self.options.build_route = f"-{_DUAL_GEMM_KNOB}=off"
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.net.add_cast(x, dtype).get_output(0)
 
     def const(self, value, shape=None):
         value = np.ascontiguousarray(value, dtype=np.float32)
@@ -45,8 +71,17 @@ class Graph:
         return self.op(a, b, trt.ElementWiseOperation.PROD)
 
     def linear(self, x, name):
+        """``name`` in the type of ``x``; an FP8 Q/DQ matmul when the quant context names it."""
+        dtype = np.float16 if x.dtype == trt.float16 else np.float32
+        weight = self.weights[name + ".weight"]
+        matmul = None
+        if self.quant is not None and self.quant.should_quantize(name):
+
+            def matmul(net, rows):
+                return self.quant.matmul(net, rows, name, weight)
+
         return g.add_linear(
-            self.net, x, self.weights[name + ".weight"], self.weights.get(name + ".bias")
+            self.net, x, weight, self.weights.get(name + ".bias"), dtype=dtype, matmul=matmul
         )
 
     def norm(self, x, name, encoder=False):
@@ -71,6 +106,14 @@ class Graph:
         return layer.get_output(0)
 
     def attention(self, query, key, value, query_length, heads, dim, mask):
+        """Attention in float32 (both products, scale, mask, softmax); the result in the work type.
+
+        TensorRT 11.4 fuses an fp16 score product, an fp32 softmax and an fp16 value product into
+        one attention kernel that fails to compile at the encoder's length on B200, so the whole
+        attention stays float32; only the projections run in the work type.
+        """
+        work = query.dtype
+        query, key, value = (self.cast(x, trt.float32) for x in (query, key, value))
         scores = self.net.add_matrix_multiply(
             query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
@@ -83,7 +126,7 @@ class Graph:
         layer = self.net.add_shuffle(context)
         layer.first_transpose = (0, 2, 1, 3)
         layer.reshape_dims = (query_length, heads * dim)
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), work)
 
     def finish(self):
         plan = self.builder.build_serialized_network(self.net, self.options)
@@ -92,8 +135,8 @@ class Graph:
         return bytes(plan)
 
 
-def build_encoder(weights, cfg, samples, verbose=False):
-    graph = Graph(weights, verbose)
+def build_encoder(weights, cfg, samples, verbose=False, precision="fp32", quant=None):
+    graph = Graph(weights, verbose, precision, quant)
     net = graph.net
     enc = cfg["encoder_config"]
     width = enc["hidden_size"]
@@ -144,7 +187,7 @@ def build_encoder(weights, cfg, samples, verbose=False):
     flat = net.add_shuffle(hidden)
     flat.reshape_dims = (width, encoded_frames)
     flat.second_transpose = (1, 0)
-    hidden = flat.get_output(0)
+    hidden = graph.cast(flat.get_output(0), graph.work)
     mask = graph.mask(graph.reshape(valid, (1, 1, 1, encoded_frames)))
     for index in range(enc["num_hidden_layers"]):
         prefix = f"model.encoder.layers.{index}"
@@ -172,7 +215,7 @@ def build_encoder(weights, cfg, samples, verbose=False):
         )
         inner = net.add_activation(inner, trt.ActivationType.GELU_ERF).get_output(0)
         hidden = graph.add(hidden, graph.linear(inner, prefix + ".mlp.fc2"))
-    hidden = graph.norm(hidden, "model.encoder.final_norm", encoder=True)
+    hidden = graph.cast(graph.norm(hidden, "model.encoder.final_norm", encoder=True), trt.float32)
     hidden = graph.add(
         hidden, graph.const(weights["model.decoder.pos_emb.weight"][:encoded_frames])
     )
@@ -186,14 +229,14 @@ def build_encoder(weights, cfg, samples, verbose=False):
     return graph.finish()
 
 
-def build_decoder(weights, cfg, samples, length, verbose=False):
+def build_decoder(weights, cfg, samples, length, verbose=False, precision="fp32", quant=None):
     import torch
     from transformers import MoonshineStreamingConfig
     from transformers.models.moonshine_streaming.modeling_moonshine_streaming import (
         MoonshineStreamingRotaryEmbedding,
     )
 
-    graph = Graph(weights, verbose)
+    graph = Graph(weights, verbose, precision, quant)
     net = graph.net
     heads = cfg["num_attention_heads"]
     dim = cfg["head_dim"]
@@ -217,10 +260,13 @@ def build_decoder(weights, cfg, samples, length, verbose=False):
         cosine, sine = rotary(torch.empty(1, length, width), torch.arange(length)[None, :])
     rotary_dim = cosine.shape[-1]
     cosine, sine = [
-        graph.const(
-            np.repeat(x.numpy()[0, :, : rotary_dim // 2], 2, axis=-1).reshape(
-                1, 1, length, rotary_dim
-            )
+        graph.cast(
+            graph.const(
+                np.repeat(x.numpy()[0, :, : rotary_dim // 2], 2, axis=-1).reshape(
+                    1, 1, length, rotary_dim
+                )
+            ),
+            graph.work,
         )
         for x in (cosine, sine)
     ]
@@ -254,9 +300,13 @@ def build_decoder(weights, cfg, samples, length, verbose=False):
             return joined.get_output(0)
         return rotated
 
-    hidden = net.add_gather(
-        graph.const(weights["model.decoder.embed_tokens.weight"]), ids, 0
-    ).get_output(0)
+    hidden = graph.cast(
+        net.add_gather(
+            graph.const(weights["model.decoder.embed_tokens.weight"]), ids, 0
+        ).get_output(0),
+        graph.work,
+    )
+    memory_rows = graph.cast(memory, graph.work)
     for index in range(cfg["num_hidden_layers"]):
         prefix = f"model.decoder.layers.{index}"
         normalized = graph.norm(hidden, prefix + ".input_layernorm")
@@ -271,10 +321,10 @@ def build_decoder(weights, cfg, samples, length, verbose=False):
             graph.linear(normalized, prefix + ".encoder_attn.q_proj"), length, heads, dim
         )
         key = graph.heads(
-            graph.linear(memory, prefix + ".encoder_attn.k_proj"), source_length, heads, dim
+            graph.linear(memory_rows, prefix + ".encoder_attn.k_proj"), source_length, heads, dim
         )
         value = graph.heads(
-            graph.linear(memory, prefix + ".encoder_attn.v_proj"), source_length, heads, dim
+            graph.linear(memory_rows, prefix + ".encoder_attn.v_proj"), source_length, heads, dim
         )
         attended = graph.attention(query, key, value, length, heads, dim, source_mask)
         hidden = graph.add(hidden, graph.linear(attended, prefix + ".encoder_attn.o_proj"))
@@ -285,7 +335,7 @@ def build_decoder(weights, cfg, samples, length, verbose=False):
         hidden = graph.add(
             hidden, graph.linear(graph.mul(state, graph.silu(gate)), prefix + ".mlp.fc2")
         )
-    hidden = graph.norm(hidden, "model.decoder.norm")
+    hidden = graph.cast(graph.norm(hidden, "model.decoder.norm"), trt.float32)
     selected = net.add_gather(hidden, last, 0).get_output(0)
     logits = graph.linear(selected, "proj_out")
     logits.name = "logits"

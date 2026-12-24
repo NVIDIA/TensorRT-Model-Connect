@@ -10,5 +10,5 @@ def describe(metadata):
     if metadata.model_type == "efficientloftr" and metadata.architectures == (
         "EfficientLoFTRForKeypointMatching",
     ):
-        return FamilySupport((TASK,), TASK, "fp32")
+        return FamilySupport((TASK,), TASK, "fp16")
     return None

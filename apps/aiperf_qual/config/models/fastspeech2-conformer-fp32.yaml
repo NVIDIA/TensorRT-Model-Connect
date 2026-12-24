@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/fastspeech2_conformer/reference/adapter.py
+  requirements: families/fastspeech2_conformer/requirements.txt
+  precision: fp32
+  mode: eager
+
+# FastSpeech2 Conformer's compiled lexicon accepts in-dictionary CMUdict words up to 128 phonemes.
+supplementary:
+  - check: tts_intelligibility
+    suite:
+      suite: fastspeech2-in-dict-prompts
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/fastspeech2_conformer/reference/inputs.py
+      selection: {method: first, count: 4}
+    asr_model: openai/whisper-large-v3-turbo
+    asr_revision: 41f01f3fe87f28c78e2fbf8b568835947dd65ed9
+    gate: {margin: 2.0, relative_margin: 0.1}
+performance:
+  suite:
+    suite: fastspeech2-in-dict-prompts-1
+    version: 1
+    source:
+      kind: family_inputs
+      module: families/fastspeech2_conformer/reference/inputs.py
+    selection: {method: first, count: 1}

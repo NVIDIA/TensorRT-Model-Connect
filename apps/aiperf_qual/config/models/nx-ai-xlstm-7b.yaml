@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Override xLSTM's strict kernel dataclass fields to native PyTorch kernels (matching families/xlstm/tests/test_e2e.py).
+reference:
+  adapter: families/xlstm/reference/adapter.py
+  mode: eager
+
+# The xLSTM-7B bundle compiles with max_sequence_length=128 (shorter than MMLU-0shot prompts) and its
+# native Task declares only max_new_tokens (greedy by default).
+absolute: [xlstm_continuation_parity]
+benchmarks:
+  xlstm_continuation_parity:
+    suite: xlstm-continuation-parity
+    metric: text_parity
+    gate: {max_distance: 0.05}
+    suite_definition:
+      suite: xlstm-short-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: solar
+            request: {prompt: "The largest planet in our solar system is", max_new_tokens: 16}
+          - id: water
+            request: {prompt: "Water boils at standard atmospheric pressure at", max_new_tokens: 16}
+          - id: neural
+            request: {prompt: "Recurrent neural networks process sequential data by", max_new_tokens: 16}
+          - id: prime
+            request: {prompt: "The first five prime numbers are", max_new_tokens: 16}
+      selection: {method: first, count: 4}
+performance:
+  suite: {from_benchmark: xlstm-continuation-parity}

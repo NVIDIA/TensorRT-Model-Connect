@@ -15,19 +15,21 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import record_evidence
+from tools.variant_coverage import covers_variant
 
 HERE = Path(__file__).parent
-MANIFEST = json.loads((HERE / "manifests/unispeech-large-1500h-cv.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((HERE / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     if path := os.environ.get("TRTMC_UNISPEECH_MODEL_DIR"):
         return Path(path)
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
 
@@ -49,8 +51,51 @@ def _selection(config, option):
     }
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def _assert_bounded(case, name, values, expected):
+    """Bounds for builds that do not promise fp32 values (fp16, FP8).
+
+    On speech the relative error ``|engine - reference| / |reference|`` over all frames
+    and the mean per-frame cosine similarity against the Transformers frames stay
+    inside the case's bounds. The silent input has near-degenerate frames, so only its
+    relative error is bounded, by ``silence_max_relative_error`` when the case sets it;
+    FP8 cases only check that its frames are finite.
+    """
+    values = values.astype(np.float64)
+    relative = float(np.linalg.norm(values - expected) / np.linalg.norm(expected))
+    dot = (values * expected).sum(-1)
+    cosine = float(
+        (dot / (np.linalg.norm(values, axis=-1) * np.linalg.norm(expected, axis=-1))).mean()
+    )
+    record_evidence(
+        "bounded_comparison", {"input": name, "relative_error": relative, "mean_cosine": cosine}
+    )
+    print(
+        "unispeech",
+        case["name"],
+        name,
+        {"relative_error": round(relative, 6), "mean_cosine": round(cosine, 6)},
+    )
+    if name == "silence":
+        if "silence_max_relative_error" in case:
+            assert relative <= case["silence_max_relative_error"], (
+                f"silence relative error {relative:.6f}"
+            )
+        return
+    assert relative <= case["max_relative_error"], (
+        f"relative error {relative:.6f} above {case['max_relative_error']}"
+    )
+    assert cosine >= case["min_mean_cosine"], (
+        f"mean cosine {cosine:.6f} below {case['min_mean_cosine']}"
+    )
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
+@pytest.mark.parametrize("case_name", CASES)
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    manifest, case = CASES[case_name]
     cases = _selection(pytestconfig, "--e2e-testcase")
     models = _selection(pytestconfig, "--e2e-model")
     if path := pytestconfig.getoption("--e2e-models-file"):
@@ -62,25 +107,26 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if (
         not (cases or models)
         or (cases and case_name not in cases)
-        or (models and not models.intersection({"unispeech", case_name}))
+        or (models and not models.intersection({"unispeech", manifest["name"], case_name}))
     ):
         pytest.skip("select UniSpeech E2E explicitly")
 
     import torch
     from transformers import UniSpeechForPreTraining, Wav2Vec2FeatureExtractor
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
-    root = _checkpoint()
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
+    root = _checkpoint(manifest)
     assert resolve_family(load_model_metadata(root))[0] == "unispeech"
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             root,
             bundle,
-            MANIFEST["family"],
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            manifest["family"],
+            manifest["task"],
+            manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
 
@@ -135,7 +181,10 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("native", values)
         record_evidence("reference", expected)
         assert np.isfinite(values).all() and np.isfinite(expected).all()
-        np.testing.assert_allclose(values, expected, atol=0.001, rtol=0.0001)
+        if "max_relative_error" in case:
+            _assert_bounded(case, name, values, expected)
+        else:
+            np.testing.assert_allclose(values, expected, atol=0.001, rtol=0.0001)
 
     invalid = tmp_path / "unsupported-rate.wav"
     _write_wave(invalid, speech, rate=8000)

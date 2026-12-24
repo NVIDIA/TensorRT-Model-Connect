@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 from .decoder_builder import build_decoder
+from .graph import PRECISIONS
+from .quantization import QUANTIZATIONS
 from .vision_builder import build_vision
 
 
@@ -15,17 +17,17 @@ def build(request, writer):
     if request.task != "images_text_to_text" or request.backend != "trt":
         raise ValueError("PaddleOCR requires images_text_to_text with backend=trt")
     if (
-        request.precision != "fp32"
+        request.precision not in PRECISIONS
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", *QUANTIZATIONS)
         or request.fp32_layers
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "PaddleOCR supports one fp32 image/question with a fixed image profile"
+            "PaddleOCR supports one fp16 or fp32 image/question with a fixed image profile"
         )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("paddleocr_vl does not support max_prefill_tokens")
@@ -117,6 +119,22 @@ def build(request, writer):
 
     with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as handle:
         weights = {key: handle.get_tensor(key).float().numpy() for key in handle.keys()}
+    quant = None
+    if request.quantization not in (None, "none"):
+        from .quantization import IDENTITY_TENSOR, vision_quantization
+
+        quantized = sorted(key for key in weights if key.endswith(("_scale", ".scale_inv")))
+        if quantized:
+            raise ValueError(
+                "PaddleOCR checkpoint is already quantized; FP8 self-quantization needs the "
+                f"original checkpoint (found {quantized[0]})"
+            )
+        quant = vision_quantization(
+            config.vision_config,
+            weights[IDENTITY_TENSOR],
+            request.quantization,
+            request.precision,
+        )
     writer.set_header(family="paddleocr_vl", task=request.task, backend=request.backend)
     writer.add_bytes(
         "vision.plan",
@@ -127,9 +145,14 @@ def build(request, writer):
             width,
             request.verbose,
             rotary_theta=vision_theta,
+            precision=request.precision,
+            quant=quant,
         ),
     )
-    writer.add_bytes("decoder.plan", build_decoder(weights, cfg, length, request.verbose))
+    writer.add_bytes(
+        "decoder.plan",
+        build_decoder(weights, cfg, length, request.verbose, precision=request.precision),
+    )
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",

@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline T5Gemma E2E against the pinned Transformers implementation."""
+"""Offline T5Gemma E2E against the pinned Transformers implementation.
+
+Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 and FP8
+bundles, whose rounding can flip a near tie) passes when every generated token is within that
+margin of the FP32 model's largest logit given the same source and the bundle's own earlier
+tokens.
+"""
 
 import json
 import os
@@ -13,16 +20,29 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
-from .reference import load_reference, reference_ids
+from .reference import greedy_gaps, load_reference, reference_ids
 from .tokenizer_parity import check_tokenizer
 
 
 ROOT = Path(__file__).parent
 FAMILY = "t5gemma"
-MANIFEST = json.loads(
-    (ROOT / "manifests" / "t5gemma-2b-2b-ul2-it.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((ROOT / "manifests").glob("*.json"))
+    )
+}
+# Every manifest builds the same pinned checkpoint, at its own precision.
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS.values()}) == 1
+MANIFEST = MANIFESTS["t5gemma-2b-2b-ul2-it"]
+OWNER = {case["name"]: m for m in MANIFESTS.values() for case in m["testcases"]}
+CASES = {case["name"]: case for m in MANIFESTS.values() for case in m["testcases"]}
+assert len(CASES) == sum(len(m["testcases"]) for m in MANIFESTS.values())
+
+
+def _variant(manifest):
+    return manifest["precision"], manifest.get("quantization") or "none"
 
 
 def _names(values):
@@ -50,18 +70,23 @@ def pytest_generate_tests(metafunc):
     unknown = {name for name in cases - CASES.keys() if name.startswith(f"{FAMILY}-")}
     if unknown:
         raise pytest.UsageError(f"Unknown T5Gemma E2E cases: {sorted(unknown)}")
-    family_selected = bool(models.intersection({FAMILY, MANIFEST["name"]}))
+    # Each E2E test covers the cases of the manifests of its variant.
+    variant = getattr(metafunc.function, "trtmc_variant", None)
+    family_selected = FAMILY in models
     selected = [
         name
         for name in CASES
-        if (not models or family_selected or name in models) and (not cases or name in cases)
+        if (variant is None or _variant(OWNER[name]) == variant)
+        and (not models or family_selected or name in models or OWNER[name]["name"] in models)
+        and (not cases or name in cases)
     ]
     direct = any(
         Path(arg.split("::", 1)[0]).resolve() == Path(__file__).resolve() for arg in config.args
     )
-    if not selected and (direct or family_selected or cases.intersection(CASES)):
+    named = family_selected or models.intersection(MANIFESTS) or cases.intersection(CASES)
+    if not selected and variant is None and (direct or named):
         raise pytest.UsageError("The supplied T5Gemma E2E selectors did not select a case")
-    if cases and not models and not selected:
+    if not selected:
         selected = [pytest.param(None, id="validate-selection")]
     metafunc.parametrize("case_name", selected)
 
@@ -147,18 +172,28 @@ def evaluation(tmp_path_factory):
         directory / "tokenizer.json",
         [_source(case)[1] for case in CASES.values()],
     )
-    bundle = tmp_path_factory.mktemp(FAMILY) / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=directory,
-            output_path=bundle,
-            family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
-    )
+    output = tmp_path_factory.mktemp(FAMILY)
+    bundles = {}
+
+    def bundle(manifest):
+        """Build each manifest's bundle once, when its first case runs."""
+        if manifest["name"] not in bundles:
+            path = output / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=directory,
+                    output_path=path,
+                    family=FAMILY,
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    quantization=manifest.get("quantization"),
+                    max_sequence_length=manifest["max_sequence_length"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            bundles[manifest["name"]] = path
+        return bundles[manifest["name"]]
+
     precision = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     try:
@@ -206,17 +241,79 @@ def _comparison(tmp_path, native, ids, text):
     assert text.strip()
 
 
+def _near_greedy(tmp_path, native, gaps, margin, *, count, eos, decoded):
+    """A bf16 or FP8 bundle: every token near the FP32 reference's greedy choice."""
+    ids, text = native["token_ids"], native["text"]
+    actual_path = tmp_path / "native.json"
+    actual_path.write_text(
+        json.dumps({"token_ids": ids, "text": text}, ensure_ascii=False), encoding="utf-8"
+    )
+    reference_path = tmp_path / "reference.json"
+    reference_path.write_text(json.dumps({"logit_gaps": gaps}), encoding="utf-8")
+    record_evidence("native", {"token_ids": ids, "text": text})
+    record_evidence("reference", {"logit_gaps": gaps})
+    checks = {
+        "greedy_logit_gap": (max(gaps), "<=", margin),
+        "stops_at_cap_or_eos": (int(len(ids) == count or ids[-1] in eos), "==", 1),
+        "text_is_the_token_decoding": (int(text == decoded), "==", 1),
+    }
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Transformers FP32 logits on the native tokens",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": actual_path,
+            "reference": reference_path,
+            "checks": [
+                {
+                    "name": name,
+                    "label": name.replace("_", " "),
+                    "scope": "independent_reference",
+                    "actual": actual,
+                    "operator": operator,
+                    "expected": expected,
+                    "passed": actual <= expected if operator == "<=" else actual == expected,
+                }
+                for name, (actual, operator, expected) in checks.items()
+            ],
+        },
+    )
+    assert max(gaps) <= margin, f"greedy logit gap {max(gaps):.4g} > {margin}"
+    assert len(ids) == count or ids[-1] in eos
+    assert text == decoded
+    assert text.strip()
+
+
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 def test_t5gemma_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16")
+def test_t5gemma_bf16_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16", quantization="fp8")
+def test_t5gemma_fp8_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+def _check_case(case_name, request, tmp_path):
     _require_selected_cases(request)
     if case_name is None:
         pytest.skip("another collected family owns the requested E2E cases")
-    binary, runtime, bundle, token, model = request.getfixturevalue("evaluation")
+    binary, runtime, bundle_for, token, model = request.getfixturevalue("evaluation")
     case = CASES[case_name]
+    manifest = OWNER[case_name]
+    bundle = bundle_for(manifest)
     path, source = _source(case)
     ids = token.encode(source).ids
-    assert 0 < len(ids) <= MANIFEST["max_sequence_length"]
+    assert 0 < len(ids) <= manifest["max_sequence_length"]
     record_evidence(
         "inputs",
         {
@@ -229,17 +326,37 @@ def test_t5gemma_e2e(case_name, request, tmp_path):
     record_evidence(
         "checkpoint",
         {
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
-            "precision": MANIFEST["precision"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+            "quantization": manifest.get("quantization"),
         },
     )
     if case_name == "t5gemma-2b-translate":
         invalid = _invoke_cli(binary, runtime, bundle, source, 1, top_k=0)
         assert invalid.returncode != 0
         assert "T5Gemma supports greedy generation only" in invalid.stderr
+    count = case["max_new_tokens"]
     with evidence_stage("native"):
-        native = _run_cli(binary, runtime, bundle, source, case["max_new_tokens"])
+        native = _run_cli(binary, runtime, bundle, source, count)
+    if "logit_margin" in case:
+        with evidence_stage("reference"):
+            gaps = greedy_gaps(model, ids, native["token_ids"])
+        print(
+            f"{case_name}: largest greedy logit gap {max(gaps):.4g} "
+            f"(bound {case['logit_margin']}), {len(native['token_ids'])} tokens"
+        )
+        eos = model.generation_config.eos_token_id
+        _near_greedy(
+            tmp_path,
+            native,
+            gaps,
+            case["logit_margin"],
+            count=count,
+            eos=eos if isinstance(eos, list) else [eos],
+            decoded=token.decode(native["token_ids"]),
+        )
+        return
     with evidence_stage("reference"):
-        expected_ids = reference_ids(model, ids, case["max_new_tokens"])
+        expected_ids = reference_ids(model, ids, count)
     _comparison(tmp_path, native, expected_ids, token.decode(expected_ids))

@@ -1,0 +1,32 @@
+{
+  "ddpm-c128-256-256-256-l2-s32": {
+    "down_blocks.0.downsamplers.0.conv": 0.04678876059395926,
+    "down_blocks.0.resnets.0.conv1": 0.030687689781188965,
+    "down_blocks.0.resnets.1.conv1": 0.03346172613756997,
+    "down_blocks.1.downsamplers.0.conv": 0.028423107096127102,
+    "down_blocks.1.resnets.0.conv1": 0.028151371649333408,
+    "down_blocks.1.resnets.1.conv1": 0.02305401223046439,
+    "down_blocks.2.downsamplers.0.conv": 0.05879540528569903,
+    "down_blocks.2.resnets.0.conv1": 0.028297515852110728,
+    "down_blocks.2.resnets.1.conv1": 0.027834581477301463,
+    "down_blocks.3.resnets.0.conv1": 0.017634028834956034,
+    "down_blocks.3.resnets.1.conv1": 0.017248073858874186,
+    "mid_block.resnets.0.conv1": 0.018493269171033586,
+    "mid_block.resnets.1.conv1": 0.019593313336372375,
+    "up_blocks.0.resnets.0.conv1": 0.02013164120061057,
+    "up_blocks.0.resnets.1.conv1": 0.019227351461138045,
+    "up_blocks.0.resnets.2.conv1": 0.02199894828455789,
+    "up_blocks.0.upsamplers.0.conv": 0.1759131976536342,
+    "up_blocks.1.resnets.0.conv1": 0.024971942816461836,
+    "up_blocks.1.resnets.1.conv1": 0.030262998172215054,
+    "up_blocks.1.resnets.2.conv1": 0.033797647271837504,
+    "up_blocks.1.upsamplers.0.conv": 0.11877504416874476,
+    "up_blocks.2.resnets.0.conv1": 0.03817699210984366,
+    "up_blocks.2.resnets.1.conv1": 0.02937314978667668,
+    "up_blocks.2.resnets.2.conv1": 0.03351018897124699,
+    "up_blocks.2.upsamplers.0.conv": 0.5151196207318988,
+    "up_blocks.3.resnets.0.conv1": 0.027646886450903758,
+    "up_blocks.3.resnets.1.conv1": 0.019577890634536743,
+    "up_blocks.3.resnets.2.conv1": 0.01679393116916929
+  }
+}

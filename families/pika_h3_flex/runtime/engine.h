@@ -63,9 +63,15 @@ struct Loader {
         const auto plan = section(name + ".plan");
         ModuleCreateOptions options;
         options.stream = execution_stream();
-        auto result = backend.create_module(plan.data(), plan.size(), options);
+        std::unique_ptr<ITrtModule> result;
+        try {
+            result = backend.create_module(plan.data(), plan.size(), options);
+        } catch (const std::exception& error) {
+            throw std::runtime_error("Cannot load Pika engine " + name + ": " + error.what());
+        }
         if (!result || !result->ok())
             throw std::runtime_error("Cannot load Pika engine " + name);
+        result->set_timing_label(name);
         return result;
     }
 };
