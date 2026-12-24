@@ -7,10 +7,10 @@ from families.kosmos2.graph import Graph
 
 
 def test_rejects_unsupported_precision_and_image_profile(tmp_path):
-    with pytest.raises(ValueError, match="FP32"):
+    with pytest.raises(ValueError, match="fp16 and FP32"):
         build(
             BuildRequest(
-                tmp_path, tmp_path / "model.bundle", "kosmos2", "vision_language_generation", "fp16"
+                tmp_path, tmp_path / "model.bundle", "kosmos2", "vision_language_generation", "bf16"
             ),
             None,
         )
