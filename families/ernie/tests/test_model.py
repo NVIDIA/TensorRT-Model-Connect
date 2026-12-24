@@ -419,7 +419,7 @@ def test_build_packages_exact_validated_tokenizer_bytes(tmp_path, monkeypatch):
         tmp_path / "model.safetensors",
     )
 
-    def _mutate_during_engine_build(cfg, weights, max_length, verbose, precision):
+    def _mutate_during_engine_build(cfg, weights, max_length, verbose, precision, fp8_scales):
         mutated = _base_tokenizer()
         mutated["post_processor"]["special_tokens"]["[CLS]"]["ids"] = [5]
         tok_path.write_bytes(json.dumps(mutated).encode("utf-8"))

@@ -17,7 +17,11 @@ _ERNIE = family_support(
     tasks=TASKS,
     default_task="text_to_embedding",
     default_precision="fp16",
-    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+        Variant(precision="fp16", quantization="fp8"),
+    ),
 )
 
 
