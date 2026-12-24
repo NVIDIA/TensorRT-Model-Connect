@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from .graph import export_embedding_graph
+from .graph import PRECISIONS, export_embedding_graph
 from .support import ARCHITECTURE, TASK
 
 
@@ -43,11 +43,11 @@ def _check_config(directory):
         raise ValueError("UniSpeech-SAT requires 16 kHz waveform input without normalization")
 
 
-def _build_plan(checkpoint, directory, verbose):
+def _build_plan(checkpoint, directory, verbose, precision="fp32"):
     import tensorrt as trt
 
     graph_path = directory / "xvector.onnx"
-    export_embedding_graph(checkpoint, graph_path, OPT_SAMPLES)
+    export_embedding_graph(checkpoint, graph_path, OPT_SAMPLES, precision)
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -71,8 +71,9 @@ def _build_plan(checkpoint, directory, verbose):
 def build(request, writer):
     if request.task != TASK:
         raise ValueError(f"UniSpeech-SAT requires the {TASK} task")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("UniSpeech-SAT requires the FP32 TensorRT backend")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in PRECISIONS:
+        raise NotImplementedError("UniSpeech-SAT requires the TensorRT backend with fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("unispeech_sat does not support dynamic_kv_cache")
     if (
@@ -92,7 +93,7 @@ def build(request, writer):
     checkpoint = Path(request.model_dir)
     _check_config(checkpoint)
     with tempfile.TemporaryDirectory(prefix="trtmc-unispeech-sat-") as directory:
-        engine = _build_plan(checkpoint, Path(directory), bool(request.verbose))
+        engine = _build_plan(checkpoint, Path(directory), bool(request.verbose), precision)
     writer.set_header(family="unispeech_sat", task=request.task, backend=request.backend)
     writer.add_bytes("speaker.plan", engine)
     writer.add_json(
