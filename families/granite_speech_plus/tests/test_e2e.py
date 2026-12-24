@@ -239,7 +239,7 @@ def greedy_gaps(root, processor, signals, case, outputs):
 
 
 def check_near_greedy(root, processor, signals, case, actual, expected):
-    """A bf16 bundle: every native token near the FP32 reference's greedy choice."""
+    """A bf16 or FP8 bundle: every native token near the FP32 reference's greedy choice."""
     assert len(actual) == len(expected)
     assert actual[0] == actual[-1] and actual[0]["text"]
     with evidence_stage("reference_gaps"):
@@ -323,6 +323,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 manifest["family"],
                 manifest["task"],
                 manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=manifest["tensor_parallel_size"],
                 max_sequence_length=manifest["max_sequence_length"],
             )

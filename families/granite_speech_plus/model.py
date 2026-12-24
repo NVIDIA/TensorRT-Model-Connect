@@ -266,7 +266,15 @@ def text(g, c, capacity=256, frames=208, debug=False):
 
 
 def compile_engine(
-    weights, config, mode, frames=208, capacity=256, debug=False, verbose=False, precision="fp32"
+    weights,
+    config,
+    mode,
+    frames=208,
+    capacity=256,
+    debug=False,
+    verbose=False,
+    precision="fp32",
+    quant=None,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -274,7 +282,10 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(n, weights, precision)
+    if quant is not None:
+        # Kernel names in the plan show that the projections run as FP8 GEMMs.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    g = Graph(n, weights, precision, quant)
     if mode == "audio":
         audio(g, config, frames, debug)
     elif mode == "text":
@@ -355,8 +366,10 @@ def build(request, writer):
             raise NotImplementedError(f"granite_speech_plus does not support {name}")
     if request.max_sequence_length not in (None, 256):
         raise ValueError("granite_speech_plus requires a 256-token profile")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("granite_speech_plus does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("granite_speech_plus supports quantization none or fp8")
+    if request.quantization == "fp8" and request.precision != "bf16":
+        raise ValueError("granite_speech_plus FP8 builds require bf16 precision")
     from transformers import GraniteSpeechPlusConfig, GraniteSpeechProcessor
     import torch
 
@@ -419,9 +432,20 @@ def build(request, writer):
         raise ValueError("granite_speech_plus prompt leaves fewer than 128 output tokens")
     weights = load_weights(root)
     writer.set_header(family="granite_speech_plus", task=request.task, backend=request.backend)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context
+
+        quant = make_quant_context(weights.keys(), c, request.quantization)
     for mode in ("audio", "text"):
         plan = compile_engine(
-            weights, c, mode, verbose=request.verbose, precision=request.precision
+            weights,
+            c,
+            mode,
+            verbose=request.verbose,
+            precision=request.precision,
+            # Only the decoder projections are quantized.
+            quant=quant if mode == "text" else None,
         )
         writer.add_bytes(mode + ".plan", plan)
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
