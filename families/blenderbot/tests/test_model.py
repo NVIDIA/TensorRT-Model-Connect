@@ -72,7 +72,7 @@ def test_incompatible_encoder_semantics_are_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"backend": "trt_rtx"},
         {"task": "text_generation"},
         {"max_batch_size": 2},
@@ -87,3 +87,70 @@ def test_unsupported_requests_fail_before_loading_checkpoint(tmp_path, changes):
     )
     with pytest.raises((ValueError, NotImplementedError)):
         build(replace(request, **changes), None)
+
+
+def run_tiny_encoder(precision):
+    """Build a small random encoder and return (engine features, Transformers FP32 features)."""
+    import tensorrt as trt
+    import torch
+    from transformers import BlenderbotConfig, BlenderbotModel
+
+    from families.blenderbot.model import build_engine
+
+    torch.manual_seed(2029)
+    config = BlenderbotConfig(
+        vocab_size=96,
+        d_model=64,
+        encoder_layers=2,
+        decoder_layers=1,
+        encoder_attention_heads=4,
+        decoder_attention_heads=4,
+        encoder_ffn_dim=128,
+        decoder_ffn_dim=128,
+        max_position_embeddings=32,
+        scale_embedding=True,
+    )
+    reference = BlenderbotModel(config).eval().get_encoder()
+    ids = torch.tensor([[5, 17, 0, 95, 33, 2, 61, 7, 12, 2]])
+    with torch.inference_mode():
+        expected = reference(input_ids=ids, attention_mask=torch.ones_like(ids)).last_hidden_state[
+            0
+        ]
+    weights = {
+        "model.encoder." + name: value.numpy() for name, value in reference.state_dict().items()
+    }
+    cfg = dict(
+        config.to_dict(),
+        hidden_size=64,
+        num_attention_heads=4,
+        num_hidden_layers=2,
+        layer_norm_eps=1e-5,
+        max_sequence_length=16,
+    )
+    plan = build_engine(weights, cfg, precision=precision)
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+    tensors = {
+        "input_ids": ids.to(torch.int32).cuda(),
+        "position_ids": torch.arange(ids.shape[1], dtype=torch.int32)[None].cuda(),
+        "last_hidden_state": torch.empty(1, ids.shape[1], 64, device="cuda"),
+    }
+    for name in ("input_ids", "position_ids"):
+        context.set_input_shape(name, tuple(tensors[name].shape))
+    for name, tensor in tensors.items():
+        assert context.set_tensor_address(name, tensor.data_ptr())
+    assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    return tensors["last_hidden_state"][0].cpu(), expected
+
+
+@pytest.mark.parametrize("precision", ["fp32", "fp16"])
+def test_tiny_encoder_matches_reference(precision):
+    import torch
+
+    features, expected = run_tiny_encoder(precision)
+    if precision == "fp32":
+        torch.testing.assert_close(features, expected, atol=1e-4, rtol=1e-4)
+    else:
+        error = float((features - expected).abs().max()) / float(expected.abs().max())
+        assert error < 1e-2, error

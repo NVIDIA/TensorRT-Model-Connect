@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bidirectional Blenderbot encoder with dynamic, unpadded token input."""
+"""Bidirectional Blenderbot encoder with dynamic, unpadded token input.
+
+The projections, the attention and GELU run in the build precision (fp16 by default, or
+FP32). The embeddings are added, and the residual stream, the layer norms and the output
+features stay FP32 in every precision.
+"""
 
 import json
 import math
@@ -11,6 +16,8 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+
+PRECISIONS = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
 
 
 def resolve(root, max_sequence_length=None):
@@ -59,7 +66,7 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -73,6 +80,7 @@ def build_engine(weights, cfg, *, verbose=False):
         maximum = cfg["max_sequence_length"]
         profile.set_shape(name, (1, 1), (1, min(32, maximum)), (1, maximum))
     settings.add_optimization_profile(profile)
+    dtype, np_dtype = PRECISIONS[precision]
     width = cfg["hidden_size"]
     heads = cfg["num_attention_heads"]
     head_dim = width // heads
@@ -86,16 +94,27 @@ def build_engine(weights, cfg, *, verbose=False):
             cfg["layer_norm_eps"],
         )
 
+    def cast(source, target):
+        return source if source.dtype == target else network.add_cast(source, target).get_output(0)
+
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        """``source @ weight.T + bias`` in the compute type."""
+        return g.add_linear(
+            network,
+            cast(source, dtype),
+            weights[prefix + ".weight"],
+            weights[prefix + ".bias"],
+            np_dtype,
+        )
 
     def embed(source, prefix, rows):
         table = weights[prefix + ".weight"]
         if table.shape != (rows, width):
             raise ValueError(f"blenderbot invalid embedding shape: {prefix}")
-        return network.add_gather(
-            g.add_constant(network, table.shape, table), source, 0
+        gathered = network.add_gather(
+            g.add_constant(network, table.shape, table, np_dtype), source, 0
         ).get_output(0)
+        return cast(gathered, trt.float32)
 
     def split_heads(source):
         shuffle = network.add_shuffle(source)
@@ -132,7 +151,7 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(1 / math.sqrt(head_dim)))
+        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(1 / math.sqrt(head_dim)), np_dtype)
         scores = network.add_elementwise(scores, scale, trt.ElementWiseOperation.PROD).get_output(0)
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
@@ -143,10 +162,10 @@ def build_engine(weights, cfg, *, verbose=False):
         combined.first_transpose = (0, 2, 1, 3)
         combined.reshape_dims = (0, 0, width)
         attention = linear(combined.get_output(0), prefix + ".self_attn.out_proj")
-        hidden = g.add_sum(network, hidden, attention)
+        hidden = g.add_sum(network, hidden, cast(attention, trt.float32))
         source = norm(hidden, prefix + ".final_layer_norm")
-        inner = g.add_gelu(network, linear(source, prefix + ".fc1"))
-        hidden = g.add_sum(network, hidden, linear(inner, prefix + ".fc2"))
+        inner = g.add_gelu(network, linear(source, prefix + ".fc1"), np_dtype)
+        hidden = g.add_sum(network, hidden, cast(linear(inner, prefix + ".fc2"), trt.float32))
     hidden = norm(hidden, "model.encoder.layer_norm")
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
@@ -159,8 +178,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("blenderbot supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("blenderbot supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("blenderbot supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -194,7 +213,10 @@ def build(request, writer):
         )
         weights = {name: value.float().numpy() for name, value in tensors.items()}
     writer.set_header(family="blenderbot", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+    )
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},
