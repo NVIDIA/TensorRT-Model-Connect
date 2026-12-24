@@ -116,7 +116,7 @@ def test_duplicate_config_keys_are_rejected(config_folder):
         load_config(config_folder)
 
 
-@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
 def test_unqualified_precision_is_rejected_before_loading_weights(tmp_path, precision):
     request = BuildRequest(
         model_dir=tmp_path,
@@ -125,5 +125,5 @@ def test_unqualified_precision_is_rejected_before_loading_weights(tmp_path, prec
         task="image_to_class_scores",
         precision=precision,
     )
-    with pytest.raises(ValueError, match="unquantized FP32"):
+    with pytest.raises(ValueError, match="unquantized fp16 or fp32"):
         build(request, None)
