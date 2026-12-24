@@ -4,7 +4,8 @@
 
 ``dtype`` is the work type of the engine: float32 or bfloat16. In a bfloat16 build the
 checkpoint weights, the residual streams and the matmuls use the work type; normalization statistics and the attention softmax are computed in float32. The
-engine inputs and outputs stay float32 in every build.
+engine inputs and outputs stay float32 in every build. ``quant`` (an FP8 context, see
+``quantization.py``) routes the projections it names through FP8 Q/DQ.
 """
 
 import ml_dtypes
@@ -15,12 +16,13 @@ _NUMPY_TYPES = {trt.float32: np.float32, trt.bfloat16: ml_dtypes.bfloat16}
 
 
 class Graph:
-    def __init__(self, network, weights, dtype=trt.float32):
+    def __init__(self, network, weights, dtype=trt.float32, quant=None):
         if dtype not in _NUMPY_TYPES:
             raise ValueError(f"colqwen2 has no {dtype} work type")
         self.n = network
         self.w = weights
         self.dtype = dtype
+        self.quant = quant
         self.storage = []
 
     def weight(self, name):
@@ -105,10 +107,13 @@ class Graph:
 
     def linear(self, x, name, bias=True):
         weight = self.weight(name + ".weight")
-        w = self.work(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if self.quant is not None and self.quant.should_quantize(name):
+            y = self.quant.matmul(self.n, x, name, weight)
+        else:
+            w = self.work(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         if bias:
             y = self.add(
                 y,

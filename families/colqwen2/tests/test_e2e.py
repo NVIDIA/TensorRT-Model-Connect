@@ -255,6 +255,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 max_sequence_length=manifest["max_sequence_length"],
                 image_height=manifest["image_height"],
                 image_width=manifest["image_width"],
+                quantization=manifest.get("quantization"),
             )
         )
     requests = [dict(query=q) for q in queries]
