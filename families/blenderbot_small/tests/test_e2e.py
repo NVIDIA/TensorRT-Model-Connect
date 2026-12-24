@@ -21,8 +21,20 @@ from families.blenderbot_small.tokenizer import tokenizer_config
 
 ROOT = Path(__file__).parent
 FAMILY = "blenderbot_small"
-MANIFEST = json.loads((ROOT / "manifests/blenderbot-small-90m.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    path.name: json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+}
+CASES = {
+    case["name"]: (source, case)
+    for source, manifest in MANIFESTS.items()
+    for case in manifest["testcases"]
+}
+# All manifests share one checkpoint, so one Transformers reference serves every case.
+_SOURCES = {(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS.values()}
+assert len(_SOURCES) == 1, _SOURCES
+((HF_ID, HF_REVISION),) = _SOURCES
+MAX_SEQUENCE_LENGTH = max(manifest["max_sequence_length"] for manifest in MANIFESTS.values())
 
 
 def _selected(config, option):
@@ -44,20 +56,32 @@ def pytest_generate_tests(metafunc):
             if (name := line.strip()) and not name.startswith("#")
         )
     cases = _selected(config, "--e2e-testcase")
-    selected = [
-        name
-        for name in CASES
-        if (not models or models & {name, FAMILY, MANIFEST["name"]})
-        and (not cases or name in cases)
-    ]
-    if models & {FAMILY, MANIFEST["name"], *CASES} and not selected:
+    names = {manifest["name"] for manifest in MANIFESTS.values()}
+    if models & {FAMILY, *names, *CASES} and not any(
+        _matches(name, models, cases) for name in CASES
+    ):
         raise pytest.UsageError("No BlenderBot Small E2E cases match the requested selectors")
+    variant = getattr(metafunc.function, "trtmc_variant", None)
+    owned = [name for name, (source, _) in CASES.items() if _variant(MANIFESTS[source]) == variant]
     if not models and not cases:
         selected = [
             pytest.param(name, marks=pytest.mark.skip(reason="explicit E2E selector required"))
-            for name in CASES
+            for name in owned
         ]
+    else:
+        selected = [name for name in owned if _matches(name, models, cases)]
     metafunc.parametrize("case_name", selected)
+
+
+def _matches(name, models, cases):
+    manifest = MANIFESTS[CASES[name][0]]
+    return (not models or bool(models & {name, FAMILY, manifest["name"]})) and (
+        not cases or name in cases
+    )
+
+
+def _variant(manifest):
+    return (manifest["precision"], manifest.get("quantization") or "none")
 
 
 def _required_path(name: str) -> Path:
@@ -92,8 +116,8 @@ def _model_dir() -> Path:
 
     path = Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
+            repo_id=HF_ID,
+            revision=HF_REVISION,
             local_files_only=True,
             allow_patterns=[
                 "config.json",
@@ -106,16 +130,18 @@ def _model_dir() -> Path:
             ],
         )
     )
-    assert path.name == MANIFEST["hf_revision"]
+    assert path.name == HF_REVISION
     return path
 
 
 def _compare_tokenizer(directory, tokenizer, executable, runtime, temp_dir):
-    config = Config.from_directory(directory, MANIFEST["max_sequence_length"])
+    config = Config.from_directory(directory, MAX_SEQUENCE_LENGTH)
     data = temp_dir / "tokenizer.json"
     data.write_text(json.dumps(tokenizer_config(directory, config)), encoding="utf-8")
     prompts = [
-        *((ROOT / case["input_file"]).read_text(encoding="utf-8") for case in CASES.values()),
+        *sorted(
+            {(ROOT / case["input_file"]).read_text(encoding="utf-8") for _, case in CASES.values()}
+        ),
         "Café, ＡＢＣ, İSTANBUL! Greek ΟΣ and emoji 🚀.",
         "Don't (panic)!\nNext line, a\u00a0b.\n\nLast line.",
         "A__start__B __unk__ __end__",
@@ -161,38 +187,63 @@ def _compare_tokenizer(directory, tokenizer, executable, runtime, temp_dir):
     assert "word cannot fit the remaining token capacity" in too_long.stderr
 
 
-def _compare_output(label, native, reference, tmp_path):
+def _matching_prefix(native_ids, reference_ids):
+    common = min(len(native_ids), len(reference_ids))
+    return next(
+        (index for index in range(common) if native_ids[index] != reference_ids[index]), common
+    )
+
+
+def _compare_output(label, native, reference, tmp_path, *, scope, min_prefix=None):
+    """Exact tokens and text, or at least ``min_prefix`` leading tokens when it is given."""
     native_path = tmp_path / f"{label}-native.json"
     reference_path = tmp_path / f"{label}-reference.json"
     native_path.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
     reference_path.write_text(json.dumps(reference, ensure_ascii=False), encoding="utf-8")
-    checks = []
-    for field in ("token_ids", "text"):
-        equal = native[field] == reference[field]
-        checks.append(
+    if min_prefix is None:
+        checks = []
+        for field in ("token_ids", "text"):
+            equal = native[field] == reference[field]
+            checks.append(
+                {
+                    "name": field,
+                    "label": f"Exact {field.replace('_', ' ')}",
+                    "scope": scope,
+                    "actual": int(equal),
+                    "operator": "==",
+                    "expected": 1,
+                    "passed": equal,
+                }
+            )
+    else:
+        prefix = _matching_prefix(native["token_ids"], reference["token_ids"])
+        checks = [
             {
-                "name": field,
-                "label": f"Exact {field.replace('_', ' ')}",
-                "scope": "independent_reference",
-                "actual": int(equal),
-                "operator": "==",
-                "expected": 1,
-                "passed": equal,
+                "name": "matching_prefix_tokens",
+                "label": "Leading tokens equal to the reference",
+                "scope": scope,
+                "actual": prefix,
+                "operator": ">=",
+                "expected": min_prefix,
+                "passed": prefix >= min_prefix,
             }
-        )
+        ]
     record_evidence(
         "reference_comparison",
         {
             "label": label,
-            "scope": "independent_reference",
+            "scope": scope,
             "enforced": True,
             "native": native_path,
             "reference": reference_path,
             "checks": checks,
         },
     )
-    assert native["token_ids"] == reference["token_ids"], label
-    assert native["text"] == reference["text"], label
+    if min_prefix is None:
+        assert native["token_ids"] == reference["token_ids"], label
+        assert native["text"] == reference["text"], label
+    else:
+        assert checks[0]["passed"], f"{label}: {checks[0]['actual']} matching tokens"
 
 
 @pytest.fixture(scope="module")
@@ -212,20 +263,6 @@ def checkpoint(tmp_path_factory):
         directory, tokenizer, native_dir / "test_blenderbot_small_tokenizer", runtime, output
     )
 
-    bundle = output / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=directory,
-            output_path=bundle,
-            family=FAMILY,
-            task=MANIFEST["task"],
-            backend="trt",
-            precision=MANIFEST["precision"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
-    )
-
     model, info = AutoModelForSeq2SeqLM.from_pretrained(
         directory,
         local_files_only=True,
@@ -233,18 +270,52 @@ def checkpoint(tmp_path_factory):
         output_loading_info=True,
     )
     assert not any(info[key] for key in ("missing_keys", "unexpected_keys", "mismatched_keys"))
+    bundles = {}
+
+    def bundle(source):
+        if source not in bundles:
+            manifest = MANIFESTS[source]
+            path = output / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=directory,
+                    output_path=path,
+                    family=FAMILY,
+                    task=manifest["task"],
+                    backend="trt",
+                    precision=manifest["precision"],
+                    max_sequence_length=manifest["max_sequence_length"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            bundles[source] = path
+        return bundles[source]
+
     yield binary, native_dir, runtime, bundle, model.eval(), tokenizer
 
 
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 def test_blenderbot_small_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+def test_blenderbot_small_fp16_reference_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+def _check_case(case_name, request, tmp_path):
     import torch
 
-    binary, native_dir, runtime, bundle, reference, tokenizer = request.getfixturevalue(
+    binary, native_dir, runtime, build_bundle, reference, tokenizer = request.getfixturevalue(
         "checkpoint"
     )
-    case = CASES[case_name]
+    source_name, case = CASES[case_name]
+    manifest = MANIFESTS[source_name]
+    bundle = build_bundle(source_name)
+    min_prefix = case.get("min_matching_prefix_tokens")
     prompt_file = ROOT / case["input_file"]
     prompt = prompt_file.read_text(encoding="utf-8")
     count = case["max_new_tokens"]
@@ -254,9 +325,10 @@ def test_blenderbot_small_reference_e2e(case_name, request, tmp_path):
     record_evidence(
         "checkpoint",
         {
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
-            "precision": "fp32",
+            "hf_id": HF_ID,
+            "hf_revision": HF_REVISION,
+            "precision": manifest["precision"],
+            "reference_precision": "fp32",
         },
     )
 
@@ -298,7 +370,11 @@ def test_blenderbot_small_reference_e2e(case_name, request, tmp_path):
     native_ids, native_text = native["token_ids"], native["text"]
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
     expected = {"token_ids": reference_ids, "text": reference_text}
-    _compare_output("CLI", native, expected, tmp_path)
+    _compare_output(
+        "CLI", native, expected, tmp_path, scope="independent_reference", min_prefix=min_prefix
+    )
+    # The SDKs run the same engines as the CLI, so they must return the CLI result exactly.
+    cli = {"token_ids": native_ids, "text": native_text}
 
     with evidence_stage("sdk"):
         sdk_c = _run_json(
@@ -318,5 +394,5 @@ def test_blenderbot_small_reference_e2e(case_name, request, tmp_path):
         for label, sdk in zip(
             ("C SDK", "C++ SDK text", "C++ SDK token IDs"), [sdk_c, *sdk_cpp], strict=True
         ):
-            assert sdk["task"] == MANIFEST["task"]
-            _compare_output(label, sdk, expected, tmp_path)
+            assert sdk["task"] == manifest["task"]
+            _compare_output(label, sdk, cli, tmp_path, scope="contract")

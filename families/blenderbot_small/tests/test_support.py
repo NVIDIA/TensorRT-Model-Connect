@@ -18,7 +18,8 @@ def test_small_owns_only_conditional_generation():
     assert match is not None
     assert match.tasks == ("conditional_text_generation",)
     assert match.default_task == "conditional_text_generation"
-    assert match.default_precision == "fp32"
+    assert match.default_precision == "fp16"
+    assert [variant.precision for variant in match.variants] == ["fp16", "fp32"]
 
     metadata.config["architectures"] = ["BlenderbotSmallForCausalLM"]
     assert describe(metadata) is None
