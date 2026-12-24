@@ -6,18 +6,21 @@ import json
 from pathlib import Path
 import tempfile
 
+# Work types; the engine inputs and outputs stay float32.
+_WORK_TYPES = {"fp16": "float16", "fp32": "float32"}
+
 
 def build(request, writer):
     if request.task != "text_image_to_relevance":
         raise ValueError("colpali supports text_image_to_relevance")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("colpali builds backend=trt with precision=fp32")
+    if request.backend != "trt" or request.precision not in _WORK_TYPES:
+        raise NotImplementedError("colpali builds backend=trt with precision fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("colpali does not support dynamic_kv_cache")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1 or request.max_batch_size != 1:
         raise NotImplementedError("colpali builds one document on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("colpali builds unquantized FP32")
+        raise NotImplementedError("colpali builds unquantized engines")
     if (request.video_num_frames is not None or request.mtp_seq_len is not None
             or request.image_height is not None or request.image_width is not None):
         raise NotImplementedError("colpali accepts document relevance requests")
@@ -33,6 +36,7 @@ def build(request, writer):
     from . import graph
     model = ColPaliForRetrieval.from_pretrained(directory, local_files_only=True,
         dtype=torch.float32, attn_implementation="eager").eval()
+    model = model.to(getattr(torch, _WORK_TYPES[request.precision]))
     processor = ColPaliProcessor.from_pretrained(directory, local_files_only=True)
     cfg = model.config
     vlm = cfg.vlm_config
