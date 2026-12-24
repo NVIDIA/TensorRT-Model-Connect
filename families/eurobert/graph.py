@@ -22,9 +22,10 @@ PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float3
 
 
 class _Graph:
-    def __init__(self, network: trt.INetworkDefinition, precision: str = "fp16"):
+    def __init__(self, network: trt.INetworkDefinition, precision: str = "fp16", quant=None):
         self.network = network
         self.work, self.work_numpy = PRECISIONS[precision]
+        self.quant = quant
         self.constants: list[np.ndarray] = []
 
     def constant(self, values, dtype=None):
@@ -64,8 +65,11 @@ class _Graph:
     def mul(self, lhs, rhs):
         return self.network.add_elementwise(lhs, rhs, trt.ElementWiseOperation.PROD).get_output(0)
 
-    def linear(self, tensor, weights):
-        """``tensor @ weights.T`` with the weights in the type of ``tensor``."""
+    def linear(self, tensor, weights, name=None):
+        """``tensor @ weights.T``; a projection named in the quantization context runs in FP8."""
+        fp8_matmul = self.quant.matmul(name) if self.quant is not None and name else None
+        if fp8_matmul is not None:
+            return fp8_matmul(self.network, tensor)
         return self.network.add_matrix_multiply(
             tensor,
             trt.MatrixOperation.NONE,
@@ -95,9 +99,9 @@ def _rope_tables(config: ModelConfig, max_length: int) -> tuple[np.ndarray, np.n
 
 
 def build_network(
-    network, config: ModelConfig, weights, max_length: int, precision: str = "fp16"
+    network, config: ModelConfig, weights, max_length: int, precision: str = "fp16", quant=None
 ) -> _Graph:
-    graph = _Graph(network, precision)
+    graph = _Graph(network, precision, quant)
     ids = network.add_input(INPUT_NAME, trt.int32, (-1,))
     length = network.add_shape(ids).get_output(0)
     hidden = network.add_gather(graph.work_constant(weights["model.embed_tokens.weight"]), ids, 0)
@@ -126,7 +130,11 @@ def build_network(
         normed = graph.rms(hidden, weights[prefix + "input_layernorm.weight"], config.rms_norm_eps)
         query, key, value = (
             graph.reshape(
-                graph.linear(normed, weights[prefix + f"self_attn.{projection}_proj.weight"]),
+                graph.linear(
+                    normed,
+                    weights[prefix + f"self_attn.{projection}_proj.weight"],
+                    prefix + f"self_attn.{projection}_proj",
+                ),
                 (0, heads, dim),
                 (1, 0, 2),
             )
@@ -145,16 +153,21 @@ def build_network(
         projected = graph.linear(
             graph.reshape(rows, (0, config.hidden_size)),
             weights[prefix + "self_attn.o_proj.weight"],
+            prefix + "self_attn.o_proj",
         )
         hidden = graph.add(hidden, projected)
         normed = graph.rms(
             hidden, weights[prefix + "post_attention_layernorm.weight"], config.rms_norm_eps
         )
-        gate = graph.linear(normed, weights[prefix + "mlp.gate_proj.weight"])
+        gate = graph.linear(
+            normed, weights[prefix + "mlp.gate_proj.weight"], prefix + "mlp.gate_proj"
+        )
         sigmoid = network.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
-        up = graph.linear(normed, weights[prefix + "mlp.up_proj.weight"])
+        up = graph.linear(normed, weights[prefix + "mlp.up_proj.weight"], prefix + "mlp.up_proj")
         down = graph.linear(
-            graph.mul(graph.mul(gate, sigmoid), up), weights[prefix + "mlp.down_proj.weight"]
+            graph.mul(graph.mul(gate, sigmoid), up),
+            weights[prefix + "mlp.down_proj.weight"],
+            prefix + "mlp.down_proj",
         )
         hidden = graph.add(hidden, down)
 

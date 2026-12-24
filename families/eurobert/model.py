@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 FAMILY = "eurobert"
 TASK = "text_to_head_scores"
 PRECISIONS = ("fp16", "fp32")
+QUANTIZATIONS = ("none", "fp8")
 DEFAULT_MAX_SEQUENCE_LENGTH = 512
 OPTIMIZATION_PROFILE_OPT_LENGTH = 64
 
@@ -28,6 +29,7 @@ def _build_engine(
     max_length: int,
     verbose: bool,
     precision: str = "fp16",
+    quantization: str = "none",
 ) -> bytes:
     import tensorrt as trt
 
@@ -35,6 +37,11 @@ def _build_engine(
     from .weights import load_weights
 
     weights = load_weights(model_dir, config)
+    quant = None
+    if quantization == "fp8":
+        from .quantization import quantize_eurobert
+
+        quant = quantize_eurobert(weights, config, quantization)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -42,7 +49,10 @@ def _build_engine(
     builder_config.builder_optimization_level = 3
     # Float32 GEMMs must not round their inputs to TF32.
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    graph = build_network(network, config, weights, max_length, precision)
+    if quant is not None:
+        # Kernel names in the plan inspector show that the projections run as FP8 GEMMs.
+        builder_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = build_network(network, config, weights, max_length, precision, quant)
     profile = builder.create_optimization_profile()
     profile.set_shape(
         INPUT_NAME, (1,), (min(OPTIMIZATION_PROFILE_OPT_LENGTH, max_length),), (max_length,)
@@ -64,8 +74,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     if precision not in PRECISIONS:
         raise ValueError(f"{FAMILY} builds fp16 or fp32 engines (precision fp16 or fp32)")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(f"{FAMILY} does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in QUANTIZATIONS:
+        raise NotImplementedError(
+            f"{FAMILY} supports quantization none or fp8, got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError(f"{FAMILY} has no mixed-precision layers")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
@@ -97,7 +110,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             f"{config.max_position_embeddings}"
         )
     tokenizer = load_tokenizer(model_dir / "tokenizer.json", config.vocab_size)
-    plan = _build_engine(config, model_dir, max_length, bool(request.verbose), precision)
+    plan = _build_engine(
+        config, model_dir, max_length, bool(request.verbose), precision, quantization
+    )
     writer.set_header(family="eurobert", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
     writer.add_bytes("tokenizer.json", tokenizer)

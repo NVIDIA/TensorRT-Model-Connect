@@ -170,6 +170,7 @@ def _bundle(model_dir: Path, manifest_path: Path, output_dir: Path) -> Path:
             precision=manifest["precision"],
             max_sequence_length=int(manifest["max_sequence_length"]),
             tensor_parallel_size=int(manifest["tensor_parallel_size"]),
+            quantization=manifest.get("quantization"),
         )
     )
     return bundle
@@ -441,6 +442,13 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path, tmp_path_factor
 
 @covers_variant(precision="fp16")
 def test_fp16_official_checkpoint_e2e(
+    case_name: str, tmp_path: Path, tmp_path_factory, request
+) -> None:
+    _check_case(case_name, tmp_path, tmp_path_factory, request)
+
+
+@covers_variant(precision="fp16", quantization="fp8")
+def test_fp8_official_checkpoint_e2e(
     case_name: str, tmp_path: Path, tmp_path_factory, request
 ) -> None:
     _check_case(case_name, tmp_path, tmp_path_factory, request)
