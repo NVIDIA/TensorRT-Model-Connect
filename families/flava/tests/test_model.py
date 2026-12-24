@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from families.flava.model import build, resolve
+from families.flava.model import build, build_engine, resolve
 from tensorrt_model_connect import BuildRequest
 
 
@@ -80,7 +80,7 @@ def test_incompatible_processor_semantics_are_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"backend": "trt_rtx"},
         {"task": "image_to_pooled_features"},
         {"max_batch_size": 2},
@@ -95,3 +95,8 @@ def test_unsupported_requests_fail_before_loading_checkpoint(tmp_path, changes):
     )
     with pytest.raises((ValueError, NotImplementedError)):
         build(replace(request, **changes), None)
+
+
+def test_engine_precision_must_be_fp16_or_fp32():
+    with pytest.raises(ValueError, match="fp16 or fp32"):
+        build_engine({}, {}, precision="bf16")
