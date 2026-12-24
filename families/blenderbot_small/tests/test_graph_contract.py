@@ -24,7 +24,8 @@ def test_embedding_order(tower, expected):
         "model.decoder.embed_tokens.weight": "token",
         f"model.{tower}.embed_positions.weight": "position",
     }
-    graph.constant = lambda value: value if isinstance(value, str) else "scale"
+    graph.constant = lambda value, dtype=None: value if isinstance(value, str) else "scale"
+    graph.cast = lambda tensor, dtype: tensor
     graph.gather = lambda tensor, _: tensor
     graph.binary = lambda lhs, rhs, op: (str(op).rsplit(".", 1)[-1].lower(), lhs, rhs)
     graph.norm = lambda tensor, _: ("norm", tensor)

@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 BlenderBot Small encoder and decoder TensorRT networks."""
+"""Strongly typed BlenderBot Small encoder and decoder TensorRT networks.
+
+The projections, the attention matrix products, the embedding tables and the LM head run in
+the build precision (fp16 by default, or FP32). The embedding sums, the residual stream, the
+layer norms, GELU, the masked softmax, the logits and the engine inputs and outputs stay FP32
+in every precision.
+"""
 
 from __future__ import annotations
 
@@ -16,22 +22,33 @@ from .weights import DECODER_EMBEDDING, ENCODER_EMBEDDING, FINAL_LOGITS_BIAS, LM
 
 EW = trt.ElementWiseOperation
 MM = trt.MatrixOperation
+PRECISIONS = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
 
 
 class _Graph:
     def __init__(
-        self, network: trt.INetworkDefinition, weights: dict[str, np.ndarray], config: Config
+        self,
+        network: trt.INetworkDefinition,
+        weights: dict[str, np.ndarray],
+        config: Config,
+        precision: str = "fp32",
     ):
         self.network = network
         self.weights = weights
         self.config = config
         self.width = config.d_model
+        self.dtype, self.np_dtype = PRECISIONS[precision]
         self.constants: list[np.ndarray] = []
 
     def constant(self, value: object, dtype=np.float32) -> trt.ITensor:
         array = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(array)
         return self.network.add_constant(array.shape, array).get_output(0)
+
+    def cast(self, value: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+        if value.dtype == dtype:
+            return value
+        return self.network.add_cast(value, dtype).get_output(0)
 
     def binary(
         self, left: trt.ITensor, right: trt.ITensor, op: trt.ElementWiseOperation
@@ -62,9 +79,10 @@ class _Graph:
         return self.network.add_gather(value, indices, 0).get_output(0)
 
     def linear(self, value: trt.ITensor, prefix: str) -> trt.ITensor:
-        weight = self.constant(self.weights[f"{prefix}.weight"])
-        result = self.matmul(value, weight, transpose=True)
-        bias = self.constant(self.weights[f"{prefix}.bias"][None, :])
+        """``value @ weight.T + bias`` in the build precision."""
+        weight = self.constant(self.weights[f"{prefix}.weight"], self.np_dtype)
+        result = self.matmul(self.cast(value, self.dtype), weight, transpose=True)
+        bias = self.constant(self.weights[f"{prefix}.bias"][None, :], self.np_dtype)
         return self.binary(result, bias, EW.SUM)
 
     def norm(self, value: trt.ITensor, prefix: str) -> trt.ITensor:
@@ -86,7 +104,8 @@ class _Graph:
 
     def embed(self, ids: trt.ITensor, positions: trt.ITensor, tower: str) -> trt.ITensor:
         embed_key = ENCODER_EMBEDDING if tower == "encoder" else DECODER_EMBEDDING
-        tokens = self.gather(self.constant(self.weights[embed_key]), ids)
+        table = self.constant(self.weights[embed_key], self.np_dtype)
+        tokens = self.cast(self.gather(table, ids), trt.float32)
         norm_key = f"model.{tower}.layernorm_embedding"
         pos = self.gather(
             self.constant(self.weights[f"model.{tower}.embed_positions.weight"]), positions
@@ -108,27 +127,29 @@ class _Graph:
     ) -> trt.ITensor:
         depth = self.width // heads
         query = self.linear(hidden, f"{prefix}.q_proj")
-        query = self.binary(query, self.constant([[1.0 / math.sqrt(depth)]]), EW.PROD)
+        query = self.binary(
+            query, self.constant([[1.0 / math.sqrt(depth)]], self.np_dtype), EW.PROD
+        )
         key = self.linear(memory, f"{prefix}.k_proj")
         value = self.linear(memory, f"{prefix}.v_proj")
         query, key, value = (
             self.reshape(tensor, (-1, heads, depth), after=(1, 0, 2))
             for tensor in (query, key, value)
         )
-        scores = self.matmul(query, key, transpose=True)
+        scores = self.cast(self.matmul(query, key, transpose=True), trt.float32)
         masked = self.network.add_select(
             visible, scores, self.constant([[[-np.finfo(np.float32).max]]])
         ).get_output(0)
         softmax = self.network.add_softmax(masked)
         softmax.axes = 1 << 2
-        mixture = self.matmul(softmax.get_output(0), value)
+        mixture = self.matmul(self.cast(softmax.get_output(0), self.dtype), value)
         rows = self.reshape(mixture, (-1, self.width), before=(1, 0, 2))
-        output = self.linear(rows, f"{prefix}.out_proj")
+        output = self.cast(self.linear(rows, f"{prefix}.out_proj"), trt.float32)
         return self.norm(self.binary(hidden, output, EW.SUM), f"{prefix}_layer_norm")
 
     def ffn(self, hidden: trt.ITensor, prefix: str) -> trt.ITensor:
-        value = self.gelu(self.linear(hidden, f"{prefix}.fc1"))
-        value = self.linear(value, f"{prefix}.fc2")
+        value = self.gelu(self.cast(self.linear(hidden, f"{prefix}.fc1"), trt.float32))
+        value = self.cast(self.linear(value, f"{prefix}.fc2"), trt.float32)
         return self.norm(self.binary(hidden, value, EW.SUM), f"{prefix}.final_layer_norm")
 
     def visible(self, mask: trt.ITensor, shape: tuple[int, ...]) -> trt.ITensor:
@@ -136,7 +157,9 @@ class _Graph:
         return self.reshape(flags, shape)
 
 
-def _build(config: Config, weights: dict[str, np.ndarray], tower: str, verbose: bool) -> bytes:
+def _build(
+    config: Config, weights: dict[str, np.ndarray], tower: str, verbose: bool, precision: str
+) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -145,7 +168,7 @@ def _build(config: Config, weights: dict[str, np.ndarray], tower: str, verbose: 
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     profile = builder.create_optimization_profile()
-    g = _Graph(network, weights, config)
+    g = _Graph(network, weights, config, precision)
 
     def input_tensor(name: str, dtype: trt.DataType, shape: tuple[int, ...]) -> trt.ITensor:
         tensor = network.add_input(name, dtype, shape)
@@ -190,9 +213,11 @@ def _build(config: Config, weights: dict[str, np.ndarray], tower: str, verbose: 
                 hidden, memory, visible, config.decoder_heads, f"{prefix}.encoder_attn"
             )
             hidden = g.ffn(hidden, prefix)
-        last = g.gather(hidden, row)
-        logits = g.matmul(last, g.constant(weights[LM_HEAD]), transpose=True)
-        logits = g.binary(logits, g.constant(weights[FINAL_LOGITS_BIAS]), EW.SUM)
+        last = g.cast(g.gather(hidden, row), g.dtype)
+        logits = g.matmul(last, g.constant(weights[LM_HEAD], g.np_dtype), transpose=True)
+        logits = g.binary(
+            g.cast(logits, trt.float32), g.constant(weights[FINAL_LOGITS_BIAS]), EW.SUM
+        )
         logits.name = "logits"
         network.mark_output(logits)
 
@@ -204,9 +229,13 @@ def _build(config: Config, weights: dict[str, np.ndarray], tower: str, verbose: 
     return bytes(plan)
 
 
-def build_encoder(config: Config, weights: dict[str, np.ndarray], verbose: bool) -> bytes:
-    return _build(config, weights, "encoder", verbose)
+def build_encoder(
+    config: Config, weights: dict[str, np.ndarray], verbose: bool, precision: str = "fp32"
+) -> bytes:
+    return _build(config, weights, "encoder", verbose, precision)
 
 
-def build_decoder(config: Config, weights: dict[str, np.ndarray], verbose: bool) -> bytes:
-    return _build(config, weights, "decoder", verbose)
+def build_decoder(
+    config: Config, weights: dict[str, np.ndarray], verbose: bool, precision: str = "fp32"
+) -> bytes:
+    return _build(config, weights, "decoder", verbose, precision)
