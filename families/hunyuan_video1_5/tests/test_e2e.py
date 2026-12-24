@@ -21,6 +21,15 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 _MANIFEST = json.loads(
     (Path(__file__).parent / "manifests/hunyuan-video1.5-480p-t2v.json").read_text(encoding="utf-8")
 )
+# The FP8 manifest quantizes the denoiser at build time (``quantization`` in the manifest).
+_MANIFESTS = (
+    _MANIFEST,
+    json.loads(
+        (Path(__file__).parent / "manifests/hunyuan-video1.5-480p-t2v-fp8.json").read_text(
+            encoding="utf-8"
+        )
+    ),
+)
 _UNMATCHED_TESTCASES = "__unmatched_e2e_testcases__"
 
 
@@ -58,6 +67,10 @@ def _require_collected_testcases(config, items) -> None:
     pytest.skip("selected --e2e-testcase belongs to another family")
 
 
+def _cases():
+    return [(manifest, case) for manifest in _MANIFESTS for case in manifest["testcases"]]
+
+
 def pytest_generate_tests(metafunc):
     if "case_name" not in metafunc.fixturenames:
         return
@@ -65,9 +78,9 @@ def pytest_generate_tests(metafunc):
     selected = bool(models or cases)
 
     params = []
-    for case in _MANIFEST["testcases"]:
+    for manifest, case in _cases():
         name = case["name"]
-        if models and not models.intersection({_MANIFEST["name"], _MANIFEST["family"], name}):
+        if models and not models.intersection({manifest["name"], manifest["family"], name}):
             continue
         if cases and name not in cases:
             continue
@@ -75,7 +88,9 @@ def pytest_generate_tests(metafunc):
         if not selected:
             marks.append(pytest.mark.skip(reason="select a HunyuanVideo 1.5 E2E case"))
         params.append(pytest.param(name, id=name, marks=marks))
-    known = {_MANIFEST["name"], _MANIFEST["family"], *(c["name"] for c in _MANIFEST["testcases"])}
+    known = {_MANIFEST["family"]}
+    for manifest, case in _cases():
+        known |= {manifest["name"], case["name"]}
     if models.intersection(known) and not params:
         raise pytest.UsageError("HunyuanVideo 1.5 model and testcase selectors match no case")
     if cases and not models and not params:
@@ -109,8 +124,8 @@ def native_helpers():
 
 
 @pytest.fixture(scope="module")
-def bundle(tmp_path_factory):
-    return tmp_path_factory.mktemp("hunyuan_video1_5_bundle") / _MANIFEST["bundle"]
+def bundle_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("hunyuan_video1_5_bundle")
 
 
 def check_tokenizers(checkpoint: Path, binary: Path, tmp_path: Path, reference, case_prompt: str):
@@ -424,7 +439,7 @@ def test_e2e(case_name, tmp_path, request, monkeypatch):
 
     checkpoint = request.getfixturevalue("checkpoint")
     native_helpers = request.getfixturevalue("native_helpers")
-    bundle = request.getfixturevalue("bundle")
+    bundle_dir = request.getfixturevalue("bundle_dir")
 
     from PIL import Image
     import torch
@@ -432,10 +447,11 @@ def test_e2e(case_name, tmp_path, request, monkeypatch):
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
 
-    case = next(c for c in _MANIFEST["testcases"] if c["name"] == case_name)
-    height = int(_MANIFEST["image_height"])
-    width = int(_MANIFEST["image_width"])
-    num_frames = int(_MANIFEST["video_num_frames"])
+    manifest, case = next((m, c) for m, c in _cases() if c["name"] == case_name)
+    bundle = bundle_dir / manifest["bundle"]
+    height = int(manifest["image_height"])
+    width = int(manifest["image_width"])
+    num_frames = int(manifest["video_num_frames"])
     latent_frames = (num_frames - 1) // 4 + 1
     fps = float(case["fps"])
 
@@ -483,14 +499,15 @@ def test_e2e(case_name, tmp_path, request, monkeypatch):
                 BuildRequest(
                     checkpoint,
                     bundle,
-                    _MANIFEST["family"],
-                    _MANIFEST["task"],
-                    _MANIFEST["precision"],
+                    manifest["family"],
+                    manifest["task"],
+                    manifest["precision"],
                     image_height=height,
                     image_width=width,
                     video_num_frames=num_frames,
-                    max_sequence_length=int(_MANIFEST["max_sequence_length"]),
-                    tensor_parallel_size=int(_MANIFEST["tensor_parallel_size"]),
+                    max_sequence_length=int(manifest["max_sequence_length"]),
+                    tensor_parallel_size=int(manifest["tensor_parallel_size"]),
+                    quantization=manifest.get("quantization"),
                 )
             )
         guidance_agreements = _check_guidance(bundle, ref_guidance)

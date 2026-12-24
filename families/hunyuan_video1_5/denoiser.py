@@ -20,9 +20,11 @@ _BYT5_MLP_WIDTH = 2048
 
 
 class Denoiser:
-    def __init__(self, graph, weights, config, frames: int, height: int, width: int):
+    def __init__(self, graph, weights, config, frames: int, height: int, width: int, quant=None):
         self.g = graph
         self.weights = weights
+        # Optional ``quantization.QuantContext``: the projections it names become FP8 GEMMs.
+        self.quant = quant
         self.heads = config["num_attention_heads"]
         self.depth = config["attention_head_dim"]
         self.hidden = self.heads * self.depth
@@ -37,6 +39,8 @@ class Denoiser:
     def linear(self, x, name: str, width: int):
         w = take(self.weights, name + ".weight", (width, int(x.shape[-1])))
         b = take(self.weights, name + ".bias", (width,))
+        if self.quant is not None and self.quant.quantized(name):
+            return self.quant.linear(self.g, x, w, b, name)
         return ops.linear(self.g, x, w, b)
 
     def chunks(self, x, count: int):
@@ -266,6 +270,7 @@ def build_denoiser(
     glyph_tokens: int,
     verbose: bool,
     compute=ops.BF16,
+    quantization: str | None = None,
 ) -> None:
     c = read_json(directory / "config.json")
     validate_transformer_config(c)
@@ -276,7 +281,13 @@ def build_denoiser(
     g = ops.create_graph(
         verbose=verbose, workspace_bytes=12 << 30, optimization_level=3, compute=compute
     )
-    model = Denoiser(g, weights, c, frames, height, width)
+    quant = None
+    if quantization is not None:
+        from .quantization import denoiser_quantization
+
+        quant = denoiser_quantization(weights, c, quantization)
+        quant.configure(g.config)
+    model = Denoiser(g, weights, c, frames, height, width, quant)
     _validate_unused_image_embedder(weights, c["image_embed_dim"], model.hidden)
     cond_type = take(weights, "cond_type_embed.weight", (3, model.hidden))
 
