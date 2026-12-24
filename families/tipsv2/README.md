@@ -5,10 +5,10 @@ awareness) is a contrastive vision-language model: a DINOv2-shaped ViT and a 27-
 transformer that meet at a dot product in one 1152-wide space.
 
 The family serves three Tasks from one bundle — `image_to_embedding`, `text_to_embedding` and
-`text_image_to_relevance` (the default) — and builds at `fp32` or `fp16`.
+`text_image_to_relevance` (the default) — and builds at `fp16` (the default) or `fp32`.
 
 ```bash
-trtmc build google/tipsv2-so400m14 --task text_image_to_relevance --precision fp32 -o tipsv2.bundle
+trtmc build google/tipsv2-so400m14 --task text_image_to_relevance -o tipsv2.bundle
 trtmc rerank tipsv2.bundle --query "a photo of a car" --image photo.png
 ```
 
@@ -73,23 +73,40 @@ this check does not call.
 
 ## Precision
 
-`fp32` is the default and matches the stored checkpoint. `fp16` halves the constants; the
-projections and the MLPs run at half width and these five places do not, each because of a named
-failure rather than as a precaution:
+`fp16` is the default; `fp32` matches the stored checkpoint. `fp16` halves the constants; the
+projections, the MLPs and the attention run at half width and these four places do not, each
+because of a named failure rather than as a precaution:
 
 - the **pooled average** of the text tower. The reference divides by `count + 1e-8`, and 1e-8 is
   below FP16's smallest normal, so in FP16 the epsilon would vanish and an all-padding prompt
   would divide zero by zero;
-- the whole **attention** — scores, mask, softmax and context. A score is an unbounded sum over
-  the head width, and an attention without a fused kernel accumulates it in half precision, which
-  both overflows on large rows and drops the small terms of a softmax over 1,026 keys. The mask
-  is also a large *finite* negative number rather than the reference's `-inf`, so a masked score
-  against a zero weight is a zero and not a NaN;
 - the **GELU**, because `1 + erf(x)` cancels: at x = −4 the erf rounds to exactly −1 in FP16 and
   the activation returns 0 where the answer is −1.27e−4, a value FP16 represents perfectly well;
 - the **layer-norm statistics**, a sum over the full 1152-wide row;
 - the **engine outputs**, which are FP32 whatever the engine computed in, so the runtime's L2
   normalisation starts from the widest value the engine has.
+
+The attention runs in FP16, and TensorRT fuses the score product, the softmax and the context
+product into one kernel. The largest score measured on the checkpoint is about 1e2. The mask is
+a large *finite* negative number rather than the reference's `-inf` (-6e4 in FP16), so a masked
+score against a zero weight is a zero and not a NaN. An FP32 attention, which earlier builds
+used, gives the same error against the reference at 3.3x the vision engine time.
+
+TensorRT 11.5, batch 1, CUDA graph, one engine call:
+
+| Engine | GPU | fp32 | fp16 | Speedup |
+|---|---|---|---|---|
+| vision (448 × 448) | B200 | 26.02 ms | 2.18 ms | 12.0x |
+| vision (448 × 448) | B300 | 24.06 ms | 2.05 ms | 11.7x |
+| text (64 tokens) | B200 | 4.09 ms | 1.02 ms | 4.0x |
+| text (64 tokens) | B300 | 3.94 ms | 0.97 ms | 4.1x |
+
+The plans shrink from 1579 + 1712 to 794 + 858 MiB. Against the float32 reference, the fp16
+image embeddings of 128 COCO val2017 images have mean relative L2 error 0.21% (worst 0.30%), the
+text embeddings of the 1,000 prompts `a photo of a {ImageNet class}.` 0.11% (worst 0.30%), and
+zero-shot top-1 over those 1,000 classes on 2,999 ImageNet validation images (the first 60
+classes) is 84.49%, the same as the reference (84.46% to 84.53% with the fp16 text embeddings
+too); no non-finite output.
 
 The text tower's MLP masks **select** their rows rather than multiplying by a 0/1 factor. For a
 finite value the two are the same; for an overflowed one the product is a NaN that would spread
@@ -121,9 +138,10 @@ could carry it: no cosine floor one would dare set separates 0.9999990 from 1.0,
 class agrees even for a tower that reads its own attention projection in the wrong order.
 
 The fp32 case is the structural gate and the fp16 case is not. A correct fp16 build already
-differs from the reference by 3.70e-04 - more than twice what the weakest break costs - so that
+differs from the reference by about 4e-04 - more than twice what the weakest break costs - so that
 break has nothing left to show above the lowering's own noise. Measuring the same three breaks at
-fp16 confirms it: the GELU one lands at 3.71e-04 and **the case passes with the break in place**.
+fp16 (then with a float32 attention) confirmed it: the GELU one landed at 3.71e-04 and **the case
+passed with the break in place**.
 The fp16 tolerances gate the lowering, not the graph.
 
 `families/tipsv2/requirements.txt` pins Pillow deliberately. The runtime reproduces one resampler
