@@ -11,4 +11,5 @@ def test_xlm_roberta_xl_owner():
     family, support = resolve_family(metadata)
     assert family == "xlm_roberta_xl"
     assert support.default_task == "encoding"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "xlm-roberta"}, model_index={})) is None

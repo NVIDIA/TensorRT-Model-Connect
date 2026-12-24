@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pre-normalized XLM-RoBERTa-XL encoder with learned absolute positions."""
+"""Pre-normalized XLM-RoBERTa-XL encoder with learned absolute positions.
+
+The encoder runs in fp16 (default) or fp32. Engine inputs and the ``hidden_states`` output stay
+float32 at both precisions; layer norms take their statistics in float32 and the padding mask is
+built in float32 before it is cast to the work type.
+"""
 
 import json
 from pathlib import Path
@@ -9,6 +14,9 @@ from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
+
+# Work type and numpy storage type of the constants per build precision.
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
 def geometry(config):
@@ -56,15 +64,23 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    def __init__(self, network, config, weights, capacity, precision="fp16"):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.heads, self.dim = geometry(config)
+        self.work, self.work_numpy = PRECISIONS[precision]
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
+        """A constant of numpy type ``dtype``; the buffer lives as long as the graph."""
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def work_constant(self, value):
+        return self.constant(value, self.work_numpy)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -78,36 +94,40 @@ class Graph:
 
     def linear(self, x, name):
         x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
+            self.work_constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
         if name + ".bias" in self.w:
-            x = self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
+            x = self.binary(x, self.work_constant(self.w[name + ".bias"].reshape(1, -1)))
         return x
 
-    def norm(self, x, name):
-        layer = self.n.add_normalization(x, self.constant(self.w[name + ".weight"].reshape(1, -1)),
+    def norm(self, x, name, dtype=None):
+        """Layer norm with float32 statistics; the output has type ``dtype`` (default: the work type)."""
+        layer = self.n.add_normalization(self.cast(x, trt.float32),
+            self.constant(self.w[name + ".weight"].reshape(1, -1)),
             self.constant(self.w[name + ".bias"].reshape(1, -1)), 1 << 1)
         layer.epsilon = self.c["layer_norm_eps"]
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.work if dtype is None else dtype)
 
     def build(self):
         length, width = self.capacity, self.c["hidden_size"]
         ids = self.n.add_input("input_ids", trt.int32, (length,))
         positions = self.n.add_input("position_ids", trt.int32, (length,))
         mask = self.n.add_input("attention_mask", trt.float32, (length,))
-        x = self.n.add_gather(self.constant(self.w["roberta.embeddings.word_embeddings.weight"]), ids, 0).get_output(0)
+        x = self.n.add_gather(self.work_constant(self.w["roberta.embeddings.word_embeddings.weight"]), ids, 0).get_output(0)
         # Upstream adds token types before positions and has no embedding LayerNorm.
-        x = self.binary(x, self.constant(self.w["roberta.embeddings.token_type_embeddings.weight"][:1]))
-        position = self.n.add_gather(self.constant(self.w["roberta.embeddings.position_embeddings.weight"]), positions, 0).get_output(0)
+        x = self.binary(x, self.work_constant(self.w["roberta.embeddings.token_type_embeddings.weight"][:1]))
+        position = self.n.add_gather(self.work_constant(self.w["roberta.embeddings.position_embeddings.weight"]), positions, 0).get_output(0)
         x = self.binary(x, position)
         mask = self.binary(self.constant(np.ones(length)), mask, trt.ElementWiseOperation.SUB)
         mask = self.reshape(self.binary(mask, self.constant([-1e9]), trt.ElementWiseOperation.PROD), (1, 1, length))
+        # In fp16 the -1e9 of a padded key becomes -inf; every row keeps its unpadded keys.
+        mask = self.cast(mask, self.work)
         for layer in range(self.c["num_hidden_layers"]):
             prefix = f"roberta.encoder.layer.{layer}"
             normalized = self.norm(x, prefix + ".attention.self_attn_layer_norm")
             query, key, value = [self.reshape(self.linear(normalized, prefix + ".attention.self." + name),
                                 (length, self.heads, self.dim), (1, 0, 2)) for name in ("query", "key", "value")]
             scores = self.n.add_matrix_multiply(query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE).get_output(0)
-            scores = self.binary(scores, self.constant([[[self.dim ** -0.5]]]), trt.ElementWiseOperation.PROD)
+            scores = self.binary(scores, self.work_constant([[[self.dim ** -0.5]]]), trt.ElementWiseOperation.PROD)
             probabilities = self.n.add_softmax(self.binary(scores, mask))
             probabilities.axes = 1 << 2
             context = self.n.add_matrix_multiply(probabilities.get_output(0), trt.MatrixOperation.NONE, value,
@@ -119,19 +139,19 @@ class Graph:
             intermediate = self.linear(self.norm(x, prefix + ".LayerNorm"), prefix + ".intermediate.dense")
             intermediate = self.n.add_activation(intermediate, trt.ActivationType.GELU_ERF).get_output(0)
             x = self.binary(self.linear(intermediate, prefix + ".output.dense"), x)
-        x = self.norm(x, "roberta.encoder.LayerNorm")
+        x = self.norm(x, "roberta.encoder.LayerNorm", trt.float32)
         x.name = "hidden_states"
         self.n.mark_output(x)
 
 
-def compile_engine(config, weights, capacity, verbose=False):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp16"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    graph = Graph(network, config, weights, capacity, precision)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -144,8 +164,8 @@ def build(request, writer):
         raise NotImplementedError("xlm_roberta_xl does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("xlm_roberta_xl does not support max_prefill_tokens")
-    if request.task != "encoding" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("xlm_roberta_xl requires encoding, precision=fp32, backend=trt")
+    if request.task != "encoding" or request.precision not in PRECISIONS or request.backend != "trt":
+        raise ValueError("xlm_roberta_xl requires encoding, precision fp16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -196,7 +216,7 @@ def build(request, writer):
             raise ValueError("xlm_roberta_xl added token ID is outside the checkpoint vocabulary")
     weights = load_weights(root, config)
     writer.set_header(family="xlm_roberta_xl", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", compile_engine(config, weights, capacity, request.verbose))
+    writer.add_bytes("encoder.plan", compile_engine(config, weights, capacity, request.verbose, request.precision))
     writer.add_bytes("tokenizer.json", json.dumps(tokenizer, ensure_ascii=False).encode("utf-8"))
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "hidden_size": config["hidden_size"], "max_sequence_length": capacity, "pad_token_id": config["pad_token_id"]})
