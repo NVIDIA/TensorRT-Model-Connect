@@ -11,6 +11,6 @@ describe = family_support(
     architectures=("EomtForUniversalSegmentation", "EomtDinov3ForUniversalSegmentation"),
     tasks=("image_to_semantic_segmentation",),
     default_task="image_to_semantic_segmentation",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )

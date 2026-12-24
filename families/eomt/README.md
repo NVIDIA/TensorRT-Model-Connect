@@ -6,8 +6,8 @@ The CLI command is `segment`.
 
 ## What runs where
 
-- **Engine** (one TensorRT plan, float32, strongly typed, TF32 disabled, batch 1, static
-  square input): patch projection, CLS and register tokens,
+- **Engine** (one TensorRT plan, fp16 by default or fp32, strongly typed, TF32 disabled, batch 1,
+  static square input; see [Precision](#precision)): patch projection, CLS and register tokens,
   ViT-Large encoder blocks with LayerScale, late query-token injection before the final
   `num_blocks` layers (supporting deterministic `attn_mask_probs` entries `<= 0` or `>= 1`),
   final LayerNorm, 3-layer MLP mask head, transposed-convolution upscale blocks with depthwise
@@ -57,9 +57,47 @@ The builder validates `config.json`, `preprocessor_config.json`, and every tenso
 pad-to-square processor (`do_resize`, `do_pad`, `do_rescale`, `do_normalize`,
 `do_split_image=false`). Unsupported settings are rejected with explicit errors.
 
+## Precision
+
+The default build is fp16; `--precision fp32` builds the previous fp32 engine (TF32 off). In fp16
+the transformer matmuls, GELU and softmax, the mask and class heads and the upscale blocks run in
+fp16. These stay float32: the engine input and output, the patch embedding, position add and
+class, register and query tokens, the residual stream between layers, the layer-norm statistics,
+the attention mask and the score composition (class softmax, mask upsampling and sigmoid and their
+product).
+
+The DINOv3 backbone has massive activations: its residual stream reaches about 1.5e5 and the
+first-layer MLP output about 5e4 (fp16 max 65504). A plain fp16 build gives non-finite scores on
+every image. So the residual stream stays float32, and the fp16 MLP output projection runs with its
+weight and bias divided by 16 and is scaled back in float32 together with LayerScale (the same
+build is used for both checkpoints).
+
+TensorRT 11.5, batch 1 (median of 9 rounds of 50 runs):
+
+| Checkpoint | GPU | fp32 ms | fp16 ms | Speedup | Plan fp32 / fp16 (MiB) |
+|---|---|---|---|---|---|
+| `coco_panoptic_eomt_large_640` | B200 | 34.5 | 3.51 | 9.8x | 1210 / 613 |
+| `coco_panoptic_eomt_large_640` | B300 | 33.2 | 3.93 | 8.5x | 1210 / 616 |
+| `eomt-dinov3-ade-semantic-large-512` | B200 | 21.4 | 2.37 | 9.1x | 1205 / 607 |
+| `eomt-dinov3-ade-semantic-large-512` | B300 | 20.3 | 2.61 | 7.8x | 1205 / 610 |
+
+Quality on 200 ImageNet validation images, fp16 engine against the PyTorch fp32 model (TF32 off),
+labels taken on the engine output grid ("confident" = reference score >= 0.5), no non-finite output:
+
+| Checkpoint | GPU | Confident pixels same class, mean / worst image | All pixels | mIoU | Max score error per image, mean / worst |
+|---|---|---|---|---|---|
+| COCO | B200 | 99.93% / 92.0% | 99.82% | 0.980 | 0.027 / 0.40 |
+| COCO | B300 | 99.94% / 94.9% | 99.83% | 0.980 | 0.026 / 0.34 |
+| DINOv3 ADE | B200 | 99.95% / 93.4% | 99.78% | 0.976 | 0.014 / 0.09 |
+| DINOv3 ADE | B300 | 99.94% / 93.3% | 99.73% | 0.970 | 0.016 / 0.07 |
+
+The pixels that change are where two class scores are close. bf16 was measured on DINOv3 (2.25 ms
+on B200) with 3x the score error of fp16 and is not offered. The fp16 E2E cases check pixel
+accuracy and mIoU against the Transformers model (see the thresholds files).
+
 ## Not supported
 
-- FP16 / BF16 builds, quantization, SwiGLU FFN variants, and batch sizes above 1.
+- BF16 builds, quantization, SwiGLU FFN variants, and batch sizes above 1.
 - Sliding-window patch splitting (`do_split_image=true`) and stochastic inference masking
   (`0 < attn_mask_probs[i] < 1`).
 - Panoptic and instance segmentation post-processing (requires a panoptic/instance Task API).

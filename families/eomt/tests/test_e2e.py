@@ -110,9 +110,19 @@ def _verify_unmatched_testcase(request) -> None:
     pytest.fail(f"--e2e-testcase {sorted(testcases)} matches no E2E case collected in this session")
 
 
+def _variant(manifest: dict) -> tuple[str, str]:
+    return manifest["precision"], manifest.get("quantization") or "none"
+
+
 def pytest_generate_tests(metafunc) -> None:
     if "case_name" not in metafunc.fixturenames:
         return
+    # Each E2E test covers the cases of the manifests of its variant.
+    variant = getattr(getattr(metafunc, "function", None), "trtmc_variant", None)
+
+    def owned(name: str) -> bool:
+        return variant is None or _variant(CASES[name][0]) == variant
+
     selected = _selected_cases(metafunc.config)
     if selected is None:
         selected = [
@@ -122,7 +132,10 @@ def pytest_generate_tests(metafunc) -> None:
                 id=name,
             )
             for name in CASES
+            if owned(name)
         ]
+    else:
+        selected = [name for name in selected if name == _UNMATCHED_TESTCASE or owned(name)]
     metafunc.parametrize("case_name", selected)
 
 
@@ -381,6 +394,17 @@ def _sdk_masks(
 def test_official_checkpoint_e2e(
     case_name: str, request: pytest.FixtureRequest, tmp_path: Path
 ) -> None:
+    _check_case(case_name, request, tmp_path)
+
+
+@covers_variant(precision="fp16")
+def test_fp16_official_checkpoint_e2e(
+    case_name: str, request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    _check_case(case_name, request, tmp_path)
+
+
+def _check_case(case_name: str, request: pytest.FixtureRequest, tmp_path: Path) -> None:
     if case_name == _UNMATCHED_TESTCASE:
         _verify_unmatched_testcase(request)
         return
@@ -412,6 +436,7 @@ def test_official_checkpoint_e2e(
                 family=FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=int(manifest["tensor_parallel_size"]),
             )
         )
