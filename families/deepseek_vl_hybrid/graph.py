@@ -10,6 +10,11 @@ import tensorrt as trt
 
 from .checkpoint import HEAD_DIM, HEADS, HIDDEN, LANGUAGE, LAYERS, LOGITS
 
+# Projections run as BF16 GEMMs between FP32 activations: BF16 keeps the FP32
+# exponent range, so no projection input or output can overflow. The
+# language-model head (logits) stays FP32.
+FP32_PROJECTIONS = frozenset({LOGITS.removesuffix(".weight")})
+
 
 class Graph:
     """Family-owned mathematical operators and constant-buffer lifetimes."""
@@ -24,12 +29,12 @@ class Graph:
         self.buffers.append(values)
         return self.net.add_constant(shape, trt.Weights(values)).get_output(0)
 
-    def weight(self, name):
-        if name not in self.constants:
-            self.constants[name] = self.net.add_cast(
-                self.const(self.weights[name]), trt.float32
+    def weight(self, name, dtype=trt.float32):
+        if (name, dtype) not in self.constants:
+            self.constants[name, dtype] = self.net.add_cast(
+                self.const(self.weights[name]), dtype
             ).get_output(0)
-        return self.constants[name]
+        return self.constants[name, dtype]
 
     def op(self, left, right, kind):
         return self.net.add_elementwise(left, right, kind).get_output(0)
@@ -94,10 +99,15 @@ class Graph:
         )
 
     def linear(self, value, name, *, bias=False):
-        weight = self.weight(name + ".weight")
+        dtype = trt.float32 if name in FP32_PROJECTIONS else trt.bfloat16
+        if value.dtype != dtype:
+            value = self.net.add_cast(value, dtype).get_output(0)
+        weight = self.weight(name + ".weight", dtype)
         rank = len(value.shape)
         weight = self.reshape(weight, (1,) * (rank - 2) + tuple(weight.shape))
         result = self.matmul(value, weight, transpose_right=True)
+        if result.dtype != trt.float32:
+            result = self.net.add_cast(result, trt.float32).get_output(0)
         if bias:
             result = self.add(
                 result, self.reshape(self.weight(name + ".bias"), (1,) * (rank - 1) + (-1,))
