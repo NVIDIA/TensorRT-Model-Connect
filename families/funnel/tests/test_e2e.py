@@ -12,12 +12,17 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+
 FAMILY = "funnel"
 TASKS = frozenset({"text_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/funnel.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
-def _selected(config, case_name):
+def _selected(config, case_name, manifest_name):
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(item.strip() for item in value.split(",") if item.strip())
@@ -33,43 +38,44 @@ def _selected(config, case_name):
         cases.update(item.strip() for item in value.split(",") if item.strip())
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, MANIFEST["name"]}))
+        and (not models or bool(models & {FAMILY, manifest_name}))
         and (not cases or case_name in cases)
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
-    if not _selected(pytestconfig, case_name):
+    manifest, case = CASES[case_name]
+    if not _selected(pytestconfig, case_name, manifest["name"]):
         pytest.skip("select funnel with an explicit E2E selector")
     from tools.e2e_evidence import evidence_stage, record_evidence
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     import torch
     from transformers import FunnelModel
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_FUNNEL_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_funnel.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 Path(model_dir),
                 bundle,
                 FAMILY,
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
             )
         )
     torch.set_num_threads(4)
@@ -83,7 +89,7 @@ def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
@@ -104,7 +110,7 @@ def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
             )
             actual = json.loads(completed.stdout)
             record_evidence("native", actual)
-        capacity = MANIFEST["max_sequence_length"]
+        capacity = manifest["max_sequence_length"]
         # This checkpoint does not declare a padding ID. The family uses ID 0
         # only for appended, explicitly masked slots.
         padding = reference.config.pad_token_id if reference.config.pad_token_id is not None else 0
@@ -112,15 +118,26 @@ def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
         mask = torch.tensor([[1] * length + [0] * (capacity - length)])
         with evidence_stage("reference"):
             with torch.inference_mode():
-                expected = reference(input_ids=inputs, attention_mask=mask).last_hidden_state.numpy()[
-                    0, :length
-                ]
+                expected = reference(
+                    input_ids=inputs, attention_mask=mask
+                ).last_hidden_state.numpy()[0, :length]
             record_evidence("reference", expected)
         with evidence_stage("compare"):
             assert actual["shape"] == list(expected.shape)
             native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
             assert np.isfinite(native).all()
-            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+            if "max_relative_l2" in case:
+                # 16-bit engines: bound each token row's error against its norm.
+                error = np.linalg.norm(native - expected, axis=-1) / np.linalg.norm(
+                    expected, axis=-1
+                )
+                cosine = (native * expected).sum(-1) / (
+                    np.linalg.norm(native, axis=-1) * np.linalg.norm(expected, axis=-1)
+                )
+                assert error.max() <= case["max_relative_l2"], (length, error.max())
+                assert cosine.min() >= case["min_cosine"], (length, cosine.min())
+            else:
+                np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
             assert [token["token_id"] for token in actual["tokens"]] == ids
             assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
             assert all(

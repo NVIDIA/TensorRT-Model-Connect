@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned FP32 graph operations for the Funnel encoder and decoder."""
+"""Family-owned graph operations for the Funnel encoder and decoder."""
 
 from __future__ import annotations
 
