@@ -14,8 +14,12 @@ from .graph import Graph, create_network, serialize
 def _conv(graph, value, name, stride=1, padding=0):
     weights = graph.weights[name + ".weight"]
     bias = graph.weights.get(name + ".bias")
+    if graph.np_dtype != np.float32:
+        weights = np.ascontiguousarray(weights, dtype=graph.np_dtype)
+        bias = None if bias is None else np.ascontiguousarray(bias, dtype=graph.np_dtype)
+        graph.buffers.extend(value for value in (weights, bias) if value is not None)
     layer = graph.net.add_convolution_nd(
-        value, weights.shape[0], weights.shape[2:], trt.Weights(weights),
+        graph.cast(value, graph.dtype), weights.shape[0], weights.shape[2:], trt.Weights(weights),
         trt.Weights() if bias is None else trt.Weights(bias),
     )
     layer.stride_nd = (stride, stride)
@@ -24,6 +28,7 @@ def _conv(graph, value, name, stride=1, padding=0):
 
 
 def _norm(graph, value, name, epsilon=VISION["layer_norm_eps"]):
+    value = graph.cast(value, trt.float32)
     axis = 1 << (len(value.shape) - 1)
     mean = graph.net.add_reduce(value, trt.ReduceOperation.AVG, axis, True).get_output(0)
     centered = graph.op(value, mean, trt.ElementWiseOperation.SUB)
@@ -42,7 +47,7 @@ def _relative_scores(graph, query, name, batch, size):
     indices = np.arange(size)[:, None] - np.arange(size)[None, :] + size - 1
     height = graph.const(graph.weights[name + ".rel_pos_h"][indices])
     width = graph.const(graph.weights[name + ".rel_pos_w"][indices])
-    query = graph.reshape(query, (batch, size, size, query.shape[-1]))
+    query = graph.reshape(graph.cast(query, trt.float32), (batch, size, size, query.shape[-1]))
     scores_h = graph.net.add_einsum([query, height], "bhwc,hkc->bhwk").get_output(0)
     scores_w = graph.net.add_einsum([query, width], "bhwc,wkc->bhwk").get_output(0)
     return (graph.reshape(scores_h, (batch, size, size, size, 1)),
@@ -54,17 +59,14 @@ def _attention(graph, value, name):
     heads = VISION["num_attention_heads"]
     head_size = channels // heads
     area = size * size
-    qkv = graph.linear(graph.reshape(value, (n * area, channels)), name + ".qkv", bias=True)
+    qkv = graph.linear(graph.reshape(value, (n * area, channels)), name + ".qkv", bias=True, dtype=graph.dtype)
     qkv = graph.reshape(qkv, (n, area, 3, heads, head_size))
     qkv = graph.transpose(qkv, (2, 0, 3, 1, 4))
     qkv = graph.reshape(qkv, (3, n * heads, area, head_size))
     query, key, values = [graph.gather(qkv, index) for index in range(3)]
-    scores = graph.matmul(graph.scalar(query, head_size ** -0.5), key, transpose_right=True)
     scores_h, scores_w = _relative_scores(graph, query, name, n * heads, size)
     offsets = graph.reshape(graph.add(scores_h, scores_w), (n * heads, area, area))
-    softmax = graph.net.add_softmax(graph.add(scores, offsets))
-    softmax.axes = 1 << 2
-    attended = graph.matmul(softmax.get_output(0), values)
+    attended = graph.attention(query, key, values, head_size ** -0.5, bias=offsets)
     attended = graph.reshape(attended, (n, heads, area, head_size))
     attended = graph.transpose(attended, (0, 2, 1, 3))
     projected = graph.linear(graph.reshape(attended, (n * area, channels)), name + ".proj", bias=True)
@@ -94,7 +96,7 @@ def _block(graph, value, index, epsilon):
     attend = _attention if index in VISION["global_attn_indexes"] else _window_attention
     residual = graph.add(value, attend(graph, normalized, name + ".attn"))
     normalized = _norm(graph, residual, name + ".layer_norm2", epsilon)
-    hidden = graph.gelu(graph.linear(normalized, name + ".mlp.lin1", bias=True))
+    hidden = graph.gelu(graph.linear(normalized, name + ".mlp.lin1", bias=True, dtype=graph.dtype))
     return graph.add(residual, graph.linear(hidden, name + ".mlp.lin2", bias=True))
 
 
@@ -107,13 +109,14 @@ def _neck(graph, value):
     return value
 
 
-def build_vision_engine(weights, *, epsilon, verbose=False):
+def build_vision_engine(weights, *, epsilon, precision="fp32", verbose=False):
     """Build the complete single-page image feature extractor."""
     logger, builder, network, settings = create_network(verbose)
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, precision)
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, IMAGE_SIZE, IMAGE_SIZE))
     value = _conv(graph, pixels, VISION_TOWER + "patch_embed.projection", stride=VISION["patch_size"])
-    value = graph.add(graph.transpose(value, (0, 2, 3, 1)), graph.weight(VISION_TOWER + "pos_embed"))
+    value = graph.add(graph.cast(graph.transpose(value, (0, 2, 3, 1)), trt.float32),
+                      graph.weight(VISION_TOWER + "pos_embed"))
     for index in range(VISION["num_hidden_layers"]):
         value = _block(graph, value, index, epsilon)
     value = _neck(graph, value)

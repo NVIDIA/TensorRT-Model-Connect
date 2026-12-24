@@ -59,17 +59,16 @@ def runtime_config(directory, capacity, *, model=None):
 
 def build(request, writer):
     """Build and package both native TensorRT engines from original weights."""
-    if (request.family, request.task, request.backend, request.precision) != (
-        "got_ocr2", "images_text_to_text", "trt", "fp32",
-    ):
-        raise ValueError("GOT-OCR 2.0 builds images_text_to_text with the TensorRT FP32 backend")
+    if ((request.family, request.task, request.backend) != ("got_ocr2", "images_text_to_text", "trt")
+            or request.precision not in ("fp16", "fp32")):
+        raise ValueError("GOT-OCR 2.0 builds images_text_to_text with the TensorRT backend in fp16 or fp32")
     if any(type(n) is not int or n != 1
            for n in (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size)):
         raise ValueError("GOT-OCR 2.0 supports batch 1, TP1, and CP1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("got_ocr2 does not support dynamic_kv_cache")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("GOT-OCR 2.0 uses unquantized FP32 with a request-owned K/V cache")
+        raise ValueError("GOT-OCR 2.0 uses unquantized engines with a request-owned K/V cache")
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames,
                                            request.mtp_seq_len, request.graph_transform)):
         raise ValueError("GOT-OCR 2.0 uses a fixed image profile")
@@ -92,8 +91,10 @@ def build(request, writer):
     writer.add_json("runtime.json", runtime)
     writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
     vision = load_weights(checkpoint, (VISION_TOWER, PROJECTOR), model["model_type"])
-    writer.add_bytes("vision.plan", build_vision_engine(vision, epsilon=model["vision_epsilon"], verbose=request.verbose))
+    writer.add_bytes("vision.plan", build_vision_engine(vision, epsilon=model["vision_epsilon"],
+                                                        precision=request.precision, verbose=request.verbose))
     del vision
     decoder = load_weights(checkpoint, (LANGUAGE,), model["model_type"])
     writer.add_bytes("embedding.bin", decoder[EMBEDDING].tobytes())
-    writer.add_bytes("decoder.plan", build_decoder_engine(decoder, capacity, length, verbose=request.verbose))
+    writer.add_bytes("decoder.plan", build_decoder_engine(decoder, capacity, length, precision=request.precision,
+                                                          verbose=request.verbose))
