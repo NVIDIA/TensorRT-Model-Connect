@@ -6,13 +6,13 @@
 import numpy as np
 import pytest
 
-from families.consistency_model import graph
+from families.consistency_model import calibrate_fp8_scales, graph, quantization
 from tools.variant_coverage import covers_variant
 
 pytestmark = [pytest.mark.gpu, pytest.mark.trt]
 
 
-def _tiny_generation(dtype):
+def _tiny_generation():
     import torch
     from diffusers import CMStochasticIterativeScheduler, UNet2DModel
 
@@ -36,17 +36,26 @@ def _tiny_generation(dtype):
     scheduler = CMStochasticIterativeScheduler(
         num_train_timesteps=40, sigma_min=0.002, sigma_max=80.0, sigma_data=0.5, rho=7.0
     )
-    return graph.GenerationGraph(unet, scheduler, dtype)
+    return unet, scheduler
 
 
-def _max_error(precision, tmp_path):
+def _fp8_context(unet, scheduler):
+    from diffusers import ConsistencyModelPipeline
+
+    pipeline = ConsistencyModelPipeline(unet=unet, scheduler=scheduler)
+    pipeline.set_progress_bar_config(disable=True)
+    scales = calibrate_fp8_scales.calibrate(pipeline, samples=4, device="cpu")
+    return quantization.QuantContext(quantization.quantized_weights(unet), scales)
+
+
+def _max_error(precision, tmp_path, quantized=False):
     import tensorrt as trt
     import torch
 
     saved = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     try:
-        reference = _tiny_generation(torch.float32)
+        reference = graph.GenerationGraph(*_tiny_generation(), torch.float32)
         noise = torch.from_numpy(
             np.random.default_rng(5).standard_normal((1, 3, 64, 64), dtype=np.float32)
         )
@@ -54,8 +63,17 @@ def _max_error(precision, tmp_path):
         with torch.inference_mode():
             expected = reference(noise, class_id).numpy()
         dtype = torch.float16 if precision == "fp16" else torch.float32
-        plan = graph.export_plan(_tiny_generation(dtype), tmp_path)
+        unet, scheduler = _tiny_generation()
+        quant = _fp8_context(unet, scheduler) if quantized else None
+        plan = graph.export_plan(
+            graph.GenerationGraph(unet, scheduler, dtype), tmp_path, quant=quant
+        )
         engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
+        if quantized:
+            information = engine.create_engine_inspector().get_engine_information(
+                trt.LayerInformationFormat.JSON
+            )
+            assert "FP8" in information
         context = engine.create_execution_context()
         tensors = {
             "initial_latents": noise.cuda(),
@@ -81,3 +99,8 @@ def test_tiny_generation_matches_diffusers_fp32(tmp_path):
 @covers_variant(precision="fp16")
 def test_tiny_generation_matches_diffusers_fp16(tmp_path):
     assert _max_error("fp16", tmp_path) < 1e-2
+
+
+@covers_variant(precision="fp16", quantization="fp8")
+def test_tiny_generation_fp8_stays_close_to_diffusers(tmp_path):
+    assert _max_error("fp16", tmp_path, quantized=True) < 0.15
