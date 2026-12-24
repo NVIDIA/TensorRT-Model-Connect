@@ -21,8 +21,11 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise NotImplementedError("consistency_model builds one image on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("consistency_model builds unquantized fp16 or FP32")
+    quantization_mode = request.quantization or "none"
+    if quantization_mode not in ("none", "fp8") or request.fp32_layers:
+        raise NotImplementedError("consistency_model builds fp16 or FP32, optionally FP8 quantized")
+    if quantization_mode == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("consistency_model FP8 quantization builds with precision fp16")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError(
             "consistency_model accepts class-conditioned image generation requests"
@@ -40,7 +43,7 @@ def build(request, writer):
     import torch
     from diffusers import ConsistencyModelPipeline
     from diffusers.models.attention_processor import Attention, AttnProcessor
-    from . import graph
+    from . import graph, quantization
 
     pipeline = ConsistencyModelPipeline.from_pretrained(
         directory, local_files_only=True, torch_dtype=torch.float32
@@ -68,6 +71,8 @@ def build(request, writer):
     for module in model.modules():
         if isinstance(module, Attention):
             module.set_processor(AttnProcessor())
+    # FP32 weights of the quantized convolutions, taken before the fp16 conversion.
+    quant = quantization.quant_context(model) if quantization_mode == "fp8" else None
     writer.set_header(family="consistency_model", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="consistency-model-") as temporary:
         writer.add_bytes(
@@ -80,6 +85,7 @@ def build(request, writer):
                 ),
                 Path(temporary),
                 verbose=bool(request.verbose),
+                quant=quant,
             ),
         )
     writer.add_json(

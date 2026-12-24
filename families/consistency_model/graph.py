@@ -72,7 +72,7 @@ class GenerationGraph(torch.nn.Module):
         return (denoised / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 1)
 
 
-def export_plan(module, directory: Path, verbose=False):
+def export_plan(module, directory: Path, verbose=False, quant=None):
     import tensorrt as trt
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -106,6 +106,10 @@ def export_plan(module, directory: Path, verbose=False):
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.apply(network)
+        # Keep layer names in the plan so the FP8 kernels can be inspected.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("consistency_model TensorRT build failed")
