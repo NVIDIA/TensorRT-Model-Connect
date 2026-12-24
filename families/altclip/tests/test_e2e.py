@@ -16,7 +16,20 @@ from tools.e2e_evidence import record_allclose_comparison, record_evidence
 
 FAMILY = "altclip"
 TASKS = frozenset({"image_to_embedding"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/altclip.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+# The fp32 manifest names the checkpoint; every manifest pins the same one.
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "altclip")
+assert all(
+    (m["hf_id"], m["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+    for m in MANIFESTS
+)
+CASE_MANIFEST = {case["name"]: m for m in MANIFESTS for case in m["testcases"]}
+CASES = {case["name"]: case for m in MANIFESTS for case in m["testcases"]}
+# The fp32 engine's bound; a reduced-precision case states its own.
+TOLERANCE = 0.0001
 
 
 def _selected(config, case_name):
@@ -33,18 +46,22 @@ def _selected(config, case_name):
     cases = set()
     for value in config.getoption("--e2e-testcase") or []:
         cases.update(value.split(","))
+    manifest = CASE_MANIFEST[case_name]["name"]
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, manifest, case_name}))
         and (not cases or case_name in cases)
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select altclip with an explicit E2E selector")
-    record_evidence("inputs", {"manifest": MANIFEST})
+    manifest, case = CASE_MANIFEST[case_name], CASES[case_name]
+    tolerance = float(case.get("tolerance", TOLERANCE))
+    min_cosine = case.get("min_cosine")
+    record_evidence("inputs", {"manifest": manifest})
     import torch
     from PIL import Image
     from transformers import CLIPImageProcessor, AltCLIPModel
@@ -59,15 +76,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_altclip.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=Path(model_dir),
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=int(manifest["tensor_parallel_size"]),
+            quantization=manifest.get("quantization"),
         )
     )
     processor = CLIPImageProcessor.from_pretrained(model_dir)
@@ -93,7 +111,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(path),
             ],
@@ -112,10 +130,17 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("reference", {"values": expected})
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.0001, rtol=0.0001)
-        record_allclose_comparison(
-            f"Embedding for image {index}", native, expected, atol=0.0001, rtol=0.0001
+        cosine = float(np.dot(native, expected) / np.linalg.norm(native) / np.linalg.norm(expected))
+        print(
+            f"altclip {case_name} image {index}: max abs error "
+            f"{np.abs(native - expected).max():.3g}, cosine {cosine:.6f}"
         )
+        np.testing.assert_allclose(native, expected, atol=tolerance, rtol=tolerance)
+        record_allclose_comparison(
+            f"Embedding for image {index}", native, expected, atol=tolerance, rtol=tolerance
+        )
+        if min_cosine is not None:
+            assert cosine >= float(min_cosine), f"cosine {cosine} below {min_cosine}"
         assert actual["pooling"] == "cls"
         assert actual["normalization"] == "l2"
 
