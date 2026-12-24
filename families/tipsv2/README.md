@@ -5,7 +5,8 @@ awareness) is a contrastive vision-language model: a DINOv2-shaped ViT and a 27-
 transformer that meet at a dot product in one 1152-wide space.
 
 The family serves three Tasks from one bundle — `image_to_embedding`, `text_to_embedding` and
-`text_image_to_relevance` (the default) — and builds at `fp16` (the default) or `fp32`.
+`text_image_to_relevance` (the default) — and builds at `fp16` (the default) or `fp32`;
+`--quantization fp8` quantizes the vision tower.
 
 ```bash
 trtmc build google/tipsv2-so400m14 --task text_image_to_relevance -o tipsv2.bundle
@@ -116,6 +117,36 @@ A prompt that produces no token is refused rather than scored: the reference ave
 rows and returns the zero vector, which has no direction to compare. A prompt far longer than the
 window can hold is refused too, rather than normalised and tokenised in full before being cut.
 
+## FP8 quantization
+
+`--quantization fp8` (with `--precision fp16`) quantizes the vision tower of the original
+checkpoint at build time; no ModelOpt FP8 checkpoint exists for TIPSv2. The packed query, key and
+value projection (three matmuls that share one input scale), the attention output projection and
+both MLP projections of all 27 vision blocks get per-tensor FP8 weights (amax / 448) and static
+per-tensor activation scales from `fp8_activation_scales.json` (ModelOpt `FP8_DEFAULT_CFG`, max
+calibration over 512 COCO val2017 images; `calibrate_fp8_scales.py` regenerates it). The patch
+convolution, the tables, the norms, the LayerScale, the GELU, the attention matmuls and the whole
+text tower stay as in the fp16 build. The default build stays unquantized.
+
+TensorRT 11.5, batch 1, CUDA graph, vision engine (448 × 448):
+
+| Build | B200 | B300 | Plan |
+|---|---|---|---|
+| fp16 (default) | 2.18 ms | 2.05 ms | 794 MiB |
+| FP8 | 1.92 ms (1.14x) | 1.74 ms (1.18x) | 405 MiB |
+
+Against the float32 reference, the FP8 image embeddings of 128 COCO val2017 images that
+calibration did not see have mean cosine 0.9991 (worst 0.9971) and mean relative L2 error 4.4%
+(worst 7.7%). Zero-shot top-1 over the 1,000 ImageNet classes on 2,999 ImageNet validation
+images is 84.33% on both GPUs, against 84.49% for the reference; the top class is the
+reference's on 99.0% of the images. No non-finite output. The plan inspector shows 189 FP8
+layers.
+
+The FP8 E2E case gates the image embedding at max abs 0.015 and cosine 0.995 and the logit at
+0.1 (measured 5.1e-03 and 3.1e-02 on B300, 5.1e-03 and 3.6e-02 on B200); builds with every
+activation scale multiplied by 0.1 or 0.3 fail it on both GPUs (image cosine 0.38 and 0.45).
+NVFP4 was not built.
+
 ## Validation
 
 `tests/test_e2e.py` compares, for each manifest case, the image embedding, both text embeddings,
@@ -160,4 +191,5 @@ embedding, and the recorded cases cover both branches of the rule.
   normal and segmentation heads, declare `model_type: tipsv2_dpt`, and are refused by name here.
 - The B/14, L/14 and g/14 variants. Their head counts and MLP ratios come from other entries of
   the reference's factory table; `config.py` refuses a geometry it has not been measured on.
-- Quantization. The checkpoint is float32 throughout and no quantized variant is published.
+- Quantization of the text tower, and NVFP4. The checkpoint is float32 throughout and no
+  quantized variant is published; FP8 of the vision tower is described above.

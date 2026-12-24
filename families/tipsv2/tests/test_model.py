@@ -387,8 +387,13 @@ def test_an_unqualified_precision_is_refused(tmp_path: Path, precision: str) -> 
         model_module.build(_request(tmp_path, precision=precision), writer=None)
 
 
-def test_quantization_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(NotImplementedError, match="no quantization"):
+def test_quantization_other_than_fp8_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(NotImplementedError, match="fp8 quantization or none"):
+        model_module.build(_request(tmp_path, quantization="nvfp4"), writer=None)
+
+
+def test_fp8_is_refused_outside_fp16(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="fp16 only"):
         model_module.build(_request(tmp_path, quantization="fp8"), writer=None)
 
 

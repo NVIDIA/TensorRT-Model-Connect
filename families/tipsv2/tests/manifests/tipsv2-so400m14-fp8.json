@@ -1,0 +1,23 @@
+{
+  "name": "tipsv2-so400m14-fp8",
+  "hf_id": "google/tipsv2-so400m14",
+  "hf_revision": "9b102a53330ded7d64a5ba5d743fbf333f23fc95",
+  "bundle": "tipsv2-so400m14-fp8.bundle",
+  "family": "tipsv2",
+  "task": "text_image_to_relevance",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "tipsv2-so400m14-fp8",
+      "premerge": true,
+      "test_image": "data/test_img.png",
+      "query": "a photo of a car",
+      "negative_query": "a photo of a cat",
+      "embedding_tolerance": 0.015,
+      "logit_tolerance": 0.1,
+      "cosine_floor": 0.995
+    }
+  ],
+  "tensor_parallel_size": 1
+}
