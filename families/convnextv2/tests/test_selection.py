@@ -5,7 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from .test_e2e import CASE, _missing_case_names, _selected_case_names
+from .test_e2e import CASES, _missing_case_names, _selected_case_names
+
+FP32_CASE = "convnextv2-base-22k-384"
+FP16_CASE = "convnextv2-base-22k-384-fp16"
 
 
 def test_named_family_rejects_unknown_case():
@@ -14,9 +17,11 @@ def test_named_family_rejects_unknown_case():
 
 
 def test_other_families_are_ignored():
-    assert _selected_case_names({"another-family"}, {CASE["name"]}) == []
+    assert _selected_case_names({"another-family"}, {FP32_CASE}) == []
     assert _selected_case_names(set(), {"other-case"}) == []
-    assert _selected_case_names({"convnextv2"}, {CASE["name"]}) == [CASE["name"]]
+    assert _selected_case_names({"convnextv2"}, {FP32_CASE}) == [FP32_CASE]
+    assert _selected_case_names({FP16_CASE}, set()) == [FP16_CASE]
+    assert sorted(_selected_case_names({"convnextv2"}, set())) == sorted(CASES)
 
 
 def test_case_filter_distinguishes_other_families_from_typos():
