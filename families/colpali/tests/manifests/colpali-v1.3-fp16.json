@@ -1,0 +1,26 @@
+{
+  "name": "colpali-v1.3-fp16",
+  "family": "colpali",
+  "task": "text_image_to_relevance",
+  "hf_id": "vidore/colpali-v1.3-hf",
+  "hf_revision": "133a9eb02947310513f52f8f0d39d622e0eab8dc",
+  "bundle": "colpali-v1.3-fp16.bundle",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "colpali-fp16-revenue",
+      "query": "What is the quarterly revenue?",
+      "fixture": "revenue.png",
+      "premerge": true,
+      "max_score_error": 0.15
+    },
+    {
+      "name": "colpali-fp16-landmarks",
+      "query": "Where is the library in <image>?",
+      "fixture": "map.png",
+      "premerge": true,
+      "max_score_error": 0.15
+    }
+  ]
+}

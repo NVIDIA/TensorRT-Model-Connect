@@ -13,11 +13,13 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT=Path(__file__).parent
-MANIFEST=json.loads((ROOT/"manifests/colpali-v1.3-fp32.json").read_text())
+MANIFESTS=[json.loads(path.read_text()) for path in sorted((ROOT/"manifests").glob("*.json"))]
+MANIFEST=MANIFESTS[0]
 
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 def selected(config, case_name):
+    manifest = CASES[case_name][0]
     models = {
         name.strip()
         for raw in config.getoption("--e2e-model") or []
@@ -39,7 +41,7 @@ def selected(config, case_name):
         )
     if not models and not cases:
         return os.environ.get("TRTMC_E2E") == "1"
-    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+    return (not models or bool(models & {manifest["family"], manifest["name"]})) and (
         not cases or case_name in cases
     )
 
@@ -54,20 +56,25 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint,tmp_path_factory):
-    target=tmp_path_factory.mktemp("colpali")/MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint,tmp_path_factory):
+    built={}
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            target=tmp_path_factory.mktemp("colpali")/manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]]=target
+        return built[manifest["name"]]
+    return bundle
 
 
 @pytest.fixture(scope="module")
@@ -86,16 +93,16 @@ def reference(checkpoint):
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
     if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
-    case = CASES[case_name]
+    manifest, case = CASES[case_name]
     directory=request.getfixturevalue("checkpoint")
-    target=request.getfixturevalue("bundle")
+    target=request.getfixturevalue("bundles")(manifest)
     model,processor=request.getfixturevalue("reference")
     image=Image.open(ROOT/"fixtures"/case["fixture"]).convert("RGB")
     pixels=tmp_path/"pixels.u8"
     pixels.write_bytes(np.asarray(image,dtype=np.uint8).tobytes())
     source,destination=tmp_path/"input.json",tmp_path/"output.json"
     source.write_text(json.dumps({"pixels_file":str(pixels),"height":image.height,"width":image.width,"query":case["query"]}))
-    record_evidence("inputs",{"manifest":MANIFEST,"case":case})
+    record_evidence("inputs",{"manifest":manifest,"case":case})
     record_evidence("checkpoint",{"model_dir":str(directory),"hf_id":MANIFEST["hf_id"],"hf_revision":MANIFEST["hf_revision"]})
     runtime=Path(os.environ["TRTMC_RUNTIME_ROOT"])
     with evidence_stage("native"):
@@ -108,10 +115,12 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         queries=model(**query_inputs,use_cache=False).embeddings
         documents=model(**image_inputs,use_cache=False).embeddings
         expected=processor.score_retrieval(queries,documents).item()
-    record_evidence("thresholds",{"absolute_score_error":0.01})
+    # FP32 builds match the official model closely; reduced-precision cases set their bound.
+    limit=case.get("max_score_error",0.01)
+    record_evidence("thresholds",{"absolute_score_error":limit})
     with evidence_stage("compare"):
         assert actual["kind"]==3
         assert np.isfinite(actual["score"]) and np.isfinite(expected)
-        assert abs(actual["score"]-expected)<=0.01
+        assert abs(actual["score"]-expected)<=limit
     record_evidence("native",actual)
     record_evidence("reference",{"score":expected})

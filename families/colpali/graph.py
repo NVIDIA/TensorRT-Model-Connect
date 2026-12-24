@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Image tokens and bidirectional Gemma late-interaction embeddings."""
+"""Image tokens and bidirectional Gemma late-interaction embeddings.
+
+The engines take and return float32 tensors in every build; a 16-bit build runs the
+model in the work type between those casts.
+"""
 from pathlib import Path
 import torch
 import tensorrt as trt
@@ -11,9 +15,11 @@ class VisionGraph(torch.nn.Module):
     def __init__(self, model):
         super().__init__()
         self.model = model
+        self.dtype = model.dtype
 
     def forward(self, pixel_values):
-        return self.model.get_image_features(pixel_values, return_dict=True).pooler_output
+        return self.model.get_image_features(
+            pixel_values.to(self.dtype), return_dict=True).pooler_output.float()
 
 
 class EmbeddingGraph(torch.nn.Module):
@@ -21,22 +27,24 @@ class EmbeddingGraph(torch.nn.Module):
         super().__init__()
         self.language = model.vlm.model.language_model
         self.projection = model.embedding_proj_layer
+        self.dtype = model.dtype
 
     def forward(self, input_ids, image_features):
         ids = input_ids.to(torch.int64)
         positions = torch.arange(ids.shape[1], device=ids.device)
         words = self.language.embed_tokens(ids)
-        images = image_features.index_select(1, positions.clamp(max=1023))
+        images = image_features.to(self.dtype).index_select(1, positions.clamp(max=1023))
         # Only document prefixes have more than 1024 tokens. A literal marker
         # in a text-only query retains its original word embedding.
         document_prefix = (positions[-1] >= 1024) & (positions < 1024)
         hidden = torch.where(((ids == 257152) & document_prefix).unsqueeze(-1), images, words)
         # Every input is a single, unpadded prefix. The official PaliGemma
         # prefill mask is bidirectional for all prefix token_type_ids == 0.
-        mask = torch.zeros((1, 1, ids.shape[1], ids.shape[1]), device=hidden.device)
+        mask = torch.zeros((1, 1, ids.shape[1], ids.shape[1]), device=hidden.device,
+            dtype=self.dtype)
         output = self.language(inputs_embeds=hidden, attention_mask=mask,
             position_ids=(positions + 1).unsqueeze(0), use_cache=False).last_hidden_state
-        features = self.projection(output)
+        features = self.projection(output).float()
         return features / features.norm(dim=-1, keepdim=True)
 
 
