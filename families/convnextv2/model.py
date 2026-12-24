@@ -28,7 +28,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or request.mtp_seq_len is not None
         or request.graph_transform is not None
@@ -43,18 +43,24 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
 
     metadata = read_metadata(request.model_dir)
     weights = load_weights(request.model_dir)
-    plan = _build_engine(weights, request.verbose, precision=precision)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import calibrate_convnextv2
+
+        quant_ctx = calibrate_convnextv2(weights, request.quantization, precision=precision)
+    plan = _build_engine(weights, request.verbose, precision=precision, quant_ctx=quant_ctx)
     writer.set_header(family="convnextv2", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", metadata)
 
 
-def _build_engine(weights, verbose, precision="fp16"):
+def _build_engine(weights, verbose, precision="fp16", quant_ctx=None):
     """Serialized plan in ``precision`` (fp16 or fp32); pixels and logits stay FP32.
 
     fp16 runs the convolutions, layer norms, GELU and residual stream in fp16. The
     Global Response Normalization statistics, the pooling, the final layer norm and the
-    classifier stay FP32; a weight beyond the fp16 range fails the build.
+    classifier stay FP32; a weight beyond the fp16 range fails the build. ``quant_ctx``
+    (fp16 only) runs the projections it names as FP8; see ``quantization.py``.
     """
     if precision not in PRECISIONS:
         raise ValueError(f"ConvNeXt V2 precision must be fp16 or fp32, got {precision!r}")
@@ -71,6 +77,10 @@ def _build_engine(weights, verbose, precision="fp16"):
     config.builder_optimization_level = 3
     if dtype == trt.float32:
         config.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        from .quantization import configure_fp8_build
+
+        configure_fp8_build(config, quant_ctx)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
 
     def parameters(prefix):
@@ -84,10 +94,21 @@ def _build_engine(weights, verbose, precision="fp16"):
         if kernel.ndim == 2:
             kernel = kernel[:, :, None, None]
         work_dtype = value.dtype
-        kernel = graph.host_array(kernel, work_dtype)
         bias = graph.host_array(bias, work_dtype)
-        keep.extend((kernel, bias))
-        layer = network.add_convolution_nd(value, kernel.shape[0], kernel.shape[2:], kernel, bias)
+        keep.append(bias)
+        if quant_ctx is not None and quant_ctx.should_quantize(prefix):
+            value = quant_ctx.quantize_input(network, value, prefix)
+            layer = network.add_convolution_nd(
+                value, kernel.shape[0], kernel.shape[2:], trt.Weights(work_dtype), bias
+            )
+            if layer is not None:
+                layer.set_input(1, quant_ctx.kernel(network, prefix))
+        else:
+            kernel = graph.host_array(kernel, work_dtype)
+            keep.append(kernel)
+            layer = network.add_convolution_nd(
+                value, kernel.shape[0], kernel.shape[2:], kernel, bias
+            )
         if layer is None:
             raise RuntimeError(f"TensorRT rejected convolution {prefix}")
         layer.stride_nd = (stride, stride)

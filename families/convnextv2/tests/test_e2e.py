@@ -24,7 +24,7 @@ TEST_ROOT = Path(__file__).resolve().parent
 # cosine -0.00185 against the unmodified CPU reference. On one B300 run
 # with TensorRT 11.4, the healthy FP32 engine gives max abs 2.862e-6 and cosine
 # above 0.99999999 on the same case. A testcase may set its own bounds
-# ("max_absolute_error", "min_cosine"), as the fp16 case does.
+# ("max_absolute_error", "min_cosine"), as the fp16 and FP8 cases do.
 MAX_ABSOLUTE_ERROR = 1e-3
 MIN_COSINE = 0.99999
 
@@ -165,6 +165,7 @@ def _record_comparison(tmp_path, scores, expected, labels, top, checks):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 def test_e2e(case_name, request, tmp_path):
     requested = _values(request.config, "--e2e-testcase")
     if requested:
@@ -191,6 +192,7 @@ def test_e2e(case_name, request, tmp_path):
             task=manifest["task"],
             precision=manifest["precision"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
     result = subprocess.run(
