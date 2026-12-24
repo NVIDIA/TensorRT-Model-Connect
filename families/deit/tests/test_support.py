@@ -17,9 +17,10 @@ def test_distilled_deit_exposes_class_scores():
     assert support is not None
     assert support.tasks == ("image_to_class_scores",)
     assert support.default_task == "image_to_class_scores"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert [(variant.precision, variant.quantization) for variant in support.variants] == [
-        ("fp32", None)
+        ("fp16", None),
+        ("fp32", None),
     ]
 
 

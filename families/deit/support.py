@@ -9,7 +9,10 @@ _describe_teacher = family_support(
     architectures=("DeiTForImageClassificationWithTeacher",),
     tasks=("image_to_class_scores",),
     default_task="image_to_class_scores",
-    variants=(Variant(precision="fp32"),),
+    # fp16 is faster than fp32 on B200 and B300 and passes its own E2E case;
+    # --precision fp32 still builds the float32 graph.
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )
 
 

@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 network for distilled DeiT."""
+"""Strongly typed network for distilled DeiT.
+
+The encoder runs in the work precision: float16 (the default) or float32. The
+engine input and the logits stay float32 at both precisions. Layer-norm
+statistics, the final layer norm and both classifiers are float32 at both
+precisions.
+"""
 
 from __future__ import annotations
 
@@ -20,9 +26,19 @@ def _weight(weights, name, shape):
     return value
 
 
-def _constant(network, shape, value):
-    array = np.ascontiguousarray(np.asarray(value, dtype=np.float32).reshape(shape))
+def _constant(network, shape, value, dtype=np.float32):
+    array = np.ascontiguousarray(np.asarray(value, dtype=dtype).reshape(shape))
     return network.add_constant(shape, array).get_output(0)
+
+
+def _cast(network, source, dtype):
+    if source.dtype == dtype:
+        return source
+    return network.add_cast(source, dtype).get_output(0)
+
+
+def _work_dtype(tensor):
+    return np.float16 if tensor.dtype == trt.float16 else np.float32
 
 
 def _elementwise(network, left, right, operation):
@@ -45,13 +61,19 @@ def _matmul(network, left, right, *, transpose_right=False):
 
 
 def _linear(network, inp, weights, name, out_width):
+    """``inp @ weight.T + bias`` in the type of ``inp``."""
+    dtype = _work_dtype(inp)
     shape = (out_width, int(inp.shape[-1]))
-    weight = _constant(network, shape, _weight(weights, f"{name}.weight", shape))
-    bias = _constant(network, (1, out_width), _weight(weights, f"{name}.bias", (out_width,)))
+    weight = _constant(network, shape, _weight(weights, f"{name}.weight", shape), dtype)
+    bias = _weight(weights, f"{name}.bias", (out_width,))
+    bias = _constant(network, (1, out_width), bias, dtype)
     return _sum(network, _matmul(network, inp, weight, transpose_right=True), bias)
 
 
 def _layer_norm(network, inp, weights, name, epsilon):
+    """Layer norm with float32 statistics; the output keeps the type of ``inp``."""
+    original = inp.dtype
+    inp = _cast(network, inp, trt.float32)
     width = int(inp.shape[-1])
     mean = network.add_reduce(inp, trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
     centered = _elementwise(network, inp, mean, trt.ElementWiseOperation.SUB)
@@ -62,14 +84,15 @@ def _layer_norm(network, inp, weights, name, epsilon):
     normed = _elementwise(network, centered, deviation, trt.ElementWiseOperation.DIV)
     gamma = _constant(network, (1, width), _weight(weights, f"{name}.weight", (width,)))
     beta = _constant(network, (1, width), _weight(weights, f"{name}.bias", (width,)))
-    return _sum(network, _mul(network, normed, gamma), beta)
+    return _cast(network, _sum(network, _mul(network, normed, gamma), beta), original)
 
 
 def _gelu(network, inp):
-    scaled = _mul(network, inp, _constant(network, (1, 1), math.sqrt(0.5)))
+    dtype = _work_dtype(inp)
+    scaled = _mul(network, inp, _constant(network, (1, 1), math.sqrt(0.5), dtype))
     erf = network.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
-    gate = _sum(network, erf, _constant(network, (1, 1), 1.0))
-    return _mul(network, _mul(network, inp, _constant(network, (1, 1), 0.5)), gate)
+    gate = _sum(network, erf, _constant(network, (1, 1), 1.0, dtype))
+    return _mul(network, _mul(network, inp, _constant(network, (1, 1), 0.5, dtype)), gate)
 
 
 def _to_heads(network, inp, cfg):
@@ -87,7 +110,8 @@ def _attention(network, hidden, weights, name, cfg):
         for kind in ("query", "key", "value")
     )
     scores = _matmul(network, query, key, transpose_right=True)
-    scaled = _mul(network, scores, _constant(network, (1, 1, 1), cfg.head_dim**-0.5))
+    scale = _constant(network, (1, 1, 1), cfg.head_dim**-0.5, _work_dtype(scores))
+    scaled = _mul(network, scores, scale)
     softmax = network.add_softmax(scaled)
     softmax.axes = 1 << 2
     context = _matmul(network, softmax.get_output(0), value)
@@ -106,12 +130,15 @@ def _block(network, hidden, weights, name, cfg):
     return _sum(network, hidden, output)
 
 
-def _embeddings(network, pixels, weights, cfg):
+def _embeddings(network, pixels, weights, cfg, dtype):
     name = "deit.embeddings"
     projection = f"{name}.patch_embeddings.projection"
     patch = cfg.patch_size
     weight = _weight(weights, f"{projection}.weight", (cfg.width, 3, patch, patch))
     bias = _weight(weights, f"{projection}.bias", (cfg.width,))
+    pixels = _cast(network, pixels, trt.float16 if dtype == np.float16 else trt.float32)
+    weight = np.ascontiguousarray(weight, dtype=dtype)
+    bias = np.ascontiguousarray(bias, dtype=dtype)
     conv = network.add_convolution_nd(pixels, cfg.width, (patch, patch), weight, bias)
     conv.stride_nd = (patch, patch)
     patches = network.add_shuffle(conv.get_output(0))
@@ -119,14 +146,20 @@ def _embeddings(network, pixels, weights, cfg):
     patches.second_transpose = (1, 0)
 
     special_tokens = [
-        _constant(network, (1, cfg.width), _weight(weights, f"{name}.{token}", (1, 1, cfg.width)))
+        _constant(
+            network,
+            (1, cfg.width),
+            _weight(weights, f"{name}.{token}", (1, 1, cfg.width)),
+            dtype,
+        )
         for token in ("cls_token", "distillation_token")
     ]
     sequence = network.add_concatenation([*special_tokens, patches.get_output(0)])
     sequence.axis = 0
     position_shape = (cfg.grid**2 + 2, cfg.width)
     position = _weight(weights, f"{name}.position_embeddings", (1, *position_shape))
-    return _sum(network, sequence.get_output(0), _constant(network, position_shape, position))
+    position = _constant(network, position_shape, position, dtype)
+    return _sum(network, sequence.get_output(0), position)
 
 
 def _classify(network, hidden, weights, cfg):
@@ -137,7 +170,11 @@ def _classify(network, hidden, weights, cfg):
     return _mul(network, _sum(network, *logits), _constant(network, (1, 1), 0.5))
 
 
-def serialize(weights, cfg, *, verbose: bool) -> bytes:
+def serialize(weights, cfg, *, verbose: bool, dtype=np.float32) -> bytes:
+    """Serialize the engine; ``dtype`` is the encoder work type (float32 or float16)."""
+    dtype = np.dtype(dtype).type
+    if dtype not in (np.float32, np.float16):
+        raise ValueError(f"DeiT builds float32 or float16, got {dtype}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -146,9 +183,11 @@ def serialize(weights, cfg, *, verbose: bool) -> bytes:
     config.clear_flag(trt.BuilderFlag.TF32)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, cfg.image_size, cfg.image_size))
-    hidden = _embeddings(network, pixels, weights, cfg)
+    hidden = _embeddings(network, pixels, weights, cfg, dtype)
     for index in range(cfg.layers):
         hidden = _block(network, hidden, weights, f"deit.encoder.layer.{index}", cfg)
+    # The final layer norm and both classifiers run in float32 at every precision.
+    hidden = _cast(network, hidden, trt.float32)
     hidden = _layer_norm(network, hidden, weights, "deit.layernorm", cfg.epsilon)
     logits = _classify(network, hidden, weights, cfg)
     logits.name = "logits"
