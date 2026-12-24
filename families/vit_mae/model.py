@@ -6,7 +6,8 @@
 Precision: fp16 (the default) runs the patch embedding, the encoder layers and the final
 norm in fp16; the engine casts the FP32 pixels after the input and the features back to
 FP32 before the output, so the runtime contract is the same for both precisions.
-``--precision fp32`` builds the FP32 network with TF32 off.
+``--precision fp32`` builds the FP32 network with TF32 off. ``--quantization fp8`` (fp16
+only) routes the encoder projections through FP8 Q/DQ (see quantization.py).
 """
 
 import json
@@ -15,6 +16,8 @@ from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
+
+from . import quantization
 
 # Work type of each supported build precision: TensorRT type and the constants' numpy type.
 _WORK_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
@@ -72,8 +75,8 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity, precision="fp32"):
-        self.n, self.c, self.w, self.capacity = network, config, weights, capacity
+    def __init__(self, network, config, weights, capacity, precision="fp32", quant_ctx=None):
+        self.n, self.c, self.w, self.capacity, self.quant = network, config, weights, capacity, quant_ctx
         self.patches, self.kept = geometry(config)
         self.heads, self.dim = config["num_attention_heads"], config["hidden_size"] // config["num_attention_heads"]
         self.work, self.dtype = _WORK_TYPES[precision]
@@ -105,8 +108,11 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
+        if self.quant is not None and self.quant.should_quantize(name):
+            x = self.quant.matmul(self.n, x, name, self.w[name + ".weight"])
+        else:
+            x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
+                self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
         if name + ".bias" in self.w:
             x = self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
         return x
@@ -156,16 +162,20 @@ class Graph:
         self.n.mark_output(x)
 
 
-def compile_engine(config, weights, verbose=False, precision="fp32"):
+def compile_engine(config, weights, verbose=False, precision="fp32", quant_ctx=None):
     if precision not in _WORK_TYPES:
         raise NotImplementedError(f"vit_mae builds fp16 or fp32, not {precision}")
+    if quant_ctx is not None and precision != "fp16":
+        raise NotImplementedError("vit_mae builds FP8 only with the fp16 precision")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, geometry(config)[1] + 1, precision)
+    if quant_ctx is not None:
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, geometry(config)[1] + 1, precision, quant_ctx)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -207,8 +217,10 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"vit_mae does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("vit_mae does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(f"vit_mae supports quantization fp8 or none; got {request.quantization!r}")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("vit_mae builds FP8 only with the fp16 precision")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     patches, kept = geometry(config)
@@ -236,9 +248,13 @@ def build(request, writer):
         endpoints = (pixels - np.asarray(mean, dtype=np.float32)) / np.asarray(std, dtype=np.float32)
     if not np.isfinite(endpoints).all():
         raise ValueError("vit_mae normalization must cover the pixel range in float32")
+    quant_ctx = None
+    weights = load_weights(root, config)
+    if request.quantization == "fp8":
+        quantization.check_not_quantized(root)
+        quant_ctx = quantization.make_quant_context(weights, config, "fp8")
     writer.set_header(family="vit_mae", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", compile_engine(config, load_weights(root, config), request.verbose,
-                                                  request.precision))
+    writer.add_bytes("model.plan", compile_engine(config, weights, request.verbose, request.precision, quant_ctx))
     writer.add_json("runtime.json", {"schema_version": 1, "image_size": config["image_size"],
         "patch_size": config["patch_size"], "patches": patches, "kept": kept, "hidden_size": config["hidden_size"],
         "image_mean": mean, "image_std": std, "resample": 2})

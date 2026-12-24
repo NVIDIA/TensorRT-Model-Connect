@@ -1,0 +1,22 @@
+{
+  "name": "vit-mae-base-fp8",
+  "hf_id": "facebook/vit-mae-base",
+  "hf_revision": "25b184bea5538bf5c4c852c79d221195fdd2778d",
+  "bundle": "vit-mae-base-fp8.bundle",
+  "family": "vit_mae",
+  "task": "image_to_token_features",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "vit-mae-base-fp8-masked-patches",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_abs_error": 0.4,
+      "fixture_seed": 2041,
+      "image_shapes": [[181, 293], [257, 149]],
+      "mask_seeds": [0, 19]
+    }
+  ]
+}
