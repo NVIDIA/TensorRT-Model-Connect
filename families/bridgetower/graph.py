@@ -13,8 +13,9 @@ import tensorrt as trt
 from .config import BridgeTowerConfig
 from .weights import LoadedWeights
 
-_PRECISIONS = {"fp32": trt.DataType.FLOAT}
+_PRECISIONS = {"fp16": trt.DataType.HALF, "fp32": trt.DataType.FLOAT}
 _MASK_NEG_INF = -1.0e9
+_MASK_NEG_FP16 = float(np.finfo(np.float16).min)
 _QUICK_GELU_ALPHA = 1.702
 _INV_SQRT_2 = 1.0 / math.sqrt(2.0)
 
@@ -103,7 +104,10 @@ def _layernorm_fp32(
     eps: float,
     keepalive: list[np.ndarray],
     name: str,
+    compute_dtype: trt.DataType = trt.DataType.FLOAT,
 ) -> trt.ITensor:
+    if compute_dtype != trt.DataType.FLOAT:
+        return _layernorm_stats_fp32(network, x, weight, bias, eps, keepalive, name)
     # Scale each row by an exact power of two
     #   s = 2^clamp(floor(log2(max(max_abs(x), sqrt(eps)))), -126, 127)
     # BEFORE computing mean, centered differences, and variance. Flooring at sqrt(eps) keeps
@@ -236,6 +240,28 @@ def _layernorm_fp32(
     return shifted.get_output(0)
 
 
+def _layernorm_stats_fp32(
+    network: trt.INetworkDefinition,
+    x: trt.ITensor,
+    weight: np.ndarray,
+    bias: np.ndarray,
+    eps: float,
+    keepalive: list[np.ndarray],
+    name: str,
+) -> trt.ITensor:
+    # Reduced-precision builds: one TensorRT normalization layer that takes its statistics in
+    # FP32 and returns FP32 rows (the residual stream stays FP32).
+    x32 = _cast(network, x, trt.DataType.FLOAT, f"{name}.to_fp32")
+    rank = len(x32.shape)
+    param_shape = (1,) * (rank - 1) + weight.shape
+    w_const = _const(network, weight.reshape(param_shape), trt.DataType.FLOAT, keepalive, f"{name}.w")
+    b_const = _const(network, bias.reshape(param_shape), trt.DataType.FLOAT, keepalive, f"{name}.b")
+    norm = network.add_normalization(x32, w_const, b_const, 1 << (rank - 1))
+    norm.epsilon = float(eps)
+    norm.name = f"{name}.norm"
+    return norm.get_output(0)
+
+
 def _quick_gelu_fp32(
     network: trt.INetworkDefinition,
     x: trt.ITensor,
@@ -358,15 +384,18 @@ def _attention_fp32(
     key_mask_bool_4d: trt.ITensor | None,
     keepalive: list[np.ndarray],
     name: str,
+    compute_dtype: trt.DataType = trt.DataType.FLOAT,
 ) -> trt.ITensor:
-    # Always scale Q in FP32 before Q @ K^T and run softmax + weighted value sum in FP32.
-    q32 = _cast(network, q_bhsd, trt.DataType.FLOAT, f"{name}.q_fp32")
-    k32 = _cast(network, k_bhsd, trt.DataType.FLOAT, f"{name}.k_fp32")
-    v32 = _cast(network, v_bhsd, trt.DataType.FLOAT, f"{name}.v_fp32")
+    # FP32 builds scale Q in FP32 before Q @ K^T and run softmax + weighted value sum in FP32.
+    # FP16 builds run the same graph in FP16 so TensorRT can fuse it into one attention kernel.
+    dtype = compute_dtype
+    q32 = _cast(network, q_bhsd, dtype, f"{name}.q_fp32")
+    k32 = _cast(network, k_bhsd, dtype, f"{name}.k_fp32")
+    v32 = _cast(network, v_bhsd, dtype, f"{name}.v_fp32")
     scale = _const(
         network,
         np.full((1, 1, 1, 1), head_dim**-0.5, dtype=np.float32),
-        trt.DataType.FLOAT,
+        dtype,
         keepalive,
         f"{name}.scale",
     )
@@ -381,10 +410,11 @@ def _attention_fp32(
     scores.name = f"{name}.qk"
     score_tensor = scores.get_output(0)
     if key_mask_bool_4d is not None:
+        mask_value = _MASK_NEG_INF if dtype == trt.DataType.FLOAT else _MASK_NEG_FP16
         neg_inf = _const(
             network,
-            np.full((1, 1, 1, 1), _MASK_NEG_INF, dtype=np.float32),
-            trt.DataType.FLOAT,
+            np.full((1, 1, 1, 1), mask_value, dtype=np.float32),
+            dtype,
             keepalive,
             f"{name}.neg_inf",
         )
@@ -441,13 +471,12 @@ def _bert_attention_block(
     keepalive: list[np.ndarray],
 ) -> trt.ITensor:
     head_dim = hidden_size // num_heads
-    # Keep Q/K/V projections in FP32 so finite activations cannot overflow to Inf before attention.
     q = _linear(
         network,
         query_states,
         tensors[f"{prefix}.self.query.weight"],
         tensors[f"{prefix}.self.query.bias"],
-        trt.DataType.FLOAT,
+        compute_dtype,
         keepalive,
         f"{prefix}.q",
     )
@@ -456,7 +485,7 @@ def _bert_attention_block(
         kv_states,
         tensors[f"{prefix}.self.key.weight"],
         tensors[f"{prefix}.self.key.bias"],
-        trt.DataType.FLOAT,
+        compute_dtype,
         keepalive,
         f"{prefix}.k",
     )
@@ -465,7 +494,7 @@ def _bert_attention_block(
         kv_states,
         tensors[f"{prefix}.self.value.weight"],
         tensors[f"{prefix}.self.value.bias"],
-        trt.DataType.FLOAT,
+        compute_dtype,
         keepalive,
         f"{prefix}.v",
     )
@@ -473,7 +502,7 @@ def _bert_attention_block(
     k_h = _reshape_bshd_to_bhsd(network, k, num_heads, head_dim, keepalive, f"{prefix}.k")
     v_h = _reshape_bshd_to_bhsd(network, v, num_heads, head_dim, keepalive, f"{prefix}.v")
     ctx_h = _attention_fp32(
-        network, q_h, k_h, v_h, head_dim, key_mask_bool_4d, keepalive, f"{prefix}.attn"
+        network, q_h, k_h, v_h, head_dim, key_mask_bool_4d, keepalive, f"{prefix}.attn", compute_dtype
     )
     ctx = _reshape_bhsd_to_bsd(network, ctx_h, query_states, hidden_size, keepalive, f"{prefix}.ctx")
     proj = _linear(
@@ -497,6 +526,7 @@ def _bert_attention_block(
         eps,
         keepalive,
         f"{prefix}.ln",
+        compute_dtype,
     )
 
 
@@ -509,15 +539,14 @@ def _bert_ffn_block(
     compute_dtype: trt.DataType,
     keepalive: list[np.ndarray],
 ) -> trt.ITensor:
-    _ = compute_dtype
-    # Keep FFN up projection, GELU, and down projection in FP32 so finite activations cannot
-    # overflow to +/-Inf before GELU (where -Inf * 0 = NaN) or during the down reduction.
+    # FP32 builds keep the FFN up projection, GELU, and down projection in FP32; FP16 builds run
+    # both projections in FP16 and keep GELU and the residual add in FP32.
     inter = _linear(
         network,
         x,
         tensors[f"{prefix}.intermediate.dense.weight"],
         tensors[f"{prefix}.intermediate.dense.bias"],
-        trt.DataType.FLOAT,
+        compute_dtype,
         keepalive,
         f"{prefix}.inter",
     )
@@ -527,12 +556,13 @@ def _bert_ffn_block(
         act,
         tensors[f"{prefix}.output.dense.weight"],
         tensors[f"{prefix}.output.dense.bias"],
-        trt.DataType.FLOAT,
+        compute_dtype,
         keepalive,
         f"{prefix}.out",
     )
+    out32 = _cast(network, out, trt.DataType.FLOAT, f"{prefix}.out_fp32")
     x32 = _cast(network, x, trt.DataType.FLOAT, f"{prefix}.x_fp32")
-    added = network.add_elementwise(out, x32, trt.ElementWiseOperation.SUM)
+    added = network.add_elementwise(out32, x32, trt.ElementWiseOperation.SUM)
     added.name = f"{prefix}.ffn_add"
     return _layernorm_fp32(
         network,
@@ -542,6 +572,7 @@ def _bert_ffn_block(
         eps,
         keepalive,
         f"{prefix}.ffn_ln",
+        compute_dtype,
     )
 
 
@@ -619,6 +650,7 @@ def build_vision_network(
         v.layer_norm_eps,
         keepalive,
         "vision.ln_pre",
+        compute_dtype,
     )
 
     split_index = cfg.split_index
@@ -635,15 +667,21 @@ def build_vision_network(
     for idx in range(v.effective_layers):
         p = f"vision_model.visual.transformer.resblocks.{idx}"
         ln1 = _layernorm_fp32(
-            network, h, tensors[f"{p}.ln_1.weight"], tensors[f"{p}.ln_1.bias"], v.layer_norm_eps, keepalive, f"{p}.ln1"
+            network,
+            h,
+            tensors[f"{p}.ln_1.weight"],
+            tensors[f"{p}.ln_1.bias"],
+            v.layer_norm_eps,
+            keepalive,
+            f"{p}.ln1",
+            compute_dtype,
         )
-        # Keep vision QKV projection in FP32 so finite activations cannot overflow before attention.
         qkv = _linear(
             network,
             ln1,
             tensors[f"{p}.attn.in_proj_weight"],
             tensors[f"{p}.attn.in_proj_bias"],
-            trt.DataType.FLOAT,
+            compute_dtype,
             keepalive,
             f"{p}.qkv",
         )
@@ -655,7 +693,9 @@ def build_vision_network(
         q_h = _reshape_bshd_to_bhsd(network, q_sl.get_output(0), num_heads, head_dim, keepalive, f"{p}.q")
         k_h = _reshape_bshd_to_bhsd(network, k_sl.get_output(0), num_heads, head_dim, keepalive, f"{p}.k")
         v_h = _reshape_bshd_to_bhsd(network, v_sl.get_output(0), num_heads, head_dim, keepalive, f"{p}.v")
-        ctx_h = _attention_fp32(network, q_h, k_h, v_h, head_dim, None, keepalive, f"{p}.attn")
+        ctx_h = _attention_fp32(
+            network, q_h, k_h, v_h, head_dim, None, keepalive, f"{p}.attn", compute_dtype
+        )
         ctx = _reshape_bhsd_to_bsd(network, ctx_h, h, v.hidden_size, keepalive, f"{p}.ctx")
         attn_out = _linear(
             network,
@@ -679,15 +719,15 @@ def build_vision_network(
             v.layer_norm_eps,
             keepalive,
             f"{p}.ln2",
+            compute_dtype,
         )
-        # Keep vision FFN up projection, QuickGELU, and down projection in FP32 so finite
-        # activations cannot overflow to +/-Inf before QuickGELU (-Inf * 0 = NaN).
+        # QuickGELU and the residual adds stay FP32 in every build.
         fc1 = _linear(
             network,
             ln2,
             tensors[f"{p}.mlp.c_fc.weight"],
             tensors[f"{p}.mlp.c_fc.bias"],
-            trt.DataType.FLOAT,
+            compute_dtype,
             keepalive,
             f"{p}.c_fc",
         )
@@ -697,11 +737,12 @@ def build_vision_network(
             act,
             tensors[f"{p}.mlp.c_proj.weight"],
             tensors[f"{p}.mlp.c_proj.bias"],
-            trt.DataType.FLOAT,
+            compute_dtype,
             keepalive,
             f"{p}.c_proj",
         )
-        res2 = network.add_elementwise(h_res1, fc2, trt.ElementWiseOperation.SUM)
+        fc2_32 = _cast(network, fc2, trt.DataType.FLOAT, f"{p}.c_proj_fp32")
+        res2 = network.add_elementwise(h_res1, fc2_32, trt.ElementWiseOperation.SUM)
         res2.name = f"{p}.res2"
         h = res2.get_output(0)
 
@@ -715,6 +756,7 @@ def build_vision_network(
                 v.layer_norm_eps,
                 keepalive,
                 f"vision.ln_post.{bridge_idx}",
+                compute_dtype,
             )
             t_prefix = (
                 "cross_modal_image_transform"
@@ -815,6 +857,7 @@ def build_text_network(
         t.layer_norm_eps,
         keepalive,
         "text.emb_ln",
+        compute_dtype,
     )
 
     key_mask_bool_4d = _make_key_mask_bool_4d(network, attention_mask, keepalive, "text.mask")
@@ -950,6 +993,7 @@ def _link_tower_fp32(
     tensors: dict[str, np.ndarray],
     prefix: str,
     keepalive: list[np.ndarray],
+    compute_dtype: trt.DataType = trt.DataType.FLOAT,
 ) -> trt.ITensor:
     if cfg.link_tower_type == "add":
         combined = network.add_elementwise(unimodal_states, cross_states, trt.ElementWiseOperation.SUM)
@@ -996,6 +1040,7 @@ def _link_tower_fp32(
         cfg.layer_norm_eps,
         keepalive,
         f"{prefix}.ln",
+        compute_dtype,
     )
 
 
@@ -1069,6 +1114,7 @@ def build_cross_modal_network(
         cfg.layer_norm_eps,
         keepalive,
         "cm.txt_ln0",
+        compute_dtype,
     )
     cross_img = _layernorm_fp32(
         network,
@@ -1078,6 +1124,7 @@ def build_cross_modal_network(
         cfg.layer_norm_eps,
         keepalive,
         "cm.img_ln0",
+        compute_dtype,
     )
 
     next_txt = _cross_modal_layer(
@@ -1121,10 +1168,10 @@ def build_cross_modal_network(
             else f"cross_modal_image_link_tower.{link_idx}"
         )
         cross_txt_in = _link_tower_fp32(
-            network, txt_k, cross_txt, cfg, tensors, txt_link_prefix, keepalive
+            network, txt_k, cross_txt, cfg, tensors, txt_link_prefix, keepalive, compute_dtype
         )
         cross_img_in = _link_tower_fp32(
-            network, img_k, cross_img, cfg, tensors, img_link_prefix, keepalive
+            network, img_k, cross_img, cfg, tensors, img_link_prefix, keepalive, compute_dtype
         )
         next_txt = _cross_modal_layer(
             network,

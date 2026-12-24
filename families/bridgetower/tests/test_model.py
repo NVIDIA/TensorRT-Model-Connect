@@ -220,9 +220,9 @@ def test_request_and_head_validation(tmp_path: Path) -> None:
         output_path=tmp_path / "out.bundle",
         family="bridgetower",
         task="text_image_to_relevance",
-        precision="fp16",
+        precision="bf16",
     )
-    with pytest.raises(NotImplementedError, match="fp32"):
+    with pytest.raises(NotImplementedError, match="'fp16' or 'fp32'"):
         _validate_request(bad_prec, cfg)
 
     with pytest.raises(ValueError, match="itm_score"):

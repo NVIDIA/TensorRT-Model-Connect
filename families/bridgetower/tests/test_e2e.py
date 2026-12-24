@@ -708,14 +708,13 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         reference_comparison_record(manifest["name"], native_file, ref_file, checks),
     )
 
-    failed = [c for c in checks if not c["passed"]]
-    assert not failed, f"{FAMILY} reference checks failed: {failed}"
-
     print(
-        f"{FAMILY} parity ({manifest['precision']}): "
+        f"{FAMILY} parity ({manifest['precision']}, {manifest.get('quantization') or 'none'}): "
         f"cross maxabs={max(cross_deltas):.3e} cos={min(cross_cosines):.7f}, "
         f"img maxabs={image_delta:.3e} cos={image_cosine:.7f}, "
         f"txt maxabs={max(text_deltas):.3e} cos={min(text_cosines):.7f}, "
         f"itm maxabs={max(itm_deltas):.3e} ({native_itm[0]:.4f} vs {native_itm[1]:.4f}), "
         f"tokenizer {len(_TOKENIZER_PROMPTS)}/{len(_TOKENIZER_PROMPTS)} exact"
     )
+    failed = [c for c in checks if not c["passed"]]
+    assert not failed, f"{FAMILY} reference checks failed: {failed}"
