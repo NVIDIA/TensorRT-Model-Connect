@@ -96,3 +96,11 @@ def test_square_processor_metadata_serializes_three_channels(tmp_path, monkeypat
     assert metadata["image_size"] == 224
     assert metadata["image_mean"] == [0.5] * 3
     assert metadata["image_std"] == [0.25] * 3
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_fp16_encoder_matches_reference():
+    from families.vit_mae.tests.encoder_check import check_encoder
+
+    check_encoder("fp16")
