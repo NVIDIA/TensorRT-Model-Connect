@@ -1416,7 +1416,8 @@ bool is_noop_implicit_text_control(std::string_view name, const Json& value) {
 }
 
 trtmc::Config sdk_config(const Json& request, const std::vector<trtmc::ConfigField>& fields,
-                         std::initializer_list<std::string_view> input_names) {
+                         std::initializer_list<std::string_view> input_names,
+                         bool allow_noop_text_controls = false) {
     trtmc::Config config;
     auto add = [&](const std::string& name, const Json& value, bool allow_noop_implicit) {
         const auto field = std::find_if(fields.begin(), fields.end(),
@@ -1443,7 +1444,7 @@ trtmc::Config sdk_config(const Json& request, const std::vector<trtmc::ConfigFie
             for (const auto& [key, item] : value.items())
                 add(key, item, /*allow_noop_implicit=*/false);
         } else
-            add(name, value, /*allow_noop_implicit=*/true);
+            add(name, value, allow_noop_text_controls);
     }
     return config; // No model defaults; conflicting flat/nested keys stay duplicated.
 }
@@ -5340,9 +5341,11 @@ Json run_generate(const trtmc::Model& model, const Json& request, const Timing& 
             templated
                 ? sdk_config(request, fields,
                              {"prompt", "image_path", "frame_paths", "audio_path", "num_frames",
-                              "use_chat_template"})
+                              "use_chat_template"},
+                             /*allow_noop_text_controls=*/true)
                 : sdk_config(request, fields,
-                             {"prompt", "image_path", "frame_paths", "audio_path", "num_frames"});
+                             {"prompt", "image_path", "frame_paths", "audio_path", "num_frames"},
+                             /*allow_noop_text_controls=*/true);
         const auto load_media = [&]() -> std::pair<std::vector<Image>, Audio> {
             std::vector<Image> frames;
             if (request.contains("frame_paths")) {
@@ -5396,8 +5399,11 @@ Json run_generate(const trtmc::Model& model, const Json& request, const Timing& 
                 "the selected image-text Task always applies its chat template; "
                 "use_chat_template false is not supported");
         const auto config =
-            templated ? sdk_config(request, fields, {"prompt", "image_path", "use_chat_template"})
-                      : sdk_config(request, fields, {"prompt", "image_path"});
+            templated
+                ? sdk_config(request, fields, {"prompt", "image_path", "use_chat_template"},
+                             /*allow_noop_text_controls=*/true)
+                : sdk_config(request, fields, {"prompt", "image_path"},
+                             /*allow_noop_text_controls=*/true);
         const auto path = request.at("image_path").get<std::string>();
         std::optional<Image> cached;
         if (!timing.asset_loading_included)
@@ -5419,7 +5425,8 @@ Json run_generate(const trtmc::Model& model, const Json& request, const Timing& 
             text_observation);
     }
     auto run = [&](const auto& task, const auto& input) {
-        const auto config = sdk_config(request, task.config_fields(), {"prompt"});
+        const auto config = sdk_config(request, task.config_fields(), {"prompt"},
+                                       /*allow_noop_text_controls=*/true);
         return measure(timing, [&]() { return task.run(input, config); }, text_observation);
     };
     if (primary == trtmc::CorruptedTextReconstruction::kTask)

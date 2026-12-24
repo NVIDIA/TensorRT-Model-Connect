@@ -88,10 +88,10 @@ def test_pretokenized_and_remote_code_profiles_resolve_contracts(tmp_path):
         )
 
     for llava in ("llava-next-mistral-7b", "llava-next-mistral-7b-fp8"):
-        assert resolve_model(llava, env)["absolute"][0]["suite_definition"]["request"] == {
-            "max_new_tokens": 32,
-            "do_sample": False,
-        }
+        llava_req = resolve_model(llava, env)["absolute"][0]["suite_definition"]["request"]
+        assert llava_req["max_new_tokens"] == 32
+        assert llava_req["do_sample"] is False
+        assert "use_chat_template" not in llava_req
 
     qwen_audio = resolve_model("qwen2-audio-7b-instruct", env)["absolute"][0]["suite_definition"][
         "request"

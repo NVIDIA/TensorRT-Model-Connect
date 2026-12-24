@@ -12,4 +12,6 @@ absolute:
     letterbox: {image: [392, 392]}
     request:
       max_new_tokens: 64
+      thinking_mode: false
+      enable_thinking: null
       use_chat_template: null

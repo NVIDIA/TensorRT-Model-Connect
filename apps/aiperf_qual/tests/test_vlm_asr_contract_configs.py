@@ -72,10 +72,12 @@ def test_vlm_and_ctc_asr_profiles_match_family_request_contracts(tmp_path):
         "request"
     ]
     assert dsvl_13["max_new_tokens"] == 128
+    assert dsvl_13["temperature"] == 0.0
     assert "use_chat_template" not in dsvl_13
 
     dsvl_7 = resolve_model("deepseek-vl-7b-chat", env)["absolute"][0]["suite_definition"]["request"]
     assert dsvl_7["max_new_tokens"] == 32
+    assert dsvl_7["temperature"] == 0.0
     assert "use_chat_template" not in dsvl_7
 
     glm41 = resolve_model("glm4.1v-9b-thinking", env)["absolute"][0]["suite_definition"]

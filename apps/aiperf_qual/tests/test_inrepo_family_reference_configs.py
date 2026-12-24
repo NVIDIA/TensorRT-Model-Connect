@@ -12,7 +12,9 @@ REPO = Path(__file__).resolve().parents[3]
 
 
 def _env(tmp_path: Path) -> Environment:
-    return Environment({"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)})
+    return Environment(
+        {"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)}
+    )
 
 
 def test_inrepo_family_reference_configs_resolve_cleanly(tmp_path):
@@ -39,4 +41,8 @@ def test_inrepo_family_reference_configs_resolve_cleanly(tmp_path):
     ernie = resolve_model("ernie-4.5-vl-28b-a3b-thinking-ocr", env)
     assert ernie["reference"]["adapter"] == "families/ernie4_5_vl_moe/reference/adapter.py"
     assert ernie["absolute"][0]["suite_definition"]["letterbox"] == {"image": [392, 392]}
-    assert ernie["absolute"][0]["suite_definition"]["request"] == {"max_new_tokens": 64}
+    ernie_req = ernie["absolute"][0]["suite_definition"]["request"]
+    assert ernie_req["max_new_tokens"] == 64
+    assert ernie_req["thinking_mode"] is False
+    assert "enable_thinking" not in ernie_req
+    assert "use_chat_template" not in ernie_req
