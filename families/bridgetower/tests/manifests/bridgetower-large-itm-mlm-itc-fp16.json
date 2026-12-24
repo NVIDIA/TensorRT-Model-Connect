@@ -1,0 +1,22 @@
+{
+  "name": "bridgetower-large-itm-mlm-itc-fp16",
+  "hf_id": "BridgeTower/bridgetower-large-itm-mlm-itc",
+  "hf_revision": "0e15d648ae27b0a8cf94b61ddc731ddca76f6ee2",
+  "bundle": "bridgetower-large-itm-mlm-itc-fp16.bundle",
+  "family": "bridgetower",
+  "task": "text_image_to_relevance",
+  "precision": "fp16",
+  "testcases": [
+    {
+      "name": "bridgetower-large-itm-mlm-itc-fp16",
+      "premerge": true,
+      "test_image": "data/test_img.png",
+      "query": "a photo of a car",
+      "negative_query": "a photo of a cat",
+      "embedding_tolerance": 0.03,
+      "logit_tolerance": 0.3,
+      "cosine_floor": 0.995
+    }
+  ],
+  "tensor_parallel_size": 1
+}

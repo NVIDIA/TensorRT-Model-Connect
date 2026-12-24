@@ -14,21 +14,45 @@ serves up to four semantic Tasks depending on the heads present in the checkpoin
 - `image_to_embedding`: L2-normalized uni-modal image contrastive embedding (`itc_image_head`)
 - `text_to_embedding`: L2-normalized uni-modal text contrastive embedding (`itc_text_head`)
 
-Supported precision: `fp32` (native checkpoint precision, with strongly-typed FP32 graphs,
-row-scaled overflow-safe LayerNorm, pre-scaled attention, NaN-safe boolean attention masking, and
-scaled FP64 L2 normalization in the C++ runtime). Image inputs follow the decoded RGB8 contract:
+Supported precisions: `fp16` (default) and `fp32` (native checkpoint precision, with
+strongly-typed FP32 graphs, row-scaled overflow-safe LayerNorm, pre-scaled attention, NaN-safe
+boolean attention masking, and TF32 off). Both use scaled FP64 L2 normalization in the C++
+runtime. See [Precision](#precision). Image inputs follow the decoded RGB8 contract:
 float32 samples in `[0, 1]` are rounded to the nearest 8-bit byte before Pillow 13.0.0 bicubic
 resampling.
 
 ## Quickstart
 
 ```bash
-trtmc build BridgeTower/bridgetower-large-itm-mlm-itc --precision fp32 -o bridgetower.bundle
+trtmc build BridgeTower/bridgetower-large-itm-mlm-itc -o bridgetower.bundle
 trtmc rerank bridgetower.bundle --task text_image_to_relevance \
   --query "a photo of a car" --image families/bridgetower/tests/data/test_img.png
 trtmc embed bridgetower.bundle --task image_text_to_embedding \
   --image families/bridgetower/tests/data/test_img.png --text "a photo of a car"
 ```
+
+## Precision
+
+All three engines build in fp16 by default; `--precision fp32` builds the previous fp32
+engines (TF32 off). In fp16 the projections, the attention and its mask run in fp16, while the
+layer norms (TensorRT normalization layer, statistics in fp32), GELU, the residual stream, the
+patch convolution, the poolers, the ITC / ITM heads and every engine input and output stay
+fp32. On the evaluation images the largest activation is about 240, far below the fp16 limit.
+
+One `text_image_to_relevance` request (vision + text + cross-modal engines, batch 1, an
+11-token caption), TensorRT 11.5:
+
+| GPU | fp32 ms | fp16 ms | fp16 vs fp32 | 512-token query fp32 / fp16 ms | bundle MiB fp32 / fp16 |
+|---|---|---|---|---|---|
+| B200 | 17.71 | 2.86 | 6.2x | 31.49 / 4.55 | 3330 / 1778 |
+| B300 | 15.85 | 2.57 | 6.2x | 28.38 / 3.71 | 3330 / 1778 |
+
+On 100 held-out COCO validation images (Karpathy-split captions), each scored against its own
+caption and 9 other captions plus a long query (5 captions joined), fp16 against Transformers
+fp32: ITM logit error mean 0.004 to 0.006, largest 0.03 to 0.07 (logits span -9.4 to 5.1);
+the same top caption for every image; image, text and cross-modal embedding cosine at least
+0.9991; image-to-text ITC retrieval over the 100 captions 88% top-1, as in fp32, with the same
+pick for every image. No non-finite output.
 
 ## Assets and Licenses
 

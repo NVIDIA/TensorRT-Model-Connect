@@ -17,7 +17,7 @@ _SUPPORTED_TASKS = (
     "text_to_embedding",
     "text_image_to_relevance",
 )
-_SUPPORTED_PRECISIONS = frozenset({"fp32"})
+_SUPPORTED_PRECISIONS = frozenset({"fp16", "fp32"})
 
 
 def _require_optional_int(value: object, name: str) -> int | None:
@@ -37,7 +37,7 @@ def _validate_request(request, cfg: BridgeTowerConfig) -> int:
         )
     if request.precision not in _SUPPORTED_PRECISIONS:
         raise NotImplementedError(
-            f"bridgetower supports only precision='fp32', got precision={request.precision!r}"
+            f"bridgetower supports precision 'fp16' or 'fp32', got precision={request.precision!r}"
         )
     if request.quantization is not None:
         raise NotImplementedError(
@@ -104,7 +104,7 @@ def build(request, writer) -> None:
         )
     if request.precision not in _SUPPORTED_PRECISIONS:
         raise NotImplementedError(
-            f"bridgetower supports only precision='fp32', got precision={request.precision!r}"
+            f"bridgetower supports precision 'fp16' or 'fp32', got precision={request.precision!r}"
         )
     if request.quantization is not None:
         raise NotImplementedError(

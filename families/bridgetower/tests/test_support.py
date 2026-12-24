@@ -20,8 +20,11 @@ def test_resolves_by_model_type() -> None:
     assert family == "bridgetower"
     assert support.tasks == EXPECTED_TASKS
     assert support.default_task == "text_image_to_relevance"
-    assert support.default_precision == "fp32"
-    assert [(v.precision, v.quantization) for v in support.variants] == [("fp32", None)]
+    assert support.default_precision == "fp16"
+    assert [(v.precision, v.quantization) for v in support.variants] == [
+        ("fp16", None),
+        ("fp32", None),
+    ]
 
 
 def test_resolves_by_architecture() -> None:
