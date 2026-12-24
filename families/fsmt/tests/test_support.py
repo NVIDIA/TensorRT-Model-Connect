@@ -14,6 +14,7 @@ def test_only_en_de_conditional_checkpoint_resolves():
     support = describe(ModelMetadata(metadata, {}))
     assert support.default_task == "conditional_text_generation"
     assert support.tasks == ("conditional_text_generation",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert [variant.precision for variant in support.variants] == ["fp16", "fp32"]
     assert describe(ModelMetadata({**metadata, "architectures": ["FSMTModel"]}, {})) is None
     assert describe(ModelMetadata({**metadata, "langs": ["de", "en"]}, {})) is None
