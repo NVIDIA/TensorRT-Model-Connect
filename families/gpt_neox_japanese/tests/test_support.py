@@ -12,5 +12,5 @@ def test_japanese_checkpoint_has_a_distinct_token_feature_owner():
     family, support = resolve_family(metadata)
     assert family == "gpt_neox_japanese"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(dict(metadata.config, model_type="gpt_neox"), {})) is None

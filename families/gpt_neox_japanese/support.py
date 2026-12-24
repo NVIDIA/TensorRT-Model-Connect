@@ -8,5 +8,5 @@ def describe(metadata):
     if metadata.model_type == "gpt_neox_japanese" and metadata.architectures == (
         "GPTNeoXJapaneseForCausalLM",
     ):
-        return FamilySupport(("text_to_token_features",), "text_to_token_features", "fp32")
+        return FamilySupport(("text_to_token_features",), "text_to_token_features", "fp16")
     return None
