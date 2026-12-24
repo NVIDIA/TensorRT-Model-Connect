@@ -7,7 +7,8 @@ Precision: fp16 (the default) runs the 24 encoder layers in float16 (the layer n
 take their statistics in float32); the patch convolution, the class and position
 embeddings, the pre-layer norm, the class-row post-layer norm, the visual projection, the
 L2 normalization and the engine I/O stay float32. fp32 runs every layer in float32 with
-TF32 off.
+TF32 off. ``--quantization fp8`` routes the encoder projections through FP8 Q/DQ (see
+quantization.py).
 """
 
 import json
@@ -18,6 +19,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import make_quant_context
 
 _WORK_TYPES = {"fp32": (np.float32, trt.float32), "fp16": (np.float16, trt.float16)}
 
@@ -96,7 +98,7 @@ def resolve(root):
     }
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp16"):
+def build_engine(weights, cfg, *, verbose=False, precision="fp16", quant_ctx=None):
     if precision not in _WORK_TYPES:
         raise NotImplementedError(f"altclip builds fp16 or fp32, not {precision}")
     work_np, work_trt = _WORK_TYPES[precision]
@@ -108,6 +110,9 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp16"):
     # TF32 would round every float32 product to a 10-bit mantissa; the fp32 build is the
     # checkpoint's own float32 network.
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     width, heads, size, patch = (
         cfg[k] for k in ("hidden_size", "num_attention_heads", "image_size", "patch_size")
     )
@@ -124,8 +129,14 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp16"):
         )
 
     def linear(source, prefix, dtype=work_np):
+        matmul = quant_ctx.matmul(prefix) if quant_ctx is not None else None
         return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias"), dtype
+            network,
+            source,
+            weights[prefix + ".weight"],
+            weights.get(prefix + ".bias"),
+            dtype,
+            matmul=matmul,
         )
 
     def cast(source, dtype):
@@ -222,8 +233,10 @@ def build(request, writer):
     precision = str(request.precision).lower()
     if precision not in _WORK_TYPES:
         raise NotImplementedError(f"altclip builds fp16 or fp32; got {request.precision}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("altclip supports quantization none")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"altclip supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -252,9 +265,19 @@ def build(request, writer):
         Path(request.model_dir) / "pytorch_model.bin", map_location="cpu", weights_only=True
     )
     weights = {key: value.float().numpy() for key, value in tensors.items()}
+    # fp8: the encoder projections are quantized from the original checkpoint while the graph
+    # is built, with the stored activation scales. FP8 weights are never stored.
+    quant_ctx = (
+        make_quant_context(weights, cfg, "fp8", precision=precision)
+        if request.quantization == "fp8"
+        else None
+    )
     writer.set_header(family="altclip", task=request.task, backend=request.backend)
     writer.add_bytes(
-        "model.plan", build_engine(weights, cfg, verbose=request.verbose, precision=precision)
+        "model.plan",
+        build_engine(
+            weights, cfg, verbose=request.verbose, precision=precision, quant_ctx=quant_ctx
+        ),
     )
     writer.add_json("runtime.json", runtime)
     writer.add_json(

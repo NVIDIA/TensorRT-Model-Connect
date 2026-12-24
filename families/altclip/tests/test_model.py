@@ -88,7 +88,7 @@ def test_incompatible_processor_semantics_are_rejected(tmp_path, changes):
         {"backend": "trt_rtx"},
         {"task": "image_to_pooled_features"},
         {"max_batch_size": 2},
-        {"quantization": "fp8"},
+        {"quantization": "nvfp4"},
         {"dynamic_kv_cache": True},
         {"image_height": 384},
     ],
