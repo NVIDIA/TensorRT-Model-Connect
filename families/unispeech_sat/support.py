@@ -12,7 +12,11 @@ _describe = family_support(
     tasks=(TASK,),
     default_task=TASK,
     default_precision="fp16",
-    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+        Variant(precision="fp16", quantization="fp8"),
+    ),
 )
 
 

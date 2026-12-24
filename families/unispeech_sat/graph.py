@@ -13,7 +13,7 @@ the fp32 embedding at both precisions.
 PRECISIONS = ("fp16", "fp32")
 
 
-def export_embedding_graph(checkpoint, graph_path, sample_count, precision="fp32"):
+def export_embedding_graph(checkpoint, graph_path, sample_count, precision="fp32", opset=17):
     import torch
     from transformers import UniSpeechSatForXVector
 
@@ -85,6 +85,6 @@ def export_embedding_graph(checkpoint, graph_path, sample_count, precision="fp32
             input_names=["waveform"],
             output_names=["embedding"],
             dynamic_axes={"waveform": {1: "samples"}},
-            opset_version=17,
+            opset_version=opset,
             dynamo=False,
         )
