@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a strongly typed Donut-Swin image classification engine."""
+"""Build a strongly typed Donut-Swin image classification engine (fp16 or FP32)."""
 
 import math
 from pathlib import Path
@@ -12,6 +12,8 @@ from safetensors.numpy import load_file
 from . import config
 from .window import relative_position_index, shift_mask
 
+PRECISIONS = ("fp16", "fp32")
+
 
 def _output(layer, operation):
     if layer is None:
@@ -20,12 +22,14 @@ def _output(layer, operation):
 
 
 class _Graph:
-    def __init__(self, trt, network, state):
+    def __init__(self, trt, network, state, work_dtype=np.float32):
         self.trt = trt
         self.net = network
         self.state = state
         self.retained = []
         self.used = set()
+        # Floating-point constants and activations use the work type (fp16 or FP32).
+        self.work_dtype = np.dtype(work_dtype)
 
     def weight(self, key, shape, *, dtype=np.float32):
         value = self.state.get(key)
@@ -46,8 +50,13 @@ class _Graph:
         self.retained.append(data)
         return self.trt.Weights(data)
 
-    def constant(self, values):
+    def constant(self, values, dtype=None):
         values = np.asarray(values)
+        if values.dtype.kind == "f":
+            with np.errstate(over="ignore"):
+                values = values.astype(dtype or self.work_dtype)
+            if not np.isfinite(values).all():
+                raise ValueError(f"Donut constant overflows {values.dtype.name}")
         return _output(self.net.add_constant(values.shape, self.weights(values)), "constant")
 
     def shuffle(self, value, shape=None, order=None):
@@ -85,7 +94,7 @@ class _Graph:
         layer = self.net.add_slice(value, [0] * 4, [1, height, width, channels], [1] * 4)
         result = _output(layer, "window padding")
         layer.mode = self.trt.SampleMode.FILL
-        layer.set_input(4, self.constant(np.zeros((), dtype=np.float32)))
+        layer.set_input(4, self.constant(np.zeros((), dtype=np.float32), self._numpy_type(value)))
         return result
 
     def add(self, left, right):
@@ -99,11 +108,16 @@ class _Graph:
         layer = self.net.add_matrix_multiply(left, op.NONE, right, op.TRANSPOSE if transpose else op.NONE)
         return _output(layer, "matmul")
 
+    def _numpy_type(self, tensor):
+        return np.float16 if tensor.dtype == self.trt.float16 else np.float32
+
     def project(self, x, weight, bias):
         rank = len(x.shape)
-        result = self.matmul(x, self.constant(weight.reshape((1,) * (rank - 2) + weight.shape)), transpose=True)
+        dtype = self._numpy_type(x)
+        weight = weight.reshape((1,) * (rank - 2) + weight.shape)
+        result = self.matmul(x, self.constant(weight, dtype), transpose=True)
         if bias is not None:
-            result = self.add(result, self.constant(bias.reshape((1,) * (rank - 1) + bias.shape)))
+            result = self.add(result, self.constant(bias.reshape((1,) * (rank - 1) + bias.shape), dtype))
         return result
 
     def linear(self, x, name, width, *, bias=True):
@@ -121,8 +135,8 @@ class _Graph:
         layer.epsilon = 1e-5
         return result
 
-    def scalar(self, value, rank):
-        return self.constant(np.full((1,) * rank, value, dtype=np.float32))
+    def scalar(self, value, rank, dtype=None):
+        return self.constant(np.full((1,) * rank, value, dtype=np.float32), dtype)
 
     def gelu(self, x):
         rank = len(x.shape)
@@ -203,22 +217,43 @@ def _merge(g, x, prefix):
     return g.linear(normalized, prefix + ".reduction", 2 * channels, bias=False)
 
 
-def _build_engine(weights, verbose):
+def _build_engine(weights, verbose, precision="fp16"):
+    """Serialized plan in ``precision`` (fp16 or fp32); pixels and logits stay FP32.
+
+    fp16 runs the encoder (patch projection, layer norms, attention, MLP, patch merging)
+    in fp16; the average pooling and the classifier stay FP32. A weight beyond the fp16
+    range fails the build.
+    """
+    if precision not in PRECISIONS:
+        raise ValueError(f"Donut precision must be fp16 or fp32, got {precision!r}")
     import tensorrt as trt
+
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
-    settings.clear_flag(trt.BuilderFlag.TF32)
+    if precision == "fp32":
+        settings.clear_flag(trt.BuilderFlag.TF32)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * (1 << 30))
-    graph = _Graph(trt, network, weights)
+    work_dtype = np.float16 if precision == "fp16" else np.float32
+    graph = _Graph(trt, network, weights, work_dtype)
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, config.HEIGHT, config.WIDTH))
+    if precision == "fp16":
+        pixels = _output(network.add_cast(pixels, trt.float16), "input cast")
     patch = "swin.embeddings.patch_embeddings.projection"
+
+    def work(values):
+        with np.errstate(over="ignore"):
+            values = values.astype(work_dtype)
+        if not np.isfinite(values).all():
+            raise ValueError(f"Donut weight overflows {np.dtype(work_dtype).name}")
+        return graph.weights(values)
+
     conv = network.add_convolution_nd(
-        pixels, 128, (4, 4), graph.weights(graph.weight(patch + ".weight", (128, 3, 4, 4))),
-        graph.weights(graph.weight(patch + ".bias", (128,))),
+        pixels, 128, (4, 4), work(graph.weight(patch + ".weight", (128, 3, 4, 4))),
+        work(graph.weight(patch + ".bias", (128,))),
     )
     projected = _output(conv, "patch projection")
     conv.stride_nd = (4, 4)
@@ -230,6 +265,9 @@ def _build_engine(weights, verbose):
             hidden = _block(graph, hidden, f"{name}.blocks.{block}", heads, 5 * (block % 2), index)
         if stage + 1 < len(config.DEPTHS):
             hidden = _merge(graph, hidden, name + ".downsample")
+    # Pooling and the classifier run in FP32.
+    if precision == "fp16":
+        hidden = _output(network.add_cast(hidden, trt.float32), "output cast")
     pooled = _output(network.add_reduce(hidden, trt.ReduceOperation.AVG, (1 << 1) | (1 << 2), False), "average pooling")
     logits = graph.linear(pooled, "classifier", config.CLASS_COUNT)
     logits.name = "logits"
@@ -244,8 +282,8 @@ def _build_engine(weights, verbose):
 def build(request, writer):
     if request.task != "image_to_class_scores" or request.backend != "trt":
         raise ValueError("Donut requires image_to_class_scores with the TensorRT backend")
-    if request.precision != "fp32" or request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("Donut requires unquantized FP32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none") or request.fp32_layers:
+        raise ValueError("Donut requires unquantized fp16 or FP32")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("Donut requires batch size one and a single device")
     if request.image_height not in (None, config.HEIGHT) or request.image_width not in (None, config.WIDTH):
@@ -259,7 +297,7 @@ def build(request, writer):
 
     model_dir = Path(request.model_dir)
     labels = config.read_labels(model_dir)
-    plan = _build_engine(load_file(model_dir / "model.safetensors"), request.verbose)
+    plan = _build_engine(load_file(model_dir / "model.safetensors"), request.verbose, request.precision)
     writer.set_header(family="donut", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", {

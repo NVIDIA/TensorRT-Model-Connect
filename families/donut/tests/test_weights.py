@@ -44,3 +44,22 @@ def test_build_declares_cli_image_decode_budget(monkeypatch, tmp_path):
         "image_input_limits.json",
         {"max_decoded_pixels": 32 * 1024 * 1024, "max_decode_bytes": 512 * 1024 * 1024},
     )
+
+
+def test_other_precisions_are_refused():
+    from families.donut import model
+
+    with pytest.raises(ValueError, match="fp16 or fp32"):
+        model._build_engine({}, False, "bf16")
+
+
+def test_fp16_constants_are_checked_for_overflow():
+    from types import SimpleNamespace
+
+    network = SimpleNamespace(add_constant=lambda shape, weights: SimpleNamespace(get_output=lambda _: weights))
+    graph = _Graph(SimpleNamespace(Weights=lambda data: data), network, {}, np.float16)
+    assert graph.constant(np.float32([1.5])).dtype == np.float16
+    assert graph.constant(np.float32([1.5]), np.float32).dtype == np.float32
+    assert graph.constant(np.int32([7])).dtype == np.int32
+    with pytest.raises(ValueError, match="overflows float16"):
+        graph.constant(np.float32([70000.0]))

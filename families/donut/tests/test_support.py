@@ -14,7 +14,11 @@ def test_support_is_specific_to_the_classification_head():
     matched = describe(metadata("donut-swin", "DonutForImageClassification"))
     assert matched.tasks == ("image_to_class_scores",)
     assert matched.default_task == "image_to_class_scores"
-    assert matched.default_precision == "fp32"
+    assert matched.default_precision == "fp16"
+    assert [(variant.precision, variant.quantization) for variant in matched.variants] == [
+        ("fp16", None),
+        ("fp32", None),
+    ]
     assert describe(metadata("donut-swin", "DonutSwinModel")) is None
     assert describe(metadata("vision-encoder-decoder", "VisionEncoderDecoderModel")) is None
     assert describe(metadata("swin", "DonutForImageClassification")) is None
