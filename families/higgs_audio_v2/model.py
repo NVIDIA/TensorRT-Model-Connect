@@ -12,6 +12,10 @@ from .graph import Graph
 from .codec import Graph as CodecGraph
 
 
+# Build precision -> TensorRT dtype of the decoder GEMMs. The acoustic decoder stays float32.
+DECODER_DTYPES = {"fp16": trt.float16, "fp32": trt.float32}
+
+
 def inverse_frequencies(c):
     rope = c["rope_parameters"]
     dim = c["head_dim"]
@@ -35,6 +39,12 @@ def inverse_frequencies(c):
 
 
 def decoder(g, c, capacity=512, debug=False):
+    """The causal dual-FFN decoder.
+
+    The residual stream and the RMS norms stay float32. With a 16-bit ``g.dtype`` the
+    embeddings, projections, rotary embedding, attention and feed-forward blocks run in that
+    dtype; the logits are float32.
+    """
     p = "model"
     heads, kv, dim = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
     channels, vocab = c["num_codebooks"], c["codebook_size"]
@@ -52,16 +62,20 @@ def decoder(g, c, capacity=512, debug=False):
     offsets = g.constant((np.arange(channels) * vocab)[None, None], np.int32)
     indices = g.n.add_elementwise(audio, offsets, trt.ElementWiseOperation.SUM).get_output(0)
     embedded = g.n.add_gather(
-        g.constant(g.weight(p + ".embed_audio_tokens.embed_audio_tokens.weight")), indices, 0
+        g.typed(g.weight(p + ".embed_audio_tokens.embed_audio_tokens.weight")), indices, 0
     ).get_output(0)
-    embedded = g.n.add_reduce(embedded, trt.ReduceOperation.SUM, 4, False).get_output(0)
-    words = g.n.add_gather(g.constant(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
-    x = g.n.add_select(mask, embedded, words).get_output(0)
+    embedded = g.n.add_reduce(
+        g.cast(embedded, trt.float32), trt.ReduceOperation.SUM, 4, False
+    ).get_output(0)
+    words = g.n.add_gather(g.typed(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
+    x = g.n.add_select(mask, embedded, g.cast(words, trt.float32)).get_output(0)
     angles = np.tile(
         np.arange(capacity, dtype=np.float32)[:, None] * inverse_frequencies(c)[None], (1, 2)
     )[None, :, None]
-    cos, sin = g.constant(np.cos(angles)), g.constant(np.sin(angles))
-    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
+    cos, sin = g.typed(np.cos(angles)), g.typed(np.sin(angles))
+    # -1e30 overflows float16; any large negative bias gives zero probability.
+    blocked = -1e30 if g.dtype != trt.float16 else -3e4
+    causal = g.typed(np.triu(np.full((1, 1, capacity, capacity), blocked, np.float32), 1))
 
     def select(audio_value, text_value):
         return g.n.add_select(mask, audio_value, text_value).get_output(0)
@@ -77,39 +91,43 @@ def decoder(g, c, capacity=512, debug=False):
 
     for i in range(c["num_hidden_layers"]):
         b = f"{p}.layers.{i}"
-        y = select(
-            g.rms(x, b + ".audio_input_layernorm", c["rms_norm_eps"]),
-            g.rms(x, b + ".input_layernorm", c["rms_norm_eps"]),
+        y = g.low(
+            select(
+                g.rms(x, b + ".audio_input_layernorm", c["rms_norm_eps"]),
+                g.rms(x, b + ".input_layernorm", c["rms_norm_eps"]),
+            )
         )
         q = rotate(g.linear(y, b + ".self_attn.q_proj", False), heads)
         k = rotate(g.linear(y, b + ".self_attn.k_proj", False), kv)
         v = g.linear(y, b + ".self_attn.v_proj", False)
-        x = g.add(
-            x,
-            g.linear(g.attention(q, k, v, heads, kv, dim, causal), b + ".self_attn.o_proj", False),
-        )
+        attended = g.attention(q, k, v, heads, kv, dim, causal)
+        x = g.add(x, g.cast(g.linear(attended, b + ".self_attn.o_proj", False), trt.float32))
         audio_y = g.mlp(
-            g.rms(x, b + ".audio_post_attention_layernorm", c["rms_norm_eps"]), b + ".audio_mlp"
+            g.low(g.rms(x, b + ".audio_post_attention_layernorm", c["rms_norm_eps"])),
+            b + ".audio_mlp",
         )
-        text_y = g.mlp(g.rms(x, b + ".post_attention_layernorm", c["rms_norm_eps"]), b + ".mlp")
-        x = g.add(x, select(audio_y, text_y))
+        text_y = g.mlp(
+            g.low(g.rms(x, b + ".post_attention_layernorm", c["rms_norm_eps"])), b + ".mlp"
+        )
+        x = g.add(x, g.cast(select(audio_y, text_y), trt.float32))
         if debug:
             g.output(x, f"decoder_layer_{i}")
     x = g.rms(x, p + ".norm", c["rms_norm_eps"])
     if debug:
         g.output(x, "decoder_hidden")
-    x = g.n.add_gather(x, last, 1).get_output(0)
-    g.output(g.reshape(g.linear(x, "audio_lm_head", False), (1, channels, vocab)), "logits")
+    x = g.low(g.n.add_gather(x, last, 1).get_output(0))
+    logits = g.cast(g.linear(x, "audio_lm_head", False), trt.float32)
+    g.output(g.reshape(logits, (1, channels, vocab)), "logits")
 
 
-def compile_engine(weights, config, capacity=512, debug=False, verbose=False):
+def compile_engine(weights, config, capacity=512, debug=False, verbose=False, dtype=trt.float32):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    decoder(Graph(network, weights), config, capacity, debug)
+    decoder(Graph(network, weights, dtype), config, capacity, debug)
     plan = builder.build_serialized_network(network, options)
     if plan is None:
         raise RuntimeError("higgs_audio_v2 decoder TensorRT build failed")
@@ -142,10 +160,10 @@ def build(request, writer):
         raise NotImplementedError("higgs_audio_v2 does not support max_prefill_tokens")
     if (
         request.task != "audio_generation"
-        or request.precision != "fp32"
+        or request.precision not in DECODER_DTYPES
         or request.backend != "trt"
     ):
-        raise ValueError("higgs_audio_v2 requires FP32 audio_generation with backend=trt")
+        raise ValueError("higgs_audio_v2 requires fp16 or fp32 audio_generation with backend=trt")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -256,7 +274,12 @@ def build(request, writer):
     writer.set_header(family="higgs_audio_v2", task=request.task, backend=request.backend)
     writer.add_bytes(
         "decoder.plan",
-        compile_engine(load_file(str(root / "model.safetensors")), c, verbose=request.verbose),
+        compile_engine(
+            load_file(str(root / "model.safetensors")),
+            c,
+            verbose=request.verbose,
+            dtype=DECODER_DTYPES[request.precision],
+        ),
     )
     writer.add_bytes(
         "codec.plan",
