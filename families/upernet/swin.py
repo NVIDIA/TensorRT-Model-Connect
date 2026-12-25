@@ -45,7 +45,15 @@ def relative_position_bias(table, index, heads, area):
     return gathered.reshape(area, area, heads).transpose(2, 0, 1)
 
 
-def _window_attention(network, x, weights, prefix, heads, window, mask, dtype):
+def _linear(network, x, weights, module, dtype, quant):
+    """A checkpoint linear, through its FP8 weight when the quantization context owns it."""
+    bias = weights.get(f"{module}.bias")
+    if quant is not None and quant.should_quantize(module):
+        return quant.linear(network, x, module, bias)
+    return g.add_linear(network, x, weights[f"{module}.weight"], bias, dtype=dtype)
+
+
+def _window_attention(network, x, weights, prefix, heads, window, mask, dtype, quant=None):
     """Attention inside each window, with the relative bias and optional mask."""
     shape = tuple(int(v) for v in x.shape)
     height, width, channels = shape[1], shape[2], shape[3]
@@ -60,9 +68,7 @@ def _window_attention(network, x, weights, prefix, heads, window, mask, dtype):
         (0, 2, 1, 3, 4), (count, area, channels))
 
     def project(name):
-        out = g.add_linear(network, partitioned,
-                           weights[f"{prefix}.attention.self.{name}.weight"],
-                           weights[f"{prefix}.attention.self.{name}.bias"], dtype=dtype)
+        out = _linear(network, partitioned, weights, f"{prefix}.attention.self.{name}", dtype, quant)
         shuffle = network.add_shuffle(out)
         shuffle.reshape_dims = (count, area, heads, head_dim)
         shuffle.second_transpose = (0, 2, 1, 3)
@@ -108,7 +114,7 @@ def _window_attention(network, x, weights, prefix, heads, window, mask, dtype):
         (0, 2, 1, 3, 4), (1, height, width, channels))
 
 
-def _block(network, x, weights, prefix, heads, window, shift, epsilon, dtype):
+def _block(network, x, weights, prefix, heads, window, shift, epsilon, dtype, quant=None):
     shape = tuple(int(v) for v in x.shape)
     height, width = shape[1], shape[2]
     padded_h = int(math.ceil(height / window)) * window
@@ -123,7 +129,7 @@ def _block(network, x, weights, prefix, heads, window, shift, epsilon, dtype):
     if shift:
         hidden = g.roll_hwc(network, hidden, -shift, -shift)
         mask = shifted_window_mask(padded_h, padded_w, window, shift)
-    hidden = _window_attention(network, hidden, weights, prefix, heads, window, mask, dtype)
+    hidden = _window_attention(network, hidden, weights, prefix, heads, window, mask, dtype, quant)
     if shift:
         hidden = g.roll_hwc(network, hidden, shift, shift)
     hidden = g.crop_hwc(network, hidden, height, width)
@@ -133,15 +139,13 @@ def _block(network, x, weights, prefix, heads, window, shift, epsilon, dtype):
     hidden = g.add_layer_norm(network, x, weights[f"{prefix}.layernorm_after.weight"],
                               weights[f"{prefix}.layernorm_after.bias"],
                               epsilon, dtype=dtype)
-    hidden = g.add_gelu(network, g.add_linear(
-        network, hidden, weights[f"{prefix}.intermediate.dense.weight"],
-        weights[f"{prefix}.intermediate.dense.bias"], dtype=dtype))
-    hidden = g.add_linear(network, hidden, weights[f"{prefix}.output.dense.weight"],
-                          weights[f"{prefix}.output.dense.bias"], dtype=dtype)
+    hidden = g.add_gelu(network, _linear(network, hidden, weights, f"{prefix}.intermediate.dense",
+                                         dtype, quant))
+    hidden = _linear(network, hidden, weights, f"{prefix}.output.dense", dtype, quant)
     return g.add_sum(network, residual, hidden)
 
 
-def _patch_merging(network, x, weights, prefix, dtype):
+def _patch_merging(network, x, weights, prefix, dtype, quant=None):
     """Fold 2x2 into channels, normalise the 4C concatenation, then reduce."""
     shape = tuple(int(v) for v in x.shape)
     height, width, channels = shape[1], shape[2], shape[3]
@@ -158,10 +162,11 @@ def _patch_merging(network, x, weights, prefix, dtype):
                                 quadrant(0, 1), quadrant(1, 1)], axis=3)
     folded = g.add_layer_norm(network, folded, weights[f"{prefix}.norm.weight"],
                               weights[f"{prefix}.norm.bias"], _LAYER_NORM_EPS, dtype=dtype)
-    return g.add_linear(network, folded, weights[f"{prefix}.reduction.weight"], None, dtype=dtype)
+    return _linear(network, folded, weights, f"{prefix}.reduction", dtype, quant)
 
 
-def build_swin(network, pixels, weights, cfg, prefix=SWIN_PREFIX, dtype=np.float32, debug=None):
+def build_swin(network, pixels, weights, cfg, prefix=SWIN_PREFIX, dtype=np.float32, debug=None,
+               quant=None):
     """Return the stages named by ``out_indices``, each NCHW and normalised."""
     patch = cfg["patch_size"]
     window = cfg["window_size"]
@@ -193,7 +198,7 @@ def build_swin(network, pixels, weights, cfg, prefix=SWIN_PREFIX, dtype=np.float
             shift = window // 2 if block % 2 else 0
             x = _block(network, x, weights,
                        f"{prefix}.encoder.layers.{stage}.blocks.{block}",
-                       heads[stage], window, shift, epsilon, dtype)
+                       heads[stage], window, shift, epsilon, dtype, quant)
             if debug is not None and stage == 0:
                 debug[f"L0B{block}"] = x
         # out_indices is one-based: stage zero emits the stage1 feature map.
@@ -211,5 +216,5 @@ def build_swin(network, pixels, weights, cfg, prefix=SWIN_PREFIX, dtype=np.float
                 debug[name] = back.get_output(0)
         if f"{prefix}.encoder.layers.{stage}.downsample.reduction.weight" in weights:
             x = _patch_merging(network, x, weights,
-                               f"{prefix}.encoder.layers.{stage}.downsample", dtype)
+                               f"{prefix}.encoder.layers.{stage}.downsample", dtype, quant)
     return outputs

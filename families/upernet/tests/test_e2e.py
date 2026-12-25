@@ -129,7 +129,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(root, bundle, manifest["family"], manifest["task"], manifest["precision"],
-                           tensor_parallel_size=manifest["tensor_parallel_size"]))
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           quantization=manifest.get("quantization")))
     requests = []
     for index, image in enumerate(images):
         path = tmp_path / f"image{index}.f32"

@@ -13,6 +13,7 @@ from safetensors import safe_open
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import calibrate_upernet, configure_fp8_build
 from .swin import build_swin
 
 
@@ -57,9 +58,12 @@ def adaptive_average(network, source, count):
     return g.concat(network, rows, axis=2)
 
 
-def conv_module(network, source, weights, prefix, padding=0, dtype=np.float32):
-    hidden = g.add_conv2d(network, source, weights[prefix + ".conv.weight"], padding=(padding, padding),
-                          dtype=dtype)
+def conv_module(network, source, weights, prefix, padding=0, dtype=np.float32, quant=None):
+    if quant is not None and quant.should_quantize(prefix + ".conv"):
+        hidden = quant.convolution(network, source, prefix + ".conv", padding=(padding, padding))
+    else:
+        hidden = g.add_conv2d(network, source, weights[prefix + ".conv.weight"],
+                              padding=(padding, padding), dtype=dtype)
     # Keep the checkpoint BatchNorm inference equation explicit. TensorRT
     # owns any fusion with the preceding convolution and following ReLU.
     width = int(hidden.shape[1])
@@ -77,8 +81,9 @@ def conv_module(network, source, weights, prefix, padding=0, dtype=np.float32):
         g.add_constant(network, shape, weights[prefix + ".batch_norm.bias"], dtype=dtype)))
 
 
-def decode(network, features, weights, config, dtype=np.float32):
-    laterals = [conv_module(network, feature, weights, f"decode_head.lateral_convs.{index}", dtype=dtype)
+def decode(network, features, weights, config, dtype=np.float32, quant=None):
+    laterals = [conv_module(network, feature, weights, f"decode_head.lateral_convs.{index}", dtype=dtype,
+                            quant=quant)
                 for index, feature in enumerate(features[:-1])]
     top = features[-1]
     size = tuple(map(int, top.shape[2:]))
@@ -88,19 +93,19 @@ def decode(network, features, weights, config, dtype=np.float32):
         hidden = conv_module(network, hidden, weights, f"decode_head.psp_modules.{index}.1", dtype=dtype)
         pooled.append(g.add_resize_bilinear(network, hidden, size))
     laterals.append(conv_module(network, g.concat(network, pooled, axis=1), weights,
-                                "decode_head.bottleneck", padding=1, dtype=dtype))
+                                "decode_head.bottleneck", padding=1, dtype=dtype, quant=quant))
     for index in range(len(laterals) - 1, 0, -1):
         size = tuple(map(int, laterals[index - 1].shape[2:]))
         laterals[index - 1] = g.add_sum(network, laterals[index - 1],
                                       g.add_resize_bilinear(network, laterals[index], size))
     outputs = [conv_module(network, feature, weights, f"decode_head.fpn_convs.{index}", padding=1,
-                           dtype=dtype)
+                           dtype=dtype, quant=quant)
                for index, feature in enumerate(laterals[:-1])]
     outputs.append(laterals[-1])
     size = tuple(map(int, outputs[0].shape[2:]))
     outputs = [outputs[0]] + [g.add_resize_bilinear(network, feature, size) for feature in outputs[1:]]
     hidden = conv_module(network, g.concat(network, outputs, axis=1), weights,
-                         "decode_head.fpn_bottleneck", padding=1, dtype=dtype)
+                         "decode_head.fpn_bottleneck", padding=1, dtype=dtype, quant=quant)
     return g.add_conv2d(network, hidden, weights["decode_head.classifier.weight"],
                         weights["decode_head.classifier.bias"], dtype=dtype)
 
@@ -109,7 +114,8 @@ def decode(network, features, weights, config, dtype=np.float32):
 WORK_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
-def compile_engine(config, weights, height, width, verbose=False, debug=False, precision="fp32"):
+def compile_engine(config, weights, height, width, verbose=False, debug=False, precision="fp32",
+                   quant=None):
     backbone = dict(validate_config(config))
     backbone["out_indices"] = [1, 2, 3, 4]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -118,13 +124,14 @@ def compile_engine(config, weights, height, width, verbose=False, debug=False, p
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    configure_fp8_build(options, quant)
     work, dtype = WORK_TYPES[precision]
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     # The engine I/O stays float32; the graph runs in the work type.
     if work != trt.float32:
         pixels = network.add_cast(pixels, work).get_output(0)
-    features = build_swin(network, pixels, weights, backbone, dtype=dtype)
-    raw_logits = decode(network, features, weights, config, dtype=dtype)
+    features = build_swin(network, pixels, weights, backbone, dtype=dtype, quant=quant)
+    raw_logits = decode(network, features, weights, config, dtype=dtype, quant=quant)
     logits = g.add_resize_bilinear(network, raw_logits, (height, width))
     if work != trt.float32:
         logits = network.add_cast(logits, trt.float32).get_output(0)
@@ -173,8 +180,6 @@ def build(request, writer):
                            ("mtp_seq_len", request.mtp_seq_len, None), ("fp32_layers", request.fp32_layers, ())):
         if value != default:
             raise NotImplementedError(f"upernet does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("upernet does not support quantization")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     backbone = validate_config(config)
@@ -188,9 +193,13 @@ def build(request, writer):
     with safe_open(str(root / "model.safetensors"), framework="numpy") as source:
         weights = {name: source.get_tensor(name) for name in source.keys()
                    if name.startswith(("backbone.", "decode_head."))}
+    quant = None
+    if request.quantization not in (None, "none"):
+        quant = calibrate_upernet(config, weights, height, width, request.quantization,
+                                  precision=request.precision)
     writer.set_header(family="upernet", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", compile_engine(config, weights, height, width, request.verbose,
-                                                   precision=request.precision))
+                                                   precision=request.precision, quant=quant))
     runtime = {"height": height, "width": width, "num_classes": len(config["id2label"]),
                "image_mean": processor["image_mean"], "image_std": processor["image_std"]}
     writer.add_json("runtime.json", runtime)
