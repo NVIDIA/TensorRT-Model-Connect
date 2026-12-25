@@ -45,3 +45,34 @@ model (TF32 off), B200 / B300, no non-finite output:
 
 The fp16 E2E case checks the same greedy tokens as the fp32 case against the fp32 Transformers
 reference.
+
+## FP8 quantization study (not shipped)
+
+No FP8 or NVFP4 checkpoint of this model exists on Hugging Face, so FP8 W8A8 self-quantization
+was measured on top of the fp16 build with TensorRT 11.5 and is not shipped: it is not faster than
+fp16, it changes the outputs much more than fp16 does, and FP8 in the decoder MLP gives non-finite
+logits.
+
+Recipe: per-tensor weight scale `max(abs(weight)) / 448`, static per-tensor input scale from
+ModelOpt `FP8_DEFAULT_CFG` max calibration on 256 CNN / DailyMail training articles (no outlier
+scale), fp16 Dequantize; layer norms, residual stream, attention core and vocabulary projection
+unchanged. Same harness as the precision table above (48 test articles; the rows marked * use 16
+articles):
+
+| Projections in FP8 | B200 / B300 encoder ms | B200 / B300 request ms | KL mean / max | Top-1 | Greedy outputs equal to fp32 |
+|---|---|---|---|---|---|
+| none (fp16) | 0.56 / 0.56 | 31.6 / 30.9 | 4e-5 / 1e-3 | 99.5% | 100% |
+| all, encoder and decoder | 0.52 / 0.50 | 31.5 / 30.5 | non-finite | - | - |
+| encoder only | 0.52 / 0.50 | 32.2 / 31.0 | 7.6e-3 / 0.59 | 95.3% | 97.9% |
+| * encoder q/k/v only | 0.54 / - | - | 2.1e-3 / 0.08 | 97.2% | 100% |
+| * encoder MLP only | 0.54 / - | - | 5.4e-3 / 0.14 | 96.4% | 100% |
+| * decoder self-attention q/k/v | - | - | 4.4e-3 / 0.30 | 96.9% | 100% |
+| * decoder cross-attention q | - | - | 1.0e-3 / 0.04 | 97.8% | 100% |
+| * decoder cross-attention k/v | - | - | 3.2e-3 / 0.27 | 96.4% | 100% |
+| * decoder fc1 only | - | - | 8.2e-3 / 0.17 | 94.6% | 100% |
+| * decoder fc2 (alone or with fc1) | - | - | non-finite | - | - |
+
+The decoder fc2 output in FP8 overflows fp16 on every article; with float32 as the work type
+the whole decoder in FP8 is finite but gives KL 0.025 and top-1 92.3%. Plans shrink from 204 to
+155 MiB (encoder) and from 258 to 205 MiB (decoder). The request time is set by the 64 decoder
+steps, which FP8 does not shorten.
