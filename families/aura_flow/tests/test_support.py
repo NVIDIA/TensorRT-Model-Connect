@@ -5,13 +5,13 @@ from families.aura_flow.support import describe
 from tensorrt_model_connect.model_support import ModelMetadata
 
 
-def test_auraflow_pipeline_resolves_to_fp32_text_to_image():
+def test_auraflow_pipeline_resolves_to_bf16_text_to_image():
     metadata = ModelMetadata(config={}, model_index={"_class_name": "AuraFlowPipeline"})
     support = describe(metadata)
     assert support is not None
     assert support.default_task == "text_to_image"
     assert support.tasks == ("text_to_image",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
 
 
 def test_bare_denoiser_is_not_a_pipeline_checkpoint():

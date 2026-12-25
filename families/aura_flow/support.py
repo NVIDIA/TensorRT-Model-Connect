@@ -10,5 +10,5 @@ describe = family_support(
     pipeline_classes=("AuraFlowPipeline",),
     tasks=("text_to_image",),
     default_task="text_to_image",
-    default_precision="fp32",
+    default_precision="bf16",
 )
