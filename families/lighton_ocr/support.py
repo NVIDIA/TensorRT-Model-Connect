@@ -15,5 +15,6 @@ describe = family_support(
     variants=(
         Variant(precision="bf16"),
         Variant(precision="fp32"),
+        Variant(precision="bf16", quantization="fp8"),
     ),
 )

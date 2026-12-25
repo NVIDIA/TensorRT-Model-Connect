@@ -1,0 +1,16 @@
+{
+  "threshold_overrides": {
+    "pixel_maximum_absolute_error": 1e-06,
+    "image_features_relative_l2": 0.06,
+    "image_features_maximum_absolute_error": 1.0,
+    "logits_relative_l2": 0.07,
+    "logits_maximum_absolute_error": 3.0,
+    "logits_argmax_agreement": 1.0,
+    "generation_exact_token_ids": false,
+    "generation_exact_text": false,
+    "generation_nonempty": true,
+    "generation_reaches_eos": true,
+    "teacher_forced_steps": 2,
+    "generation_maximum_character_error_rate": 0.05
+  }
+}

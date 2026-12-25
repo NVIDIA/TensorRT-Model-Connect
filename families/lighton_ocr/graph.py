@@ -25,8 +25,8 @@ class Graph:
     normalization in FP32 and read and write FP32 tensors at the engine boundary.
     """
 
-    def __init__(self, network, weights, dtype=trt.float32):
-        self.net, self.weights, self.dtype = network, weights, dtype
+    def __init__(self, network, weights, dtype=trt.float32, quant=None):
+        self.net, self.weights, self.dtype, self.quant = network, weights, dtype, quant
         self.buffers, self.constants = [], {}
 
     def typed_weights(self, values, dtype=None):
@@ -104,6 +104,10 @@ class Graph:
         return self.reshape_dynamic(value, [1] + [self.dimension(value, axis) for axis in range(len(value.shape))])
 
     def linear(self, value, name):
+        if self.quant is not None and self.quant.should_quantize(name):
+            if len(value.shape) != 2:
+                raise ValueError("lighton_ocr quantizes only two-dimensional decoder projections")
+            return self.quant.matmul(self.net, value, self.weights[name + ".weight"], name)
         weight = self.weight(name + ".weight")
         for _ in range(len(value.shape) - 2):
             weight = self.unsqueeze_front(weight)
@@ -230,11 +234,13 @@ def _attention_mask(graph, mask):
     return graph.cast(graph.op(mask, floor, trt.ElementWiseOperation.MAX), graph.dtype)
 
 
-def build_decoder_engine(config, weights, capacity=4096, *, precision="fp32", verbose=False):
+def build_decoder_engine(config, weights, capacity=4096, *, precision="fp32", quant=None, verbose=False):
     """All decoder layers with compact, explicit request-owned K/V tensors."""
     text = config.text_config
     logger, builder, network, settings = create_network(verbose)
-    graph = Graph(network, weights, PRECISIONS[precision])
+    if quant is not None:
+        quant.configure(settings)
+    graph = Graph(network, weights, PRECISIONS[precision], quant)
     hidden = graph.cast(network.add_input("inputs_embeds", trt.float32, (-1, text["hidden_size"])), graph.dtype)
     positions = network.add_input("position_ids", trt.int32, (-1,))
     mask = _attention_mask(graph, network.add_input("attention_mask", trt.float32, (-1, -1)))

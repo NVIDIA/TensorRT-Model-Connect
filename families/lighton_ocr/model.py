@@ -94,8 +94,11 @@ def build(request, writer):
         raise NotImplementedError("lighton_ocr does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("lighton_ocr does not support max_prefill_tokens")
-    if request.quantization not in {None, "none"}:
-        raise ValueError("lighton_ocr requires unquantized weights and its compact request-owned K/V cache")
+    quantization = None if request.quantization in {None, "none"} else request.quantization
+    if quantization not in {None, "fp8"}:
+        raise ValueError("lighton_ocr supports quantization fp8 or none with its compact request-owned K/V cache")
+    if quantization is not None and request.precision != "bf16":
+        raise ValueError("lighton_ocr quantization=fp8 builds on the BF16 graph")
     if request.fp32_layers:
         raise ValueError("lighton_ocr keeps its normalizations in FP32 and does not accept layer overrides")
     profile_overrides = (request.image_height, request.image_width, request.video_num_frames, request.mtp_seq_len)
@@ -105,6 +108,12 @@ def build(request, writer):
         raise ValueError("lighton_ocr does not support external graph transformations")
     directory = Path(request.model_dir)
     config = Config.from_dir(directory)
+    quant = None
+    if quantization is not None:
+        from .quantization import quant_context, refuse_quantized_checkpoint
+
+        refuse_quantized_checkpoint(directory)
+        quant = quant_context(config, quantization)
     capacity = 4096 if request.max_sequence_length is None else request.max_sequence_length
     if type(capacity) is not int or not 1 < capacity <= config.text_config["max_position_embeddings"]:
         raise ValueError("lighton_ocr sequence capacity is outside the decoder's position range")
@@ -134,4 +143,4 @@ def build(request, writer):
     print("lighton_ocr: building the full Qwen3 decoder and tied output head", flush=True)
     weights = checkpoint.decoder(embedding)
     writer.add_bytes("decoder.plan", build_decoder_engine(config, weights, capacity, precision=request.precision,
-                                                           verbose=request.verbose))
+                                                           quant=quant, verbose=request.verbose))
