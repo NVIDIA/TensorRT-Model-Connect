@@ -13,7 +13,11 @@ def test_decoder_routes_to_text_to_image():
     assert result is not None
     assert result.tasks == ("text_to_image",)
     assert result.default_task == "text_to_image"
-    assert result.default_precision == "fp32"
+    assert result.default_precision == "fp16"
+    assert [(variant.precision, variant.quantization) for variant in result.variants] == [
+        ("fp16", None),
+        ("fp32", None),
+    ]
 
 
 @pytest.mark.parametrize(

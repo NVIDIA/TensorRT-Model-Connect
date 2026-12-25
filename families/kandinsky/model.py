@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build an FP32 Kandinsky 2.1 text-to-image bundle from safetensors."""
+"""Build a Kandinsky 2.1 text-to-image bundle from safetensors."""
 
 import json
 from pathlib import Path
@@ -77,7 +77,7 @@ def _scheduler_configs(root, prior):
     return decoder
 
 
-def _write_component(writer, section, path, populate, verbose):
+def _write_component(writer, section, path, populate, verbose, dtype=None):
     import tensorrt as trt
 
     from .graph import Graph
@@ -89,7 +89,7 @@ def _write_component(writer, section, path, populate, verbose):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 1024**3)
-    graph = Graph(network, _read_weights(path))
+    graph = Graph(network, _read_weights(path), trt.float32 if dtype is None else dtype)
     populate(graph)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
@@ -127,8 +127,8 @@ def build(request, writer):
         raise NotImplementedError("kandinsky does not support dynamic_kv_cache")
     if request.task != "text_to_image" or request.backend != "trt":
         raise ValueError("Kandinsky supports only the TensorRT text_to_image Task")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise ValueError("Kandinsky requires unquantized FP32")
+    if request.precision not in ("fp16", "fp32") or request.quantization not in (None, "none"):
+        raise ValueError("Kandinsky requires unquantized fp16 or FP32")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise ValueError("Kandinsky supports one image per request on one GPU")
     if any(
@@ -239,6 +239,12 @@ def build(request, writer):
     writer.add_bytes("decoder_tokenizer.json", decoder_tokenizer.backend_tokenizer.to_str().encode())
     writer.add_bytes("prior_tokenizer.json", prior_tokenizer.backend_tokenizer.to_str().encode())
 
+    import tensorrt as trt
+
+    # fp16 runs the UNet and the MoVQ decoder in fp16. The prior stays FP32: its fp16 engine
+    # moved the image embedding enough to change the images (LPIPS 0.021 against FP32). The text
+    # towers and the zero-image CLIP encoder run five times per request and stay FP32.
+    work_dtype = trt.float16 if request.precision == "fp16" else trt.float32
     components = (
         ("prior_text.plan", prior / "text_encoder/model.safetensors", lambda graph: build_prior_text(graph, prior_text)),
         ("prior_vision.plan", prior / "image_encoder/model.safetensors", lambda graph: build_prior_zero_image(graph, vision)),
@@ -248,12 +254,14 @@ def build(request, writer):
             "unet.plan",
             root / "unet" / DIFFUSERS_WEIGHTS,
             lambda graph: build_unet(graph, unet, decoder_length, height // 8, width // 8),
+            work_dtype,
         ),
         (
             "movq.plan",
             root / "movq" / DIFFUSERS_WEIGHTS,
             lambda graph: build_movq(graph, movq, height // 8, width // 8),
+            work_dtype,
         ),
     )
-    for section, path, populate in components:
-        _write_component(writer, section, path, populate, request.verbose)
+    for section, path, populate, *dtype in components:
+        _write_component(writer, section, path, populate, request.verbose, *dtype)

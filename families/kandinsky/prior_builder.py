@@ -10,11 +10,12 @@ from .graph import causal_mask, masked_keys
 
 
 def time_embedding(graph, time, width):
+    # The FP32 timestep input keeps the sinusoid phases in FP32 in both work types.
     frequencies = np.exp(-np.log(10000.0) * np.arange(width // 2) / (width // 2))
-    phases = graph.mul(time, graph.constant(frequencies[None]))
+    phases = graph.mul(time, graph.constant(frequencies[None], np.float32))
     cosine = graph.net.add_unary(phases, trt.UnaryOperation.COS).get_output(0)
     sine = graph.net.add_unary(phases, trt.UnaryOperation.SIN).get_output(0)
-    features = graph.concatenate([cosine, sine], 1)
+    features = graph.cast(graph.concatenate([cosine, sine], 1), graph.dtype)
     hidden = graph.silu(graph.linear(features, "time_embedding.linear_1"))
     return graph.linear(hidden, "time_embedding.linear_2")
 
