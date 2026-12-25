@@ -1,0 +1,28 @@
+{
+  "jetmoe-h2048-l24-f5632-e8": {
+    "model.layers.0.mlp.input_linear": 0.005679422191211155,
+    "model.layers.1.mlp.input_linear": 0.00536380016377994,
+    "model.layers.10.mlp.input_linear": 0.055093084062848775,
+    "model.layers.11.mlp.input_linear": 0.06530826006616865,
+    "model.layers.12.mlp.input_linear": 0.04697957634925842,
+    "model.layers.13.mlp.input_linear": 0.051120408943721225,
+    "model.layers.14.mlp.input_linear": 0.048534823315484185,
+    "model.layers.15.mlp.input_linear": 0.05043292471340725,
+    "model.layers.16.mlp.input_linear": 0.04799314056124006,
+    "model.layers.17.mlp.input_linear": 0.05387811575617109,
+    "model.layers.18.mlp.input_linear": 0.06344070179121834,
+    "model.layers.19.mlp.input_linear": 0.06437089613505773,
+    "model.layers.2.mlp.input_linear": 0.022348271948950633,
+    "model.layers.20.mlp.input_linear": 0.07124425257955279,
+    "model.layers.21.mlp.input_linear": 0.0803242496081761,
+    "model.layers.22.mlp.input_linear": 0.11260653393609184,
+    "model.layers.23.mlp.input_linear": 0.11987675939287458,
+    "model.layers.3.mlp.input_linear": 0.011774685766015733,
+    "model.layers.4.mlp.input_linear": 0.020768140043531145,
+    "model.layers.5.mlp.input_linear": 0.05654403141566685,
+    "model.layers.6.mlp.input_linear": 0.018077049936567034,
+    "model.layers.7.mlp.input_linear": 0.020766292299543108,
+    "model.layers.8.mlp.input_linear": 0.023893356323242188,
+    "model.layers.9.mlp.input_linear": 0.03600493499210903
+  }
+}

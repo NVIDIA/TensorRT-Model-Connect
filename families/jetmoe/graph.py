@@ -283,13 +283,20 @@ def _weight_and_sum(net: _Network, outputs: trt.ITensor, probabilities: trt.ITen
     ).get_output(0)
 
 
-def _moe_ffn(net: _Network, cfg: Config, hidden: trt.ITensor, weights: dict):
+def _moe_ffn(net: _Network, cfg: Config, hidden: trt.ITensor, weights: dict, name: str, quant):
     indices, probabilities = _route(net, hidden, weights["mlp.router.layer.weight"], cfg.moe_top_k)
+    quantized = None
+    if quant is not None and quant.should_quantize(name):
+        # One FP8 input for all experts of the layer: they read the same hidden state.
+        quantized = quant.quantize_input(net.network, net.cast(hidden, trt.bfloat16), name)
     outputs = []
     for up, down in zip(
         weights["mlp.input_linear.weight"], weights["mlp.output_linear.weight"], strict=True
     ):
-        projected = net.linear(hidden, up)
+        if quantized is None:
+            projected = net.linear(hidden, up)
+        else:
+            projected = net.cast(quant.matmul(net.network, quantized, up), trt.float32)
         gate = _slice_cols(net, projected, 0, cfg.ffn_hidden_size)
         value = _slice_cols(net, projected, cfg.ffn_hidden_size, cfg.ffn_hidden_size)
         outputs.append(net.linear(net.swiglu(gate, value), down))
@@ -317,7 +324,9 @@ def _attention_output(net: _Network, cfg: Config, context: trt.ITensor, indices,
     return net.add(mixed, bias)
 
 
-def _decoder_layer(net: _Network, cfg: Config, w: dict, hidden: trt.ITensor, caches, io: dict):
+def _decoder_layer(
+    net: _Network, cfg: Config, w: dict, hidden: trt.ITensor, caches, io: dict, prefix, quant
+):
     normed = net.rms_norm(hidden, w["input_layernorm.weight"], cfg.rms_norm_eps)
     indices, probabilities = _route(
         net, normed, w["self_attention.experts.router.layer.weight"], cfg.moe_top_k
@@ -350,7 +359,8 @@ def _decoder_layer(net: _Network, cfg: Config, w: dict, hidden: trt.ITensor, cac
     context = _attention(net, cfg, query, keys, values, io["masks"])
     hidden = net.add(hidden, _attention_output(net, cfg, context, indices, probabilities, w))
     normed = net.rms_norm(hidden, w["post_attention_layernorm.weight"], cfg.rms_norm_eps)
-    return net.add(hidden, _moe_ffn(net, cfg, normed, w)), updates
+    moe = _moe_ffn(net, cfg, normed, w, prefix + "mlp.input_linear", quant)
+    return net.add(hidden, moe), updates
 
 
 def _last_row(net: _Network, tensor: trt.ITensor, width: int) -> trt.ITensor:
@@ -370,7 +380,7 @@ def _rope_tables(cfg: Config):
     return np.cos(angles), np.sin(angles)
 
 
-def build_engine(cfg: Config, weights: dict, verbose: bool):
+def build_engine(cfg: Config, weights: dict, verbose: bool, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -378,6 +388,9 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
     settings.builder_optimization_level = 3
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        # Per-layer names in the plan, to check which GEMMs run in FP8.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     net = _Network(network)
 
     token = network.add_input("token_id", trt.int32, (-1,))
@@ -422,7 +435,9 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
         layer_weights = {
             key[len(prefix) :]: value for key, value in weights.items() if key.startswith(prefix)
         }
-        hidden, presents = _decoder_layer(net, cfg, layer_weights, hidden, caches, io)
+        hidden, presents = _decoder_layer(
+            net, cfg, layer_weights, hidden, caches, io, prefix, quant_ctx
+        )
         for kind, present in zip(("k", "v"), presents, strict=True):
             present.name = f"present_{kind}_{layer}"
             network.mark_output(present)

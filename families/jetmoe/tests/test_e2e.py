@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline greedy continuation against the pinned Transformers JetMoE checkpoint."""
+"""Offline greedy continuation against the pinned Transformers JetMoE checkpoint.
+
+Every manifest in ``manifests`` is a case. A case without ``logit_margin`` needs the exact greedy
+token IDs and text of the Transformers FP32 model and the answer "Paris". A case with
+``logit_margin`` (the FP8 build, whose rounding can flip a near tie) instead needs every generated
+token to be within that margin of the Transformers model's largest logit given the same prefix,
+and at least ``min_equal_tokens`` tokens equal to its greedy tokens at the same position.
+"""
 
 import json
 import os
@@ -14,8 +21,11 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests" / "jetmoe-8b.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: (MANIFEST, case) for case in MANIFEST["testcases"]}
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _require_selected(case_name, manifest, request):
@@ -117,7 +127,7 @@ def _assert_tokenizer_parity(executable, tokenizer_path):
     assert json.loads(completed.stdout) == expected
 
 
-def _reference(directory, prompt_path, max_new_tokens, *, device="cuda"):
+def _reference(directory, prompt_path, max_new_tokens, native_ids=None, *, device="cuda"):
     import torch
     from tokenizers import Tokenizer
     from transformers import JetMoeConfig, JetMoeForCausalLM
@@ -156,7 +166,15 @@ def _reference(directory, prompt_path, max_new_tokens, *, device="cuda"):
             do_sample=False,
             pad_token_id=cfg.eos_token_id,
         )[0, len(ids) :].tolist()
-    return tokens, tokenizer.decode(tokens, skip_special_tokens=True)
+    gaps = None
+    if native_ids is not None:
+        # The model's largest logit minus the logit of each native token, given the same prefix.
+        sequence = torch.tensor([ids + list(native_ids)], dtype=torch.long, device=device)
+        with torch.inference_mode():
+            logits = model(sequence, use_cache=False).logits[0, len(ids) - 1 : -1].float()
+        chosen = logits.gather(1, torch.tensor(native_ids, device=device)[:, None])[:, 0]
+        gaps = (logits.max(-1).values - chosen).tolist()
+    return tokens, tokenizer.decode(tokens, skip_special_tokens=True), gaps
 
 
 @pytest.mark.parametrize("case_name", CASES)
@@ -168,7 +186,7 @@ def test_e2e(case_name, request, tmp_path):
 
     from tensorrt_model_connect import BuildRequest, build
 
-    assert MANIFEST["trust_remote_code"] is False
+    assert manifest["trust_remote_code"] is False
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     build_dir = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     executable = build_dir / "test_jetmoe_sdk_cpp"
@@ -185,12 +203,12 @@ def test_e2e(case_name, request, tmp_path):
             "max_new_tokens": maximum,
         },
     )
-    record_evidence("checkpoint", {"id": MANIFEST["hf_id"], "revision": MANIFEST["hf_revision"]})
+    record_evidence("checkpoint", {"id": manifest["hf_id"], "revision": manifest["hf_revision"]})
     with evidence_stage("checkpoint"):
         directory = Path(
             snapshot_download(
-                repo_id=MANIFEST["hf_id"],
-                revision=MANIFEST["hf_revision"],
+                repo_id=manifest["hf_id"],
+                revision=manifest["hf_revision"],
                 allow_patterns=["*.json", "*.safetensors"],
                 local_files_only=True,
             )
@@ -199,17 +217,18 @@ def test_e2e(case_name, request, tmp_path):
         _assert_tokenizer_parity(
             build_dir / "test_jetmoe_tokenizer_check", directory / "tokenizer.json"
         )
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 model_dir=directory,
                 output_path=bundle,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                family=manifest["family"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     with evidence_stage("native"):
@@ -222,16 +241,19 @@ def test_e2e(case_name, request, tmp_path):
         )
         assert completed.returncode == 0, completed.stderr
         native = json.loads(completed.stdout)
+    native_ids, native_text = native["token_ids"], native["text"]
+    margin = case.get("logit_margin")
     with evidence_stage("reference"):
         import torch
 
         previous_tf32 = torch.backends.cuda.matmul.allow_tf32
         try:
             torch.backends.cuda.matmul.allow_tf32 = False
-            reference_ids, reference_text = _reference(directory, prompt, maximum)
+            reference_ids, reference_text, gaps = _reference(
+                directory, prompt, maximum, None if margin is None else native_ids
+            )
         finally:
             torch.backends.cuda.matmul.allow_tf32 = previous_tf32
-    native_ids, native_text = native["token_ids"], native["text"]
     native_answer = native_text.partition("\n")[0].strip().casefold().removesuffix(".")
     reference_answer = reference_text.partition("\n")[0].strip().casefold().removesuffix(".")
     record_evidence("native", {"token_ids": native_ids, "text": native_text})
@@ -243,6 +265,27 @@ def test_e2e(case_name, request, tmp_path):
         json.dumps({"token_ids": reference_ids, "text": reference_text}, ensure_ascii=False),
         encoding="utf-8",
     )
+    if margin is None:
+        checks = [
+            ("token_ids", "independent_reference", native_ids == reference_ids),
+            ("text", "independent_reference", native_text == reference_text),
+            ("native_answer", "contract", native_answer == "paris"),
+            ("reference_answer", "contract", reference_answer == "paris"),
+        ]
+    else:
+        equal = sum(a == b for a, b in zip(native_ids, reference_ids, strict=False))
+        minimum = case.get("min_equal_tokens", 0)
+        print(
+            f"JetMoE logit margin: largest gap {max(gaps):.4g} (bound {margin}), "
+            f"{equal}/{len(gaps)} tokens equal to the reference greedy tokens (minimum {minimum})"
+        )
+        record_evidence("thresholds", {"logit_margin": margin, "min_equal_tokens": minimum})
+        record_evidence("logit_margin", {"gaps": gaps, "equal_tokens": equal})
+        checks = [
+            ("logit_margin", "independent_reference", max(gaps) <= margin),
+            ("equal_tokens", "independent_reference", equal >= minimum),
+            ("native_text", "contract", bool(native_text.strip())),
+        ]
     record_evidence(
         "reference_comparison",
         {
@@ -260,16 +303,8 @@ def test_e2e(case_name, request, tmp_path):
                     "expected": 1,
                     "passed": passed,
                 }
-                for name, scope, passed in (
-                    ("token_ids", "independent_reference", native_ids == reference_ids),
-                    ("text", "independent_reference", native_text == reference_text),
-                    ("native_answer", "contract", native_answer == "paris"),
-                    ("reference_answer", "contract", reference_answer == "paris"),
-                )
+                for name, scope, passed in checks
             ],
         },
     )
-    assert native_ids == reference_ids
-    assert native_text == reference_text
-    assert native_answer == "paris"
-    assert reference_answer == "paris"
+    assert all(passed for _, _, passed in checks), [name for name, _, ok in checks if not ok]

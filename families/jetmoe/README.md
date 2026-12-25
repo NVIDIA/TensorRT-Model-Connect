@@ -36,3 +36,31 @@ validation windows of 256 tokens) against the Transformers FP32 model, the BF16-
 KL 3.4e-3, top-1 agreement 97.6% and perplexity 7.857 (FP32 7.852; FP32-GEMM engine KL 2.5e-3,
 top-1 98.5%, perplexity 7.863; Transformers BF16 KL 6.8e-3 to 7.2e-3, top-1 96.2% to 96.5%). No
 logit is non-finite.
+
+## FP8
+
+`quantization="fp8"` quantizes the original BF16 checkpoint while the engine is built (no FP8
+checkpoint of JetMoE-8B exists). The expert input projections (`mlp.input_linear`, the fused
+gate and up projection of each of the 8 MLP experts) of every decoder layer run as FP8 GEMMs:
+one weight scale `max(abs(weight)) / 448` per expert and one static input scale per layer,
+shared by its experts, from max calibration (the ModelOpt `FP8_DEFAULT_CFG` statistic), stored
+in `fp8_activation_scales.json`. The input is quantized once per layer; the Dequantize layers
+and the GEMM output are BF16. An input scale more than 20 times the median stays BF16 (none in
+JetMoE-8B). The expert output projections, the attention experts, the key-value projection, the
+routers, the embedding, the language head, the norms and the attention stay as in the BF16
+build: in FP8, the expert output projections raise the KL divergence below from 0.014 to 0.020
+for no decode speed, and all of them together raise it to 0.025 for 1.09x more decode speed. Other model configs need a new table from `calibrate_fp8_scales.py`; the build refuses
+them until then.
+
+TensorRT 11.5, same measurements as above, BF16 and FP8 timed in the same job:
+
+| GPU | Build | Decode 128 | Decode 1,024 | Decode 3,000 | Prefill 64 | Request | Plan |
+|---|---|---|---|---|---|---|---|
+| B200 | BF16 | 5.55 ms | 7.11 ms | 11.32 ms | 7.75 ms | 387 ms | 16,521 MiB |
+| B200 | FP8 | 4.63 ms (1.20x) | 6.19 ms (1.15x) | 10.40 ms (1.09x) | 7.06 ms (1.10x) | 333 ms (1.16x) | 12,307 MiB |
+| B300 | BF16 | 5.30 ms | 6.77 ms | 10.94 ms | 7.69 ms | 383 ms | 16,521 MiB |
+| B300 | FP8 | 4.68 ms (1.13x) | 6.15 ms (1.10x) | 10.33 ms (1.06x) | 6.85 ms (1.12x) | 355 ms (1.08x) | 12,307 MiB |
+
+Over the same 12,288 positions against the Transformers FP32 model, the FP8 engine has KL 0.013,
+top-1 agreement 94.3% and perplexity 7.867 on both GPUs (FP32 7.852; BF16 engine KL 0.0034,
+top-1 97.6%). No logit is non-finite.
