@@ -8,5 +8,5 @@ def describe(metadata):
     if metadata.model_type == "janus" and metadata.architectures == (
         "JanusForConditionalGeneration",
     ):
-        return FamilySupport(("image_to_spatial_features",), "image_to_spatial_features", "fp32")
+        return FamilySupport(("image_to_spatial_features",), "image_to_spatial_features", "fp16")
     return None

@@ -93,12 +93,12 @@ def test_incompatible_image_processing_is_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"task": "image_generation"},
         {"backend": "trt_rtx"},
         {"dynamic_kv_cache": True},
         {"max_batch_size": 2},
-        {"quantization": "fp8"},
+        {"quantization": "int8"},
         {"max_sequence_length": 64},
     ],
 )
