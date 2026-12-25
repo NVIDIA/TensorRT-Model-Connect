@@ -7,4 +7,5 @@ describe = family_support(
     pipeline_classes=("CogView3PlusPipeline",),
     tasks=("text_to_image",),
     default_task="text_to_image",
+    default_precision="bf16",
 )
