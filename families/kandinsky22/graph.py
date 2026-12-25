@@ -104,7 +104,7 @@ def compile_schedules(scheduler):
     return result
 
 
-def export_plan(module, inputs, names, output, directory, verbose=False):
+def export_plan(module, inputs, names, output, directory, verbose=False, quant=None):
     import tensorrt as trt
 
     directory = Path(directory)
@@ -136,6 +136,10 @@ def export_plan(module, inputs, names, output, directory, verbose=False):
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.apply(network)
+        # Keep layer names in the plan so the FP8 kernels can be inspected.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("kandinsky22 TensorRT component build failed")

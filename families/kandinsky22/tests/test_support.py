@@ -14,6 +14,7 @@ def test_exact_decoder_metadata_selects_its_embedding_task():
     assert [(variant.precision, variant.quantization) for variant in support.variants] == [
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     ]
 
 

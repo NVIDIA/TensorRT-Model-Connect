@@ -1,0 +1,52 @@
+{
+  "name": "kandinsky22-decoder-fp8",
+  "family": "kandinsky22",
+  "task": "embedding_to_image",
+  "hf_id": "kandinsky-community/kandinsky-2-2-decoder",
+  "hf_revision": "9ae140d347fed8ce6e8bb3005dcc1f48543bb8e3",
+  "bundle": "kandinsky22-fp8.bundle",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "kandinsky22-fp8-embedding",
+      "embedding_phase": 0.1,
+      "negative": false,
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "seed": 7,
+      "replay": false,
+      "premerge": true,
+      "max_abs_pixel_error": 0.15,
+      "max_mean_abs_error": 0.006,
+      "min_psnr_db": 42.0
+    },
+    {
+      "name": "kandinsky22-fp8-guided-5-steps",
+      "embedding_phase": 0.9,
+      "negative": true,
+      "num_steps": 5,
+      "guidance_scale": 4.0,
+      "seed": 33,
+      "replay": false,
+      "premerge": true,
+      "max_abs_pixel_error": 0.6,
+      "max_mean_abs_error": 0.007,
+      "min_psnr_db": 35.0
+    },
+    {
+      "name": "kandinsky22-fp8-guided-6-steps",
+      "embedding_phase": 0.9,
+      "negative": true,
+      "num_steps": 6,
+      "guidance_scale": 4.0,
+      "seed": 21,
+      "replay": false,
+      "premerge": true,
+      "max_abs_pixel_error": 0.6,
+      "max_mean_abs_error": 0.008,
+      "min_psnr_db": 33.0
+    }
+  ]
+}
