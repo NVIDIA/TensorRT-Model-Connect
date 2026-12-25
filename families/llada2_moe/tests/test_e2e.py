@@ -15,6 +15,13 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/llada2.1-mini.json").read_text())
+# Every manifest pins the same checkpoint and reference; they differ in the build precision.
+CASES = {
+    case["name"]: (manifest, case)
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    for manifest in [json.loads(path.read_text())]
+    for case in manifest["testcases"]
+}
 
 
 def pytest_generate_tests(metafunc):
@@ -30,8 +37,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"llada2_moe", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"llada2_moe", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -176,7 +183,7 @@ def check_small_math(root):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "llada2_moe"
@@ -201,7 +208,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         check_small_math(root)
     with evidence_stage("tokenizer"):
         check_tokenizer(root, native_build, tmp_path)
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case))
+    record_evidence("inputs", dict(manifest=manifest, case=case))
     record_evidence(
         "checkpoint",
         dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
@@ -210,17 +217,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         expected = reference(root, case)
     assert expected[0] == expected[-1]
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
             )
         )
     requests = [
@@ -245,26 +252,55 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("sdk"):
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
+        tokenizer = AutoTokenizer.from_pretrained(
+            root, trust_remote_code=False, local_files_only=True
+        )
         rows = []
         for req, reference_output in zip(requests, expected, strict=True):
             if req["use_chat_template"]:
-                messages = ([{"role": "system", "content": req["system_prompt"]}] if req["system_prompt"] else [])
+                messages = (
+                    [{"role": "system", "content": req["system_prompt"]}]
+                    if req["system_prompt"]
+                    else []
+                )
                 messages.append({"role": "user", "content": req["prompt"]})
-                ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
-                                                    return_dict=True)["input_ids"]
+                ids = tokenizer.apply_chat_template(
+                    messages, tokenize=True, add_generation_prompt=True, return_dict=True
+                )["input_ids"]
             else:
                 ids = tokenizer(req["prompt"])["input_ids"]
-            controls = {"max_new_tokens": req["max_new_tokens"], "generation_mode": req["mode"],
-                        "threshold": req["threshold"], "block_length": 8, "temperature": 0.0,
-                        "use_chat_template": req["use_chat_template"], "system_prompt": req["system_prompt"]}
-            rows.append({"prompt": req["prompt"], "source_ids": ids, "config": controls,
-                         "target_ids": reference_output["tokens"], "text": reference_output["text"]})
+            controls = {
+                "max_new_tokens": req["max_new_tokens"],
+                "generation_mode": req["mode"],
+                "threshold": req["threshold"],
+                "block_length": 8,
+                "temperature": 0.0,
+                "use_chat_template": req["use_chat_template"],
+                "system_prompt": req["system_prompt"],
+            }
+            rows.append(
+                {
+                    "prompt": req["prompt"],
+                    "source_ids": ids,
+                    "config": controls,
+                    "target_ids": reference_output["tokens"],
+                    "text": reference_output["text"],
+                }
+            )
         fixture = tmp_path / "sdk-cases.json"
         fixture.write_text(json.dumps(rows))
         for language in ("c", "cpp"):
-            subprocess.run([str(native_build / "test_llada2_moe_sdk"), str(bundle), str(runtime),
-                            str(fixture), language], check=True, timeout=900)
+            subprocess.run(
+                [
+                    str(native_build / "test_llada2_moe_sdk"),
+                    str(bundle),
+                    str(runtime),
+                    str(fixture),
+                    language,
+                ],
+                check=True,
+                timeout=900,
+            )
     with evidence_stage("cli"):
         command = [
             str(binary),

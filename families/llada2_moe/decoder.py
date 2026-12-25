@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Dynamic prefix attention, grouped sigmoid routing and gathered expert matmuls."""
+"""Dynamic prefix attention, grouped sigmoid routing and dense expert matmuls."""
 
 import numpy as np
 import tensorrt as trt
@@ -40,7 +40,7 @@ def rope(g, x, positions, c):
 def routing(g, x, p, c, debug=False):
     experts, groups = c["num_experts"], c["n_group"]
     flat = g.reshape(x, (-1, c["hidden_size"]))
-    logits = g.linear(flat, p + ".gate", False)
+    logits = g.linear(flat, p + ".gate", False, fp32=True)
     scores = g.activate(logits, trt.ActivationType.SIGMOID)
     biased = g.add(scores, g.constant(g.weight(p + ".gate.expert_bias").reshape(1, experts)))
     view = g.reshape(biased, (-1, groups, experts // groups))
@@ -74,23 +74,36 @@ def routing(g, x, p, c, debug=False):
 
 
 def moe(g, x, p, c, debug=False):
+    """Routed experts as dense GEMMs over all experts, plus the shared expert.
+
+    Every token runs through every expert and the routing weights (zero for an
+    unselected expert) mix the outputs. This reads each expert weight once per
+    forward pass instead of gathering a weight copy per token and selected expert.
+    """
     flat, indices, weights = routing(g, x, p, c, debug)
-    feature = g.reshape(flat, (-1, 1, 1, c["hidden_size"]))
+    experts = c["num_experts"]
+    onehot = g.n.add_one_hot(
+        indices, g.constant([0.0, 1.0]), g.reshape(g.constant([experts], np.int32), ()), -1
+    ).get_output(0)
+    route = g.n.add_reduce(
+        g.mul(onehot, g.reshape(weights, (-1, c["num_experts_per_tok"], 1))),
+        trt.ReduceOperation.SUM,
+        2,
+        False,
+    ).get_output(0)
+    route = g.reshape(g.transpose(route, (1, 0)), (experts, -1, 1))
+    feature = g.reshape(flat, (1, -1, c["hidden_size"]))
 
     def expert_projection(value, name):
         stack = np.stack(
-            [g.weight(p + f".experts.{i}." + name + ".weight") for i in range(c["num_experts"])]
+            [g.weight(p + f".experts.{i}." + name + ".weight") for i in range(experts)]
         )
-        weight = g.n.add_gather(g.constant(stack), indices, 0).get_output(0)
-        return g.n.add_matrix_multiply(
-            value, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        return g.weight_matmul(value, g.weight_constant(stack))
 
     gate = g.silu(expert_projection(feature, "gate_proj"))
     up = expert_projection(feature, "up_proj")
     out = expert_projection(g.mul(gate, up), "down_proj")
-    out = g.mul(out, g.reshape(weights, (-1, c["num_experts_per_tok"], 1, 1)))
-    out = g.n.add_reduce(out, trt.ReduceOperation.SUM, 2, False).get_output(0)
+    out = g.n.add_reduce(g.mul(out, route), trt.ReduceOperation.SUM, 1, False).get_output(0)
     out = g.reshape(out, (1, -1, c["hidden_size"]))
     if c["num_shared_experts"] is not None:
         out = g.add(out, g.mlp(x, p + ".shared_experts"))
@@ -157,7 +170,7 @@ def head(g, c):
     x = g.n.add_input("hidden", trt.float32, (1, -1, c["hidden_size"]))
     indices = g.n.add_input("block_indices", trt.int32, (8,))
     x = g.n.add_gather(x, indices, 1).get_output(0)
-    logits = g.linear(g.rms(x, "model.norm", c["rms_norm_eps"]), "lm_head", False)
+    logits = g.linear(g.rms(x, "model.norm", c["rms_norm_eps"]), "lm_head", False, fp32=True)
     g.output(logits, "logits")
     softmax = g.n.add_softmax(logits)
     softmax.axes = 4
