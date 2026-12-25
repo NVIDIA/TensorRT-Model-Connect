@@ -42,7 +42,7 @@ def test_checkpoint_layout_shape_and_task(tmp_path):
     family, support = resolve_family(ModelMetadata(CONFIG, {}))
     assert family == "lilt"
     assert support.tasks == ("document_words_to_token_features",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     owned = describe(ModelMetadata(CONFIG, {}))
     assert owned.default_task == "document_words_to_token_features"
 
@@ -106,4 +106,21 @@ def test_builder_rejects_tokenizer_mismatch_before_starting_tensorrt(tmp_path):
         precision="fp32",
     )
     with pytest.raises(ValueError, match="vocabulary does not match"):
+        build(request, None)
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+def test_builder_rejects_unsupported_precision(tmp_path, precision):
+    from tensorrt_model_connect import BuildRequest
+
+    from families.lilt.model import build
+
+    request = BuildRequest(
+        model_dir=tmp_path,
+        output_path=tmp_path / "never-built.bundle",
+        family="lilt",
+        task="document_words_to_token_features",
+        precision=precision,
+    )
+    with pytest.raises(ValueError, match="fp16 or fp32"):
         build(request, None)

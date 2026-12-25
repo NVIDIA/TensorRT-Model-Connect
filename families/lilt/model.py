@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Build the LiLT text and spatial encoder with a strongly typed FP32 network."""
+"""Build the LiLT text and spatial encoder with a strongly typed fp16 or fp32 network."""
 
 from pathlib import Path
 
 from .checkpoint import load_config, load_weights
 from .tokenizer import load_tokenizer
+
+PRECISIONS = ("fp16", "fp32")
 
 
 def build(request, writer):
@@ -13,8 +15,9 @@ def build(request, writer):
         raise NotImplementedError("lilt does not support dynamic_kv_cache")
     if request.task != "document_words_to_token_features" or request.backend != "trt":
         raise ValueError("LiLT requires document_words_to_token_features with backend=trt")
+    precision = str(request.precision).lower()
     if (
-        request.precision != "fp32"
+        precision not in PRECISIONS
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -25,7 +28,9 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise ValueError("LiLT supports FP32, one document at a time, with no visual engine input")
+        raise ValueError(
+            "LiLT supports fp16 or fp32, one document at a time, with no visual engine input"
+        )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("lilt does not support max_prefill_tokens")
 
@@ -50,7 +55,7 @@ def build(request, writer):
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 1024**3)
-    output = encode(network, cfg, length, weights)
+    output = encode(network, cfg, length, weights, precision)
     if tuple(output.shape) != (length, cfg.hidden_size) or output.dtype != trt.float32:
         raise RuntimeError("Unexpected LiLT engine output type or shape")
     output.name = "features"
