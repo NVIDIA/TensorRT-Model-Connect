@@ -2,14 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Family-private TensorRT graph primitives."""
 
+import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
+BF16 = np.dtype(ml_dtypes.bfloat16)
+
 
 class Graph:
-    def __init__(self, network, weights):
+    """Graph primitives. With ``dtype`` BF16 the projections run as BF16 GEMMs between FP32
+    activations; BF16 keeps the FP32 exponent range, so no projection input or output can
+    overflow. Attention, norms, residuals and the language-model head stay FP32."""
+
+    def __init__(self, network, weights, dtype=trt.float32):
         self.n = network
         self.w = weights
+        self.dtype = dtype
         self.storage = []
 
     def weight(self, name):
@@ -79,11 +87,24 @@ class Graph:
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
     def linear(self, x, name, bias=True):
-        weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if self.dtype == trt.float32:
+            weight = self.weight(name + ".weight")
+            w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
+        else:
+            weight = self.weight(name + ".weight").astype(BF16)
+            self.storage.append(weight)
+            w = self.n.add_constant(
+                (1,) * (len(x.shape) - 2) + weight.shape,
+                trt.Weights(trt.bfloat16, weight.ctypes.data, weight.size),
+            ).get_output(0)
+            x = self.n.add_cast(x, trt.bfloat16).get_output(0)
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
+            y = self.n.add_cast(y, trt.float32).get_output(0)
         if bias:
             y = self.add(
                 y,

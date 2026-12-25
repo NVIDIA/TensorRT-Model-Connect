@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("Granite4VisionForConditionalGeneration",),
     tasks=("images_text_to_text", "vision_language_generation"),
     default_task="images_text_to_text",
-    default_precision="fp32",
+    default_precision="bf16",
 )

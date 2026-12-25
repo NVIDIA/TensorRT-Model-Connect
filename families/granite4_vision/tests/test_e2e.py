@@ -1,11 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned Granite4Vision checkpoint through the native abstract multimodal Task."""
+"""Pinned Granite4Vision checkpoint through the native abstract multimodal Task.
+
+The FP32 case must reproduce the Transformers FP32 greedy tokens exactly. Other cases (BF16
+projections, quantized decoders) must give the same answers through every native entry point,
+and the bundle's engines, fed the Transformers FP32 answers one token at a time like the native
+pipeline, must stay within ``thresholds/<case>.json``: the mean teacher-forced KL to
+Transformers FP32 and the top-1 agreement.
+"""
 
 import gc
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 
 import numpy as np
@@ -15,7 +23,10 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/granite-vision-4.1-4b.json").read_text())
+TESTS = Path(__file__).parent
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((TESTS / "manifests").glob("*.json"))]
+MANIFEST = next(m for m in MANIFESTS if m["precision"] == "fp32" and "quantization" not in m)
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -31,8 +42,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"granite4_vision", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"granite4_vision", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -136,7 +147,7 @@ def check_inputs(root, native_build, tmp_path, processor, images):
         np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-6)
 
 
-def reference(root, images, case, processor):
+def reference(root, images, case, processor, with_log_probs=False):
     import torch
     from PIL import Image
     from transformers import Granite4VisionForConditionalGeneration
@@ -167,7 +178,7 @@ def reference(root, images, case, processor):
     )
     del raw, state
     model = model.cuda().eval()
-    results = []
+    results, forcing = [], []
     with torch.inference_mode():
         for image, prompt in zip(images, case["prompts"]):
             inputs = processor(
@@ -193,10 +204,124 @@ def reference(root, images, case, processor):
                     text=processor.tokenizer.decode(generated, skip_special_tokens=True),
                 )
             )
+            if with_log_probs:
+                prompt = inputs.input_ids[0].tolist()
+                forced = torch.tensor([prompt + generated[:-1]], device="cuda")
+                logits = model(
+                    input_ids=forced, mm_encoder_outputs={"image": features}, use_cache=False
+                ).logits[0, len(prompt) - 1 :]
+                forcing.append(
+                    dict(
+                        ids=prompt + generated,
+                        prompt_length=len(prompt),
+                        pixels=inputs.pixel_values.reshape(2, 3, 384, 384).float().cpu(),
+                        log_probs=_log_probs(logits, model.config.image_token_index).cpu(),
+                    )
+                )
     del model, inputs, output, features
     gc.collect()
     torch.cuda.empty_cache()
+    return (results, forcing) if with_log_probs else results
+
+
+def _log_probs(logits, image_token_id):
+    """FP64 log-probabilities with the image placeholder excluded, as the native sampler does."""
+    import torch
+
+    logits = logits.double().clone()
+    logits[..., image_token_id] = -torch.inf
+    return torch.log_softmax(logits, -1)
+
+
+def _read_section(bundle, name):
+    with bundle.open("rb") as source:
+        assert source.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", source.read(8))[0]
+        header = json.loads(source.read(header_size))
+        section = header["sections"][name]
+        source.seek(16 + header_size + section["offset"])
+        return source.read(section["length"])
+
+
+def _engine_log_probs(bundle, forced, image_token_id):
+    """Log-probabilities of the bundle's engines along each forced answer, run like the native
+    pipeline: the vision engine once per image, then one full text-engine call per token."""
+    import tensorrt as trt
+    import torch
+
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    engines = {}
+    for name in ("vision.plan", "text.plan"):
+        engine = runtime.deserialize_cuda_engine(_read_section(bundle, name))
+        context = engine.create_execution_context()
+        tensors = {}
+        for index in range(engine.num_io_tensors):
+            key = engine.get_tensor_name(index)
+            dtype = {trt.int32: torch.int32, trt.float32: torch.float32}[
+                engine.get_tensor_dtype(key)
+            ]
+            tensors[key] = torch.zeros(
+                tuple(engine.get_tensor_shape(key)), dtype=dtype, device="cuda"
+            )
+            assert context.set_tensor_address(key, tensors[key].data_ptr())
+        engines[name] = engine, context, tensors
+
+    def run(name, inputs):
+        _, context, tensors = engines[name]
+        for key, value in inputs.items():
+            tensors[key].copy_(value.reshape(tensors[key].shape))
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        return tensors
+
+    capacity = engines["text.plan"][2]["input_ids"].shape[1]
+    results = []
+    for item in forced:
+        encoded = run("vision.plan", {"pixel_values": item["pixels"].cuda()})
+        features = {
+            key: encoded[key].clone()
+            for key in engines["text.plan"][2]
+            if key.startswith("features_")
+        }
+        ids, prompt_length = item["ids"], item["prompt_length"]
+        positions = torch.zeros(capacity, dtype=torch.int32)
+        image = [i for i, token in enumerate(ids[:prompt_length]) if token == image_token_id]
+        positions[image] = torch.arange(len(image), dtype=torch.int32)
+        rows = []
+        for length in range(prompt_length, len(ids)):
+            tokens = torch.zeros(capacity, dtype=torch.int32)
+            tokens[:length] = torch.tensor(ids[:length], dtype=torch.int32)
+            last = torch.tensor([length - 1], dtype=torch.int32)
+            inputs = dict(input_ids=tokens, image_indices=positions, last_index=last, **features)
+            output = run("text.plan", {k: v.cuda() for k, v in inputs.items()})
+            rows.append(output["logits"].reshape(-1).clone())
+        results.append(_log_probs(torch.stack(rows), image_token_id).cpu())
     return results
+
+
+def check_forced(case_name, bundle, forced, image_token_id):
+    """Teacher-forced KL and top-1 of the bundle's engines against Transformers FP32."""
+    import torch
+
+    actual = _engine_log_probs(bundle, forced, image_token_id)
+    expected = torch.cat([item["log_probs"] for item in forced])
+    actual = torch.cat(actual)
+    assert bool(actual.isfinite().any(-1).all()), "the engine returned no finite logit"
+    kl = float((expected.exp() * (expected - actual)).nan_to_num().sum(-1).mean())
+    top1 = float((expected.argmax(-1) == actual.argmax(-1)).double().mean())
+    thresholds = json.loads((TESTS / "thresholds" / f"{case_name}.json").read_text())
+    thresholds = thresholds["threshold_overrides"]
+    record_evidence(
+        "compare",
+        {
+            "tokens": len(expected),
+            "teacher_forced_kl_mean": kl,
+            "top1_agreement": top1,
+            "thresholds": thresholds,
+        },
+    )
+    assert kl <= thresholds["teacher_forced_kl_mean"], (kl, thresholds)
+    assert top1 >= thresholds["top1_agreement"], (top1, thresholds)
 
 
 def _native_paths():
@@ -206,7 +331,11 @@ def _native_paths():
     if override := os.environ.get("TRTMC_BINARY"):
         binary = Path(override).resolve()
         assert binary.is_file() and os.access(binary, os.X_OK), f"missing native CLI: {binary}"
-    elif runtime != build_dir and (runtime / "trtmc").is_file() and os.access(runtime / "trtmc", os.X_OK):
+    elif (
+        runtime != build_dir
+        and (runtime / "trtmc").is_file()
+        and os.access(runtime / "trtmc", os.X_OK)
+    ):
         binary = runtime / "trtmc"
     else:
         binary = build_dir / "trtmc"
@@ -228,7 +357,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from transformers import Granite4VisionProcessor
     from families.granite4_vision.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
+    exact = manifest["precision"] == "fp32" and manifest.get("quantization", "none") == "none"
     assert case["reference_precision"] == "fp32"
     runtime, binary, native_build = _native_paths()
     check_stages()
@@ -243,7 +373,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with Image.open(Path(__file__).parent / case["image_path"]) as benchmark_image:
         np.testing.assert_array_equal(np.asarray(benchmark_image.convert("RGB")), images[1])
     check_inputs(root, native_build, tmp_path, processor, images)
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
@@ -253,22 +383,25 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         },
     )
     with evidence_stage("reference"):
-        expected = reference(root, images, case, processor)
+        expected = reference(root, images, case, processor, with_log_probs=not exact)
+        if not exact:
+            expected, forced = expected
     assert expected[0] == expected[-1] and expected[0]["token_ids"] != expected[1]["token_ids"]
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                image_height=MANIFEST["image_height"],
-                image_width=MANIFEST["image_width"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                image_height=manifest["image_height"],
+                image_width=manifest["image_width"],
+                quantization=manifest.get("quantization", "none"),
             )
         )
     requests = []
@@ -287,11 +420,25 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "granite4_vision_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [
+            str(native_build / "granite4_vision_e2e"),
+            str(bundle),
+            str(runtime),
+            str(inputs),
+        ]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
-    assert actual == expected
+    if exact:
+        assert actual == expected
+    else:
+        # The same image and prompt give the same answer; a different image gives another one.
+        assert len(actual) == len(expected) and all(item["token_ids"] for item in actual)
+        assert actual[0] == actual[-1] and actual[0]["token_ids"] != actual[1]["token_ids"]
+        with evidence_stage("compare"):
+            check_forced(
+                case_name, bundle, forced, processor.tokenizer.convert_tokens_to_ids("<image>")
+            )
     path = tmp_path / "image.png"
     Image.fromarray(images[0]).save(path)
     with evidence_stage("cli"):
@@ -310,6 +457,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         ]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         cli = json.loads(result.stdout.strip().splitlines()[-1])
-        assert cli["text"] == expected[0]["text"] and cli["token_ids"] == expected[0]["token_ids"]
+        assert cli["text"] == actual[0]["text"] and cli["token_ids"] == actual[0]["token_ids"]
         record_evidence("commands", {"argv": command})
     record_evidence("native", actual)
