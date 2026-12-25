@@ -1,0 +1,52 @@
+{
+  "lumina-h2304-l24": {
+    "identity": [
+      -0.00665283203125,
+      -0.0027923583984375,
+      -0.00188446044921875,
+      -0.00173187255859375,
+      0.0028533935546875,
+      -0.0054931640625,
+      0.0054931640625,
+      0.0028839111328125
+    ],
+    "scales": {
+      "layers.10.attn2.to_out.0": 0.05970982142857143,
+      "layers.10.feed_forward.linear_2": 0.28348214285714285,
+      "layers.11.attn2.to_out.0": 0.027483258928571428,
+      "layers.11.feed_forward.linear_2": 0.31919642857142855,
+      "layers.12.attn2.to_out.0": 0.04966517857142857,
+      "layers.12.feed_forward.linear_2": 0.34375,
+      "layers.13.attn2.to_out.0": 0.0263671875,
+      "layers.13.feed_forward.linear_2": 0.22321428571428573,
+      "layers.14.attn2.to_out.0": 0.020647321428571428,
+      "layers.14.feed_forward.linear_2": 0.22321428571428573,
+      "layers.15.attn2.to_out.0": 0.03571428571428571,
+      "layers.15.feed_forward.linear_2": 0.16629464285714285,
+      "layers.16.attn2.to_out.0": 0.029436383928571428,
+      "layers.16.feed_forward.linear_2": 0.07198660714285714,
+      "layers.17.attn2.to_out.0": 0.03264508928571429,
+      "layers.17.feed_forward.linear_2": 0.08426339285714286,
+      "layers.18.attn2.to_out.0": 0.03850446428571429,
+      "layers.18.feed_forward.linear_2": 0.07254464285714286,
+      "layers.19.attn2.to_out.0": 0.05133928571428571,
+      "layers.19.feed_forward.linear_2": 0.11049107142857142,
+      "layers.20.attn2.to_out.0": 0.062220982142857144,
+      "layers.20.feed_forward.linear_2": 0.07645089285714286,
+      "layers.21.attn2.to_out.0": 0.09095982142857142,
+      "layers.21.feed_forward.linear_2": 0.12890625,
+      "layers.22.attn2.to_out.0": 0.07700892857142858,
+      "layers.22.feed_forward.linear_2": 0.15625,
+      "layers.23.attn2.to_out.0": 0.08761160714285714,
+      "layers.23.feed_forward.linear_2": 0.30580357142857145,
+      "layers.6.attn2.to_out.0": 0.20424107142857142,
+      "layers.6.feed_forward.linear_2": 0.7455357142857143,
+      "layers.7.attn2.to_out.0": 0.05915178571428571,
+      "layers.7.feed_forward.linear_2": 0.359375,
+      "layers.8.attn2.to_out.0": 0.046595982142857144,
+      "layers.8.feed_forward.linear_2": 0.34598214285714285,
+      "layers.9.attn2.to_out.0": 0.03599330357142857,
+      "layers.9.feed_forward.linear_2": 0.36607142857142855
+    }
+  }
+}

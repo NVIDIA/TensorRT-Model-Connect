@@ -7,8 +7,10 @@ from contextlib import ExitStack
 
 from .checkpoint import IMAGE_SIZE, TEXT_LENGTH, ComponentWeights, validate_snapshot
 
+OPTIMIZATION_LEVEL = 1
 
-def _write_engine(root, writer, component, define, precision, verbose):
+
+def _write_engine(root, writer, component, define, precision, verbose, quantization=None):
     import tensorrt as trt
 
     from .graph import Graph
@@ -16,13 +18,20 @@ def _write_engine(root, writer, component, define, precision, verbose):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    graph = Graph(network, precision)
     with ExitStack() as stack:
         weights = ComponentWeights(stack, root, component)
+        quant = None
+        if quantization is not None:
+            from .quantization import denoiser_quantization
+
+            quant = denoiser_quantization(weights, quantization)
+        graph = Graph(network, precision, quant)
         define(graph, weights)
         config = builder.create_builder_config()
-        config.builder_optimization_level = 1
+        config.builder_optimization_level = OPTIMIZATION_LEVEL
         config.clear_flag(trt.BuilderFlag.TF32)
+        if quant is not None:
+            quant.configure(config)
         config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 2**30)
         plan = builder.build_serialized_network(network, config)
         if plan is None:
@@ -46,9 +55,11 @@ def build(request, writer):
         raise ValueError("Lumina-Next serves one image on one device")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lumina does not support dynamic_kv_cache")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, "fp8"):
+        raise ValueError(f"Lumina-Next quantization must be none or fp8, not {quantization!r}")
     if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
+        request.fp32_layers
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
         or request.graph_transform is not None
@@ -70,4 +81,12 @@ def build(request, writer):
         ("transformer", build_denoiser, "bf16"),
         ("vae", build_vae, "fp32"),
     ):
-        _write_engine(request.model_dir, writer, component, define, precision, request.verbose)
+        _write_engine(
+            request.model_dir,
+            writer,
+            component,
+            define,
+            precision,
+            request.verbose,
+            quantization if component == "transformer" else None,
+        )
