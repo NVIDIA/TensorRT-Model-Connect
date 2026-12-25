@@ -61,7 +61,11 @@ def test_rms_norm_rescales_bf16_rows_whose_square_overflows_fp32():
     x_bf16 = torch.tensor(row, dtype=torch.bfloat16)
     assert not torch.isfinite(x_bf16[0].float().square()).all()
     xd = x_bf16.double()
-    expected = (xd * torch.rsqrt(xd.square().mean(dim=1, keepdim=True) + 1e-5) * torch.tensor(gamma.astype(np.float32)).double()).numpy()
+    expected = (
+        xd
+        * torch.rsqrt(xd.square().mean(dim=1, keepdim=True) + 1e-5)
+        * torch.tensor(gamma.astype(np.float32)).double()
+    ).numpy()
     np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)
 
 
@@ -163,3 +167,33 @@ def test_lm_head_linear_fp32_preserves_mantissa_beyond_bf16():
     )
     # BF16 rounding of 100.125 would snap to 100.0; FP32 logits keep 100.125 and 99.875.
     np.testing.assert_array_equal(result, [[100.125, 99.875]])
+
+
+def test_vision_linear_fp16_gemm_has_an_fp32_result_and_fp32_bias():
+    import numpy as np
+
+    from families.video_llava.checkpoint import BF16
+
+    weight = np.array([[1.0, 2.0], [0.5, -1.0]], dtype=BF16)
+    bias = np.array([1000.0, 0.25], dtype=BF16)
+    result = _execute(
+        [[[3.0, 0.125]]],
+        (1, 1, 2),
+        lambda g, x: g.linear_fp16(x, weight, bias),
+        dtype="fp32",
+    )
+    # An FP16 result would round 1003.25 to 1003.0; the GEMM output is cast to FP32 before the bias.
+    np.testing.assert_array_equal(result, [[[1003.25, 1.625]]])
+
+
+def test_vision_linear_fp16_rejects_weights_outside_fp16():
+    import numpy as np
+    import tensorrt as trt
+
+    from families.video_llava.checkpoint import BF16
+    from families.video_llava.graph import _Graph
+
+    graph = _Graph(verbose=False)
+    x = graph.network.add_input("x", trt.float32, (1, 2))
+    with pytest.raises(ValueError, match="FP16"):
+        graph.linear_fp16(x, np.array([[70000.0, 1.0]], dtype=BF16))
