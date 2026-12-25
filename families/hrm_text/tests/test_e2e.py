@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned HRM-Text checkpoint -> TensorRT bundle -> native Task -> exact greedy tokens."""
+"""Pinned HRM-Text checkpoint -> TensorRT bundle (fp16 and FP32) -> native Task -> exact greedy tokens."""
 
 import json
 import os
@@ -13,9 +13,15 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.variant_coverage import covers_variant
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/hrm-text-1b.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# All manifests share one checkpoint.
+_SOURCES = {(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS}
+assert len(_SOURCES) == 1, _SOURCES
+((HF_ID, HF_REVISION),) = _SOURCES
 
 
 def pytest_generate_tests(metafunc):
@@ -31,9 +37,12 @@ def pytest_generate_tests(metafunc):
     for value in metafunc.config.getoption("--e2e-testcase"):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
+    variant = getattr(metafunc.function, "trtmc_variant", None)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"hrm_text", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if (manifest["precision"], manifest.get("quantization") or "none") != variant:
+            continue
+        if model_filters and not model_filters.intersection({"hrm_text", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -47,8 +56,7 @@ def _checkpoint():
     if path:
         return Path(path)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
-                                  local_files_only=True))
+    return Path(snapshot_download(repo_id=HF_ID, revision=HF_REVISION, local_files_only=True))
 
 
 def _reference(model_dir, prompts, max_new_tokens):
@@ -96,8 +104,19 @@ def _check_native_tokenizer(model_dir, native_build, tmp_path):
     assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
 
 
+@covers_variant(precision="fp32")
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    _run_case(case_name, tmp_path)
+
+
+@covers_variant(precision="fp16")
+def test_official_checkpoint_fp16_e2e(case_name, tmp_path):
+    """The fp16 bundle must give exactly the greedy tokens of the FP32 Transformers model."""
+    _run_case(case_name, tmp_path)
+
+
+def _run_case(case_name, tmp_path):
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
     from families.hrm_text.tests.math_check import check_math
     check_math()
@@ -117,13 +136,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     consumer = native_build / "hrm_text_e2e"
     assert consumer.is_file()
     # Leave fewer slots than the native default to exercise CLI clamping.
-    prefix_tokens = MANIFEST["max_sequence_length"] - case["max_new_tokens"]
+    prefix_tokens = manifest["max_sequence_length"] - case["max_new_tokens"]
     capacity_prompt = " grass" * prefix_tokens
     prompts = [*case["prompts"], case["prompts"][0], capacity_prompt]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
     if not os.environ.get("TRTMC_HRM_TEXT_MODEL_DIR"):
-        checkpoint.update(source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"])
+        checkpoint.update(source="hub_snapshot", hf_id=HF_ID, hf_revision=HF_REVISION)
     record_evidence("checkpoint", checkpoint)
     with evidence_stage("reference"):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
@@ -131,11 +150,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert expected[0]["token_ids"][-1] == 11, "the short answer must exercise EOS stopping"
     assert len(expected[-1]["source_ids"]) == prefix_tokens
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
-                           MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(model_dir, bundle, manifest["family"], manifest["task"],
+                           manifest["precision"], max_sequence_length=manifest["max_sequence_length"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"]))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]}
                                    for text in prompts]))
