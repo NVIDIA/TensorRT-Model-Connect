@@ -1,0 +1,41 @@
+{
+  "name": "kandinsky-imagesr-2-0-fp8",
+  "hf_id": "kandinskylab/Kandinsky-ImageSR-2.0",
+  "hf_revision": "124c46dec91d01085e2f13cb791bb8ca04ff5722",
+  "bundle": "kandinsky-imagesr-2-0-fp8.bundle",
+  "family": "kandinsky_imagesr",
+  "task": "images_text_to_image_edit",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "kandinsky-imagesr-2-0-fp8-x4",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "input_width": 240,
+      "input_height": 144,
+      "upscale_factor": 4,
+      "creativity": 4,
+      "overlap": 0.25,
+      "use_cli": true,
+      "min_psnr_db": 32.5,
+      "max_mean_abs_rgb_error": 3.4,
+      "min_cosine_similarity": 0.9989
+    },
+    {
+      "name": "kandinsky-imagesr-2-0-fp8-x2-tiled",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "input_width": 640,
+      "input_height": 382,
+      "upscale_factor": 2,
+      "creativity": 2,
+      "overlap": 0.25,
+      "use_cli": false,
+      "min_psnr_db": 37.0,
+      "max_mean_abs_rgb_error": 2.0,
+      "min_cosine_similarity": 0.9996
+    }
+  ]
+}

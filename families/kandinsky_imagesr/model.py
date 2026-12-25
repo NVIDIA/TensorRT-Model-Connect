@@ -23,6 +23,9 @@ from .transformer_builder import DEFAULT_BLOCKS_PER_CHUNK, dit_chunk_ranges, pop
 from .vae_builder import populate_vae_decoder, populate_vae_encoder
 
 SUPPORTED_TASK = "images_text_to_image_edit"
+# "none" builds the BF16 checkpoint as stored; "fp8" quantizes the DiT projections at build
+# time (quantization.py). The VAE stays BF16 in every build.
+QUANTIZATIONS = ("none", "fp8")
 MAX_SINGLE_PLAN_BYTES = 4 * (1 << 30)
 MAX_TOTAL_SECTION_BYTES = 16 * (1 << 30)
 PROVENANCE_RESERVE_BYTES = 1 << 20
@@ -99,9 +102,10 @@ def build(request: Any, writer: Any) -> None:
         raise NotImplementedError(
             f"kandinsky_imagesr supports only precision='bf16', got {request.precision!r}"
         )
-    if request.quantization not in (None, "none"):
+    quantization = request.quantization or "none"
+    if quantization not in QUANTIZATIONS:
         raise NotImplementedError(
-            f"kandinsky_imagesr does not support quantization={request.quantization!r}"
+            f"kandinsky_imagesr supports quantization none or fp8, not {quantization!r}"
         )
     if (
         not _is_strict_int(request.tensor_parallel_size)
@@ -158,6 +162,12 @@ def build(request: Any, writer: Any) -> None:
     dit_store = SafetensorsStore(
         model_dir / "transformer", expected_transformer_tensors(cfg.transformer)
     )
+    quantized = None
+    if quantization != "none":
+        from .quantization import quantized_projections
+
+        # Refuses a quantized checkpoint and checkpoints without packaged scales before any build.
+        quantized = quantized_projections(quantization, cfg.transformer, dit_store)
     runtime_doc = build_runtime_config(cfg, len(chunks))
     runtime_bytes = json.dumps(runtime_doc, ensure_ascii=False, separators=(",", ":")).encode(
         "utf-8"
@@ -169,9 +179,9 @@ def build(request: Any, writer: Any) -> None:
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     total_bytes = len(runtime_bytes)
 
-    def emit_plan(section_name: str, store: SafetensorsStore, populate_fn) -> None:
+    def emit_plan(section_name: str, store: SafetensorsStore, populate_fn, quantized=None) -> None:
         nonlocal total_bytes
-        graph = Graph(store, logger, workspace_bytes=4 << 30, opt_level=3)
+        graph = Graph(store, logger, workspace_bytes=4 << 30, opt_level=3, quantized=quantized)
         populate_fn(graph)
         with writer.open_section(section_name) as stream:
             bounded = _BoundedSectionStream(stream, section_name, total_bytes)
@@ -190,5 +200,6 @@ def build(request: Any, writer: Any) -> None:
             lambda g, s=start_block, e=end_block, first=is_first, last=is_last: populate_dit_chunk(
                 g, cfg, start_block=s, end_block=e, is_first=first, is_last=last
             ),
+            quantized,
         )
     emit_plan("vae_decoder.plan", vae_store, lambda g: populate_vae_decoder(g, cfg))

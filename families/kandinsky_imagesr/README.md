@@ -72,3 +72,45 @@ Test media fixtures in `tests/data/` are documented in
 [ASSET_LICENSES.md](../../ASSET_LICENSES.md). Upstream component licenses
 (MIT for the Kandinsky-ImageSR-2.0 transformer and pipeline; Apache-2.0 for
 the FLUX.1-schnell `AutoencoderKL` VAE) are listed in [NOTICE](NOTICE).
+
+## FP8 Quantization
+
+`--quantization fp8` (with `--precision bf16`) runs the query, key, value and
+both feed-forward projections of the 50 DiT blocks (250 GEMMs) in FP8 W8A8.
+No FP8 checkpoint of Kandinsky ImageSR 2.0 that TensorRT can use is published
+(the upstream GGUF and ConvRot exports are ComfyUI formats), so the build
+quantizes the BF16 weights itself: per-tensor e4m3 weights with
+`weight_scale = amax / 448` and a static per-tensor activation scale from
+`fp8_activation_scales.json`. The attention output projection stays BF16
+(TensorRT 11.5 cannot build an FP8 Quantize after the fused attention), as do
+the patch embedding, final layer, modulation, norms, attention and the VAE.
+`calibrate_scales.py` makes the scales from the upstream BF16 pipeline over
+64 COCO val2017 tiles (`amax / 448`); the build refuses another checkpoint.
+
+TensorRT 11.5, one 1024×1024 output tile (VAE encode, 50 DiT blocks, VAE
+decode), CUDA graph, 16 other photos (not used for calibration), compared
+with the upstream BF16 PyTorch pipeline:
+
+| | B200 BF16 | B200 FP8 | B300 BF16 | B300 FP8 |
+|---|---|---|---|---|
+| DiT time | 58.1 ms | 50.2 ms (1.16x) | 52.1 ms | 47.1 ms (1.10x) |
+| Tile time | 144.7 ms | 137.4 ms (1.05x) | 137.0 ms | 132.1 ms (1.04x) |
+| DiT plans | 7,587 MiB | 4,157 MiB | 7,586 MiB | 4,157 MiB |
+| PSNR | 55.2 dB | 46.4 dB | 55.2 dB | 46.4 dB |
+| LPIPS (AlexNet) mean / max | 0.0004 / 0.0012 | 0.0039 / 0.011 | 0.0004 / 0.0012 | 0.0039 / 0.011 |
+
+The layer report of every 10-block DiT plan shows 30 FP8 GEMMs (TensorRT
+merges query, key and value into one GEMM per block). NVFP4 was measured
+and is not offered (B200): NVFP4 `feed_forward.in_layer` with the rest FP8
+gives LPIPS 0.0102 (2.6x FP8) at 50.7 ms DiT (FP8 in the same run: 50.3 ms); both
+feed-forward projections in NVFP4 give LPIPS 0.0138 (3.5x) at 50.3 ms.
+
+The FP8 E2E manifest (`kandinsky-imagesr-2-0-fp8.json`) tightens the bounds
+against the upstream pipeline (BF16 and FP8 measured on B200 and B300):
+
+| Case | Bound | BF16 | FP8 | FP8, scales x0.3 |
+|---|---|---|---|---|
+| x4, one tile | PSNR >= 32.5 dB, mean abs error <= 3.4, cosine >= 0.9989 | 37.2 dB | 34.5 dB, 2.58, 0.99930 | 30.8 dB, 4.32, 0.99836 |
+| x2, tiled | PSNR >= 37.0 dB, mean abs error <= 2.0, cosine >= 0.9996 | 43.3 dB | 39.4 dB, 1.43, 0.99978 | 34.6 dB, 2.63, 0.99934 |
+
+With every activation scale multiplied by 0.3 or 0.1 both cases fail.

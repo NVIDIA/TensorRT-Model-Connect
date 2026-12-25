@@ -421,6 +421,8 @@ def built_bundles(tmp_path_factory):
                         str(manifest["precision"]),
                         "--tensor-parallel-size",
                         str(manifest["tensor_parallel_size"]),
+                        "--quantization",
+                        str(manifest.get("quantization", "none")),
                     ],
                     label="bundle build",
                     env=build_env,
@@ -578,6 +580,11 @@ def test_e2e(case_name, request, built_bundles, tmp_path):
     if is_tiled:
         assert seam_band_mae is not None, "multi-tile case must produce tile-seam measurements"
 
+    # A case may tighten the parity bounds (the quantized cases do, so that a build with wrong
+    # activation scales fails).
+    min_psnr_db = float(case.get("min_psnr_db", MIN_PSNR_DB))
+    max_mean_abs_error = float(case.get("max_mean_abs_rgb_error", MAX_MEAN_ABS_RGB_ERROR))
+    min_cosine = float(case.get("min_cosine_similarity", MIN_COSINE_SIMILARITY))
     thresholds = {
         "rgb_samples_compared": int(delta.size),
         "psnr_db": psnr_db,
@@ -597,8 +604,8 @@ def test_e2e(case_name, request, built_bundles, tmp_path):
             "scope": "independent_reference",
             "actual": psnr_db,
             "operator": ">=",
-            "expected": MIN_PSNR_DB,
-            "passed": psnr_db >= MIN_PSNR_DB,
+            "expected": min_psnr_db,
+            "passed": psnr_db >= min_psnr_db,
         },
         {
             "name": "mean_abs_rgb_error",
@@ -606,8 +613,8 @@ def test_e2e(case_name, request, built_bundles, tmp_path):
             "scope": "independent_reference",
             "actual": mean_abs_err,
             "operator": "<=",
-            "expected": MAX_MEAN_ABS_RGB_ERROR,
-            "passed": mean_abs_err <= MAX_MEAN_ABS_RGB_ERROR,
+            "expected": max_mean_abs_error,
+            "passed": mean_abs_err <= max_mean_abs_error,
         },
         {
             "name": "cosine_similarity",
@@ -615,8 +622,8 @@ def test_e2e(case_name, request, built_bundles, tmp_path):
             "scope": "independent_reference",
             "actual": cosine_sim,
             "operator": ">=",
-            "expected": MIN_COSINE_SIMILARITY,
-            "passed": cosine_sim >= MIN_COSINE_SIMILARITY,
+            "expected": min_cosine,
+            "passed": cosine_sim >= min_cosine,
         },
     ]
     if seam_band_mae is not None:

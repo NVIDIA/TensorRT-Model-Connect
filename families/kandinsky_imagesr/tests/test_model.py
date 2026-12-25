@@ -51,7 +51,7 @@ def _valid_request(**overrides):
         ({"task": "text_to_image"}, ValueError),
         ({"precision": "fp16"}, NotImplementedError),
         ({"precision": "BF16"}, NotImplementedError),
-        ({"quantization": "fp8"}, NotImplementedError),
+        ({"quantization": "int8"}, NotImplementedError),
         ({"tensor_parallel_size": 2}, NotImplementedError),
         ({"tensor_parallel_size": True}, NotImplementedError),
         ({"tensor_parallel_size": 1.0}, NotImplementedError),
