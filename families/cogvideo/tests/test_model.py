@@ -234,7 +234,7 @@ def test_load_checkpoint_rejects_duplicate_json_keys(tmp_path: Path) -> None:
         ({"max_batch_size": 2}, NotImplementedError),
         ({"tensor_parallel_size": 2}, NotImplementedError),
         ({"context_parallel_size": 2}, NotImplementedError),
-        ({"quantization": "fp8"}, NotImplementedError),
+        ({"quantization": "nvfp4"}, NotImplementedError),
         ({"fp32_layers": (0,)}, NotImplementedError),
         ({"mtp_seq_len": 4}, NotImplementedError),
         ({"image_height": 481}, ValueError),

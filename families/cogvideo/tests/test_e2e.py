@@ -404,6 +404,7 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
             image_width=manifest["image_width"],
             video_num_frames=manifest["video_num_frames"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
 

@@ -17,6 +17,7 @@ from pathlib import Path
 from .checkpoint import CogVideoCheckpoint, SafetensorsDirectory, load_checkpoint
 
 PRECISIONS = ("fp16", "bf16", "fp32")
+QUANTIZATIONS = ("none", "fp8")
 DEFAULT_STEPS = 50
 DEFAULT_GUIDANCE = 6.0
 DEFAULT_FPS = 8.0
@@ -34,7 +35,7 @@ def _valid_frame_count(num_frames: int, temporal_ratio: int) -> bool:
     return (num_frames - 1) % batch_pixel_frames == 0 or num_frames % batch_pixel_frames == 0
 
 
-def _plan(name: str, precision: str, define, verbose: bool) -> object:
+def _plan(name: str, precision: str, define, verbose: bool, configure=None) -> object:
     """Build one strongly typed TensorRT network and return its serialized plan."""
     import tensorrt as trt
 
@@ -49,6 +50,8 @@ def _plan(name: str, precision: str, define, verbose: bool) -> object:
     config.builder_optimization_level = 1
     # Keep FP32 reductions and norms true FP32 without TF32 rounding.
     config.clear_flag(trt.BuilderFlag.TF32)
+    if configure is not None:
+        configure(config)
     begin = time.monotonic()
     plan = builder.build_serialized_network(network, config)
     if plan is None:
@@ -124,10 +127,21 @@ def _write_component(
     verbose: bool,
     directory: Path,
     define,
+    quantize=None,
 ) -> None:
-    """Build and write one engine section, releasing host buffers on return."""
+    """Build and write one engine section, releasing host buffers on return.
+
+    ``quantize(weights)``, when given, returns the ``QuantContext`` passed to ``define``.
+    """
     weights = SafetensorsDirectory(directory)
-    plan = _plan(name, precision, lambda graph: define(graph, weights), verbose)
+    quant = None if quantize is None else quantize(weights)
+    plan = _plan(
+        name,
+        precision,
+        lambda graph: define(graph, weights, quant),
+        verbose,
+        None if quant is None else quant.configure,
+    )
     with writer.open_section(section) as handle:
         handle.write(memoryview(plan))
 
@@ -141,7 +155,9 @@ def _write_components(
     width: int,
     num_frames: int,
     text_length: int,
+    quantization: str = "none",
 ) -> None:
+    from .quantization import transformer_quantization
     from .text_encoder_builder import build_text_encoder_network
     from .transformer_builder import build_transformer_network
     from .vae_builder import build_vae_decoder_network, vae_chunk_plan
@@ -160,7 +176,7 @@ def _write_components(
         precision,
         verbose,
         checkpoint.root / "text_encoder",
-        lambda graph, weights: build_text_encoder_network(
+        lambda graph, weights, _quant: build_text_encoder_network(
             graph, weights, checkpoint.text_encoder, text_length
         ),
     )
@@ -171,7 +187,7 @@ def _write_components(
         precision,
         verbose,
         checkpoint.root / "transformer",
-        lambda graph, weights: build_transformer_network(
+        lambda graph, weights, quant: build_transformer_network(
             graph,
             weights,
             checkpoint.transformer,
@@ -179,6 +195,12 @@ def _write_components(
             latent_height,
             latent_width,
             text_length,
+            quant,
+        ),
+        None
+        if quantization == "none"
+        else lambda weights: transformer_quantization(
+            weights, checkpoint.transformer, quantization
         ),
     )
     _write_component(
@@ -188,7 +210,7 @@ def _write_components(
         precision,
         verbose,
         checkpoint.root / "vae",
-        lambda graph, weights: build_vae_decoder_network(
+        lambda graph, weights, _quant: build_vae_decoder_network(
             graph,
             weights,
             checkpoint.vae,
@@ -207,7 +229,7 @@ def _write_components(
             precision,
             verbose,
             checkpoint.root / "vae",
-            lambda graph, weights: build_vae_decoder_network(
+            lambda graph, weights, _quant: build_vae_decoder_network(
                 graph,
                 weights,
                 checkpoint.vae,
@@ -236,8 +258,11 @@ def build(request, writer) -> None:
         raise NotImplementedError("cogvideo does not support tensor parallelism")
     if request.context_parallel_size != 1:
         raise NotImplementedError("cogvideo does not support context parallelism")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(f"cogvideo does not support quantization={request.quantization}")
+    quantization = "none" if request.quantization is None else request.quantization
+    if quantization not in QUANTIZATIONS:
+        raise NotImplementedError(
+            f"cogvideo supports quantization none or fp8, not {request.quantization}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("cogvideo does not support fp32_layers")
     if request.mtp_seq_len is not None:
@@ -323,5 +348,13 @@ def build(request, writer) -> None:
     writer.add_json("runtime.json", runtime_cfg)
     writer.add_bytes("tokenizer.json", tokenizer)
     _write_components(
-        writer, checkpoint, request.precision, request.verbose, height, width, num_frames, text_length
+        writer,
+        checkpoint,
+        request.precision,
+        request.verbose,
+        height,
+        width,
+        num_frames,
+        text_length,
+        quantization,
     )
