@@ -17,10 +17,15 @@ from tools.e2e_evidence import record_evidence
 from .reference import gaussian, generate
 
 FAMILY = "kandinsky3"
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests" / "kandinsky-3.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+# One manifest per build variant; all of them pin the same checkpoint revision.
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+MANIFEST_OF = {case["name"]: manifest for manifest in MANIFESTS for case in manifest["testcases"]}
+CASES = {case["name"]: case for manifest in MANIFESTS for case in manifest["testcases"]}
+MANIFEST = MANIFESTS[0]
+assert len({(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS}) == 1
 FAMILY_PATH = Path(__file__).resolve().parents[1]
 
 
@@ -61,10 +66,13 @@ def pytest_generate_tests(metafunc):
     selected = [
         name
         for name in CASES
-        if (not model_filters or model_filters.intersection((FAMILY, MANIFEST["name"], name)))
+        if (
+            not model_filters
+            or model_filters.intersection((FAMILY, MANIFEST_OF[name]["name"], name))
+        )
         and (not case_filters or name in case_filters)
     ]
-    family_aliases = {FAMILY, MANIFEST["name"], *CASES}
+    family_aliases = {FAMILY, *(manifest["name"] for manifest in MANIFESTS), *CASES}
     only_family_paths = bool(config.args) and all(
         Path(path.split("::", 1)[0]).resolve().is_relative_to(FAMILY_PATH) for path in config.args
     )
@@ -121,8 +129,13 @@ def _check_bundle_tokenizer(bundle, directory):
         assert actual["attention_mask"] == expected["attention_mask"][index]
 
 
-@pytest.fixture(scope="module")
-def built_model(tmp_path_factory):
+_BUNDLES = {}
+
+
+def _built_model(manifest, tmp_path_factory):
+    """Build each manifest's bundle once per session."""
+    if manifest["name"] in _BUNDLES:
+        return _BUNDLES[manifest["name"]]
     from huggingface_hub import snapshot_download
 
     directory = Path(
@@ -140,23 +153,25 @@ def built_model(tmp_path_factory):
             ],
         )
     )
-    size = MANIFEST["image_height"]
-    bundle = tmp_path_factory.mktemp("kandinsky3") / MANIFEST["bundle"]
+    size = manifest["image_height"]
+    bundle = tmp_path_factory.mktemp("kandinsky3") / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=directory,
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
+            max_sequence_length=manifest["max_sequence_length"],
             image_height=size,
-            image_width=MANIFEST["image_width"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            image_width=manifest["image_width"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     _check_bundle_tokenizer(bundle, directory)
-    return directory, bundle, size
+    _BUNDLES[manifest["name"]] = directory, bundle, size
+    return _BUNDLES[manifest["name"]]
 
 
 def test_reference_e2e(case_name, request, tmp_path):
@@ -166,8 +181,9 @@ def test_reference_e2e(case_name, request, tmp_path):
 
     if case_name is None:
         _require_another_selected_case(request)
-    directory, bundle, size = request.getfixturevalue("built_model")
     case = CASES[case_name]
+    manifest = MANIFEST_OF[case_name]
+    directory, bundle, size = _built_model(manifest, request.getfixturevalue("tmp_path_factory"))
     native = tmp_path / "native.png"
     reference = tmp_path / "reference.png"
     prompt_file = tmp_path / "prompt.txt"
@@ -212,7 +228,7 @@ def test_reference_e2e(case_name, request, tmp_path):
             "width": size,
         },
     )
-    record_evidence("checkpoint", {"hf_id": MANIFEST["hf_id"], "revision": MANIFEST["hf_revision"]})
+    record_evidence("checkpoint", {"hf_id": manifest["hf_id"], "revision": manifest["hf_revision"]})
     subprocess.run(command, check=True, capture_output=True, text=True, timeout=1800)
     try:
         expected = generate(directory, prompt, size, case, initial_latents)

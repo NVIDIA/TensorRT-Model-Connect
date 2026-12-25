@@ -3,6 +3,8 @@
 
 import pytest
 
+from tools.variant_coverage import covers_variant
+
 
 def test_text_graph_zeroes_padded_queries():
     torch = pytest.importorskip("torch")
@@ -170,3 +172,142 @@ def test_scheduler_rejects_settings_outside_the_checkpoint(monkeypatch, tmp_path
     config[setting] = value
     with pytest.raises(ValueError, match=f"Unsupported Kandinsky 3 DDPM setting: {setting}"):
         _scheduler(tmp_path)
+
+
+def _tiny_unet():
+    import torch
+    from diffusers import Kandinsky3UNet
+
+    torch.manual_seed(3)
+    return Kandinsky3UNet(
+        in_channels=4,
+        time_embedding_dim=32,
+        groups=4,
+        attention_head_dim=8,
+        layers_per_block=2,
+        block_out_channels=(16, 32),
+        cross_attention_dim=32,
+        encoder_hid_dim=4096,
+    ).eval()
+
+
+def _tiny_movq():
+    import torch
+    from diffusers import VQModel
+
+    torch.manual_seed(4)
+    return VQModel(
+        in_channels=3,
+        out_channels=3,
+        down_block_types=("DownEncoderBlock2D", "AttnDownEncoderBlock2D"),
+        up_block_types=("AttnUpDecoderBlock2D", "UpDecoderBlock2D"),
+        block_out_channels=(32, 64),
+        layers_per_block=1,
+        latent_channels=4,
+        norm_num_groups=8,
+        vq_embed_dim=4,
+        num_vq_embeddings=16,
+        norm_type="spatial",
+    ).eval()
+
+
+def _run_plan(plan, tensors, output, shape):
+    import tensorrt as trt
+    import torch
+
+    engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+    result = torch.empty(shape, dtype=torch.float32, device="cuda")
+    for name, value in tensors.items():
+        if -1 in tuple(engine.get_tensor_shape(name)):
+            context.set_input_shape(name, tuple(value.shape))
+        context.set_tensor_address(name, value.data_ptr())
+    context.set_tensor_address(output, result.data_ptr())
+    assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    return result.cpu().numpy()
+
+
+def _tiny_engine_errors(dtype, tmp_path):
+    """Largest absolute UNet and MoVQ errors of tiny engines against the PyTorch FP32 graphs."""
+    from types import SimpleNamespace
+
+    import numpy as np
+    import torch
+
+    from families.kandinsky3.graphs import Decoder, Denoiser
+    from families.kandinsky3.model import _compile
+
+    saved = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+    try:
+        generator = torch.Generator().manual_seed(5)
+        latents = torch.randn((1, 4, 16, 16), generator=generator)
+        timestep = torch.tensor([321], dtype=torch.int32)
+        context = torch.randn((1, 7, 4096), generator=generator)
+        mask = torch.ones((1, 7), dtype=torch.int32)
+        mask[:, 5:] = 0
+        with torch.inference_mode():
+            expected = Denoiser(_tiny_unet())(latents, timestep, context, mask).numpy()
+            expected_image = Decoder(_tiny_movq())(latents).numpy()
+        sections = {}
+        writer = SimpleNamespace(
+            add_bytes=lambda name, data: sections.__setitem__(name, bytes(data))
+        )
+        _compile(
+            writer,
+            "unet.plan",
+            Denoiser(_tiny_unet(), dtype),
+            (latents, timestep, torch.zeros((1, 32, 4096)), torch.ones((1, 32), dtype=torch.int32)),
+            ["latents", "timestep", "context", "attention_mask"],
+            "epsilon",
+            False,
+            dynamic_context=True,
+        )
+        _compile(
+            writer,
+            "movq.plan",
+            Decoder(_tiny_movq(), dtype),
+            (latents,),
+            ["latents"],
+            "image",
+            False,
+        )
+        prediction = _run_plan(
+            sections["unet.plan"],
+            {
+                "latents": latents.cuda(),
+                "timestep": timestep.cuda(),
+                "context": context.cuda(),
+                "attention_mask": mask.cuda(),
+            },
+            "epsilon",
+            expected.shape,
+        )
+        image = _run_plan(
+            sections["movq.plan"], {"latents": latents.cuda()}, "image", expected_image.shape
+        )
+    finally:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved
+    assert np.isfinite(prediction).all() and np.isfinite(image).all()
+    return float(np.abs(prediction - expected).max()), float(np.abs(image - expected_image).max())
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@covers_variant(precision="fp32")
+def test_tiny_fp32_engines_match_pytorch(tmp_path):
+    import torch
+
+    prediction, image = _tiny_engine_errors(torch.float32, tmp_path)
+    assert prediction < 1e-3 and image < 1e-3
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@covers_variant(precision="fp16")
+def test_tiny_fp16_engines_stay_close_to_pytorch_fp32(tmp_path):
+    import torch
+
+    prediction, image = _tiny_engine_errors(torch.float16, tmp_path)
+    assert prediction < 6e-2 and image < 6e-2
