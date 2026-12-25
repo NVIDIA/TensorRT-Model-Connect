@@ -1,0 +1,34 @@
+{
+  "name": "hrm-text-1b-fp8",
+  "hf_id": "sapientinc/HRM-Text-1B",
+  "hf_revision": "22097cbcecdd1301afe30a19a3ee61b96a9863e5",
+  "bundle": "hrm-text-1b-fp8.bundle",
+  "family": "hrm_text",
+  "task": "text_generation",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "hrm-text-1b-fp8-prefix-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 8,
+      "prompts": [
+        "<|im_start|><|object_ref_start|>Color of grass: green\nColor of sky: blue\nColor of snow:<|im_end|>",
+        "<|im_start|><|quad_end|><|object_ref_end|>What is 2 + 3?<|im_end|>",
+        "<|im_start|><|object_ref_start|>The capital of France is<|im_end|>"
+      ],
+      "near_tie_logit_tolerance": 1.0,
+      "teacher_forced": {
+        "prompts": [
+          "<|im_start|><|quad_end|><|object_ref_end|>A baker makes 24 rolls in the morning and 3 times as many in the afternoon. She sells 70 rolls and gives 5 to a neighbor. How many rolls are left?<|im_end|>",
+          "<|im_start|><|quad_start|>The city council voted on Tuesday to extend the late-night bus service for another year, citing a rise in riders who work evening shifts at the hospital and the port.<|im_end|>"
+        ],
+        "tokens": 48,
+        "kl_mean_max": 0.02
+      }
+    }
+  ]
+}
