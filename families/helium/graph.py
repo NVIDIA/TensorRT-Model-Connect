@@ -56,10 +56,12 @@ class _Network:
         return layer.get_output(0)
 
     def linear(self, tensor, weight, *, output_dtype=None):
-        lhs = self.cast(tensor, trt.float32)
-        rhs = self.cast(self.constant(weight), trt.float32)
+        """One BF16 GEMM on the checkpoint's BF16 weight; the kernel accumulates in FP32."""
         result = self.network.add_matrix_multiply(
-            lhs, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.TRANSPOSE
+            self.cast(tensor, trt.bfloat16),
+            trt.MatrixOperation.NONE,
+            self.constant(weight),
+            trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
         return self.cast(result, self.dtype if output_dtype is None else output_dtype)
 
@@ -91,7 +93,12 @@ class _Network:
         return self.mul(self.mul(gate, sigmoid), self.cast(up, trt.float32))
 
     def logits(self, tensor, weight):
-        return self.linear(tensor, weight, output_dtype=trt.float32)
+        """The language head stays an FP32 GEMM: BF16 logits would flip near-tied tokens."""
+        lhs = self.cast(tensor, trt.float32)
+        rhs = self.cast(self.constant(weight), trt.float32)
+        return self.network.add_matrix_multiply(
+            lhs, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
 
 
 def _rows_to_heads(net: _Network, tensor: trt.ITensor, heads: int, head_dim: int) -> trt.ITensor:
@@ -298,7 +305,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
-    settings.builder_optimization_level = 1
+    settings.builder_optimization_level = 3
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     settings.clear_flag(trt.BuilderFlag.TF32)
     net = _Network(network)
