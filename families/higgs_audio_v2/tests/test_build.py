@@ -29,3 +29,25 @@ def test_text_profile_is_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="512-token"):
         build(request, None)
+
+
+@pytest.mark.parametrize(
+    ("precision", "quantization", "error", "match"),
+    [
+        ("bf16", None, ValueError, "fp16 or fp32"),
+        ("fp16", "fp8", NotImplementedError, "quantization"),
+    ],
+)
+def test_unsupported_precision_and_quantization_are_rejected(
+    tmp_path, precision, quantization, error, match
+):
+    request = BuildRequest(
+        tmp_path,
+        tmp_path / "audio.bundle",
+        "higgs_audio_v2",
+        "audio_generation",
+        precision,
+        quantization=quantization,
+    )
+    with pytest.raises(error, match=match):
+        build(request, None)

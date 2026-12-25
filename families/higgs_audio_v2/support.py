@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("HiggsAudioV2ForConditionalGeneration",),
     tasks=("audio_generation",),
     default_task="audio_generation",
-    default_precision="fp32",
+    default_precision="fp16",
 )

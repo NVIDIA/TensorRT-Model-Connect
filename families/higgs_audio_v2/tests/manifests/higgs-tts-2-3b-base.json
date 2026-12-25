@@ -29,6 +29,26 @@
       "exact_tokens": true,
       "waveform_atol": 5e-05,
       "waveform_rtol": 5e-05
+    },
+    {
+      "name": "higgs-tts-2-3b-base-fp16",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "precision": "fp16",
+      "prompts": [
+        "Hello, this is a test.",
+        "The sun is shining.",
+        "Good morning.",
+        "Hello, this is a test."
+      ],
+      "max_new_tokens": 32,
+      "ras_win_len": null,
+      "ras_win_max_num_repeat": null,
+      "exact_tokens": false,
+      "teacher_forced_kl_mean": 0.0005,
+      "teacher_forced_top1_min": 0.95,
+      "waveform_atol": 0.0,
+      "waveform_rtol": 0.0
     }
   ]
 }

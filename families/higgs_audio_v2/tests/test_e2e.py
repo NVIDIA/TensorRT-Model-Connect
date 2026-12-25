@@ -49,8 +49,11 @@ def checkpoint(tmp_path):
         )
     )
     primary = Path(os.environ.get("TRTMC_HIGGS_AUDIO_V2_MODEL_DIR") or pinned)
-    assets = sorted(source for source in pinned.iterdir()
-                    if source.is_file() and source.suffix in {".json", ".jinja", ".safetensors"})
+    assets = sorted(
+        source
+        for source in pinned.iterdir()
+        if source.is_file() and source.suffix in {".json", ".jinja", ".safetensors"}
+    )
     for expected in assets:
         selected = primary / expected.name
         assert selected.is_file(), f"Higgs checkpoint is missing {selected.name}"
@@ -116,7 +119,7 @@ def check_inputs(root, native_build, tmp_path):
         assert actual["decoded"][i] == tokenizer.decode(ids[i], skip_special_tokens=True)
 
 
-def reference(root, case):
+def reference(root, case, with_logits=False):
     import torch
     from torch.nn.attention import sdpa_kernel, SDPBackend
     from safetensors.numpy import load_file
@@ -186,6 +189,7 @@ def reference(root, case):
                 ras_win_len=case["ras_win_len"],
                 ras_win_max_num_repeat=case["ras_win_max_num_repeat"],
                 return_dict_in_generate=True,
+                output_logits=with_logits,
             )
             raw = output.audio_sequences
             wave = processor.batch_decode(raw)[0].numpy().astype(np.float32)
@@ -201,9 +205,18 @@ def reference(root, case):
                 .numpy()
             )
             assert wave.shape == (codes.shape[1] * 960,)
-            results.append(
-                dict(samples=wave, codes=codes.reshape(-1).tolist(), frames=codes.shape[1])
-            )
+            result = dict(samples=wave, codes=codes.reshape(-1).tolist(), frames=codes.shape[1])
+            if with_logits:
+                result.update(
+                    prompt_ids=inputs["input_ids"][0].tolist(),
+                    steps=output.audio_sequences[0].cpu().numpy().tolist(),
+                    logits=torch.stack([step[0] for step in output.logits])
+                    .reshape(len(output.logits), 8, 1026)
+                    .float()
+                    .cpu()
+                    .numpy(),
+                )
+            results.append(result)
     del model, codec, processor, inputs, output, raw, sequence, codes
     gc.collect()
     torch.cuda.empty_cache()
@@ -212,10 +225,12 @@ def reference(root, case):
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.higgs_audio_v2.tests.math_check import check_stages
+    from families.higgs_audio_v2.tests.teacher_forced import compare, decoder_logits, read_section
     import soundfile as sf
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
-    assert case["reference_precision"] == "fp32" and case["exact_tokens"]
+    assert case["reference_precision"] == "fp32"
+    exact = case["exact_tokens"]
     assert MANIFEST["hf_dependencies"] == [
         dict(
             repo_id="bosonai/higgs-audio-v2-tokenizer",
@@ -225,7 +240,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_stages()
     root, runtime = checkpoint(tmp_path), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "higgs_audio_v2_e2e", "higgs_audio_v2_tokenizer"]
+    helper_build = [
+        "cmake",
+        "--build",
+        str(native_build),
+        "--target",
+        "higgs_audio_v2_e2e",
+        "higgs_audio_v2_tokenizer",
+    ]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
@@ -237,7 +259,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
     )
     with evidence_stage("reference"):
-        expected = reference(root, case)
+        expected = reference(root, case, with_logits=not exact)
     assert expected[0]["codes"] == expected[-1]["codes"]
     np.testing.assert_array_equal(expected[0]["samples"], expected[-1]["samples"])
     assert expected[0]["codes"] != expected[1]["codes"]
@@ -253,7 +275,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 bundle,
                 MANIFEST["family"],
                 MANIFEST["task"],
-                MANIFEST["precision"],
+                case.get("precision", MANIFEST["precision"]),
                 tensor_parallel_size=MANIFEST["tensor_parallel_size"],
                 max_sequence_length=MANIFEST["max_sequence_length"],
             )
@@ -278,12 +300,31 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert len(actual) == len(expected) == len(case["prompts"])
     for output, ref in zip(actual, expected, strict=True):
         assert output["sample_rate"] == 24000 and output["channels"] == 1
+        wave = np.fromfile(tmp_path / output["file"], np.float32)
+        if not exact:
+            # Greedy speech codes of a 16-bit or quantized decoder drift from the float32 codes:
+            # check the native audio is complete and gate the decoder on teacher-forced logits.
+            assert 1 <= output["frames"] <= case["max_new_tokens"]
+            assert output["samples"] == output["frames"] * 960 == wave.size
+            assert np.isfinite(wave).all() and np.abs(wave).max() > 0
+            continue
         assert output["codes"] == ref["codes"] and output["frames"] == ref["frames"]
         assert output["samples"] == len(ref["samples"])
-        wave = np.fromfile(tmp_path / output["file"], np.float32)
         np.testing.assert_allclose(
             wave, ref["samples"], atol=case["waveform_atol"], rtol=case["waveform_rtol"]
         )
+    if not exact:
+        with evidence_stage("teacher_forced"):
+            plan = read_section(bundle, "decoder.plan")
+            scores = []
+            for ref in expected:
+                logits = decoder_logits(plan, ref["prompt_ids"], ref["steps"])
+                scores.append(compare(ref["logits"], logits, ref["steps"]))
+            kl = float(np.mean([score["kl_mean"] for score in scores]))
+            top1 = float(np.mean([score["top1"] for score in scores]))
+            record_evidence("teacher_forced", dict(scores=scores, kl_mean=kl, top1=top1))
+        assert kl <= case["teacher_forced_kl_mean"], {"teacher_forced_kl_mean": kl}
+        assert top1 >= case["teacher_forced_top1_min"], {"teacher_forced_top1": top1}
     np.testing.assert_array_equal(
         np.fromfile(tmp_path / actual[0]["file"], np.float32),
         np.fromfile(tmp_path / actual[-1]["file"], np.float32),
@@ -305,12 +346,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         ]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         wave, rate = sf.read(destination, dtype="float32")
-        assert rate == 24000 and wave.shape == expected[0]["samples"].shape
+        target = (
+            expected[0]["samples"]
+            if exact
+            else np.fromfile(tmp_path / actual[0]["file"], np.float32)
+        )
+        assert rate == 24000 and wave.shape == target.shape
         np.testing.assert_allclose(
-            wave,
-            expected[0]["samples"],
-            atol=case["waveform_atol"] + 1 / 32768,
-            rtol=case["waveform_rtol"],
+            wave, target, atol=case["waveform_atol"] + 1 / 32768, rtol=case["waveform_rtol"]
         )
         record_evidence("commands", dict(argv=command))
     record_evidence("native", actual)

@@ -5,11 +5,15 @@
 import numpy as np
 import tensorrt as trt
 
+# NumPy storage of each TensorRT build dtype of the decoder.
+_NUMPY = {trt.float32: np.float32, trt.float16: np.float16}
+
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, dtype=trt.float32):
         self.n = network
         self.w = weights
+        self.dtype = dtype
         self.storage = []
 
     def weight(self, name):
@@ -29,9 +33,22 @@ class Graph:
         self.storage.append(value)
         return self.n.add_constant(value.shape, value).get_output(0)
 
+    def typed(self, value, dtype=None):
+        """A constant in the decoder build dtype (or ``dtype``)."""
+        return self.constant(value, _NUMPY[self.dtype if dtype is None else dtype])
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
+
+    def low(self, x):
+        """``x`` in the build dtype of the decoder GEMMs."""
+        return self.cast(x, self.dtype)
+
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            y = self.typed(np.full((1,) * len(x.shape), y, dtype=np.float32), x.dtype)
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -80,7 +97,7 @@ class Graph:
 
     def linear(self, x, name, bias=True):
         weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+        w = self.typed(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape), x.dtype)
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
