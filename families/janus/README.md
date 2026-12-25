@@ -3,7 +3,7 @@
 This family implements the understanding vision path of
 `deepseek-community/Janus-Pro-1B` at revision
 `1655280bb75959cc1cb85529a2a8b26e7016072e` as `image_to_spatial_features`
-in FP32 on one GPU. It includes the complete 24-layer vision encoder, final
+on one GPU, in fp16 by default (`--precision fp32` keeps the FP32 engine). It includes the complete 24-layer vision encoder, final
 LayerNorm, and two-layer language-space aligner. No class token is inserted.
 
 The native runtime accepts contiguous float32 RGB HWC images in `[0,1]`.
@@ -14,12 +14,15 @@ The result is one `image_features` map with shape `2048 x 24 x 24`, stride 16,
 and the exact resize/padding transform from source image edges.
 
 The E2E test compares three non-square images against the independent
-Transformers 5.2 FP32 `JanusModel.get_image_features` result at
-`atol=0.003`, `rtol=0.0001`, after converting its aligned patch rows to CHW.
+Transformers 5.2 FP32 `JanusModel.get_image_features` result, after
+converting its aligned patch rows to CHW: the FP32 case at `atol=0.003`,
+`rtol=0.0001`, the fp16 case by the relative L2 error (at most 0.08) and the cosine (at
+least 0.995) of each map (`manifests/janus-pro-1b-fp16.json`; measured 0.013
+to 0.029 and 0.9996 to 0.9999 on B200 and B300).
 A separate native preprocessing test covers both orientations, square input,
 tie rounding, and the minimum-side rule against the Pillow processor.
-Chat, language generation, VQ image generation, and other precisions are
-outside this image-feature Task slice.
+Chat, language generation and VQ image generation are outside this
+image-feature Task slice.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
@@ -34,3 +37,28 @@ pinned checkpoint must be locally cached.
 The resizer limits the source and each intermediate image to 32 Mi pixels.
 Bundles record the decoded pixel limit and a 512 MiB decoder allocation budget
 so the CLI can enforce those bounds while loading an encoded image.
+
+## Precision
+
+The engine builds in fp16 by default; `--precision fp32` builds the previous
+FP32 engine (TF32 off). In fp16 the weights, GEMMs, attention and activations
+are fp16, the layer norms take fp32 statistics, and the engine input (pixels)
+and output (`image_features`) stay fp32, so the runtime and bundle layout are
+unchanged.
+
+One 384 x 384 image, TensorRT 11.5, engine time per image including the host
+synchronization (medians of 7 rounds):
+
+| GPU | FP32 | fp16 | Speedup | Plan FP32 / fp16 |
+|---|---|---|---|---|
+| B200 | 10.62 ms | 1.20 ms | 8.9x | 1184 / 596 MiB |
+| B300 | 9.58 ms | 1.29 ms | 7.4x | 1184 / 599 MiB |
+
+On 48 held-out COCO validation images, against the FP32 Transformers vision
+tower and aligner, the fp16 features have a mean relative L2 error of 2.9% to
+3.6% (largest 9.5%; the Transformers fp16 tower itself has 1.2%, largest
+2.8%). Fed to the FP32 Janus language model with eight question styles (965
+teacher-forced answer positions), they give a mean KL divergence of 0.00003 to
+0.00004 and 99.6% top-1 agreement with the FP32 features, and the same greedy
+answer (24 tokens) for 44 to 45 of 48 images. No non-finite value occurred
+there or for noise, black, white and strongly letterboxed inputs.

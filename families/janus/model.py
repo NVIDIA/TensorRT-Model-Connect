@@ -93,7 +93,17 @@ def resolve(root):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+WORK_TYPES = {"fp32": (np.float32, trt.float32), "fp16": (np.float16, trt.float16)}
+
+
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    """The vision tower and aligner engine.
+
+    In fp16 the weights, GEMMs, attention and activations are fp16; the layer
+    norms take fp32 statistics, and the engine input and output stay fp32.
+    fp32 keeps the previous graph (TF32 off).
+    """
+    dtype, work = WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -106,17 +116,25 @@ def build_engine(weights, cfg, *, verbose=False):
     grid, head_dim = size // patch, width // heads
     length = grid * grid
 
+    def cast(source, target):
+        if source.dtype == target:
+            return source
+        return network.add_cast(source, target).get_output(0)
+
     def norm(source, prefix):
-        return g.add_layer_norm(
+        normalized = g.add_layer_norm(
             network,
-            source,
+            cast(source, trt.float32),
             weights[prefix + ".weight"],
             weights[prefix + ".bias"],
             cfg["layer_norm_eps"],
         )
+        return cast(normalized, work)
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype=dtype
+        )
 
     def shuffle(source, shape, transpose=None):
         layer = network.add_shuffle(source)
@@ -131,16 +149,21 @@ def build_engine(weights, cfg, *, verbose=False):
         raise ValueError("janus patch weights disagree with checkpoint metadata")
     embedded = g.add_conv2d(
         network,
-        pixels,
+        cast(pixels, work),
         kernel,
         weights["vision_model.embeddings.patch_embedding.bias"],
         stride=(patch, patch),
+        dtype=dtype,
     )
     hidden = shuffle(embedded, (1, width, length), (0, 2, 1))
     positions = weights["vision_model.embeddings.position_embedding.weight"]
     if positions.shape != (length, width):
         raise ValueError("janus learned positions disagree with the image grid")
-    hidden = g.add_sum(network, hidden, g.add_constant(network, (1, length, width), positions))
+    hidden = g.add_sum(
+        network,
+        hidden,
+        g.add_constant(network, (1, length, width), positions, dtype=dtype),
+    )
     depth = {int(k.split(".")[3]) for k in weights if k.startswith("vision_model.encoder.layers.")}
     if depth != set(range(cfg["num_hidden_layers"])):
         raise ValueError("janus encoder depth disagrees with checkpoint")
@@ -155,30 +178,10 @@ def build_engine(weights, cfg, *, verbose=False):
             )
             for name in ("q", "k", "v")
         ]
-        # A common key offset adds the same constant to all scores for a query.
-        key_mean = network.add_reduce(k, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
-        k = network.add_elementwise(k, key_mean, trt.ElementWiseOperation.SUB).get_output(0)
-        scores = network.add_matrix_multiply(
-            q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
-        scores = network.add_elementwise(
-            scores,
-            g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)),
-            trt.ElementWiseOperation.PROD,
-        ).get_output(0)
-        probability = network.add_softmax(scores)
-        probability.axes = 1 << 3
-        # Restore the value mean after the weighted sum, since probabilities sum to one.
-        value_mean = network.add_reduce(v, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
-        centered_values = network.add_elementwise(
-            v, value_mean, trt.ElementWiseOperation.SUB
-        ).get_output(0)
-        context = network.add_matrix_multiply(
-            probability.get_output(0), trt.MatrixOperation.NONE, centered_values, trt.MatrixOperation.NONE
-        ).get_output(0)
-        context = network.add_elementwise(
-            context, value_mean, trt.ElementWiseOperation.SUM
-        ).get_output(0)
+        if precision == "fp32":
+            context = _centered_attention(network, q, k, v, head_dim)
+        else:
+            context = _attention(network, q, k, v, head_dim, dtype)
         context = shuffle(context, (1, heads, length, head_dim), (0, 2, 1, 3))
         hidden = g.add_sum(
             network,
@@ -188,17 +191,21 @@ def build_engine(weights, cfg, *, verbose=False):
         inner = linear(norm(hidden, prefix + ".layer_norm2"), prefix + ".mlp.fc1")
         if inner.shape[-1] != int(width * cfg["mlp_ratio"]):
             raise ValueError("janus MLP expansion disagrees with metadata")
-        hidden = g.add_sum(network, hidden, linear(g.add_gelu(network, inner), prefix + ".mlp.fc2"))
+        hidden = g.add_sum(
+            network, hidden, linear(g.add_gelu(network, inner, dtype), prefix + ".mlp.fc2")
+        )
     hidden = norm(hidden, "vision_model.post_layernorm")
     hidden = linear(hidden, "aligner.fc1")
     layers = {int(k.split(".")[2]) for k in weights if k.startswith("aligner.hidden_layers.")}
     if layers != set(range(cfg["depth"] - 1)):
         raise ValueError("janus aligner depth disagrees with checkpoint")
     for index in range(cfg["depth"] - 1):
-        hidden = linear(g.add_gelu(network, hidden), f"aligner.hidden_layers.{index}")
+        hidden = linear(g.add_gelu(network, hidden, dtype), f"aligner.hidden_layers.{index}")
     if tuple(hidden.shape) != (1, length, cfg["projection_dim"]):
         raise ValueError("janus aligned features disagree with projection metadata")
-    output = shuffle(hidden, (1, grid, grid, cfg["projection_dim"]), (0, 3, 1, 2))
+    output = cast(
+        shuffle(hidden, (1, grid, grid, cfg["projection_dim"]), (0, 3, 1, 2)), trt.float32
+    )
     output.name = "image_features"
     network.mark_output(output)
     plan = builder.build_serialized_network(network, settings)
@@ -207,11 +214,58 @@ def build_engine(weights, cfg, *, verbose=False):
     return bytes(plan)
 
 
+def _attention(network, q, k, v, head_dim, dtype):
+    """Plain scaled dot-product attention in the work precision (fused by TensorRT)."""
+    scores = network.add_matrix_multiply(
+        q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
+    ).get_output(0)
+    scores = network.add_elementwise(
+        scores,
+        g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5), dtype=dtype),
+        trt.ElementWiseOperation.PROD,
+    ).get_output(0)
+    probability = network.add_softmax(scores)
+    probability.axes = 1 << 3
+    return network.add_matrix_multiply(
+        probability.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+    ).get_output(0)
+
+
+def _centered_attention(network, q, k, v, head_dim):
+    """FP32 attention with centered keys and values, which lowers its rounding error."""
+    # A common key offset adds the same constant to all scores for a query.
+    key_mean = network.add_reduce(k, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
+    k = network.add_elementwise(k, key_mean, trt.ElementWiseOperation.SUB).get_output(0)
+    scores = network.add_matrix_multiply(
+        q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
+    ).get_output(0)
+    scores = network.add_elementwise(
+        scores,
+        g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)),
+        trt.ElementWiseOperation.PROD,
+    ).get_output(0)
+    probability = network.add_softmax(scores)
+    probability.axes = 1 << 3
+    # Restore the value mean after the weighted sum, since probabilities sum to one.
+    value_mean = network.add_reduce(v, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
+    centered_values = network.add_elementwise(
+        v, value_mean, trt.ElementWiseOperation.SUB
+    ).get_output(0)
+    context = network.add_matrix_multiply(
+        probability.get_output(0),
+        trt.MatrixOperation.NONE,
+        centered_values,
+        trt.MatrixOperation.NONE,
+    ).get_output(0)
+    return network.add_elementwise(context, value_mean, trt.ElementWiseOperation.SUM).get_output(0)
+
+
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("janus supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("janus supports unquantized fp32")
+    precision = str(request.precision).lower()
+    if precision not in WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("janus supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -244,7 +298,9 @@ def build(request, writer):
     if not weights:
         raise ValueError("janus checkpoint has no understanding vision weights")
     writer.set_header(family="janus", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan", build_engine(weights, cfg, verbose=request.verbose, precision=precision)
+    )
     writer.add_json("runtime.json", runtime)
     # Match kMaxResizePixels in runtime/image_preprocess.cpp before decoding.
     writer.add_json(

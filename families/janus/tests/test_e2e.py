@@ -16,18 +16,46 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "janus"
 TASKS = frozenset({"image_to_spatial_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/janus-pro-1b.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+# Every manifest pins the same checkpoint; the fp32 manifest names it.
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "janus-pro-1b-image-features")
+assert all(
+    (m["hf_id"], m["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+    for m in MANIFESTS
+)
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def _check_features(values, features, case):
+    """FP32 cases match elementwise; reduced-precision cases bound the relative error."""
+    if "max_relative_error" not in case:
+        np.testing.assert_allclose(values, features, atol=0.003, rtol=0.0001)
+        return
+    difference = np.linalg.norm((values - features).astype(np.float64))
+    relative = difference / np.linalg.norm(features.astype(np.float64))
+    cosine = float(
+        np.dot(values.reshape(-1).astype(np.float64), features.reshape(-1).astype(np.float64))
+        / np.linalg.norm(values.astype(np.float64))
+        / np.linalg.norm(features.astype(np.float64))
+    )
+    record_evidence("metrics", {"relative_error": relative, "cosine": cosine})
+    assert relative <= case["max_relative_error"]
+    assert cosine >= case["min_cosine"]
+
+
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select janus with an explicit E2E selector")
+    manifest, case = CASES[case_name]
     import torch
     from PIL import Image
     from transformers import JanusModel, JanusImageProcessor
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_JANUS_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -37,15 +65,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         )
     binary, runtime = Path(os.environ["TRTMC_BINARY"]), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_janus.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=Path(model_dir),
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
     torch.set_num_threads(4)
@@ -73,7 +102,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(path),
             ],
@@ -105,7 +134,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             assert np.isfinite(values).all()
             record_evidence("native", values)
             record_evidence("reference", features)
-            np.testing.assert_allclose(values, features, atol=0.003, rtol=0.0001)
+            _check_features(values, features, case)
         transform = actual["source_to_processed"]
         resized = [
             max(round(side * (384 / max(source.shape[:2]))), 14) for side in source.shape[:2]
@@ -133,6 +162,6 @@ def _selected(config, case_name):
         cases.update(value.split(","))
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, CASES[case_name][0]["name"], case_name}))
         and (not cases or case_name in cases)
     )
