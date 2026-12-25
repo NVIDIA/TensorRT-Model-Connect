@@ -2,7 +2,8 @@
 
 This family builds the image path of `llava-hf/vip-llava-7b-hf` at revision
 `d060fe36b7e550f6884342432561ea6afaea8482` for
-`image_to_spatial_features`, FP32, batch one, and one GPU.
+`image_to_spatial_features`, batch one, and one GPU. Builds use FP16 by
+default; `--precision fp32` and `--precision bf16` also build.
 It implements CLIP patch/class/position embeddings, pre-normalization,
 QuickGELU vision blocks, the five feature taps, class-token removal,
 ordered channel concatenation, learned projector LayerNorm, and the
@@ -25,9 +26,45 @@ The direct test compares two generated images and a licensed vehicle photograph
 with the independent Transformers 5.2
 `VipLlavaModel.get_image_features` and the published processor at
 `atol=0.001`, `rtol=0.0001`. The CPU reference uses FP64 for the vision tower
-and projector to reduce rounding drift across hosts. CPU tests compare native
-preprocessing.
+and projector to reduce rounding drift across hosts. The FP16 case runs the
+same three images and must keep every feature map within 0.08 relative L2
+error (error norm over reference norm) and above 0.997 cosine similarity of
+the reference. CPU tests compare native preprocessing.
 The builder reads only vision/projector tensors from the indexed shards.
+
+## Precision
+
+In 16-bit builds the CLIP projections, the two attention products and the
+projector linears run in the build type with FP32 accumulation. The pixels,
+patch convolution, embeddings, residual stream, LayerNorms, attention scaling
+and softmax, QuickGELU, the projector GELU and the features stay FP32; with a
+16-bit residual stream the features drift twice as far from the FP32 model.
+The bundle layout and native runtime are the same for every precision.
+
+TensorRT 11.5.0.63, batch one, one GPU, median of interleaved rounds:
+
+| GPU | Build | Image | Plan |
+|---|---|---|---|
+| B200 | FP32 | 13.03 ms | 1255 MiB |
+| B200 | FP16 (default) | 1.39 ms (9.4x) | 633 MiB |
+| B300 | FP32 | 11.49 ms | 1255 MiB |
+| B300 | FP16 (default) | 1.28 ms (9.0x) | 633 MiB |
+
+Quality against Transformers FP32 on 48 COCO 2017 validation images
+(center crop to 336) plus noise, black and white images. Relative L2 is the
+feature-map error norm over the reference norm; Transformers FP16 itself is
+at 0.048 mean.
+
+| Build | Relative L2 mean / max | Cosine min | Non-finite |
+|---|---|---|---|
+| FP32 | 0.0000 / 0.0002 | 1.0000 | 0 |
+| FP16 | 0.050 / 0.099 | 0.9951 | 0 |
+| BF16 | 0.085 / 0.137 | 0.9906 | 0 |
+| FP16 with a 16-bit residual stream (not used) | 0.089 / 0.151 | 0.9886 | 0 |
+
+B200 and B300 give the same numbers to the digits shown (BF16 measured on B300).
+
+FP16 is the default; BF16 has 1.7 times the FP16 error.
 
 After configuring the repository's native build, build the VIP-LLaVA plugin
 before running the checkpoint test.

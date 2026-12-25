@@ -89,7 +89,19 @@ def resolve(root):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
+
+
+def build_engine(weights, cfg, *, verbose=False, dtype=trt.float32):
+    """The image-feature plan with ``dtype`` matrix products.
+
+    The projections and the two attention products run in ``dtype`` (fp32
+    accumulation). Everything else stays fp32 in every precision: pixels,
+    patch convolution, embeddings, the residual stream, layer norms, attention
+    scaling and softmax, QuickGELU, the exact GELU and the features. With an
+    fp16 residual stream the features drift twice as far from the fp32 model.
+    """
+    stream, attention = trt.float32, dtype
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -112,9 +124,14 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias")
+        output = g.add_linear(
+            network,
+            g.add_cast(network, source, dtype),
+            weights[prefix + ".weight"],
+            weights.get(prefix + ".bias"),
+            dtype=dtype,
         )
+        return g.add_cast(network, output, stream)
 
     def shuffle(source, shape, transpose=None):
         layer = network.add_shuffle(source)
@@ -125,6 +142,9 @@ def build_engine(weights, cfg, *, verbose=False):
 
     def multiply(a, b):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
+
+    def scalar(value, kind):
+        return g.add_constant(network, (1,) * 3, np.asarray(value), kind)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
     kernel = np.ascontiguousarray(weights["vision_model.embeddings.patch_embedding.weight"])
@@ -144,7 +164,7 @@ def build_engine(weights, cfg, *, verbose=False):
     hidden = g.add_sum(
         network, combined.get_output(0), g.add_constant(network, (1, length, width), positions)
     )
-    hidden = norm(hidden, "vision_model.pre_layrnorm")
+    hidden = g.add_cast(network, norm(hidden, "vision_model.pre_layrnorm"), stream)
     depth = {int(k.split(".")[3]) for k in weights if k.startswith("vision_model.encoder.layers.")}
     if depth != set(range(cfg["num_hidden_layers"])):
         raise ValueError("vipllava encoder depth disagrees with checkpoint")
@@ -154,7 +174,7 @@ def build_engine(weights, cfg, *, verbose=False):
         source = norm(hidden, prefix + ".layer_norm1")
         q, k, v = [
             shuffle(
-                linear(source, prefix + f".self_attn.{name}_proj"),
+                g.add_cast(network, linear(source, prefix + f".self_attn.{name}_proj"), attention),
                 (1, length, heads, head_dim),
                 (0, 2, 1, 3),
             )
@@ -163,11 +183,17 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = multiply(scores, g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)))
+        scores = multiply(
+            g.add_cast(network, scores, trt.float32),
+            g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)),
+        )
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
         context = network.add_matrix_multiply(
-            probability.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+            g.add_cast(network, probability.get_output(0), attention),
+            trt.MatrixOperation.NONE,
+            v,
+            trt.MatrixOperation.NONE,
         ).get_output(0)
         context = shuffle(context, (1, heads, length, head_dim), (0, 2, 1, 3))
         hidden = g.add_sum(
@@ -176,7 +202,7 @@ def build_engine(weights, cfg, *, verbose=False):
             linear(shuffle(context, (1, length, width)), prefix + ".self_attn.out_proj"),
         )
         inner = linear(norm(hidden, prefix + ".layer_norm2"), prefix + ".mlp.fc1")
-        scaled = multiply(inner, g.add_constant(network, (1, 1, 1), np.asarray(1.702)))
+        scaled = multiply(inner, scalar(1.702, stream))
         gate = network.add_activation(scaled, trt.ActivationType.SIGMOID).get_output(0)
         hidden = g.add_sum(network, hidden, linear(multiply(inner, gate), prefix + ".mlp.fc2"))
         if index + 1 in cfg["tap_states"]:
@@ -199,7 +225,11 @@ def build_engine(weights, cfg, *, verbose=False):
     )
     if tuple(combined.shape) != (1, grid * grid, cfg["projection_dim"]):
         raise ValueError("vipllava projector disagrees with its language width")
-    output = shuffle(combined, (1, grid, grid, cfg["projection_dim"]), (0, 3, 1, 2))
+    output = shuffle(
+        g.add_cast(network, combined, trt.float32),
+        (1, grid, grid, cfg["projection_dim"]),
+        (0, 3, 1, 2),
+    )
     output.name = "image_features"
     network.mark_output(output)
     plan = builder.build_serialized_network(network, settings)
@@ -211,8 +241,10 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("vipllava supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("vipllava supports unquantized fp32")
+    if request.precision not in PRECISIONS:
+        raise NotImplementedError("vipllava supports fp32, fp16 and bf16")
+    if request.quantization not in (None, "none"):
+        raise NotImplementedError("vipllava does not support quantization")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -259,5 +291,13 @@ def build(request, writer):
                         stream.get_tensor(name).float().numpy()
                     )
     writer.set_header(family="vipllava", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(
+            weights,
+            cfg,
+            verbose=request.verbose,
+            dtype=PRECISIONS[request.precision],
+        ),
+    )
     writer.add_json("runtime.json", runtime)
