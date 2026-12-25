@@ -190,6 +190,7 @@ def test_lighton_ocr_native_e2e(case_name, tmp_path, request):
             bundle = artifacts / manifest["bundle"]
             build(BuildRequest(model_dir=checkpoint, output_path=bundle, family=manifest["family"],
                                task=manifest["task"], precision=manifest["precision"],
+                               quantization=manifest.get("quantization"),
                                max_sequence_length=manifest["max_sequence_length"],
                                tensor_parallel_size=manifest["tensor_parallel_size"]))
         _run([binary, "inspect", bundle], artifacts / "bundle-inspect.json", environment)
