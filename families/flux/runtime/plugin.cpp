@@ -7,6 +7,7 @@
 #include "families/flux/runtime/distributed_runtime.h"
 #include "families/flux/runtime/pipeline.h"
 #include "families/flux/runtime/plugin_helpers.h"
+#include "families/flux/runtime/profile_int.h"
 #include "trtmc/runtime/family_factory.h"
 
 #include <cstdint>
@@ -34,7 +35,7 @@ struct Parallel {
 
 Parallel parse_parallel(const nlohmann::json& json) {
     const auto mode = json.at("parallel_mode").get<std::string>();
-    const auto size = json.at("parallel_size").get<std::int32_t>();
+    const auto size = flux::profile_int(json.at("parallel_size"), "parallel_size");
     if (mode == "single") {
         if (size != 1)
             throw std::runtime_error("FLUX single runtime requires parallel_size=1");
@@ -56,8 +57,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     using namespace trtmc;
     const auto& data = flux_factory::require_section(context.reader, "runtime.json");
     const std::string runtime(data.begin(), data.end());
-    const auto document = nlohmann::json::parse(runtime);
+    const auto document = flux::parse_plan_runtime(runtime);
     const auto parallel = flux_factory::parse_parallel(document);
+    const flux::PlanSections plans(context.reader, document);
     flux_runtime::DistributedGroup group;
     if (parallel.distributed())
         group = flux_runtime::initialize_group(parallel.size);
@@ -74,12 +76,13 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         denoiser_options.distributed_owner = group.owner;
         distributed_options = &denoiser_options;
     }
-    auto parts = load_diffusion_parts(&context.backend, context.reader, runtime, options, denoiser,
-                                      distributed_options);
+    auto parts = load_diffusion_parts(&context.backend, context.reader, runtime, plans, options,
+                                      denoiser, distributed_options);
     const auto& batch = document.at("max_batch_size");
-    parts.config.max_batch_size.dit = batch.at("dit").get<std::int32_t>();
-    parts.config.max_batch_size.text_encoder = batch.at("text_encoder").get<std::int32_t>();
-    parts.config.max_batch_size.vae = batch.at("vae").get<std::int32_t>();
+    parts.config.max_batch_size.dit = flux::profile_int(batch.at("dit"), "dit");
+    parts.config.max_batch_size.text_encoder =
+        flux::profile_int(batch.at("text_encoder"), "text_encoder");
+    parts.config.max_batch_size.vae = flux::profile_int(batch.at("vae"), "vae");
     if (!parts.weights.valid || !parts.tokenizer || parts.text_encoders.empty())
         throw std::runtime_error("FLUX bundle is missing required runtime assets");
     std::vector<std::unique_ptr<ITrtModule>> text_encoders;
@@ -94,5 +97,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     return new FluxPipeline(std::move(text_encoders), std::move(parts.denoiser.module),
                             std::move(parts.vae.module), std::move(parts.config),
                             std::move(parts.weights), std::move(parts.tokenizer), std::move(clip),
-                            "", std::move(group.owner), rank, parallel.size);
+                            "", std::move(group.owner), rank, parallel.size,
+                            context.reader.info().task);
 }
