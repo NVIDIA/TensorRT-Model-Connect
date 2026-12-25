@@ -5,7 +5,9 @@
 The projections, the MLP activation and the language head run in the build precision (fp16
 by default, bf16 or FP32). The embeddings are added, and the residual stream, the layer
 norms, the attention scores and softmax and the key/value cache stay FP32 in every
-precision; the engine inputs and outputs (cache and logits) are FP32.
+precision; the engine inputs and outputs (cache and logits) are FP32. ``--quantization fp8``
+routes the attention output and MLP output projections through FP8 Q/DQ (see
+quantization.py).
 """
 
 import json
@@ -15,11 +17,13 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+from .quantization import make_quant_context
+
 PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity, dtype=trt.float32):
+    def __init__(self, network, config, weights, capacity, dtype=trt.float32, quant_ctx=None):
         self.n, self.c, self.w, self.capacity, self.dtype = (
             network,
             config,
@@ -27,6 +31,7 @@ class Graph:
             capacity,
             dtype,
         )
+        self.quant = quant_ctx
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
@@ -55,12 +60,15 @@ class Graph:
 
     def linear(self, x, name):
         """``x @ weight.T + bias`` in the compute type."""
-        x = self.n.add_matrix_multiply(
-            self.cast(x, self.dtype),
-            trt.MatrixOperation.NONE,
-            self.weight(self.w[name + ".weight"]),
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
+        if self.quant is not None and self.quant.should_quantize(name):
+            x = self.quant.matmul(self.n, self.cast(x, self.dtype), name, self.w[name + ".weight"])
+        else:
+            x = self.n.add_matrix_multiply(
+                self.cast(x, self.dtype),
+                trt.MatrixOperation.NONE,
+                self.weight(self.w[name + ".weight"]),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
         if name + ".bias" in self.w:
             x = self.binary(x, self.weight(self.w[name + ".bias"].reshape(1, -1)))
         return x
@@ -213,15 +221,18 @@ def load_weights(root, config):
     return weights
 
 
-def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32", quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    graph = Graph(network, config, weights, capacity, PRECISIONS[precision])
+    graph = Graph(network, config, weights, capacity, PRECISIONS[precision], quant_ctx)
     graph.build()
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     plan = builder.build_serialized_network(network, options)
     if plan is None:
         raise RuntimeError("biogpt TensorRT build failed")
@@ -292,8 +303,13 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"biogpt does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("biogpt does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"biogpt supports quantization fp8 or none; got {request.quantization!r}"
+        )
+    quantized = request.quantization == "fp8"
+    if quantized and request.precision == "fp32":
+        raise NotImplementedError("biogpt fp8 builds need precision fp16 or bf16")
     root = Path(request.model_dir)
     config = validate_config(json.loads((root / "config.json").read_text()))
     # Leave room for both prompt tokens and the public 128-token generation default.
@@ -301,7 +317,10 @@ def build(request, writer):
     if not 2 <= capacity <= config["max_position_embeddings"]:
         raise ValueError("biogpt cache capacity requires 2 to max_position_embeddings positions")
     weights = load_weights(root, config)
-    plan = compile_engine(config, weights, capacity, request.verbose, request.precision)
+    # The projections are quantized from the original checkpoint while the graph is built,
+    # with the stored activation scales. Quantized weights are never stored.
+    quant_ctx = make_quant_context(weights, config) if quantized else None
+    plan = compile_engine(config, weights, capacity, request.verbose, request.precision, quant_ctx)
     writer.set_header(family="biogpt", task=request.task, backend=request.backend)
     writer.add_bytes("decoder.plan", plan)
     writer.add_json("tokenizer.json", tokenizer_spec(root))
