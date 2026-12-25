@@ -3,11 +3,10 @@
 """Frame isolation, pooling, projection and linearly scaled causal decoding."""
 
 
-def check_stages():
+def tiny_model():
+    """A seeded small LLaVA-NeXT-Video model (eager attention) and its config."""
     import torch
-    import tensorrt as trt
     from transformers import LlavaNextVideoConfig, LlavaNextVideoForConditionalGeneration
-    from families.llava_next_video.model import compile_engine
 
     torch.set_num_threads(8)
     torch.manual_seed(389)
@@ -45,7 +44,15 @@ def check_stages():
     c._attn_implementation = "eager"
     c.text_config._attn_implementation = "eager"
     c.vision_config._attn_implementation = "eager"
-    m = LlavaNextVideoForConditionalGeneration(c).eval()
+    return c, LlavaNextVideoForConditionalGeneration(c).eval()
+
+
+def check_stages():
+    import torch
+    import tensorrt as trt
+    from families.llava_next_video.model import compile_engine
+
+    c, m = tiny_model()
     weights = {k: v.detach().numpy().copy() for k, v in m.state_dict().items()}
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
 

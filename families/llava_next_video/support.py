@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("LlavaNextVideoForConditionalGeneration",),
     tasks=("video_text_to_text",),
     default_task="video_text_to_text",
-    default_precision="fp32",
+    default_precision="fp16",
 )
