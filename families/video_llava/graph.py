@@ -35,7 +35,9 @@ class _Graph:
         self.constants: list[np.ndarray] = []
 
     def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
-        return tensor if tensor.dtype == dtype else self.network.add_cast(tensor, dtype).get_output(0)
+        return (
+            tensor if tensor.dtype == dtype else self.network.add_cast(tensor, dtype).get_output(0)
+        )
 
     def constant(
         self,
@@ -84,7 +86,9 @@ class _Graph:
             layer.second_transpose = permutation
         return layer.get_output(0)
 
-    def ew(self, left: trt.ITensor, right: trt.ITensor, op: trt.ElementWiseOperation) -> trt.ITensor:
+    def ew(
+        self, left: trt.ITensor, right: trt.ITensor, op: trt.ElementWiseOperation
+    ) -> trt.ITensor:
         return self.network.add_elementwise(left, right, op).get_output(0)
 
     def add(self, left: trt.ITensor, right: trt.ITensor) -> trt.ITensor:
@@ -101,12 +105,37 @@ class _Graph:
     ) -> trt.ITensor:
         """``value @ weight.T (+ bias)`` in FP32 with BF16 stored constants."""
         rank = len(value.shape)
-        w = self.cast(self.constant(weight, trt.bfloat16, (1,) * (rank - 2) + tuple(weight.shape)), trt.float32)
+        w = self.cast(
+            self.constant(weight, trt.bfloat16, (1,) * (rank - 2) + tuple(weight.shape)),
+            trt.float32,
+        )
         result = self.network.add_matrix_multiply(
             self.cast(value, trt.float32), _NONE, w, _TRANSPOSE
         ).get_output(0)
         if bias is not None:
-            b = self.cast(self.constant(bias, trt.bfloat16, (1,) * (rank - 1) + (bias.size,)), trt.float32)
+            b = self.cast(
+                self.constant(bias, trt.bfloat16, (1,) * (rank - 1) + (bias.size,)), trt.float32
+            )
+            result = self.add(result, b)
+        return result
+
+    def linear_fp16(
+        self, value: trt.ITensor, weight: np.ndarray, bias: np.ndarray | None = None
+    ) -> trt.ITensor:
+        """``value @ weight.T (+ bias)`` as an FP16 GEMM with an FP32 result and FP32 bias."""
+        rank = len(value.shape)
+        half = np.asarray(weight, np.float32).astype(np.float16)
+        if not np.isfinite(half).all():
+            raise ValueError("Video-LLaVA vision weight does not fit FP16")
+        w = self.constant(half, trt.float16, (1,) * (rank - 2) + tuple(weight.shape))
+        result = self.network.add_matrix_multiply(
+            self.cast(value, trt.float16), _NONE, w, _TRANSPOSE
+        ).get_output(0)
+        result = self.cast(result, trt.float32)
+        if bias is not None:
+            b = self.cast(
+                self.constant(bias, trt.bfloat16, (1,) * (rank - 1) + (bias.size,)), trt.float32
+            )
             result = self.add(result, b)
         return result
 
@@ -148,7 +177,9 @@ class _Graph:
         ).get_output(0)
         scale = self.ew(maximum, self.scalar(1.0, rank, trt.float32), _EW.MAX)
         scaled = self.ew(x, scale, _EW.DIV)
-        mean = self.network.add_reduce(scaled, trt.ReduceOperation.AVG, axis_mask, True).get_output(0)
+        mean = self.network.add_reduce(scaled, trt.ReduceOperation.AVG, axis_mask, True).get_output(
+            0
+        )
         centered = self.ew(scaled, mean, _EW.SUB)
         variance = self.network.add_reduce(
             self.mul(centered, centered), trt.ReduceOperation.AVG, axis_mask, True
@@ -186,9 +217,7 @@ class _Graph:
             self.mul(scaled, scaled), trt.ReduceOperation.AVG, axis_mask, True
         ).get_output(0)
         root_eps = self.ew(self.scalar(math.sqrt(eps), rank, trt.float32), scale, _EW.DIV)
-        denom = self.unary(
-            self.add(mean_sq, self.mul(root_eps, root_eps)), trt.UnaryOperation.SQRT
-        )
+        denom = self.unary(self.add(mean_sq, self.mul(root_eps, root_eps)), trt.UnaryOperation.SQRT)
         normed = self.ew(scaled, denom, _EW.DIV)
         shape = (1,) * (rank - 1) + (weight.size,)
         gamma = self.cast(self.constant(weight, trt.bfloat16, shape), trt.float32)
@@ -222,7 +251,7 @@ class _Graph:
         """``softmax((q / sqrt(d)) k^T + mask) v`` entirely in FP32."""
         rank = len(query.shape)
         scaled_q = self.mul(
-            self.cast(query, trt.float32), self.scalar(head_dim ** -0.5, rank, trt.float32)
+            self.cast(query, trt.float32), self.scalar(head_dim**-0.5, rank, trt.float32)
         )
         scores = self.network.add_matrix_multiply(
             scaled_q, _NONE, self.cast(key, trt.float32), _TRANSPOSE
@@ -275,11 +304,15 @@ def build_vision(
         (max_batch, 3, size, size),
     )
 
-    embedded = g.patch_embedding(pixels, weights[f"{tower}.embeddings.patch_embedding.weight"], patch)
+    embedded = g.patch_embedding(
+        pixels, weights[f"{tower}.embeddings.patch_embedding.weight"], patch
+    )
     patch_tokens = g.shuffle(embedded, (-1, patches, width), first=(0, 2, 3, 1))
 
     # Broadcast class_embedding [1, 1, width] to [B, 1, width] via zero-stride slice.
-    batch_dim = n.add_gather(n.add_shape(pixels).get_output(0), g.constant(np.array([0], np.int64)), 0).get_output(0)
+    batch_dim = n.add_gather(
+        n.add_shape(pixels).get_output(0), g.constant(np.array([0], np.int64)), 0
+    ).get_output(0)
     cls_shape = n.add_concatenation([batch_dim, g.constant(np.array([1, width], np.int64))])
     cls_shape.axis = 0
     cls_const = g.cast(
@@ -294,7 +327,9 @@ def build_vision(
     joined.axis = 1
     pos = g.cast(
         g.constant(
-            weights[f"{tower}.embeddings.position_embedding.weight"], trt.bfloat16, (1, tokens, width)
+            weights[f"{tower}.embeddings.position_embedding.weight"],
+            trt.bfloat16,
+            (1, tokens, width),
         ),
         trt.float32,
     )
@@ -318,7 +353,7 @@ def build_vision(
         )
         q, k, v = [
             g.shuffle(
-                g.linear_fp32(
+                g.linear_fp16(
                     normed,
                     weights[f"{prefix}.self_attn.{kind}_proj.weight"],
                     weights[f"{prefix}.self_attn.{kind}_proj.bias"],
@@ -331,7 +366,7 @@ def build_vision(
         attended = g.shuffle(g.attention(q, k, v, head_dim), (-1, width), first=(0, 2, 1, 3))
         x = g.add(
             x,
-            g.linear_fp32(
+            g.linear_fp16(
                 attended,
                 weights[f"{prefix}.self_attn.out_proj.weight"],
                 weights[f"{prefix}.self_attn.out_proj.bias"],
@@ -344,15 +379,24 @@ def build_vision(
             vision.layer_norm_eps,
             trt.float32,
         )
-        fc1 = g.linear_fp32(normed, weights[f"{prefix}.mlp.fc1.weight"], weights[f"{prefix}.mlp.fc1.bias"])
+        fc1 = g.linear_fp16(
+            normed, weights[f"{prefix}.mlp.fc1.weight"], weights[f"{prefix}.mlp.fc1.bias"]
+        )
         hidden = g.quick_gelu(fc1)
-        x = g.add(x, g.linear_fp32(hidden, weights[f"{prefix}.mlp.fc2.weight"], weights[f"{prefix}.mlp.fc2.bias"]))
+        x = g.add(
+            x,
+            g.linear_fp16(
+                hidden, weights[f"{prefix}.mlp.fc2.weight"], weights[f"{prefix}.mlp.fc2.bias"]
+            ),
+        )
 
     x = g.shuffle(x, (-1, tokens, width))
     out_tokens = tokens
     if drop_cls:
         out_tokens = patches
-        slice_size = n.add_concatenation([batch_dim, g.constant(np.array([patches, width], np.int64))])
+        slice_size = n.add_concatenation(
+            [batch_dim, g.constant(np.array([patches, width], np.int64))]
+        )
         slice_size.axis = 0
         sliced = n.add_slice(x, (0, 1, 0), (1, patches, width), (1, 1, 1))
         sliced.set_input(2, slice_size.get_output(0))
@@ -360,11 +404,11 @@ def build_vision(
 
     flat = g.shuffle(x, (-1, width))
     proj1 = g.gelu_erf(
-        g.linear_fp32(
+        g.linear_fp16(
             flat, weights[f"{PROJECTOR}.linear_1.weight"], weights[f"{PROJECTOR}.linear_1.bias"]
         )
     )
-    proj2 = g.linear_fp32(
+    proj2 = g.linear_fp16(
         proj1, weights[f"{PROJECTOR}.linear_2.weight"], weights[f"{PROJECTOR}.linear_2.bias"]
     )
     g.output(g.shuffle(proj2, (-1, out_tokens, config.text.hidden_size)), output_name, trt.float32)
