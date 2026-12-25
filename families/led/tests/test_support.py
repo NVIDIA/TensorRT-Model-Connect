@@ -11,4 +11,5 @@ def test_led_owner():
     family, support = resolve_family(metadata)
     assert family == "led"
     assert support.default_task == "conditional_text_generation"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "bart"}, model_index={})) is None
