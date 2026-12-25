@@ -166,13 +166,34 @@ def compile_engine(config, weights, verbose=False):
     return bytes(plan)
 
 
+def _class_metadata(config, num_classes):
+    vocabulary_id = config.get("vocabulary_id", "")
+    if not isinstance(vocabulary_id, str):
+        raise ValueError("pvt vocabulary_id must be a string")
+
+    # A checkpoint may provide only class ordinals. Never infer a vocabulary from its size.
+    labels = []
+    mapping = config.get("id2label")
+    if mapping is not None and mapping != {}:
+        if not isinstance(mapping, dict) or len(mapping) != num_classes:
+            raise ValueError("pvt id2label must match the classifier output count")
+        for index in range(num_classes):
+            label = mapping.get(str(index))
+            if not isinstance(label, str) or (not label and not vocabulary_id):
+                raise ValueError(f"pvt invalid or missing id2label entry for class {index}")
+            labels.append(label)
+    return {"num_classes": num_classes, "labels": labels, "vocabulary_id": vocabulary_id}
+
+
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("pvt does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("pvt does not support max_prefill_tokens")
-    if request.task != "classification" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("pvt requires classification, precision=fp32, backend=trt")
+    if request.task != "image_to_class_scores":
+        raise ValueError("pvt requires task=image_to_class_scores")
+    if request.precision != "fp32" or request.backend != "trt":
+        raise ValueError("pvt requires precision=fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -201,7 +222,8 @@ def build(request, writer):
         raise ValueError("pvt processor resize target must match the engine image size")
     if not all(processor.get(name, True) for name in ("do_resize", "do_rescale", "do_normalize")):
         raise NotImplementedError("pvt requires resize, rescale, and normalization")
-    if processor.get("rescale_factor", 1 / 255) != 1 / 255 or processor.get("resample", 3) not in (2, 3):
+    resample = processor.get("resample", 3)
+    if processor.get("rescale_factor", 1 / 255) != 1 / 255 or resample not in (2, 3):
         raise NotImplementedError("pvt unsupported image rescaling or resampling")
     normalization = {}
     fp32_limit = float(np.finfo(np.float32).max)
@@ -224,8 +246,13 @@ def build(request, writer):
             raise ValueError("pvt requires positive FP32 image_std in every channel")
         normalization[name] = converted.tolist()
     weights = load_file(str(root / "model.safetensors"))
+    classes = _class_metadata(config, int(weights["classifier.weight"].shape[0]))
     writer.set_header(family="pvt", task=request.task, backend=request.backend)
     writer.add_bytes("classifier.plan", compile_engine(config, weights, request.verbose))
-    writer.add_json("runtime.json", {"schema_version": 1, "image_size": size,
-        "num_classes": int(weights["classifier.weight"].shape[0]),
-        "resample": processor.get("resample", 3), **normalization})
+    writer.add_json("runtime.json", {
+        "schema_version": 1,
+        "image_size": size,
+        "resample": int(resample),
+        **normalization,
+        **classes,
+    })

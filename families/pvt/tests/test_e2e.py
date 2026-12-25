@@ -50,9 +50,44 @@ def _checkpoint():
                                   local_files_only=True))
 
 
+def _run_sdk_consumer(executable, bundle, runtime, raw, shape, labels):
+    height, width, _ = shape
+    command = [str(executable), str(bundle), str(runtime), str(raw), str(height), str(width)]
+    record_evidence("commands", {"argv": command})
+    completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
+    # Each consumer emits one score and the corresponding checkpoint label per line.
+    rows = [line.split("\t", 1) for line in completed.stdout.splitlines()]
+    assert [label for _, label in rows] == labels
+    scores = np.asarray([score for score, _ in rows], dtype=np.float32)
+    assert scores.shape == (1000,) and np.isfinite(scores).all()
+    return scores
+
+
+def _check_sdk_consumers(native_build, bundle, runtime, images, reference, labels, case, tmp_path):
+    # The main consumer also replays the first image. Both SDK executables test retries internally.
+    for index, image in enumerate(images):
+        raw = tmp_path / f"sdk-input-{index}.f32"
+        (image.astype(np.float32) / 255).tofile(raw)
+        expected = reference[index]
+        outputs = {}
+        for language in ("c", "cpp"):
+            executable = native_build / f"test_pvt_sdk_{language}"
+            scores = _run_sdk_consumer(executable, bundle, runtime, raw, image.shape, labels)
+            np.testing.assert_allclose(scores, expected["logits"], rtol=0,
+                                       atol=case["max_logits_abs_error"])
+            top = int(scores.argmax())
+            assert top == expected["top_class"]
+            probability = 1.0 / np.exp(scores.astype(np.float64) - scores[top]).sum()
+            assert abs(probability - expected["top_score"]) <= case["max_probability_abs_error"]
+            outputs[language] = scores
+        np.testing.assert_array_equal(outputs["c"], outputs["cpp"])
+        record_evidence(f"sdk_scores_{index}", outputs)
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     import torch
+    from PIL import Image
     from transformers import PvtForImageClassification, PvtImageProcessor
 
     assert case["reference_precision"] == "fp32"
@@ -72,6 +107,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     generator = np.random.default_rng(case["fixture_seed"])
     images = [generator.integers(0, 256, size=(height, width, 3), dtype=np.uint8)
               for height, width in case["image_shapes"]]
+    # The CLI and benchmark use a lossless copy of the first seeded input.
+    with Image.open(Path(__file__).parent / case["test_image"]) as fixture:
+        np.testing.assert_array_equal(np.asarray(fixture), images[0])
     images.append(images[0])
     record_evidence("inputs", {"manifest": MANIFEST, "case": case, "images": images})
     record_evidence("checkpoint", {"model_dir": str(root), "hf_id": MANIFEST["hf_id"],
@@ -80,6 +118,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         processor = PvtImageProcessor.from_pretrained(root, local_files_only=True)
         model = PvtForImageClassification.from_pretrained(root, dtype=torch.float32,
                    trust_remote_code=False).cuda().eval()
+        labels = [model.config.id2label[i] for i in range(model.config.num_labels)]
+        vocabulary_id = getattr(model.config, "vocabulary_id", "")
         reference = []
         for image in images:
             inputs = processor(images=image, return_tensors="pt")
@@ -112,6 +152,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             logits = np.asarray(result["logits"], dtype=np.float32)
             assert logits.shape == (1000,) and np.isfinite(logits).all()
             np.testing.assert_allclose(logits, expected["logits"], rtol=0, atol=case["max_logits_abs_error"])
+            assert result["labels"] == labels
+            assert result["vocabulary_id"] == vocabulary_id
             assert result["top_class"] == expected["top_class"]
             assert abs(result["top_score"] - expected["top_score"]) <= case["max_probability_abs_error"]
         assert actual[0] == actual[2]
+    with evidence_stage("sdk_consumers"):
+        _check_sdk_consumers(native_build, bundle, runtime, images[:-1], reference, labels, case,
+                             tmp_path)
