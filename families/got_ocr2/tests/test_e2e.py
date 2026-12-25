@@ -146,7 +146,7 @@ def _expected(checkpoint, image, manifest, case):
     assert tuple(inputs.pixel_values.shape) == (1, 3, 1024, 1024)
     reference = generate(checkpoint, processor, inputs, case["max_new_tokens"], "cuda", chart=chart)
     assert reference["transformers_version"] == case["reference_transformers_version"]
-    assert reference["precision"] == case["reference_precision"] == manifest["precision"]
+    assert reference["precision"] == case["reference_precision"] == "fp32"
     assert 0 < len(reference["token_ids"]) <= case["max_new_tokens"]
     assert reference["token_ids"][-1] in runtime["eos_token_ids"]
     # The pinned reference splits the fixture's INVOICE into two words.
@@ -172,12 +172,30 @@ def _record_comparison(label, native_path, reference_path, native, reference, ca
     })
 
 
+def _cases(precision):
+    return sorted(name for name in CASES if CASE_MANIFESTS[name]["precision"] == precision)
+
+
 @pytest.mark.gpu
 @pytest.mark.trt
 @pytest.mark.e2e
 @covers_variant(precision="fp32")
-@pytest.mark.parametrize("case_name", sorted(CASES))
+@pytest.mark.parametrize("case_name", _cases("fp32"))
 def test_got_ocr2_e2e(case_name, tmp_path, request):
+    _run_case(case_name, tmp_path, request)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@pytest.mark.e2e
+@covers_variant(precision="fp16")
+@pytest.mark.parametrize("case_name", _cases("fp16"))
+def test_got_ocr2_fp16_e2e(case_name, tmp_path, request):
+    """The fp16 bundle must give exactly the greedy tokens of the FP32 Transformers model."""
+    _run_case(case_name, tmp_path, request)
+
+
+def _run_case(case_name, tmp_path, request):
     _require_selected(request, case_name)
     from huggingface_hub import snapshot_download
 

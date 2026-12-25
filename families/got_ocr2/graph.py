@@ -1,38 +1,53 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed TensorRT operators and the GOT-OCR 2.0 Qwen2 decoder graph."""
+"""Strongly typed TensorRT operators and the GOT-OCR 2.0 Qwen2 decoder graph.
+
+The projections, convolutions, attention, MLP activations and the LM head run in the build precision
+(fp16 by default, or FP32). The residual stream, the norm statistics, RoPE, the relative position terms
+and every engine input and output (including the key/value cache) stay FP32 in every precision.
+"""
 
 from __future__ import annotations
 
 import numpy as np
 import tensorrt as trt
 
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
+NUMPY_TYPES = {trt_type: numpy_type for trt_type, numpy_type in PRECISIONS.values()}
+
 
 class Graph:
     """Family-owned mathematical operators and constant-buffer lifetimes."""
 
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, precision="fp32"):
         self.net, self.weights = network, weights
+        self.dtype, self.np_dtype = PRECISIONS[precision]
         self.buffers, self.constants = [], {}
 
-    def const(self, values):
+    def const(self, values, dtype=None):
         shape = np.asarray(values).shape
-        values = np.ascontiguousarray(values)
+        values = np.ascontiguousarray(values, dtype=dtype)
         self.buffers.append(values)
         return self.net.add_constant(shape, trt.Weights(values)).get_output(0)
 
-    def weight(self, name):
-        if name not in self.constants:
-            self.constants[name] = self.const(np.asarray(self.weights[name], dtype=np.float32))
-        return self.constants[name]
+    def weight(self, name, dtype=np.float32):
+        if (name, dtype) not in self.constants:
+            self.constants[name, dtype] = self.const(np.asarray(self.weights[name], dtype=dtype))
+        return self.constants[name, dtype]
+
+    def cast(self, value, dtype):
+        return value if value.dtype == dtype else self.net.add_cast(value, dtype).get_output(0)
 
     def op(self, left, right, kind):
         return self.net.add_elementwise(left, right, kind).get_output(0)
 
+    def full(self, value, number):
+        """A broadcast constant with the rank and data type of ``value``."""
+        return self.const(np.full((1,) * len(value.shape), number, NUMPY_TYPES[value.dtype]))
+
     def scalar(self, value, factor):
-        return self.op(value, self.const(np.full((1,) * len(value.shape), factor, np.float32)),
-                       trt.ElementWiseOperation.PROD)
+        return self.op(value, self.full(value, factor), trt.ElementWiseOperation.PROD)
 
     def add(self, left, right):
         return self.op(left, right, trt.ElementWiseOperation.SUM)
@@ -76,20 +91,23 @@ class Graph:
     def unsqueeze_front(self, value):
         return self.reshape_dynamic(value, [1] + [self.dimension(value, axis) for axis in range(len(value.shape))])
 
-    def linear(self, value, name, *, bias=False):
-        weight = self.weight(name + ".weight")
+    def linear(self, value, name, *, bias=False, dtype=trt.float32):
+        """``value @ weight.T (+ bias)`` in the build precision, returned as ``dtype``."""
+        weight = self.weight(name + ".weight", self.np_dtype)
         rank = len(value.shape)
         weight = self.reshape(weight, (1,) * (rank - 2) + tuple(weight.shape))
-        result = self.matmul(value, weight, transpose_right=True)
+        result = self.matmul(self.cast(value, self.dtype), weight, transpose_right=True)
         if bias:
-            result = self.add(result, self.reshape(self.weight(name + ".bias"), (1,) * (rank - 1) + (-1,)))
-        return result
+            result = self.add(result, self.reshape(self.weight(name + ".bias", self.np_dtype),
+                                                   (1,) * (rank - 1) + (-1,)))
+        return self.cast(result, dtype)
 
     def matmul(self, left, right, *, transpose_right=False):
         right_op = trt.MatrixOperation.TRANSPOSE if transpose_right else trt.MatrixOperation.NONE
         return self.net.add_matrix_multiply(left, trt.MatrixOperation.NONE, right, right_op).get_output(0)
 
     def norm(self, value, name, epsilon):
+        value = self.cast(value, trt.float32)
         rank = len(value.shape)
         square = self.op(value, value, trt.ElementWiseOperation.PROD)
         mean = self.net.add_reduce(square, trt.ReduceOperation.AVG, 1 << (rank - 1), True).get_output(0)
@@ -107,12 +125,12 @@ class Graph:
     def gelu(self, value):
         scaled = self.scalar(value, 2.0 ** -0.5)
         erf = self.net.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
-        offset = self.add(erf, self.const(np.ones((1,) * len(value.shape), np.float32)))
+        offset = self.add(erf, self.full(value, 1.0))
         return self.op(self.scalar(value, 0.5), offset, trt.ElementWiseOperation.PROD)
 
     def mlp(self, value, prefix):
-        gate = self.silu(self.linear(value, prefix + ".gate_proj"))
-        up = self.linear(value, prefix + ".up_proj")
+        gate = self.silu(self.linear(value, prefix + ".gate_proj", dtype=self.dtype))
+        up = self.linear(value, prefix + ".up_proj", dtype=self.dtype)
         return self.linear(self.op(gate, up, trt.ElementWiseOperation.PROD), prefix + ".down_proj")
 
     def rope(self, value, positions, tables):
@@ -126,14 +144,18 @@ class Graph:
         return self.add(self.op(value, cosine, trt.ElementWiseOperation.PROD),
                         self.op(join.get_output(0), sine, trt.ElementWiseOperation.PROD))
 
-    def attention(self, query, key, value, scale, mask=None):
-        scores = self.matmul(self.scalar(query, scale), key, transpose_right=True)
+    def attention(self, query, key, value, scale, mask=None, bias=None):
+        """Scaled dot-product attention in the build precision, which TensorRT fuses into one kernel."""
+        query = self.scalar(self.cast(query, self.dtype), scale)
+        scores = self.matmul(query, self.cast(key, self.dtype), transpose_right=True)
+        if bias is not None:
+            scores = self.add(scores, self.cast(bias, self.dtype))
         if mask is not None:
-            scores = self.add(scores, self.unsqueeze_front(mask))
+            scores = self.add(scores, self.unsqueeze_front(self.cast(mask, self.dtype)))
         softmax = self.net.add_softmax(scores)
         softmax.axes = 1 << 2
         return self.net.add_matrix_multiply(softmax.get_output(0), trt.MatrixOperation.NONE,
-                                             value, trt.MatrixOperation.NONE).get_output(0)
+                                             self.cast(value, self.dtype), trt.MatrixOperation.NONE).get_output(0)
 
     def mark(self, value, name):
         value.name = name
@@ -194,11 +216,11 @@ def _decoder_layer(graph, hidden, positions, mask, past_key, past_value, config,
     return graph.add(hidden, graph.mlp(normalized, prefix + ".mlp")), key, value
 
 
-def build_decoder_engine(weights, capacity, prompt_length, *, verbose=False):
+def build_decoder_engine(weights, capacity, prompt_length, *, precision="fp32", verbose=False):
     """All decoder layers with compact, explicit request-owned K/V tensors."""
     from .config import TEXT as text
     logger, builder, network, settings = create_network(verbose)
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, precision)
     hidden = network.add_input("inputs_embeds", trt.float32, (-1, text["hidden_size"]))
     positions = network.add_input("position_ids", trt.int32, (-1,))
     mask = network.add_input("attention_mask", trt.float32, (-1, -1))
