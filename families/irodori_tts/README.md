@@ -35,6 +35,32 @@ seed: 1.4 to 2.8) and no non-finite sample. The waveforms drift slightly in phas
 up to 0.2), so the fp16 E2E cases compare log power spectra (bound 0.25) instead of waveforms.
 bf16 was measured too: about as fast, with 4 to 6 times the fp16 log-mel distance.
 
+## Quantization
+
+FP8 is not shipped: `--quantization` accepts only `none`. No FP8 or NVFP4 checkpoint of this
+model exists. A self-quantized FP8 DiT was measured with TensorRT 11.5 on the fp16 build: W8A8
+with a per-tensor weight scale `amax / 448` and a static input scale per projection (the largest
+input over every DiT call of the FP32 reference on 64 Japanese Wikipedia sentences, divided by
+448; no outlier above 20 times the median of its kind), on the q, k, v, gate and output
+projections of the attention and the three SwiGLU projections of the 12 blocks. Same 8 prompts
+and metrics as the precision section, all builds of a GPU in one job (B200 / B300):
+
+| DiT | DiT calls per request | DiT plan | Velocity rel. L2 | Audio log-mel distance, mean / max |
+|---|---|---|---|---|
+| fp16 (default) | 66 / 64 ms | 598 MiB | 2.7e-3 / 3.0e-3 | 0.017 / 0.034, 0.011 / 0.019 |
+| FP8, all 96 projections | 63 / 80 ms | 345 MiB | 6.8e-2 / 6.7e-2 | 0.35 / 1.10, 0.46 / 1.16 |
+| FP8, without the attention output projection | 63 / 80 ms | 363 MiB | 6.1e-2 / 6.1e-2 | 0.36 / 1.13, 0.44 / 1.22 |
+| FP8, SwiGLU projections only | 65 / 62 ms | 437 MiB | 5.2e-2 / 5.2e-2 | 0.23 / 0.49, 0.24 / 0.49 |
+| FP8, all 96, bf16 work type | 65 / 61 ms | 345 MiB | 6.9e-2 / 6.9e-2 | 0.35 / 0.64, 0.38 / 0.86 |
+
+On B200 FP8 is at most 1.05x faster than fp16: the DiT GEMMs are small (80 to 220 latent
+frames, 1 to 4 guidance branches per call). On B300 the DiT time changes from one build of the
+same network to the next (fp16: 64 to 81 ms), and the FP8 builds fall in the same range. The
+audio error grows 14 to 42 times: up to 1.2 in log-mel distance, against 2.0 to 3.2 between
+two noise seeds of the FP32 reference. One static input scale per projection has to cover all
+40 sampling steps and all guidance branches. NVFP4 was not measured, because FP8 already loses
+too much.
+
 ## Bundle sections
 
 - `runtime.json`: model geometry, token IDs, and scope-tag pairs.
