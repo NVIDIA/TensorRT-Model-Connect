@@ -63,15 +63,23 @@ class _Network:
         weight: np.ndarray | None = None,
         *,
         kernel: trt.ITensor | None = None,
+        exact: bool = False,
     ):
+        """``tensor @ weight.T`` as FP32.
+
+        A BF16 GEMM (FP32 accumulation, one BF16 rounding of the result), or with ``exact`` an
+        FP32 GEMM, used for the routers and the language head.
+        """
         if kernel is None:
             kernel = self.constant(weight)
-        return self.network.add_matrix_multiply(
-            self.cast(tensor, trt.float32),
+        dtype = trt.float32 if exact else trt.bfloat16
+        product = self.network.add_matrix_multiply(
+            self.cast(tensor, dtype),
             trt.MatrixOperation.NONE,
-            self.cast(kernel, trt.float32),
+            self.cast(kernel, dtype),
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
+        return self.cast(product, trt.float32)
 
     def rms_norm(self, tensor: trt.ITensor, weight: np.ndarray, epsilon: float):
         # Scaling before squaring keeps even the largest finite BF16 inputs in range.
@@ -246,7 +254,7 @@ def _rope(
 
 
 def _route(net: _Network, hidden: trt.ITensor, weight: np.ndarray, top_k: int):
-    logits = net.linear(hidden, weight)
+    logits = net.linear(hidden, weight, exact=True)
     top = net.network.add_topk(logits, trt.TopKOperation.MAX, top_k, 1 << 1)
     softmax = net.network.add_softmax(top.get_output(0))
     softmax.axes = 1 << 1
@@ -367,7 +375,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
-    settings.builder_optimization_level = 1
+    settings.builder_optimization_level = 3
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     settings.clear_flag(trt.BuilderFlag.TF32)
     net = _Network(network)
@@ -422,7 +430,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
     hidden = net.rms_norm(
         _last_row(net, hidden, cfg.d_model), weights["model.norm.weight"], cfg.rms_norm_eps
     )
-    logits = net.linear(hidden, kernel=embedding)
+    logits = net.linear(hidden, kernel=embedding, exact=True)
     logits.name = "logits"
     network.mark_output(logits)
     plan = builder.build_serialized_network(network, settings)

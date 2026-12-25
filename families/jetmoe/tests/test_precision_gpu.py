@@ -49,6 +49,7 @@ def test_fp32_normalization_swiglu_accumulation_and_expert_reduction():
         "gate": [[4.5, 4.5]],
         "up": [[3.25, 3.25]],
         "dot": [[256.0, 1.0, -256.0]],
+        "fine": [[1.0, 2.0**-9]],
         "expert_values": [[[512.0], [1.0], [-512.0], [float("inf")]]],
         "probabilities": [[0.25, 0.5, 0.25, 0.0]],
     }
@@ -56,13 +57,15 @@ def test_fp32_normalization_swiglu_accumulation_and_expert_reduction():
         name: torch.tensor(value, dtype=torch.float32, device="cuda")
         for name, value in values.items()
     }
-    norm_x, gate, up, dot, experts, probabilities = [
+    norm_x, gate, up, dot, fine, experts, probabilities = [
         network.add_input(name, trt.float32, tuple(value.shape)) for name, value in inputs.items()
     ]
     output = (
         ("norm", net.rms_norm(norm_x, np.ones(2, np.float32), 1e-5), (1, 2)),
         ("product", net.swiglu(gate, up), (1, 2)),
         ("dot_result", net.linear(dot, np.array([[1.0, 0.5, 1.0]], dtype=np.float32)), (1, 1)),
+        ("projection", net.linear(fine, np.ones((1, 2), np.float32)), (1, 1)),
+        ("router", net.linear(fine, np.ones((1, 2), np.float32), exact=True), (1, 1)),
         ("summed", _weight_and_sum(net, experts, probabilities, 4), (1, 1)),
     )
     actual = _execute(trt, torch, logger, builder, network, settings, output, inputs)
@@ -78,6 +81,9 @@ def test_fp32_normalization_swiglu_accumulation_and_expert_reduction():
     dot_bf = inputs["dot"].bfloat16()
     assert ((dot_bf[0, 0] + 0.5 * dot_bf[0, 1]) + dot_bf[0, 2]).item() == 0.0
     assert actual["dot_result"].item() == 0.5
+    # Projections are BF16 GEMMs whose result is rounded to BF16 once; routers stay FP32.
+    assert actual["projection"].item() == 1.0
+    assert actual["router"].item() == 1.0 + 2.0**-9
     experts_bf = inputs["expert_values"].bfloat16()
     assert torch.isnan((experts_bf * inputs["probabilities"].bfloat16().unsqueeze(-1)).sum())
     assert (

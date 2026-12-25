@@ -6,7 +6,33 @@
 JetMoE serves the `text_continuation` task for [JetMoE-8B](https://huggingface.co/jetmoe/jetmoe-8b).
 The family recognizes the release's `JetMoEForCausalLM` and Transformers' `JetMoeForCausalLM` spelling.
 
-The TensorRT network loads the BF16 checkpoint and uses FP32 attention, projections, normalization,
-routing, and expert reductions. Attention routes query and output projections together and shares one
+The TensorRT network loads the BF16 checkpoint and uses BF16 projection GEMMs and FP32 attention,
+normalization, routing, and expert reductions. Attention routes query and output projections together and shares one
 set of key and value heads across the routed slots. The native task supports greedy decoding with a
 fixed BF16 KV cache, a single sequence of up to 4,096 tokens, and the checkpoint's embedded tokenizer.
+
+## Precision
+
+The query, key-value and attention output projections and the expert MLPs are BF16 GEMMs on the
+checkpoint's BF16 weights, with FP32 accumulation in the kernel and one BF16 rounding of the
+product; the result is FP32 again. The attention and MLP routers and the tied language head stay
+FP32 GEMMs, so the expert choice is not changed by rounding. Every expert of a layer still runs
+on every token, and the routed results are gathered from them, as before. The norms, the SwiGLU,
+the attention and the expert reductions run in FP32; the KV cache is BF16 and the logits are FP32.
+
+TensorRT 11.5, default 4,096-row cache, one decode step after 128, 1,024 and 3,000 cached tokens,
+one 64-token prefill chunk and one request of 100 prompt tokens and 64 new tokens, against the
+earlier build with FP32 projection GEMMs at optimization level 1:
+
+| GPU | Build | Decode 128 | Decode 1,024 | Decode 3,000 | Prefill 64 | Request | Plan |
+|---|---|---|---|---|---|---|---|
+| B200 | FP32 GEMMs | 14.04 ms | 15.59 ms | 20.21 ms | 38.90 ms | 996 ms | 32,647 MiB |
+| B200 | BF16 GEMMs | 5.29 ms (2.65x) | 6.82 ms (2.29x) | 11.04 ms (1.83x) | 7.86 ms (4.9x) | 370 ms (2.69x) | 16,521 MiB |
+| B300 | FP32 GEMMs | 11.97 ms | 13.45 ms | 17.95 ms | 32.98 ms | 858 ms | 32,647 MiB |
+| B300 | BF16 GEMMs | 5.20 ms (2.30x) | 6.69 ms (2.01x) | 10.84 ms (1.66x) | 7.58 ms (4.4x) | 376 ms (2.28x) | 16,521 MiB |
+
+Teacher forced over 12,288 next-token positions (24 WikiText-2 test and 24 CNN/DailyMail
+validation windows of 256 tokens) against the Transformers FP32 model, the BF16-GEMM engine has
+KL 3.4e-3, top-1 agreement 97.6% and perplexity 7.857 (FP32 7.852; FP32-GEMM engine KL 2.5e-3,
+top-1 98.5%, perplexity 7.863; Transformers BF16 KL 6.8e-3 to 7.2e-3, top-1 96.2% to 96.5%). No
+logit is non-finite.
