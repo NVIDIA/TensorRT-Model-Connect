@@ -9,6 +9,9 @@ import tempfile
 
 from . import graph
 
+# Precision of the three component engines; their inputs and outputs stay FP32.
+PRECISIONS = ("fp16", "fp32")
+
 
 def validate_scheduler(config):
     if (config.prediction_type != "epsilon" or config.clip_sample or config.thresholding
@@ -19,14 +22,15 @@ def validate_scheduler(config):
 def build(request, writer):
     if request.task != "text_to_image":
         raise ValueError("ldm_text2im supports text_to_image")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("ldm_text2im builds backend=trt with precision=fp32")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in PRECISIONS:
+        raise NotImplementedError("ldm_text2im builds backend=trt with precision=fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("ldm_text2im does not support dynamic_kv_cache")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1 or request.max_batch_size != 1:
         raise NotImplementedError("ldm_text2im builds one image on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("ldm_text2im builds unquantized FP32 components")
+        raise NotImplementedError("ldm_text2im builds unquantized components")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("ldm_text2im does not take video or speculative text requests")
     if request.max_sequence_length not in (None, 77):
@@ -42,8 +46,9 @@ def build(request, writer):
     from diffusers.models.attention_processor import AttnProcessor
     from transformers import AutoTokenizer
 
+    dtype = torch.float16 if precision == "fp16" else torch.float32
     pipeline = LDMTextToImagePipeline.from_pretrained(directory, local_files_only=True,
-                                                     torch_dtype=torch.float32)
+                                                     torch_dtype=dtype)
     pipeline.bert.eval()
     pipeline.unet.eval()
     pipeline.vqvae.eval()
@@ -60,11 +65,11 @@ def build(request, writer):
         writer.add_bytes("text.plan", graph.export_plan(graph.TextGraph(pipeline.bert),
             (torch.zeros((1, 77), dtype=torch.int32),), ("input_ids",), "hidden_states", root / "text",
             verbose=bool(request.verbose)))
-        writer.add_bytes("unet.plan", graph.export_plan(graph.DenoisingGraph(pipeline.unet),
+        writer.add_bytes("unet.plan", graph.export_plan(graph.DenoisingGraph(pipeline.unet, dtype),
             (torch.zeros((1, 4, 32, 32)), torch.zeros((1,)), torch.zeros((1, 77, 1280))),
             ("sample", "timestep", "encoder_hidden_states"), "noise", root / "unet",
             verbose=bool(request.verbose)))
-        writer.add_bytes("decoder.plan", graph.export_plan(graph.DecodeGraph(pipeline.vqvae),
+        writer.add_bytes("decoder.plan", graph.export_plan(graph.DecodeGraph(pipeline.vqvae, dtype),
             (torch.zeros((1, 4, 32, 32)),), ("latents",), "image", root / "decoder",
             verbose=bool(request.verbose)))
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())

@@ -16,26 +16,35 @@ class TextGraph(torch.nn.Module):
         self.model = model
 
     def forward(self, input_ids):
-        return self.model(input_ids=input_ids.to(torch.int64))[0]
+        return self.model(input_ids=input_ids.to(torch.int64))[0].float()
 
 
 class DenoisingGraph(torch.nn.Module):
-    def __init__(self, model):
+    """Engine inputs and outputs stay FP32; the UNet body runs in ``dtype``.
+
+    The timestep stays FP32: the UNet computes its sinusoidal embedding in FP32 and casts the
+    result to the body type.
+    """
+
+    def __init__(self, model, dtype=torch.float32):
         super().__init__()
         self.model = model
+        self.dtype = dtype
 
     def forward(self, sample, timestep, encoder_hidden_states):
-        return self.model(sample, timestep, encoder_hidden_states=encoder_hidden_states,
-                          return_dict=False)[0]
+        return self.model(sample.to(self.dtype), timestep,
+                          encoder_hidden_states=encoder_hidden_states.to(self.dtype),
+                          return_dict=False)[0].float()
 
 
 class DecodeGraph(torch.nn.Module):
-    def __init__(self, model):
+    def __init__(self, model, dtype=torch.float32):
         super().__init__()
         self.model = model
+        self.dtype = dtype
 
     def forward(self, latents):
-        return self.model.decode(latents, return_dict=False)[0]
+        return self.model.decode(latents.to(self.dtype), return_dict=False)[0].float()
 
 
 def export_plan(module, inputs, names, output, directory: Path, *, verbose=False):
