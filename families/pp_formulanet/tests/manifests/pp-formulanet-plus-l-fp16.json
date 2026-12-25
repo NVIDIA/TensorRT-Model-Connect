@@ -1,0 +1,18 @@
+{
+  "name": "pp-formulanet-plus-l-image-features-fp16",
+  "hf_id": "PaddlePaddle/PP-FormulaNet_plus-L_safetensors",
+  "hf_revision": "6cc004a8e91ea3f3819b05317f40b290cbe99c2b",
+  "family": "pp_formulanet",
+  "task": "image_to_spatial_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "pp-formulanet-plus-l-image-features-fp16.bundle",
+  "testcases": [
+    {
+      "name": "pp-formulanet-plus-l-image-features-fp16",
+      "max_relative_error": 0.02,
+      "min_cosine": 0.9995,
+      "premerge": true
+    }
+  ]
+}
