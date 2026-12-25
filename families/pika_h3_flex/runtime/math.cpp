@@ -106,15 +106,46 @@ at::Tensor tensor(View value) {
         at::TensorOptions().dtype(dtype).device(at::Device(at::kCUDA, value.device().device_id)));
 }
 
+// TensorRT may run a plugin on any of a context's auxiliary streams, and
+// every short-lived engine brings new ones. ATen keeps a cuBLAS workspace and
+// a block pool for each stream it sees, so the math runs on the family's
+// persistent stream, ordered after and before the caller's stream by events.
+cudaEvent_t join_event(int index) {
+    thread_local cudaEvent_t events[2] = {nullptr, nullptr};
+    if (!events[index] &&
+        cudaEventCreateWithFlags(&events[index], cudaEventDisableTiming) != cudaSuccess)
+        throw std::runtime_error("Pika math cannot create a CUDA event");
+    return events[index];
+}
+
+struct Join {
+    cudaStream_t caller;
+    cudaStream_t math;
+    explicit Join(View input)
+        : caller(reinterpret_cast<cudaStream_t>(
+              TVMFFIEnvGetStream(kDLCUDA, input.device().device_id))),
+          math(trtmc::pika_h3_flex::execution_stream()) {
+        if (caller != math && (cudaEventRecord(join_event(0), caller) != cudaSuccess ||
+                               cudaStreamWaitEvent(math, join_event(0), 0) != cudaSuccess))
+            throw std::runtime_error("Pika math cannot order its stream after the caller");
+    }
+    ~Join() {
+        if (caller != math) {
+            cudaEventRecord(join_event(1), math);
+            cudaStreamWaitEvent(caller, join_event(1), 0);
+        }
+    }
+};
+
 struct Guard {
     c10::InferenceMode inference;
     c10::impl::ExcludeDispatchKeyGuard autocast{c10::DispatchKey::AutocastCUDA};
     at::NoTF32Guard tf32;
+    Join join;
     c10::cuda::CUDAStreamGuard stream;
     explicit Guard(View input)
-        : stream(c10::cuda::getStreamFromExternal(
-              reinterpret_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, input.device().device_id)),
-              input.device().device_id)) {}
+        : join(input),
+          stream(c10::cuda::getStreamFromExternal(join.math, input.device().device_id)) {}
 };
 
 void store(View output, const at::Tensor& result) {
