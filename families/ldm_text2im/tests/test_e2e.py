@@ -15,10 +15,18 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/ldm-text2im-large-256-fp32.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Every manifest pins the same checkpoint revision.
+MANIFEST = MANIFESTS[0]
+assert all((m["hf_id"], m["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+           for m in MANIFESTS)
+# Default image bounds against the FP32 Diffusers pipeline; a case may set its own.
+MIN_PSNR = 40.0
+MAX_MEAN_ABSOLUTE_ERROR = 0.003
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     models = {
         value.strip()
         for raw in config.getoption("--e2e-model") or []
@@ -41,7 +49,7 @@ def selected(config, case):
     if not models and not cases:
         return os.environ.get("TRTMC_E2E") == "1"
     return (
-        (not models or bool(models & {MANIFEST["family"], MANIFEST["name"], case["name"]}))
+        (not models or bool(models & {manifest["family"], manifest["name"], case["name"]}))
         and (not cases or case["name"] in cases)
     )
 
@@ -56,12 +64,21 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    path = tmp_path_factory.mktemp("ldm") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(BuildRequest(model_dir=checkpoint, output_path=path, family=MANIFEST["family"],
-                           task=MANIFEST["task"], precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
-    return path
+def bundles(checkpoint, tmp_path_factory):
+    """Build each manifest's bundle once, on first use."""
+    paths = {}
+
+    def get(manifest):
+        if manifest["name"] not in paths:
+            path = tmp_path_factory.mktemp("ldm") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(BuildRequest(model_dir=checkpoint, output_path=path, family=manifest["family"],
+                                   task=manifest["task"], precision=manifest["precision"],
+                                   tensor_parallel_size=manifest["tensor_parallel_size"]))
+            paths[manifest["name"]] = path
+        return paths[manifest["name"]]
+
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -78,14 +95,14 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest, case = CASES[case_name]
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    target = request.getfixturevalue("bundles")(manifest)
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence("checkpoint", {"model_dir": str(directory), "hf_id": MANIFEST["hf_id"],
                                    "hf_revision": MANIFEST["hf_revision"]})
     noise = np.random.default_rng(case["seed"]).standard_normal((1, 4, 32, 32)).astype(np.float32)
@@ -94,7 +111,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     destination = tmp_path / "native.png"
     with evidence_stage("native"):
         subprocess.run([os.environ["TRTMC_BINARY"], "generate-image", str(target),
-            "--runtime-root", os.environ["TRTMC_RUNTIME_ROOT"], "--task", MANIFEST["task"],
+            "--runtime-root", os.environ["TRTMC_RUNTIME_ROOT"], "--task", manifest["task"],
             "--prompt", case["prompt"], "--num-steps", str(case["num_steps"]),
             "--guidance-scale", str(case["guidance_scale"]), "--initial-latents-raw", str(raw),
             "--output", str(destination)], check=True, capture_output=True, text=True, timeout=300)
@@ -109,7 +126,9 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             output_type="np").images[0]
     record_evidence("native", {"pixels": str(destination)})
     record_evidence("reference", {"shape": list(expected.shape)})
-    record_evidence("thresholds", {"psnr": 40.0, "mean_absolute_error": 0.003})
+    min_psnr = float(case.get("min_psnr", MIN_PSNR))
+    max_mae = float(case.get("max_mean_absolute_error", MAX_MEAN_ABSOLUTE_ERROR))
+    record_evidence("thresholds", {"psnr": min_psnr, "mean_absolute_error": max_mae})
     with evidence_stage("compare"):
         assert actual.shape == expected.shape == (256, 256, 3)
         assert np.isfinite(actual).all() and np.isfinite(expected).all()
@@ -117,5 +136,6 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         mse = np.square(delta).mean()
         psnr = float(-10 * np.log10(max(mse, 1e-20)))
         mae = float(np.abs(delta).mean())
-        assert psnr >= 40.0, f"LDM image PSNR={psnr:.3f} dB"
-        assert mae <= 0.003, f"LDM image mean absolute error={mae:.6f}"
+        print(f"{case_name}: PSNR={psnr:.3f} dB MAE={mae:.6f}")
+        assert psnr >= min_psnr, f"LDM image PSNR={psnr:.3f} dB"
+        assert mae <= max_mae, f"LDM image mean absolute error={mae:.6f}"
