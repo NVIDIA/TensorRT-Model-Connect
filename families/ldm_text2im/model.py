@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 
 from . import graph
+from . import quantization as quantization_module
 
 # Precision of the three component engines; their inputs and outputs stay FP32.
 PRECISIONS = ("fp16", "fp32")
@@ -29,8 +30,15 @@ def build(request, writer):
         raise NotImplementedError("ldm_text2im does not support dynamic_kv_cache")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1 or request.max_batch_size != 1:
         raise NotImplementedError("ldm_text2im builds one image on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("ldm_text2im builds unquantized components")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", *quantization_module.SUPPORTED_QUANTIZATIONS):
+        raise NotImplementedError(
+            f"ldm_text2im supports quantization none or fp8, got {quantization!r}")
+    if quantization != "none" and precision != "fp16":
+        raise NotImplementedError(
+            f"ldm_text2im {quantization} quantization requires precision=fp16")
+    if request.fp32_layers:
+        raise NotImplementedError("ldm_text2im does not take fp32_layers")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("ldm_text2im does not take video or speculative text requests")
     if request.max_sequence_length not in (None, 77):
@@ -41,6 +49,12 @@ def build(request, writer):
     index = json.loads((directory / "model_index.json").read_text())
     if index.get("_class_name") != "LDMTextToImagePipeline":
         raise ValueError("ldm_text2im requires LDMTextToImagePipeline")
+    scales = None
+    if quantization != "none":
+        # Refuse an uncalibrated UNet config before any weight is read.
+        unet_config = json.loads((directory / "unet" / "config.json").read_text())
+        scales = quantization_module.load_activation_scales(
+            quantization_module.scale_key(unet_config))
     import torch
     from diffusers import LDMTextToImagePipeline
     from diffusers.models.attention_processor import AttnProcessor
@@ -58,6 +72,11 @@ def build(request, writer):
     if (pipeline.unet.config.sample_size != 32 or pipeline.unet.config.in_channels != 4
             or pipeline.bert.config.d_model != 1280 or pipeline.vae_scale_factor != 8):
         raise NotImplementedError("ldm_text2im component geometry does not match this checkpoint")
+    unet_export = {}
+    if scales is not None:
+        quantization_module.quantize_unet(pipeline.unet, scales)
+        unet_export = {"opset": quantization_module.ONNX_OPSET,
+                       "configure": quantization_module.configure_build}
     tokenizer = AutoTokenizer.from_pretrained(directory / "tokenizer", local_files_only=True, use_fast=True)
     writer.set_header(family="ldm_text2im", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="ldm-text2im-") as temporary:
@@ -68,7 +87,7 @@ def build(request, writer):
         writer.add_bytes("unet.plan", graph.export_plan(graph.DenoisingGraph(pipeline.unet, dtype),
             (torch.zeros((1, 4, 32, 32)), torch.zeros((1,)), torch.zeros((1, 77, 1280))),
             ("sample", "timestep", "encoder_hidden_states"), "noise", root / "unet",
-            verbose=bool(request.verbose)))
+            verbose=bool(request.verbose), **unet_export))
         writer.add_bytes("decoder.plan", graph.export_plan(graph.DecodeGraph(pipeline.vqvae, dtype),
             (torch.zeros((1, 4, 32, 32)),), ("latents",), "image", root / "decoder",
             verbose=bool(request.verbose)))

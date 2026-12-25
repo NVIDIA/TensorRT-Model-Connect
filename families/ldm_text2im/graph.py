@@ -47,12 +47,13 @@ class DecodeGraph(torch.nn.Module):
         return self.model.decode(latents.to(self.dtype), return_dict=False)[0].float()
 
 
-def export_plan(module, inputs, names, output, directory: Path, *, verbose=False):
+def export_plan(module, inputs, names, output, directory: Path, *, verbose=False, opset=17,
+                configure=None):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "graph.onnx"
     with torch.inference_mode():
         torch.onnx.export(module.cpu().eval(), inputs, str(path), input_names=list(names),
-                          output_names=[output], opset_version=17, dynamo=False,
+                          output_names=[output], opset_version=opset, dynamo=False,
                           external_data=True, do_constant_folding=True)
     gc.collect()
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -67,6 +68,8 @@ def export_plan(module, inputs, names, output, directory: Path, *, verbose=False
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if configure is not None:
+        configure(config)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("ldm_text2im TensorRT component build failed")
