@@ -13,7 +13,7 @@ def test_checkpoint_resolves_to_speech_transcription():
     assert support is not None
     assert support.tasks == ("speech_transcription",)
     assert support.default_task == "speech_transcription"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
 
 
 def test_kyutai_base_model_has_no_transcription_head():

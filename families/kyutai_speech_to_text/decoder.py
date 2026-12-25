@@ -47,10 +47,10 @@ def append_cache(graph, old, current):
     return joined, graph.slice(joined, (1, 0), (saved, width))
 
 
-def build_decoder(weights, frames, verbose):
+def build_decoder(weights, frames, verbose, precision="fp32"):
     import tensorrt as trt
 
-    from .graph import compile_plan, rotary_tables
+    from .graph import WORK_TYPES, compile_plan, rotary_tables
 
     def configure(graph):
         net = graph.net
@@ -65,8 +65,8 @@ def build_decoder(weights, frames, verbose):
                     for values in (cos_values, sin_values)]
         mask = cache_mask(graph, position, window)
 
-        hidden = graph.sum(graph.gather(graph.constant(weights["model.embed_tokens.embed_tokens.weight"]), ids),
-                           axis=0, keep=True)
+        table = graph.work_constant(weights["model.embed_tokens.embed_tokens.weight"])
+        hidden = graph.sum(graph.cast(graph.gather(table, ids), trt.float32), axis=0, keep=True)
         present = []
         for idx in range(TEXT_LAYERS):
             base = f"model.layers.{idx}"
@@ -101,4 +101,4 @@ def build_decoder(weights, frames, verbose):
         graph.output("logits", graph.linear(normalized, "lm_head"))
         graph.output("present", graph.concat(present, axis=0))
 
-    return compile_plan(weights, verbose, configure)
+    return compile_plan(weights, verbose, configure, WORK_TYPES[precision])

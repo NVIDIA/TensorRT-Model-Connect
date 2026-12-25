@@ -1,22 +1,47 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 graph operations used by the two Kyutai engines."""
+"""Strongly typed graph operations used by the two Kyutai engines.
 
+Every activation is FP32. With a bf16 work type the projection weights, the embedding table and
+the projection products are bf16: ``linear`` casts its FP32 input to bf16 and its product back to
+FP32, so norms, rotary, attention, the residual stream and every engine input and output keep
+the FP32 range and precision.
+"""
+
+import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
+# Build precision -> TensorRT type of the projection weights and products.
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+
 
 class Graph:
-    def __init__(self, net, weights):
+    def __init__(self, net, weights, work=trt.float32):
         self.net = net
         self.weights = weights
         self.constants = []
+        self.work = work
 
     def constant(self, value):
         value = np.ascontiguousarray(value)
         self.constants.append(value)
         return self.net.add_constant(value.shape, value).get_output(0)
+
+    def work_constant(self, value):
+        """A constant of FP32 values in the work type."""
+        if self.work == trt.float32:
+            return self.constant(np.asarray(value, dtype=np.float32))
+        value = np.ascontiguousarray(value, dtype=ml_dtypes.bfloat16)
+        self.constants.append(value)
+        weights = trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+        return self.net.add_constant(value.shape, weights).get_output(0)
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.net.add_cast(x, dtype).get_output(0)
 
     def reshape(self, tensor, shape, transpose=None):
         layer = self.net.add_shuffle(tensor)
@@ -59,8 +84,10 @@ class Graph:
         return self.net.add_matrix_multiply(x, trt.MatrixOperation.NONE, y, right).get_output(0)
 
     def linear(self, x, key):
+        """``x @ weight.T`` in the work type, with FP32 input and output."""
         weight = self.weights[key + ".weight"]
-        return self.matmul(x, self.constant(weight), transpose=True)
+        product = self.matmul(self.cast(x, self.work), self.work_constant(weight), transpose=True)
+        return self.cast(product, trt.float32)
 
     def rms_norm(self, x, key, epsilon):
         width = x.shape[-1]
@@ -108,7 +135,7 @@ def rotary_tables(length, width, theta):
     return np.cos(angles), np.sin(angles)
 
 
-def compile_plan(weights, verbose, make_network):
+def compile_plan(weights, verbose, make_network, work=trt.float32):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -116,7 +143,7 @@ def compile_plan(weights, verbose, make_network):
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 * 2**30)
-    graph = Graph(net, weights)
+    graph = Graph(net, weights, work)
     make_network(graph)
     plan = builder.build_serialized_network(net, options)
     if plan is None:

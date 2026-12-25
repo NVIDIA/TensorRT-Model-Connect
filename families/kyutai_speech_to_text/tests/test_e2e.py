@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare the native Kyutai speech transcription task against the pinned Transformers model."""
+"""Compare the native Kyutai speech transcription task against the pinned Transformers model.
+
+Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 bundle, whose
+rounding can flip a near tie) passes when every generated token is within that margin of the
+FP32 model's largest logit given the same audio and the bundle's own earlier tokens.
+"""
 
 import json
 from fnmatch import fnmatchcase
@@ -18,10 +24,15 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "kyutai_speech_to_text"
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads(
-    (ROOT / "manifests" / "kyutai-stt-2.6b-en-trfs.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+# Every manifest builds the same pinned checkpoint, at its own precision.
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS}) == 1
+MANIFEST = MANIFESTS[0]
+OWNER = {case["name"]: manifest for manifest in MANIFESTS for case in manifest["testcases"]}
+CASES = {case["name"]: case for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _filters(config, option):
@@ -45,9 +56,11 @@ def _select(request, case_name):
     testcases = _filters(request.config, "--e2e-testcase")
     if not models and not testcases:
         pytest.skip("select an E2E model or testcase explicitly")
-    model_cases = CASES.keys()
-    if models and not models.intersection({FAMILY, MANIFEST["name"]}):
-        model_cases = models.intersection(CASES)
+    model_cases = set(CASES)
+    if models and FAMILY not in models:
+        model_cases = {
+            name for name, manifest in OWNER.items() if manifest["name"] in models
+        } | models.intersection(CASES)
         if not model_cases:
             pytest.skip("another family was selected")
     if testcases and not testcases.intersection(model_cases):
@@ -110,22 +123,59 @@ def resample_fixture(source, target, repetitions=1):
     return resampled.astype(np.float32) / 32768
 
 
-def _reference(checkpoint, waveform, device="cuda"):
+def _reference(checkpoint, waveform, device="cuda", forced=None):
+    """FP32 Transformers greedy transcript, or with ``forced`` token IDs, the FP32 logits of every
+    step given the same audio and those tokens before it."""
     import torch
-    from transformers import KyutaiSpeechToTextForConditionalGeneration, KyutaiSpeechToTextProcessor
+    from transformers import (
+        KyutaiSpeechToTextForConditionalGeneration,
+        KyutaiSpeechToTextProcessor,
+        LogitsProcessor,
+        LogitsProcessorList,
+    )
+
+    class Force(LogitsProcessor):
+        def __init__(self):
+            self.step = 0
+
+        def __call__(self, input_ids, scores):
+            chosen = torch.full_like(scores, -torch.inf)
+            chosen[:, forced[self.step]] = 0
+            self.step += 1
+            return chosen
 
     processor = KyutaiSpeechToTextProcessor.from_pretrained(checkpoint, local_files_only=True)
     model = KyutaiSpeechToTextForConditionalGeneration.from_pretrained(
         checkpoint, local_files_only=True, attn_implementation="sdpa", dtype=torch.float32,
     ).eval().to(device)
     inputs = processor(audio=waveform, sampling_rate=24000, return_tensors="pt").to(device)
+    options = {"do_sample": False, "disable_compile": True}
+    if forced is not None:
+        options.update(logits_processor=LogitsProcessorList([Force()]), output_logits=True,
+                       return_dict_in_generate=True)
     with torch.inference_mode(), torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
-        generated = model.generate(**inputs, do_sample=False, disable_compile=True)[0].tolist()
+        generated = model.generate(**inputs, **options)
+    if forced is not None:
+        assert generated.sequences[0, 1:].tolist() == forced
+        return torch.cat(generated.logits).float().cpu()
+    generated = generated[0].tolist()
     assert generated[0] == 48000
     return {
         "text": processor.decode(generated, skip_special_tokens=True),
         "token_ids": generated[1:],
     }
+
+
+def _greedy_gap(checkpoint, waveform, native, reference):
+    """Largest gap between the FP32 model's top logit and the logit of each native token, with
+    the same audio and the native tokens before it (zero when the tokens are the reference's)."""
+    if native["token_ids"] == reference["token_ids"]:
+        return 0.0
+    import torch
+
+    logits = _reference(checkpoint, waveform, forced=native["token_ids"])
+    chosen = logits[torch.arange(len(native["token_ids"])), torch.tensor(native["token_ids"])]
+    return float((logits.max(-1).values - chosen).max())
 
 
 def _record_comparison(tmp_path, native, reference):
@@ -164,12 +214,13 @@ def test_e2e(request, tmp_path, case_name):
         assert len(reference["token_ids"]) > 375
     assert len(reference["token_ids"]) == (len(waveform) + 108000) // 1920
 
-    bundle = tmp_path / MANIFEST["bundle"]
+    manifest = OWNER[case_name]
+    bundle = tmp_path / manifest["bundle"]
     build(BuildRequest(
         model_dir=checkpoint, output_path=bundle, family=FAMILY,
-        task=MANIFEST["task"], precision=MANIFEST["precision"],
+        task=manifest["task"], precision=manifest["precision"],
         max_sequence_length=case.get("test_max_sequence_length"),
-        tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+        tensor_parallel_size=manifest["tensor_parallel_size"],
     ))
 
     binary = Path(os.environ["TRTMC_BINARY"]).resolve(strict=True)
@@ -180,9 +231,28 @@ def test_e2e(request, tmp_path, case_name):
     record_evidence("inputs", {"audio": audio})
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
-    _record_comparison(tmp_path, native, reference)
-    assert native_text == reference_text
-    assert native_ids == reference_ids
+    if "logit_margin" in case:
+        from transformers import KyutaiSpeechToTextProcessor
+
+        processor = KyutaiSpeechToTextProcessor.from_pretrained(checkpoint, local_files_only=True)
+        gap = _greedy_gap(checkpoint, waveform, native, reference)
+        print(f"largest greedy logit gap {gap:.4g} (bound {case['logit_margin']}), "
+              f"tokens equal to the FP32 reference: {native_ids == reference_ids}", flush=True)
+        record_evidence("reference_comparison", {
+            "label": "English speech transcription", "scope": "independent_reference",
+            "enforced": True, "checks": [{
+                "name": "greedy_logit_gap", "label": "Largest greedy logit gap",
+                "scope": "independent_reference", "actual": gap, "operator": "<=",
+                "expected": case["logit_margin"], "passed": gap <= case["logit_margin"],
+            }],
+        })
+        assert gap <= case["logit_margin"], f"greedy logit gap {gap:.4g} > {case['logit_margin']}"
+        assert len(native_ids) == len(reference_ids)
+        assert native_text == processor.decode([48000, *native_ids], skip_special_tokens=True)
+    else:
+        _record_comparison(tmp_path, native, reference)
+        assert native_text == reference_text
+        assert native_ids == reference_ids
 
     build_dir = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]).resolve(strict=True)
     for language in ("c", "cpp"):
