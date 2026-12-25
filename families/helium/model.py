@@ -31,7 +31,7 @@ def build(request, writer) -> None:
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or request.graph_transform is not None
         or request.mtp_seq_len is not None
@@ -57,7 +57,14 @@ def build(request, writer) -> None:
     from .graph import build_engine
 
     weights = load_weights(directory, tensor_shapes(config))
-    plan = build_engine(config, weights, request.verbose)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context
+
+        # The projections are quantized from the BF16 checkpoint while the graph is built,
+        # with the stored activation scales. Quantized weights are never stored.
+        quant_ctx = make_quant_context(config, weights)
+    plan = build_engine(config, weights, request.verbose, quant_ctx)
     writer.set_header(family="helium", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", memoryview(plan))
     writer.add_json(
