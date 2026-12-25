@@ -38,6 +38,27 @@ and the free-running output (160 new tokens) against the FP32 output
 
 fp16 is 21x (B200) and 19x (B300) faster, with no non-finite value.
 
+## FP8 quantization study (not shipped)
+
+There is no official FP8 checkpoint. FP8 W8A8 (FP8 e4m3 weights with one
+scale per tensor, `amax / 448`, and static per-tensor input scales
+`max(abs(input)) / 448` over 48 calibration documents) was measured on top
+of the fp16 build, same evaluation as above:
+
+| Projections in FP8 | Encoder ms | Plan MiB | KL | Top-1 | Same text | CER |
+|---|---|---|---|---|---|---|
+| none (fp16 default) | 7.4 / 6.7 | 981 | 1.3e-5 / 1.0e-4 | 99.96% / 99.92% | 17 / 16 | 0.09% / 0.38% |
+| all 126 (attention and MLP) | 6.5 / 5.6 | 508 | 3.1e-3 / 3.2e-3 | 99.2% / 99.0% | 6 / 4 | 11.4% / 11.4% |
+| MLP `wi_0`, `wi_1`, `wo` | 6.9 / 6.0 | 670 | 2.2e-3 / 2.2e-3 | 99.0% / 99.2% | 3 / 6 | 11.7% / 2.8% |
+| MLP `wi_0`, `wi_1` | 7.2 / 6.2 | 773 | 1.2e-3 / 1.1e-3 | 99.4% / 99.4% | 7 / 7 | 6.6% / 7.5% |
+
+On B200, attention only, query / key / value only, per-row weight scales,
+all projections but `wo`, and all but the four `wo` layers with outlier
+inputs (layers 11, 14, 15 and 16; layer 16 has 18x the median `wo` input
+range) gave the same picture (4 to 8 of 18 same text). No variant produced a
+non-finite value. FP8 saves at most 12% to 16% of the encoder time over fp16
+while the OCR text changes on most documents, so it is not offered.
+
 ## Validation
 
 The direct test compares two images to the independent Transformers 5.2
