@@ -1,0 +1,28 @@
+{
+  "name": "udop-large-bf16",
+  "hf_id": "microsoft/udop-large",
+  "hf_revision": "2d5f5b18aa2a3ad6b551933582ca49265f45afcf",
+  "bundle": "udop-large-bf16.bundle",
+  "family": "udop",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "max_sequence_length": 24,
+  "tensor_parallel_size": 1,
+  "logit_margin": 1.0,
+  "testcases": [
+    {
+      "name": "udop-large-bf16-document-date",
+      "premerge": true,
+      "prompt": "Question answering. What is the date on the form?",
+      "words": ["DATE:", "9/30/92"],
+      "expected": "9/30/92"
+    },
+    {
+      "name": "udop-large-bf16-invoice-number",
+      "premerge": true,
+      "prompt": "Question answering. What is the invoice number?",
+      "words": ["INVOICE", "NUMBER:", "12345"],
+      "expected": "12345"
+    }
+  ]
+}

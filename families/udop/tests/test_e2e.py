@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Greedy native/reference document question answering with visible OCR fixtures."""
+"""Greedy native/reference document question answering with visible OCR fixtures.
+
+Oracles: a case of a manifest without ``logit_margin`` (FP32 bundle) must generate exactly the
+FP32 Transformers model's greedy tokens. A case of a manifest with ``logit_margin`` (bf16
+bundle, whose rounding can flip a near tie) passes when every generated token is within that
+margin of the FP32 model's largest logit given the same inputs and the bundle's own earlier
+tokens. Every case must answer with the visible document text.
+"""
 
 import json
 import os
@@ -13,10 +20,19 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-_MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests" / "udop-large.json").read_text(encoding="utf-8")
-)
-_CASES = {case["name"]: case for case in _MANIFEST["testcases"]}
+_MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+}
+# Every manifest builds the same pinned checkpoint, at its own precision.
+assert len({(m["hf_id"], m["hf_revision"]) for m in _MANIFESTS.values()}) == 1
+_MANIFEST = _MANIFESTS["udop-large"]
+_OWNER = {case["name"]: m for m in _MANIFESTS.values() for case in m["testcases"]}
+_CASES = {case["name"]: case for m in _MANIFESTS.values() for case in m["testcases"]}
+assert len(_CASES) == len(_OWNER) == sum(len(m["testcases"]) for m in _MANIFESTS.values())
 
 
 def _filters(config, option):
@@ -41,11 +57,11 @@ def pytest_generate_tests(metafunc):
             for line in Path(models_file).read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         )
-    family_named = bool(models & {"udop", _MANIFEST["name"]})
+    family_named = "udop" in models
     selected = [
         case
         for case in _CASES
-        if (family_named or not models or case in models)
+        if (family_named or not models or case in models or _OWNER[case]["name"] in models)
         and (not case_filter or case in case_filter)
     ]
     if not models and not case_filter:
@@ -54,7 +70,9 @@ def pytest_generate_tests(metafunc):
             for case in selected
         ]
     elif not selected and (
-        family_named or bool(models & _CASES.keys()) or bool(case_filter & _CASES.keys())
+        family_named
+        or bool(models & (_CASES.keys() | _MANIFESTS.keys()))
+        or bool(case_filter & _CASES.keys())
     ):
         raise pytest.UsageError("UDOP model and testcase filters do not select a common case")
     elif not selected and case_filter and not models:
@@ -82,21 +100,30 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    output = tmp_path_factory.mktemp("udop-bundle") / _MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=output,
-                family="udop",
-                task=_MANIFEST["task"],
-                precision=_MANIFEST["precision"],
-                max_sequence_length=_MANIFEST["max_sequence_length"],
-                tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return output
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def bundle(manifest):
+        """Build each manifest's bundle once, when its first case runs."""
+        if manifest["name"] not in built:
+            output = tmp_path_factory.mktemp("udop-bundle") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=output,
+                        family="udop",
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        quantization=manifest.get("quantization"),
+                        max_sequence_length=manifest["max_sequence_length"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = output
+        return built[manifest["name"]]
+
+    return bundle
 
 
 def _render(path, words):
@@ -187,7 +214,7 @@ def _check_sdk(bundle, image, prompt, entries, limit, expected, work):
     record_evidence("sdk", results)
 
 
-def _reference(checkpoint, image, prompt, entries, limit):
+def _reference(checkpoint, image, prompt, entries, limit, native_ids=None):
     from PIL import Image
     import torch
     from transformers import AutoProcessor, LayoutLMv3ImageProcessor, UdopForConditionalGeneration
@@ -219,13 +246,21 @@ def _reference(checkpoint, image, prompt, entries, limit):
                 boxes=list(boxes),
                 return_tensors="pt",
             )
+        encoding = encoding.to("cuda")
         with torch.inference_mode():
             sequence = model.generate(
-                **encoding.to("cuda"), max_new_tokens=limit, do_sample=False, num_beams=1
+                **encoding, max_new_tokens=limit, do_sample=False, num_beams=1
             )[0].tolist()
+            gaps = None
+            if native_ids:
+                # Teacher forcing on the native tokens; the last one is never fed back.
+                decoder = torch.tensor([[0, *native_ids[:-1]]], device="cuda")
+                logits = model(**encoding, decoder_input_ids=decoder).logits[0].float()
+                chosen = logits.gather(1, torch.tensor(native_ids, device="cuda")[:, None])[:, 0]
+                gaps = (logits.max(dim=1).values - chosen).tolist()
         assert sequence[0] == 0
         tokens = sequence[1:]
-        return tokens, processor.decode(tokens, skip_special_tokens=True)
+        return tokens, processor.decode(tokens, skip_special_tokens=True), gaps
     finally:
         torch.set_float32_matmul_precision(old_precision)
         torch.backends.cudnn.allow_tf32 = old_cudnn
@@ -239,11 +274,13 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             if callspec is not None and callspec.params.get("case_name") in wanted:
                 pytest.skip("this selection belongs to another collected family")
         pytest.fail(f"no collected E2E case matches {sorted(wanted)}", pytrace=False)
-    bundle = request.getfixturevalue("bundle")
+    manifest = _OWNER[case_name]
+    bundle = request.getfixturevalue("bundles")(manifest)
     checkpoint = request.getfixturevalue("checkpoint")
     case = _CASES[case_name]
+    margin = manifest.get("logit_margin")
     prompt = case["prompt"]
-    limit = _MANIFEST["max_sequence_length"]
+    limit = manifest["max_sequence_length"]
     image = tmp_path / "document.png"
     entries = _render(image, case["words"])
     record_evidence(
@@ -251,15 +288,20 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         {"image": image, "prompt": prompt, "ocr_words_and_boxes": entries, "max_new_tokens": limit},
     )
     record_evidence(
-        "checkpoint", {"hf_id": _MANIFEST["hf_id"], "hf_revision": _MANIFEST["hf_revision"]}
+        "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
     )
     with evidence_stage("native"):
         native = _native(bundle, image, prompt, entries, limit)
-    with evidence_stage("reference"):
-        reference_ids, reference_text = _reference(checkpoint, image, prompt, entries, limit)
     native_ids, native_text = native["token_ids"], native["text"]
+    with evidence_stage("reference"):
+        reference_ids, reference_text, gaps = _reference(
+            checkpoint, image, prompt, entries, limit, native_ids if margin is not None else None
+        )
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
-    record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
+    record_evidence(
+        "reference",
+        {"reference_text": reference_text, "reference_ids": reference_ids, "logit_gaps": gaps},
+    )
     artifacts = {}
     for name, result in (
         ("native", native),
@@ -273,6 +315,24 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     token_mismatches = abs(len(native_ids) - len(reference_ids)) + sum(
         a != b for a, b in zip(native_ids, reference_ids, strict=False)
     )
+    if margin is None:
+        token_check = {
+            "name": "token_mismatches",
+            "label": "Token mismatches",
+            "actual": token_mismatches,
+            "operator": "==",
+            "expected": 0,
+            "passed": token_mismatches == 0,
+        }
+    else:
+        token_check = {
+            "name": "greedy_logit_gap",
+            "label": "Largest FP32 logit minus the native token's logit",
+            "actual": max(gaps),
+            "operator": "<=",
+            "expected": margin,
+            "passed": max(gaps) <= margin,
+        }
     record_evidence(
         "reference_comparison",
         {
@@ -281,15 +341,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             "enforced": True,
             **artifacts,
             "checks": [
-                {
-                    "name": "token_mismatches",
-                    "label": "Token mismatches",
-                    "scope": "independent_reference",
-                    "actual": token_mismatches,
-                    "operator": "==",
-                    "expected": 0,
-                    "passed": token_mismatches == 0,
-                },
+                dict(token_check, scope="independent_reference"),
                 {
                     "name": "decoded_text",
                     "label": "Decoded text mismatch",
@@ -312,7 +364,12 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         },
     )
     assert reference_ids and reference_ids[-1] == 1
-    assert native_ids == reference_ids
+    if margin is None:
+        assert native_ids == reference_ids
+    else:
+        print(f"largest greedy logit gap {max(gaps):.4g} (margin {margin})")
+        assert max(gaps) <= margin, f"greedy logit gap {max(gaps):.4g} > {margin}"
+        assert native_ids and native_ids[-1] == 1
     assert native_text == reference_text
     assert visible_answer
     _check_sdk(bundle, image, prompt, entries, limit, native, tmp_path)

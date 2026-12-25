@@ -13,7 +13,7 @@ def test_claims_conditional_generation():
     support = describe(metadata)
     assert support.default_task == "images_text_to_text"
     assert support.tasks == ("images_text_to_text",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
 
 
 def test_rejects_encoder_only_and_unrelated_architecture():

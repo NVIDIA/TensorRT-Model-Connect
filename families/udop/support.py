@@ -8,7 +8,7 @@ from tensorrt_model_connect.model_support import FamilySupport
 _SUPPORT = FamilySupport(
     tasks=("images_text_to_text",),
     default_task="images_text_to_text",
-    default_precision="fp32",
+    default_precision="bf16",
 )
 
 
