@@ -18,10 +18,11 @@ from .checkpoint import load_config, load_weights
 
 # Numpy storage type of the work-precision constants per build precision.
 PRECISIONS = {"fp16": np.float16, "fp32": np.float32}
+QUANTIZATIONS = ("none", "fp8")
 
 
 class _Encoder:
-    def __init__(self, trt, network, config, weights, length, precision="fp16"):
+    def __init__(self, trt, network, config, weights, length, precision="fp16", quant=None):
         self.trt = trt
         self.network = network
         self.config = config
@@ -29,6 +30,7 @@ class _Encoder:
         self.length = length
         self.work_numpy = PRECISIONS[precision]
         self.work = trt.float16 if precision == "fp16" else trt.float32
+        self.quant = quant
 
     def constant(self, values, rank=0, dtype=None):
         """A constant in the work precision (or numpy type ``dtype``)."""
@@ -55,9 +57,13 @@ class _Encoder:
         return self.network.add_matrix_multiply(left, operation.NONE, right, flags).get_output(0)
 
     def project(self, source, name, *, weight=None):
-        if weight is None:
-            weight = self.constant(self.weights[f"{name}.weight"])
-        projected = self.matmul(source, weight, transpose=True)
+        fp8_matmul = self.quant.matmul(name) if self.quant is not None else None
+        if fp8_matmul is not None:
+            projected = fp8_matmul(self.network, source)
+        else:
+            if weight is None:
+                weight = self.constant(self.weights[f"{name}.weight"])
+            projected = self.matmul(source, weight, transpose=True)
         return self.add(projected, self.constant(self.weights[f"{name}.bias"], 2))
 
     def normalize(self, source, name):
@@ -141,7 +147,7 @@ class _Encoder:
         return self.cast(logits, self.trt.float32)
 
 
-def build_engine(config, weights, length, verbose, precision="fp16"):
+def build_engine(config, weights, length, verbose, precision="fp16", quant=None):
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -151,7 +157,10 @@ def build_engine(config, weights, length, verbose, precision="fp16"):
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    logits = _Encoder(trt, network, config, weights, length, precision).logits()
+    if quant is not None:
+        # Kernel names in the plan inspector show that the projections run as FP8 GEMMs.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    logits = _Encoder(trt, network, config, weights, length, precision, quant).logits()
     logits.name = "logits"
     network.mark_output(logits)
     plan = builder.build_serialized_network(network, options)
@@ -164,12 +173,9 @@ def build(request, writer):
     """Build one single-GPU, single-sequence FlauBERT bundle."""
     if request.task != "masked_text_to_token_scores" or request.backend != "trt":
         raise ValueError("FlauBERT requires masked_text_to_token_scores and the TensorRT backend")
-    if (
-        request.precision not in PRECISIONS
-        or request.quantization not in (None, "none")
-        or request.fp32_layers
-    ):
-        raise ValueError("FlauBERT supports fp16 or fp32 without quantization")
+    quantization = request.quantization or "none"
+    if request.precision not in PRECISIONS or quantization not in QUANTIZATIONS or request.fp32_layers:
+        raise ValueError("FlauBERT supports fp16 or fp32 with quantization none or fp8")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("FlauBERT supports one sequence on one GPU")
     if request.dynamic_kv_cache:
@@ -187,7 +193,12 @@ def build(request, writer):
     if type(length) is not int or not 2 <= length <= config.positions:
         raise ValueError(f"FlauBERT sequence length must be in [2, {config.positions}]")
     weights = load_weights(request.model_dir, config)
-    plan = build_engine(config, weights, length, request.verbose, request.precision)
+    quant = None
+    if quantization == "fp8":
+        from .quantization import quantize_flaubert
+
+        quant = quantize_flaubert(weights, config, quantization)
+    plan = build_engine(config, weights, length, request.verbose, request.precision, quant)
     writer.set_header(family="flaubert", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json(
