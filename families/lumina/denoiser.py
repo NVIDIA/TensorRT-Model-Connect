@@ -111,7 +111,9 @@ def _block(g, w, x, text, condition, cos, sin, bias, scope):
     ff = scope + ".feed_forward."
     a = g.project(ff_input, w, ff + "linear_1", 6144)
     b = g.project(ff_input, w, ff + "linear_3", 6144)
-    ff_output = g.cast(g.project(g.swiglu(a, b), w, ff + "linear_2", WIDTH), g.dtype)
+    # The SwiGLU product is evaluated in FP32 and rounded once to BF16, the type
+    # Diffusers feeds the output projection; an FP32 GEMM here costs about a quarter of the call.
+    ff_output = g.project(g.cast(g.swiglu(a, b), g.dtype), w, ff + "linear_2", WIDTH)
     return g.add(
         x, g.mul(_tanh(g, ff_gate), g.norm(ff_output, w, scope + ".ffn_norm2", EPS, rms=True))
     )
