@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned checkpoint -> bundle -> native task -> independent CPU reference."""
+"""Pinned checkpoint -> bundle -> native task -> independent CPU reference.
+
+The fp32 bundle must match the FP64 reference features within ``atol=0.001,
+rtol=0.0001``. A 16-bit bundle (``precision`` other than fp32 in
+its manifest) must keep every fixture within ``relative_l2_max`` (feature-map
+L2 error over reference L2 norm) and above ``cosine_min``
+(``thresholds/<case>.json``).
+"""
 
 import json
 import os
@@ -16,13 +23,19 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "vipllava"
 TASKS = frozenset({"image_to_spatial_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/vip-llava-7b.json").read_text())
+ROOT = Path(__file__).parent
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+MANIFEST = MANIFESTS[0]
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS}) == 1
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select vipllava with an explicit E2E selector")
+    manifest, _ = CASES[case_name]
+    exact = manifest["precision"] == "fp32"
     import torch
     from PIL import Image, ImageOps
     from transformers import VipLlavaModel, CLIPImageProcessor
@@ -36,15 +49,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         )
     binary, runtime = Path(os.environ["TRTMC_BINARY"]), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_vipllava.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=Path(model_dir),
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     torch.set_num_threads(4)
@@ -74,7 +88,13 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         "inputs", {"images": list(image_paths.values()), "fixture_names": list(image_paths)}
     )
     atol, rtol = 0.001, 0.0001
-    record_evidence("thresholds", {"atol": atol, "rtol": rtol})
+    if exact:
+        record_evidence("thresholds", {"atol": atol, "rtol": rtol})
+    else:
+        bounds = json.loads((ROOT / "thresholds" / f"{case_name}.json").read_text())[
+            "threshold_overrides"
+        ]
+        record_evidence("thresholds", bounds)
     for name, image in fixtures:
         result = subprocess.run(
             [
@@ -84,7 +104,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(image_paths[name]),
             ],
@@ -117,9 +137,47 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             record_evidence("native", {"fixture": name, "values": values})
             record_evidence("reference", {"fixture": name, "values": features})
             assert np.isfinite(values).all()
-            np.testing.assert_allclose(
-                values, features, atol=atol, rtol=rtol, err_msg=f"fixture: {name}"
+            if exact:
+                np.testing.assert_allclose(
+                    values, features, atol=atol, rtol=rtol, err_msg=f"fixture: {name}"
+                )
+                continue
+            native64, reference64 = values.astype(np.float64), features.astype(np.float64)
+            relative = float(np.linalg.norm(native64 - reference64) / np.linalg.norm(reference64))
+            cosine = float(
+                native64.ravel()
+                @ reference64.ravel()
+                / (np.linalg.norm(native64) * np.linalg.norm(reference64))
             )
+            print(f"VIP-LLaVA {case_name} {name}: relative L2 {relative:.4f}, cosine {cosine:.5f}")
+            record_evidence(
+                "reference_comparison",
+                {
+                    "label": f"Image features of {name}",
+                    "scope": "independent_reference",
+                    "enforced": True,
+                    "checks": [
+                        {
+                            "name": "relative_l2",
+                            "scope": "independent_reference",
+                            "actual": relative,
+                            "operator": "<=",
+                            "expected": bounds["relative_l2_max"],
+                            "passed": relative <= bounds["relative_l2_max"],
+                        },
+                        {
+                            "name": "cosine",
+                            "scope": "independent_reference",
+                            "actual": cosine,
+                            "operator": ">=",
+                            "expected": bounds["cosine_min"],
+                            "passed": cosine >= bounds["cosine_min"],
+                        },
+                    ],
+                },
+            )
+            assert relative <= bounds["relative_l2_max"], (name, relative)
+            assert cosine >= bounds["cosine_min"], (name, cosine)
         transform = actual["source_to_processed"]
         assert transform["scale_y"] == transform["scale_x"] == 1.0
         assert transform["offset_y"] == transform["offset_x"] == 0.0
