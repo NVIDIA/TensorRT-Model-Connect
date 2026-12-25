@@ -18,7 +18,7 @@ def test_published_checkpoint_resolves(tmp_path):
     assert family == "llada2_moe"
     assert support.default_task == "text_continuation"
     assert support.tasks == ("text_continuation", "text_generation")
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
 
 
 def test_other_moe_models_are_not_claimed():
@@ -35,7 +35,7 @@ def test_unsupported_builds_fail_before_reading_assets(tmp_path):
     cases = [
         dict(dynamic_kv_cache=True),
         dict(task="encoding"),
-        dict(precision="bf16"),
+        dict(precision="fp16"),
         dict(backend="trt_rtx"),
         dict(max_batch_size=2),
         dict(tensor_parallel_size=2),
@@ -51,3 +51,26 @@ def test_unsupported_builds_fail_before_reading_assets(tmp_path):
     for change in cases:
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **change), None)
+
+
+def test_bf16_build_runs_weight_products_as_bf16_gemms_with_float32_results():
+    import numpy as np
+    import tensorrt as trt
+    from families.llada2_moe.graph import Graph
+
+    network = trt.Builder(trt.Logger(trt.Logger.ERROR)).create_network(
+        1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+    )
+    weights = {name: np.ones((4, 8), np.float32) for name in ("proj.weight", "gate.weight")}
+    graph = Graph(network, weights, trt.bfloat16)
+    x = network.add_input("x", trt.float32, (1, 3, 8))
+    assert graph.linear(x, "proj", False).dtype == trt.float32
+    assert graph.linear(x, "gate", False, fp32=True).dtype == trt.float32
+    products = [
+        network.get_layer(i)
+        for i in range(network.num_layers)
+        if network.get_layer(i).type == trt.LayerType.MATRIX_MULTIPLY
+    ]
+    # The projection runs in BF16; the router keeps its FP32 product.
+    assert [layer.get_input(0).dtype for layer in products] == [trt.bfloat16, trt.float32]
+    assert [layer.get_input(1).dtype for layer in products] == [trt.bfloat16, trt.float32]

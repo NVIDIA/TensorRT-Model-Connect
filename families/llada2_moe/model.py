@@ -38,14 +38,14 @@ def compile_engine(weights, c, mode, layer=0, capacity=160, debug=False, verbose
     return bytes(plan)
 
 
-def compile_full_decoder(c, load_layer, capacity=160, verbose=False):
+def compile_full_decoder(c, load_layer, capacity=160, verbose=False, work=trt.float32):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, {})
+    graph = Graph(network, {}, work)
     x = network.add_input("hidden", trt.float32, (1, -1, c["hidden_size"]))
     positions = network.add_input("positions", trt.int32, (1, -1))
     mask = network.add_input("attention_bias", trt.float32, (1, 1, -1, -1))
@@ -112,8 +112,12 @@ def build(request, writer):
         raise NotImplementedError("llada2_moe does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("llada2_moe does not support max_prefill_tokens")
-    if request.task not in {"text_continuation", "text_generation"} or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("llada2_moe requires FP32 text_generation with backend=trt")
+    if (
+        request.task not in {"text_continuation", "text_generation"}
+        or request.precision not in ("bf16", "fp32")
+        or request.backend != "trt"
+    ):
+        raise ValueError("llada2_moe requires bf16 or fp32 text_generation with backend=trt")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -188,7 +192,8 @@ def build(request, writer):
     def load_layer(layer):
         return weights_for(root, (f"model.layers.{layer}.",))
 
-    plan = compile_full_decoder(c, load_layer, verbose=request.verbose)
+    work = trt.bfloat16 if request.precision == "bf16" else trt.float32
+    plan = compile_full_decoder(c, load_layer, verbose=request.verbose, work=work)
     with writer.open_section("decoder.plan") as section:
         section.write(memoryview(plan))
     del plan

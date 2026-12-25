@@ -7,10 +7,34 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, work=trt.float32):
         self.n = network
         self.w = weights
+        # Precision of the weight GEMMs (FP32 or BF16); activations stay FP32.
+        self.work = work
         self.storage = []
+
+    def weight_constant(self, value):
+        """A checkpoint weight constant in the GEMM precision."""
+        if self.work == trt.float32:
+            return self.constant(value)
+        import ml_dtypes
+
+        value = np.ascontiguousarray(np.asarray(value, np.float32).astype(ml_dtypes.bfloat16))
+        self.storage.append(value)
+        weights = trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+        return self.n.add_constant(value.shape, weights).get_output(0)
+
+    def weight_matmul(self, x, weight):
+        """``x @ weight.T`` with a float32 result; BF16 inputs and FP32 accumulation in BF16."""
+        if self.work != trt.float32:
+            x = self.n.add_cast(x, self.work).get_output(0)
+        y = self.n.add_matrix_multiply(
+            x, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        if y.dtype != trt.float32:
+            y = self.n.add_cast(y, trt.float32).get_output(0)
+        return y
 
     def weight(self, name):
         if name not in self.w:
@@ -77,12 +101,15 @@ class Graph:
     def slice(self, x, start, size):
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
-    def linear(self, x, name, bias=True):
+    def linear(self, x, name, bias=True, fp32=False):
         weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        weight = weight.reshape((1,) * (len(x.shape) - 2) + weight.shape)
+        if fp32:
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, self.constant(weight), trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
+        else:
+            y = self.weight_matmul(x, self.weight_constant(weight))
         if bias:
             y = self.add(
                 y,
