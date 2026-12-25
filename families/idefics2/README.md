@@ -1,7 +1,8 @@
 # Idefics2
 
 This family targets `HuggingFaceM4/idefics2-8b` at revision
-`2c42686c57fe21cf0348c9ce1077d094b72e7698` in FP32 using Transformers 5.3.0.
+`2c42686c57fe21cf0348c9ce1077d094b72e7698` using Transformers 5.3.0. Builds use
+FP16 by default; `--precision fp32` and `--precision bf16` also build.
 The native vision-language Task accepts one square RGB image with side 2..378,
 inserts its image prefix, and generates greedy text within a 512-token capacity.
 The published processor's four crops plus original image are preserved. Every
@@ -26,10 +27,58 @@ either ID to stop on that ID alone. The original `vision_language_generation`
 build selector and existing bundles remain usable through the native CLI.
 
 Tests compare all small vision/perceiver boundaries and text logits against
-unmodified upstream forwards at `5e-5` absolute and relative tolerance. Real
-checkpoint tests require exact greedy token IDs and decoded text for a photo,
+unmodified upstream forwards at `5e-5` absolute and relative tolerance. The FP32
+checkpoint case requires exact greedy token IDs and decoded text for a photo,
 a checkerboard, a different prompt, repeat requests, rejection recovery, and
-CLI execution. Native preprocessing and tokenizer fixtures have separate oracles.
+CLI execution. The FP16 case runs the same requests; the Transformers FP32
+model, forced through the native tokens, must rank each of them within 0.5
+logit of its top token, and the bundle plans must stay within a mean KL of
+0.002 of the FP32 model on a 48-token teacher-forced passage. Native
+preprocessing and tokenizer fixtures have separate oracles.
+
+## Precision
+
+In 16-bit builds the weights, projections, attention products and the
+residual stream use the build type. The patch convolution, norm statistics,
+the tanh GELU, RoPE, the attention scaling, mask and softmax, and the
+vocabulary projection stay FP32; engine inputs and logits stay FP32, so the
+native runtime and bundle layout are the same for every precision. Grouped
+key/value heads broadcast over their query heads in 16-bit builds: TensorRT
+11.5 fails to compile the repeated-head form at the 512-row text profile
+(fused attention kernel out of shared memory).
+
+TensorRT 11.5.0.63, batch one, one GPU. A request is five vision crops and
+64 text calls (each call recomputes the 512-row prefix); medians of
+interleaved rounds:
+
+| GPU | Build | Text call | Vision crop | Request | Text plan | Vision plan |
+|---|---|---|---|---|---|---|
+| B200 | FP32 | 178.06 ms | 25.93 ms | 11525 ms | 27628 MiB | 4413 MiB |
+| B200 | FP16 (default) | 7.97 ms | 2.38 ms | 522 ms (22.1x) | 14067 MiB | 2215 MiB |
+| B200 | BF16 | 9.07 ms | 2.46 ms | 593 ms (19.4x) | 14067 MiB | 2215 MiB |
+| B300 | FP32 | 142.07 ms | 22.87 ms | 9207 ms | 27628 MiB | 4413 MiB |
+| B300 | FP16 (default) | 7.14 ms | 2.26 ms | 468 ms (19.7x) | 14066 MiB | 2215 MiB |
+| B300 | BF16 | 7.46 ms | 2.32 ms | 489 ms (18.8x) | 14066 MiB | 2215 MiB |
+
+Quality against Transformers FP32 (eager attention, TF32 off) on 27 requests:
+24 COCO 2017 validation images cropped square and resized to 224 to 378
+pixels, plus noise, black and white images, with three questions; every
+position of the FP32 greedy answer (up to 32 tokens) and of a 48-token
+teacher-forced passage (1628 positions). KL is KL(FP32 || engine) per
+position; top-1 is the share of positions with the same argmax; gap is the
+FP32 top logit minus the FP32 logit of the engine's argmax:
+
+| GPU | Build | KL mean | Top-1 | Largest gap | Equal greedy answers |
+|---|---|---|---|---|---|
+| B200 | FP32 | 0 | 100% | 0 | 27/27 |
+| B200 | FP16 | 0.00009 | 99.4% | 0.07 | 25/27 |
+| B200 | BF16 | 0.00053 | 98.6% | 0.36 | 16/27 |
+| B300 | FP32 | 0 | 100% | 0 | 27/27 |
+| B300 | FP16 | 0.00017 | 98.5% | 0.14 | 20/27 |
+| B300 | BF16 | 0.00068 | 98.3% | 0.36 | 15/27 |
+
+FP16 is the default: as fast as or faster than BF16 with a 4 to 6 times
+lower KL. No engine produced a non-finite logit.
 
 Build `trtmc`, `trtmc_backend_trt`, `trtmc_model_idefics2`, `idefics2_e2e`,
 `idefics2_tokenizer`, and `idefics2_preprocess`, then run

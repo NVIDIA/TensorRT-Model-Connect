@@ -25,6 +25,7 @@ def vision(g, config, size, debug=False):
     buckets = np.searchsorted(boundaries, fractional, side="right")
     positions = (buckets[:, None] * grid + buckets[None, :]).reshape(-1)
     x = g.add(x, g.constant(g.weight(p + ".embeddings.position_embedding.weight")[positions][None]))
+    x = g.cast(x, g.dtype)
     if debug:
         g.output(x, "vision_embedding")
     for i in range(c["num_hidden_layers"]):
@@ -45,7 +46,7 @@ def vision(g, config, size, debug=False):
     if debug:
         g.output(x, "projected")
     c, p = config["perceiver_config"], "model.connector.perceiver_resampler"
-    latents = g.constant(g.weight(p + ".latents")[None])
+    latents = g.param(g.weight(p + ".latents")[None])
     for i in range(c["resampler_depth"]):
         b = f"{p}.layers.{i}"
         query = g.rms(latents, b + ".input_latents_norm", c["rms_norm_eps"])
@@ -74,8 +75,8 @@ def text(g, config, capacity, debug=False):
     positions = g.n.add_input("image_indices", trt.int32, (1, capacity))
     features = g.n.add_input("image_features", trt.float32, (image_count, h))
     last = g.n.add_input("last_index", trt.int32, (1,))
-    x = g.n.add_gather(g.constant(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
-    visual = g.n.add_gather(features, positions, 0).get_output(0)
+    x = g.n.add_gather(g.param(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
+    visual = g.n.add_gather(g.cast(features, g.dtype), positions, 0).get_output(0)
     mask = g.n.add_elementwise(
         ids, g.constant([[config["image_token_id"]]], np.int32), trt.ElementWiseOperation.EQUAL
     ).get_output(0)
@@ -91,13 +92,13 @@ def text(g, config, capacity, debug=False):
     causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
 
     def rotate(value, n_heads):
-        value = g.reshape(value, (1, capacity, n_heads, dim))
+        dtype = value.dtype
+        value = g.reshape(g.cast(value, trt.float32), (1, capacity, n_heads, dim))
         first = g.slice(value, (0, 0, 0, 0), (1, capacity, n_heads, dim // 2))
         second = g.slice(value, (0, 0, 0, dim // 2), (1, capacity, n_heads, dim // 2))
         rotated = g.cat([g.mul(second, -1), first], 3)
-        return g.reshape(
-            g.add(g.mul(value, cos), g.mul(rotated, sin)), (1, capacity, n_heads * dim)
-        )
+        rotated = g.add(g.mul(value, cos), g.mul(rotated, sin))
+        return g.cast(g.reshape(rotated, (1, capacity, n_heads * dim)), dtype)
 
     for i in range(c["num_hidden_layers"]):
         b = f"{p}.layers.{i}"
@@ -115,17 +116,30 @@ def text(g, config, capacity, debug=False):
             g.output(x, f"text_layer_{i}")
     x = g.rms(x, p + ".norm", c["rms_norm_eps"])
     x = g.n.add_gather(x, last, 1).get_output(0)
-    g.output(g.linear(x, "lm_head", False), "logits")
+    g.output(g.linear(x, "lm_head", False, fp32=True), "logits")
 
 
-def compile_engine(weights, config, capacity, size, mode, verbose=False, debug=False):
+PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
+
+
+def compile_engine(
+    weights,
+    config,
+    capacity,
+    size,
+    mode,
+    verbose=False,
+    debug=False,
+    dtype=trt.float32,
+):
+    """One plan in ``dtype``."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, dtype)
     if mode == "vision":
         vision(graph, config, size, debug)
     elif mode == "text":
@@ -175,9 +189,12 @@ def build(request, writer):
     if (
         request.task not in {"images_text_to_text", "vision_language_generation"}
         or request.backend not in {"trt", "trt_rtx"}
-        or request.precision != "fp32"
+        or request.precision not in PRECISIONS
     ):
-        raise ValueError("idefics2 supports the FP32 image-conditioned generation profile on TensorRT")
+        raise ValueError(
+            "idefics2 supports the fp32, fp16 or bf16 image-conditioned generation profile "
+            "on TensorRT"
+        )
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -234,12 +251,15 @@ def build(request, writer):
     ]:
         raise ValueError("idefics2 unsupported generation stopping or token suppression")
     weights = load_weights(root)
+    dtype = PRECISIONS[request.precision]
     writer.set_header(family="idefics2", task=request.task, backend=request.backend)
     writer.add_bytes(
-        "vision.plan", compile_engine(weights, config, 512, 378, "vision", request.verbose)
+        "vision.plan",
+        compile_engine(weights, config, 512, 378, "vision", request.verbose, dtype=dtype),
     )
     writer.add_bytes(
-        "text.plan", compile_engine(weights, config, 512, 378, "text", request.verbose)
+        "text.plan",
+        compile_engine(weights, config, 512, 378, "text", request.verbose, dtype=dtype),
     )
     writer.add_bytes("tokenizer.model", tokenizer_model(root))
     writer.add_json(

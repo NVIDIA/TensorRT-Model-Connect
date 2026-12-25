@@ -1,11 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned Idefics2 checkpoint through the native abstract multimodal Task."""
+"""Pinned Idefics2 checkpoint through the native abstract multimodal Task.
+
+The FP32 bundle must reproduce the Transformers FP32 greedy tokens and text
+exactly. A 16-bit bundle (``precision`` other than fp32 in its
+manifest) must give native tokens that the Transformers FP32 model, forced
+through them, ranks within ``near_tie_logit_tolerance`` of its top logit, and
+its plans must stay within ``teacher_forced_kl_mean`` of the FP32 model on a
+teacher-forced passage (``thresholds/<case>.json``).
+"""
 
 import gc
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 
 import numpy as np
@@ -15,7 +24,19 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/idefics2-8b.json").read_text())
+ROOT = Path(__file__).parent
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "idefics2-8b")
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS}) == 1
+# Teacher-forced passage for the plan KL check of 16-bit bundles.
+PASSAGE = (
+    "The photograph was taken on a quiet afternoon. In the foreground there is a small "
+    "vehicle parked near the edge of the road, and behind it a row of trees casts long "
+    "shadows across the pavement. The colors are muted, and the light suggests that the "
+    "sun is low in the sky."
+)
+PASSAGE_TOKENS = 48
 
 
 def pytest_generate_tests(metafunc):
@@ -31,8 +52,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"idefics2", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"idefics2", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -175,12 +196,158 @@ def reference(root, images, case, processor):
     return results
 
 
+def forced_reference(root, images, case, processor, native):
+    """FP32 Transformers logit gaps of the native tokens and FP32 log-probabilities of the
+    teacher-forced passage after the first image and prompt."""
+    import torch
+    from PIL import Image
+    from transformers import Idefics2ForConditionalGeneration
+
+    torch.set_num_threads(8)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    model = Idefics2ForConditionalGeneration.from_pretrained(
+        root, dtype=torch.float32, attn_implementation="eager"
+    )
+    model = model.cuda().eval()
+    gaps, passage = [], None
+    with torch.inference_mode():
+        for i, (image, prompt, result) in enumerate(zip(images, case["prompts"], native)):
+            inputs = processor(
+                images=Image.fromarray(image), text="<image>" + prompt, return_tensors="pt"
+            ).to("cuda")
+            features = model.get_image_features(
+                inputs.pixel_values, inputs.pixel_attention_mask
+            ).pooler_output
+            start = inputs.input_ids.shape[1]
+            tokens = result["token_ids"]
+            ids = torch.cat([inputs.input_ids, torch.tensor([tokens], device="cuda")], 1)
+            logits = (
+                model(
+                    input_ids=ids, attention_mask=torch.ones_like(ids), image_hidden_states=features
+                )
+                .logits[0, start - 1 : start - 1 + len(tokens)]
+                .float()
+            )
+            logits[:, 32000:32002] = -float("inf")
+            chosen = logits.gather(1, torch.tensor(tokens, device="cuda")[:, None])[:, 0]
+            gaps += (logits.max(1).values - chosen).tolist()
+            if i == 0:
+                forced = processor.tokenizer(" " + PASSAGE, add_special_tokens=False).input_ids
+                forced = forced[:PASSAGE_TOKENS]
+                ids = torch.cat([inputs.input_ids, torch.tensor([forced], device="cuda")], 1)
+                logits = (
+                    model(
+                        input_ids=ids,
+                        attention_mask=torch.ones_like(ids),
+                        image_hidden_states=features,
+                    )
+                    .logits[0, start - 1 : start - 1 + len(forced)]
+                    .float()
+                )
+                logits[:, 32000:32002] = -float("inf")
+                passage = dict(
+                    ids=inputs.input_ids[0].tolist(),
+                    forced=forced,
+                    pixels=inputs.pixel_values[0].float().cpu(),
+                    log_probs=torch.log_softmax(logits, -1).cpu(),
+                )
+    del model, inputs, features, logits
+    gc.collect()
+    torch.cuda.empty_cache()
+    return gaps, passage
+
+
+def read_section(bundle, name):
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def plan_kl(bundle, passage):
+    """Mean KL(Transformers FP32 || bundle plans) along the teacher-forced passage.
+
+    The bundle's plans run like the native runtime: five vision crops, then one
+    text call per position over the 512-token sequence.
+    """
+    import tensorrt as trt
+    import torch
+
+    runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+    stream = torch.cuda.Stream()
+
+    def plan(name):
+        engine = runtime.deserialize_cuda_engine(read_section(bundle, name))
+        context = engine.create_execution_context()
+        buffers = {}
+        for index in range(engine.num_io_tensors):
+            tensor = engine.get_tensor_name(index)
+            dtype = {trt.float32: torch.float32, trt.int32: torch.int32}[
+                engine.get_tensor_dtype(tensor)
+            ]
+            shape = tuple(engine.get_tensor_shape(tensor))
+            buffers[tensor] = torch.zeros(shape, dtype=dtype, device="cuda")
+            context.set_tensor_address(tensor, buffers[tensor].data_ptr())
+
+        def run(**inputs):
+            for key, value in inputs.items():
+                buffers[key].copy_(value.reshape(buffers[key].shape))
+            torch.cuda.synchronize()  # the copies run on the default stream
+            assert context.execute_async_v3(stream.cuda_stream)
+            stream.synchronize()
+            return buffers
+
+        return engine, context, run
+
+    *vision_plan, vision = plan("vision.plan")
+    features = torch.cat(
+        [
+            vision(pixel_values=crop[None].cuda())["image_features"].clone().reshape(64, -1)
+            for crop in passage["pixels"]
+        ]
+    )
+    *text_plan, text = plan("text.plan")
+    ids = passage["ids"]
+    positions = torch.zeros(512, dtype=torch.int32)
+    image_rows = [i for i, token in enumerate(ids) if token == 32001]
+    positions[image_rows] = torch.arange(len(image_rows), dtype=torch.int32)
+    kls = []
+    for step, reference in enumerate(passage["log_probs"]):
+        sequence = ids + passage["forced"][:step]
+        tokens = torch.zeros(512, dtype=torch.int32)
+        tokens[: len(sequence)] = torch.tensor(sequence, dtype=torch.int32)
+        logits = (
+            text(
+                input_ids=tokens.cuda(),
+                image_indices=positions.cuda(),
+                image_features=features,
+                last_index=torch.tensor([len(sequence) - 1], dtype=torch.int32).cuda(),
+            )["logits"]
+            .reshape(-1)
+            .float()
+            .cpu()
+        )
+        logits[32000:32002] = -float("inf")
+        assert torch.isfinite(logits[:32000]).all()
+        log_probs = torch.log_softmax(logits, -1)
+        valid = torch.isfinite(reference)
+        kls.append(float((reference[valid].exp() * (reference[valid] - log_probs[valid])).sum()))
+    del vision_plan, text_plan, features
+    torch.cuda.empty_cache()
+    return float(np.mean(kls))
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from PIL import Image
     from transformers import Idefics2Processor
     from families.idefics2.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
+    exact = manifest["precision"] == "fp32"
     assert case["reference_precision"] == "fp32"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
@@ -208,32 +375,36 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         np.asarray(Image.open(Path(__file__).parent / case["test_image"]).convert("RGB")), images[1]
     )
     check_inputs(root, native_build, tmp_path, processor, images)
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(root),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+            "quantization": manifest.get("quantization"),
         },
     )
-    with evidence_stage("reference"):
-        expected = reference(root, images, case, processor)
-    assert expected[0] == expected[-1] and expected[0]["token_ids"] != expected[1]["token_ids"]
-    record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    if exact:
+        with evidence_stage("reference"):
+            expected = reference(root, images, case, processor)
+        assert expected[0] == expected[-1] and expected[0]["token_ids"] != expected[1]["token_ids"]
+        record_evidence("reference", expected)
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                image_height=MANIFEST["image_height"],
-                image_width=MANIFEST["image_width"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                quantization=manifest.get("quantization"),
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                image_height=manifest["image_height"],
+                image_width=manifest["image_width"],
             )
         )
     requests = []
@@ -256,7 +427,56 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
-    assert actual == expected
+    if exact:
+        assert actual == expected
+    else:
+        expected = actual
+        thresholds = json.loads((ROOT / "thresholds" / f"{case_name}.json").read_text())[
+            "threshold_overrides"
+        ]
+        record_evidence("thresholds", thresholds)
+        assert actual[0] == actual[-1]
+        with evidence_stage("reference"):
+            gaps, passage = forced_reference(root, images, case, processor, actual)
+        with evidence_stage("teacher_forced"):
+            kl = plan_kl(bundle, passage)
+        checks = [
+            (
+                "largest_gap",
+                "Largest FP32 logit gap of a native token",
+                max(gaps),
+                thresholds["near_tie_logit_tolerance"],
+            ),
+            (
+                "teacher_forced_kl",
+                "Plan KL to FP32 on a teacher-forced passage",
+                kl,
+                thresholds["teacher_forced_kl_mean"],
+            ),
+        ]
+        record_evidence(
+            "reference_comparison",
+            {
+                "label": "Native tokens forced through Transformers FP32",
+                "scope": "independent_reference",
+                "enforced": True,
+                "checks": [
+                    {
+                        "name": name,
+                        "label": label,
+                        "scope": "independent_reference",
+                        "actual": value,
+                        "operator": "<=",
+                        "expected": bound,
+                        "passed": value <= bound,
+                    }
+                    for name, label, value, bound in checks
+                ],
+            },
+        )
+        print(f"Idefics2 {case_name}: largest gap {max(gaps):.4f}, plan KL {kl:.5f}")
+        for name, _, value, bound in checks:
+            assert value <= bound, {name: value, "bound": bound}
     with evidence_stage("sdk"):
         command = [str(native_build / "idefics2_sdk"), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
