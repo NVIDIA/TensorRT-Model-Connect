@@ -15,7 +15,8 @@ interleaved RGB floats in `[0, 1]`; the family applies the checkpoint's square
 The supported profile is BF16 (default) or FP32, one image per request, batch size one, tensor
 parallel size one, up to 64 Q-Former instruction tokens, and 128 encoder
 positions including 32 image-query positions. The default decoder capacity
-is 128 tokens. Quantization, other language-model backbones, and alternate
+is 128 tokens. FP8 quantization of the language model is available (see
+below); other quantization, other language-model backbones, and alternate
 image framing are outside this profile.
 
 ## Precision
@@ -42,6 +43,37 @@ decoder token:
 Teacher-forced bf16 quality against the reference over 390 answer positions:
 mean KL 1.0e-4 (B200) and 1.1e-4 (B300), top-1 agreement 100% and 99.7%,
 greedy answers identical for 48/48 and 47/48 pairs, no non-finite values.
+
+## Quantization
+
+No ModelOpt FP8 or NVFP4 checkpoint of InstructBLIP exists, so
+`--quantization fp8` (with the bf16 precision) quantizes the original
+checkpoint while the engines are built. FP8 weights are never stored; other
+checkpoints and already quantized checkpoints are refused.
+
+Recipe: the q, k and v projections of the T5 self-attention and
+cross-attention and the wi_0, wi_1 and wo feed-forward projections of all 24
+encoder and 24 decoder blocks run as FP8 W8A8 GEMMs with bf16 output
+(per-tensor weight scale `amax / 448`; static input scales calibrated once with
+ModelOpt `FP8_DEFAULT_CFG` on 256 COCO image and instruction pairs and stored
+in `fp8_activation_scales.json`). The attention output projections stay bf16
+(TensorRT 11.5 cannot place an FP8 Quantize after its fused attention), as do
+the vision transformer, Q-Former, language projection, embeddings, head and
+norms. One encoder wo projection whose calibrated input range is more than
+20 times the median is stored as `null` and stays bf16. Developers calibrate
+another checkpoint with `python -m families.instructblip.calibrate_scales`.
+
+Same 48 pairs and settings as above, against the bf16 default:
+
+| GPU | Request bf16 / FP8 | Speedup | Plans (encoder + decoder) | Mean KL | Top-1 | Greedy equal |
+|---|---|---|---|---|---|---|
+| B200 | 44.5 / 40.7 ms | 1.09x | 4.9 + 2.8 -> 3.7 + 1.7 GiB | 0.0013 | 98.7% | 44/48 |
+| B300 | 41.8 / 36.1 ms | 1.16x | 4.9 + 2.8 -> 3.7 + 1.7 GiB | 0.0013 | 98.2% | 44/48 |
+
+KL and top-1 are against the Transformers FP32 model; no non-finite logit,
+also for noise, black and white images decoded to the full cache. The FP8
+E2E case checks near-tie logit gaps of the native tokens, the teacher-forced
+KL and the lowest logit cosine against the FP32 model.
 
 Install `requirements.txt` and `tests/requirements.txt`. Transformers 4.52.4
 preserves this checkpoint's distinct embedding and output matrices; the
