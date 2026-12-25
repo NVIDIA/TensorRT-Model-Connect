@@ -115,7 +115,11 @@ def test_rms_swiglu_and_projection_precision():
     assert rounded.item() == 0.0
     expected_logits = torch.tensor([[0.5], [256.5]], dtype=torch.float32, device="cuda")
     assert expected_logits[1].to(torch.bfloat16).float().item() != 256.5
-    torch.testing.assert_close(tensors["accumulated"], expected_logits, atol=0, rtol=0)
+    # Projections are BF16 GEMMs: the sum is FP32 inside the kernel (row 0 keeps 0.5) and
+    # the result is rounded to BF16 once. The language head keeps the FP32 result.
+    expected_projection = expected_logits.to(torch.bfloat16).float()
+    assert expected_projection[0].item() == 0.5
+    torch.testing.assert_close(tensors["accumulated"], expected_projection, atol=0, rtol=0)
     torch.testing.assert_close(tensors["logits"], expected_logits, atol=0, rtol=0)
 
 
