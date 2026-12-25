@@ -49,8 +49,11 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise NotImplementedError("sana builds one image on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("sana builds unquantized BF16 or FP32")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, "fp8") or request.fp32_layers:
+        raise NotImplementedError("sana builds unquantized BF16 or FP32, or FP8 from BF16")
+    if quantization is not None and precision != "bf16":
+        raise NotImplementedError("sana fp8 quantization requires precision=bf16")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("sana accepts text-to-image requests")
     if request.max_sequence_length not in (None, 300):
@@ -87,6 +90,10 @@ def build(request, writer):
         or pipeline.transformer.config.out_channels != 32
     ):
         raise NotImplementedError("sana checkpoint geometry does not match this profile")
+    if quantization is not None:
+        from .quantization import quantize_denoiser
+
+        quantize_denoiser(pipeline.transformer, quantization)
     instruction = "\n".join(
         inspect.signature(SanaPipeline.__call__).parameters["complex_human_instruction"].default
     )
@@ -124,6 +131,7 @@ def build(request, writer):
                 "flow",
                 root / "denoiser",
                 verbose=bool(request.verbose),
+                detailed=quantization is not None,
             ),
         )
         writer.add_bytes(

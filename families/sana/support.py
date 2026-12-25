@@ -8,5 +8,9 @@ describe = family_support(
     tasks=("text_to_image",),
     default_task="text_to_image",
     default_precision="bf16",
-    variants=(Variant(precision="bf16"), Variant(precision="fp32")),
+    variants=(
+        Variant(precision="bf16"),
+        Variant(precision="fp32"),
+        Variant(precision="bf16", quantization="fp8"),
+    ),
 )

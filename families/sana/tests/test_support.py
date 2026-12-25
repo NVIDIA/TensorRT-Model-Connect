@@ -13,6 +13,7 @@ def test_sana_has_a_text_to_image_default():
     assert {(variant.precision, variant.quantization) for variant in support.variants} >= {
         ("bf16", None),
         ("fp32", None),
+        ("bf16", "fp8"),
     }
 
 
