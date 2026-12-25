@@ -7,12 +7,17 @@ import json
 from pathlib import Path
 import tempfile
 
+# The first entry is the default precision; FP32 builds the original all-FP32 engines.
+PRECISIONS = ("bf16", "fp32")
+
 
 def build(request, writer):
     if request.task != "text_to_video":
         raise ValueError("motif_video supports text_to_video")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("motif_video builds backend=trt with precision=fp32")
+    if request.backend != "trt" or request.precision not in PRECISIONS:
+        raise NotImplementedError(
+            "motif_video builds backend=trt with precision " + " or ".join(PRECISIONS)
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("motif_video does not support dynamic_kv_cache")
     if (
@@ -22,7 +27,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("motif_video builds one video on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("motif_video builds unquantized FP32")
+        raise NotImplementedError("motif_video builds unquantized engines")
     if request.video_num_frames not in (None, 9) or request.mtp_seq_len is not None:
         raise NotImplementedError("motif_video accepts video generation requests")
     if request.max_sequence_length not in (None, 512):
@@ -83,13 +88,23 @@ def build(request, writer):
     }
     if any(guider[key] != value for key, value in expected.items()):
         raise NotImplementedError("motif_video requires the published APG recipe")
+    text = graph.TextGraph(pipeline.text_encoder.text_model)
+    denoiser = graph.DenoisingGraph(pipeline.transformer)
+    decoder = graph.DecodeGraph(pipeline.vae)
+    if request.precision == "bf16":
+        # BF16 weights, matrix products, convolutions, attention and hidden states; the
+        # timestep, the RMS normalization statistics and the engine inputs and outputs stay
+        # FP32, so the runtime contract does not change.
+        text = graph.Precision(text, torch.bfloat16)
+        denoiser = graph.Precision(denoiser, torch.bfloat16, exact=(3,))
+        decoder = graph.Precision(decoder, torch.bfloat16)
     writer.set_header(family="motif_video", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="motif-video-") as temporary:
         root = Path(temporary)
         writer.add_bytes(
             "text.plan",
             graph.export_plan(
-                graph.TextGraph(pipeline.text_encoder.text_model),
+                text,
                 (torch.ones((1, 512), dtype=torch.int32), torch.ones((1, 512), dtype=torch.int32)),
                 ("input_ids", "attention_mask"),
                 "conditioning",
@@ -100,7 +115,7 @@ def build(request, writer):
         writer.add_bytes(
             "denoiser.plan",
             graph.export_plan(
-                graph.DenoisingGraph(pipeline.transformer),
+                denoiser,
                 (
                     torch.zeros((1, 16, 3, 32, 32), dtype=torch.float32),
                     torch.zeros((1, 512, 2560), dtype=torch.float32),
@@ -116,7 +131,7 @@ def build(request, writer):
         writer.add_bytes(
             "decoder.plan",
             graph.export_plan(
-                graph.DecodeGraph(pipeline.vae),
+                decoder,
                 (torch.zeros((1, 16, 3, 32, 32), dtype=torch.float32),),
                 ("latents",),
                 "video",

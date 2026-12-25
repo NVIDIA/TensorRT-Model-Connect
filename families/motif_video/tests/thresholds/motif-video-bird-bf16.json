@@ -1,0 +1,7 @@
+{
+  "threshold_overrides": {
+    "absolute_pixel_error": 0.5,
+    "mean_absolute_error": 0.025,
+    "psnr_db": 32.0
+  }
+}

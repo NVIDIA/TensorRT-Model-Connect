@@ -14,10 +14,22 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/motif-video-2b-fp32.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# The FP32 build matches the FP32 Diffusers pipeline closely; other builds read
+# their limits from thresholds/<case>.json.
+FP32_THRESHOLDS = {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
 
 
-def selected(config, case):
+def thresholds(manifest, case):
+    if manifest["precision"] == "fp32":
+        return FP32_THRESHOLDS
+    path = ROOT / "thresholds" / f"{case['name']}.json"
+    assert path.is_file(), f"selected motif_video E2E requires exact thresholds: {path}"
+    return json.loads(path.read_text())["threshold_overrides"]
+
+
+def selected(config, manifest, case):
     names = set()
     for option in ("--e2e-model", "--e2e-testcase"):
         for raw in config.getoption(option) or []:
@@ -30,7 +42,7 @@ def selected(config, case):
             if line.strip() and not line.lstrip().startswith("#")
         )
     return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+        names & {manifest["family"], manifest["name"], case["name"]}
     )
 
 
@@ -61,28 +73,33 @@ def checkpoint():
         return Path(explicit)
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
+    (revision,) = {manifest["hf_revision"] for manifest in MANIFESTS}
+    (hf_id,) = {manifest["hf_id"] for manifest in MANIFESTS}
+    return Path(snapshot_download(hf_id, revision=revision, local_files_only=True))
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("motif_video") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def get(manifest):
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("motif_video") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -99,21 +116,22 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest, case = CASES[case_name]
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest)
     pipeline = request.getfixturevalue("reference")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    limits = thresholds(manifest, case)
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(directory),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
         },
     )
     noise = initial_noise(case["seed"])
@@ -126,7 +144,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_motif_video_sdk_cpp"),
+                str(
+                    Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
+                    / "test_motif_video_sdk_cpp"
+                ),
                 str(target),
                 str(runtime),
                 str(source),
@@ -160,16 +181,22 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             # consumer can load all three engines independently on this GPU.
             pipeline.to("cpu")
             torch.cuda.empty_cache()
-    record_evidence(
-        "thresholds", {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
-    )
+    record_evidence("thresholds", limits)
     with evidence_stage("compare"):
         assert metadata == {"height": 256, "width": 256, "channels": 3, "frames": 9}
         assert np.isfinite(actual).all() and np.isfinite(expected).all()
-        np.testing.assert_allclose(actual, expected, atol=0.002, rtol=0)
         error = actual.astype(np.float64) - expected.astype(np.float64)
-        assert np.abs(error).mean() <= 0.001
         psnr = -10 * np.log10(max(np.square(error).mean(), 1e-30))
-        assert psnr >= 45.0
+        record_evidence(
+            "reference",
+            {
+                "shape": list(expected.shape),
+                "absolute_pixel_error": float(np.abs(error).max()),
+                "mean_absolute_error": float(np.abs(error).mean()),
+                "psnr_db": float(psnr),
+            },
+        )
+        np.testing.assert_allclose(actual, expected, atol=limits["absolute_pixel_error"], rtol=0)
+        assert np.abs(error).mean() <= limits["mean_absolute_error"]
+        assert psnr >= limits["psnr_db"]
     record_evidence("native", {"pixels": str(destination) + ".f32"})
-    record_evidence("reference", {"shape": list(expected.shape), "psnr_db": float(psnr)})
