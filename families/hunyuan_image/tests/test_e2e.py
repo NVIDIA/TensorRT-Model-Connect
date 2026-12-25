@@ -16,7 +16,18 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-_MANIFEST = json.loads((Path(__file__).parent / "manifests/hunyuan-image-2.1.json").read_text())
+_MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+_MANIFEST = next(m for m in _MANIFESTS if m["name"] == "hunyuan-image-2.1")
+assert all(
+    (m["hf_id"], m["hf_revision"]) == (_MANIFEST["hf_id"], _MANIFEST["hf_revision"])
+    for m in _MANIFESTS
+)
+_CASES = {case["name"]: (m, case) for m in _MANIFESTS for case in m["testcases"]}
+# Two matched full-size pairs scored 30.03 and 23.93 dB; their swapped references scored at most 7.45 dB.
+_PSNR_MINIMUM_DB = 22.0
 
 
 def pytest_generate_tests(metafunc):
@@ -34,15 +45,15 @@ def pytest_generate_tests(metafunc):
     selected = bool(models or cases)
 
     params = []
-    for case in _MANIFEST["testcases"]:
+    for manifest, case in _CASES.values():
         name = case["name"]
-        if models and not models.intersection({_MANIFEST["name"], _MANIFEST["family"], name}):
+        if models and not models.intersection({manifest["name"], manifest["family"], name}):
             continue
         if cases and name not in cases:
             continue
         marks = [] if selected else [pytest.mark.skip(reason="select a HunyuanImage E2E case")]
         params.append(pytest.param(name, id=name, marks=marks))
-    known = {_MANIFEST["name"], _MANIFEST["family"], *(c["name"] for c in _MANIFEST["testcases"])}
+    known = {_MANIFEST["family"], *(m["name"] for m in _MANIFESTS), *_CASES}
     if models.intersection(known) and not params:
         raise pytest.UsageError("HunyuanImage model and testcase selectors match no case")
     metafunc.parametrize("case_name", params)
@@ -189,8 +200,10 @@ def reference_image(checkpoint, case, prompt_file, latent_file, helpers, tmp_pat
 
 
 @pytest.fixture(scope="module")
-def bundle(tmp_path_factory):
-    return tmp_path_factory.mktemp("hunyuan_image_bundle") / _MANIFEST["bundle"]
+def bundles(tmp_path_factory):
+    return {
+        m["name"]: tmp_path_factory.mktemp("hunyuan_image_bundle") / m["bundle"] for m in _MANIFESTS
+    }
 
 
 def _native_image(case, prompt_file, latent_file, bundle_path, helpers, tmp_path, height, width):
@@ -220,15 +233,16 @@ def _png(image, path):
     return path
 
 
-def test_e2e(case_name, checkpoint, native_helpers, bundle, tmp_path, monkeypatch):
+def test_e2e(case_name, checkpoint, native_helpers, bundles, tmp_path, monkeypatch):
     from PIL import Image
     import torch
 
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
 
-    case = next(case for case in _MANIFEST["testcases"] if case["name"] == case_name)
-    height, width = _MANIFEST["image_height"], _MANIFEST["image_width"]
+    manifest, case = _CASES[case_name]
+    bundle = bundles[manifest["name"]]
+    height, width = manifest["image_height"], manifest["image_width"]
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text(case["prompt"], encoding="utf-8")
     latent_file = tmp_path / "initial.f32"
@@ -262,13 +276,14 @@ def test_e2e(case_name, checkpoint, native_helpers, bundle, tmp_path, monkeypatc
                 BuildRequest(
                     checkpoint,
                     bundle,
-                    _MANIFEST["family"],
-                    _MANIFEST["task"],
-                    _MANIFEST["precision"],
+                    manifest["family"],
+                    manifest["task"],
+                    manifest["precision"],
                     image_height=height,
                     image_width=width,
-                    max_sequence_length=_MANIFEST["max_sequence_length"],
-                    tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
+                    max_sequence_length=manifest["max_sequence_length"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                    quantization=manifest.get("quantization"),
                 )
             )
         guidance_agreements = _check_guidance(bundle, guidance)
@@ -293,9 +308,8 @@ def test_e2e(case_name, checkpoint, native_helpers, bundle, tmp_path, monkeypatc
         mse = float(np.mean(((actual - expected) / 255) ** 2, dtype=np.float64))
         return float(-10 * np.log10(max(mse, 1e-12)))
 
-    # Two matched full-size pairs scored 30.03 and 23.93 dB; their swapped references scored at most 7.45 dB.
-    full_minimum = 22.0
-    thumbnail_minimum = 22.0
+    full_minimum = case.get("psnr_db", _PSNR_MINIMUM_DB)
+    thumbnail_minimum = case.get("thumbnail_psnr_db", _PSNR_MINIMUM_DB)
     with Image.open(actual_png) as actual, Image.open(reference_png) as expected:
         assert actual.size == expected.size == (width, height)
         full_psnr = psnr(actual, expected)
@@ -347,5 +361,6 @@ def test_e2e(case_name, checkpoint, native_helpers, bundle, tmp_path, monkeypatc
             ],
         },
     )
+    print(f"{case_name}: PSNR {full_psnr:.2f} dB, 256x256 PSNR {thumbnail_psnr:.2f} dB")
     assert full_psnr >= full_minimum
     assert thumbnail_psnr >= thumbnail_minimum
