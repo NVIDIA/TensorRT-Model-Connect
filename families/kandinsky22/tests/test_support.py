@@ -10,6 +10,11 @@ def test_exact_decoder_metadata_selects_its_embedding_task():
         ModelMetadata(config={}, model_index={"_class_name": "KandinskyV22Pipeline"})
     )
     assert support.tasks == ("embedding_to_image",) and support.default_task == "embedding_to_image"
+    assert support.default_precision == "fp16"
+    assert [(variant.precision, variant.quantization) for variant in support.variants] == [
+        ("fp16", None),
+        ("fp32", None),
+    ]
 
 
 def test_other_pipeline_is_not_recognized():

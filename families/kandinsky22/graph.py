@@ -7,30 +7,59 @@ from pathlib import Path
 import torch
 
 
-class DenoisingGraph(torch.nn.Module):
-    def __init__(self, model):
+class GroupNormFP32(torch.nn.Module):
+    """GroupNorm of an fp16 graph with FP32 statistics and affine parameters."""
+
+    def __init__(self, norm):
         super().__init__()
-        self.model = model
+        self.num_groups, self.eps = norm.num_groups, norm.eps
+        self.register_buffer("weight", norm.weight.detach().to(torch.float32))
+        self.register_buffer("bias", norm.bias.detach().to(torch.float32))
+
+    def forward(self, x):
+        return torch.nn.functional.group_norm(
+            x.to(torch.float32), self.num_groups, self.weight, self.bias, self.eps
+        ).to(x.dtype)
+
+
+def to_work_type(model, dtype):
+    """Run ``model`` in ``dtype``; in fp16 every GroupNorm keeps FP32 statistics."""
+    if dtype != torch.float32:
+        model.to(dtype)
+        for module in list(model.modules()):
+            for name, child in list(module.named_children()):
+                if isinstance(child, torch.nn.GroupNorm):
+                    setattr(module, name, GroupNormFP32(child))
+    return model
+
+
+class DenoisingGraph(torch.nn.Module):
+    def __init__(self, model, dtype=torch.float32):
+        super().__init__()
+        # Engine inputs and outputs stay FP32 in both work types.
+        self.model, self.dtype = to_work_type(model, dtype), dtype
 
     def forward(self, sample, timestep, embedding):
         # The checkpoint's scheduler uses fixed variance, so the pipeline
         # discards the second four UNet channels before DDPM sampling.
         return self.model(
-            sample,
+            sample.to(self.dtype),
             timestep,
             encoder_hidden_states=None,
-            added_cond_kwargs={"image_embeds": embedding},
+            added_cond_kwargs={"image_embeds": embedding.to(self.dtype)},
             return_dict=False,
-        )[0][:, :4]
+        )[0][:, :4].to(torch.float32)
 
 
 class DecodeGraph(torch.nn.Module):
-    def __init__(self, model):
+    def __init__(self, model, dtype=torch.float32):
         super().__init__()
-        self.model = model
+        self.model, self.dtype = to_work_type(model, dtype), dtype
 
     def forward(self, latents):
-        image = self.model.decode(latents, force_not_quantize=True, return_dict=False)[0]
+        image = self.model.decode(
+            latents.to(self.dtype), force_not_quantize=True, return_dict=False
+        )[0].to(torch.float32)
         return (image * 0.5 + 0.5).clamp(0.0, 1.0).permute(0, 2, 3, 1)
 
 
