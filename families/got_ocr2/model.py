@@ -67,8 +67,11 @@ def build(request, writer):
         raise ValueError("GOT-OCR 2.0 supports batch 1, TP1, and CP1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("got_ocr2 does not support dynamic_kv_cache")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("GOT-OCR 2.0 uses unquantized engines with a request-owned K/V cache")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8") or request.fp32_layers:
+        raise ValueError("GOT-OCR 2.0 supports quantization none or fp8 and no FP32 layer list")
+    if quantization == "fp8" and request.precision != "fp16":
+        raise ValueError("GOT-OCR 2.0 builds FP8 with precision fp16")
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames,
                                            request.mtp_seq_len, request.graph_transform)):
         raise ValueError("GOT-OCR 2.0 uses a fixed image profile")
@@ -81,7 +84,10 @@ def build(request, writer):
 
     directory = Path(request.model_dir)
     capacity = MAX_CAPACITY if request.max_sequence_length is None else request.max_sequence_length
-    model = model_config(read_config(directory / "config.json"))
+    metadata = read_config(directory / "config.json")
+    if "quantization_config" in metadata or "quantization_config" in (metadata.get("text_config") or {}):
+        raise ValueError("GOT-OCR 2.0 builds from the original weights; this checkpoint is already quantized")
+    model = model_config(metadata)
     runtime = runtime_config(directory, capacity, model=model)
     checkpoint = directory / "model.safetensors"
     validate_checkpoint(checkpoint, model["model_type"])
@@ -95,6 +101,10 @@ def build(request, writer):
                                                         precision=request.precision, verbose=request.verbose))
     del vision
     decoder = load_weights(checkpoint, (LANGUAGE,), model["model_type"])
+    quant = None
+    if quantization == "fp8":
+        from .quantization import QuantContext, load_scales
+        quant = QuantContext(load_scales(model["model_type"], decoder))
     writer.add_bytes("embedding.bin", decoder[EMBEDDING].tobytes())
     writer.add_bytes("decoder.plan", build_decoder_engine(decoder, capacity, length, precision=request.precision,
-                                                          verbose=request.verbose))
+                                                          quant=quant, verbose=request.verbose))

@@ -47,29 +47,34 @@ def without_tf32():
         torch.set_float32_matmul_precision(precision)
 
 
-def generate(checkpoint, processor, batch, maximum, device, *, chart=False):
-    """Generate a continuation with the unmodified checkpoint, with TF32 disabled."""
+def _model(checkpoint, device, chart):
     import torch
-    import transformers
 
     from transformers import GotOcr2Config, GotOcr2ForConditionalGeneration
 
     config = {}
-    generation = {"tokenizer": processor.tokenizer, "stop_strings": "<|im_end|>"} if not chart else {}
     if chart:
         # The pinned Transformers release already has the underlying GOT-OCR graph.
         metadata = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
         metadata.pop("model_type")
         config["config"] = GotOcr2Config(**metadata)
+    model, loading = GotOcr2ForConditionalGeneration.from_pretrained(
+        checkpoint, local_files_only=True, dtype=torch.float32,
+        attn_implementation="eager", output_loading_info=True, **config,
+    )
+    assert not loading["missing_keys"] and not loading["unexpected_keys"]
+    assert not loading["mismatched_keys"]
+    return model.to(device).eval()
 
+
+def generate(checkpoint, processor, batch, maximum, device, *, chart=False):
+    """Generate a continuation with the unmodified checkpoint, with TF32 disabled."""
+    import torch
+    import transformers
+
+    generation = {"tokenizer": processor.tokenizer, "stop_strings": "<|im_end|>"} if not chart else {}
     with without_tf32():
-        model, loading = GotOcr2ForConditionalGeneration.from_pretrained(
-            checkpoint, local_files_only=True, dtype=torch.float32,
-            attn_implementation="eager", output_loading_info=True, **config,
-        )
-        assert not loading["missing_keys"] and not loading["unexpected_keys"]
-        assert not loading["mismatched_keys"]
-        model = model.to(device).eval()
+        model = _model(checkpoint, device, chart)
         batch = batch.to(device)
         with torch.inference_mode():
             output = model.generate(
@@ -80,3 +85,19 @@ def generate(checkpoint, processor, batch, maximum, device, *, chart=False):
     decode_options = {"clean_up_tokenization_spaces": False} if chart else {}
     return {"token_ids": ids, "text": processor.decode(ids, skip_special_tokens=True, **decode_options),
             "transformers_version": transformers.__version__, "precision": "fp32"}
+
+
+def forced_log_probs(checkpoint, batch, token_ids, device, *, chart=False):
+    """FP32 log-probabilities at every step of a given continuation (teacher forcing), with TF32 disabled."""
+    import torch
+
+    with without_tf32():
+        model = _model(checkpoint, device, chart)
+        prompt = batch.input_ids.shape[1]
+        ids = torch.cat([batch.input_ids.cpu(), torch.tensor([token_ids[:-1]], dtype=batch.input_ids.dtype)], 1).to(device)
+        with torch.inference_mode():
+            logits = model(input_ids=ids, attention_mask=torch.ones_like(ids),
+                           pixel_values=batch.pixel_values.to(device)).logits[0, prompt - 1:]
+            log_probs = torch.log_softmax(logits.float(), -1).cpu()
+    del model
+    return log_probs

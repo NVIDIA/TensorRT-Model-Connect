@@ -1,11 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the original checkpoint and compare every greedy continuation token."""
+"""Run the original checkpoint and compare every greedy continuation token.
+
+The fp16 and FP32 bundles must give exactly the greedy tokens of the FP32 Transformers model. The FP8 bundle must give
+them up to a near tie (the first differing token is within a logit tolerance of the reference's best token), keep the
+expected visible text, and stay within a teacher-forced KL bound, which detects under-scaled activations.
+"""
 
 import gc
 import json
 import os
+import struct
 import subprocess
 from pathlib import Path
 
@@ -15,9 +21,9 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
-from families.got_ocr2.config import CHART_MODEL_TYPE, IMAGE_TOKENS, model_config, read_config
+from families.got_ocr2.config import CHART_MODEL_TYPE, IMAGE_TOKENS, TEXT, model_config, read_config
 from families.got_ocr2.model import runtime_config
-from families.got_ocr2.tests.reference import generate, prepare
+from families.got_ocr2.tests.reference import forced_log_probs, generate, prepare
 
 ROOT = Path(__file__).resolve().parent
 
@@ -151,10 +157,14 @@ def _expected(checkpoint, image, manifest, case):
     assert reference["token_ids"][-1] in runtime["eos_token_ids"]
     # The pinned reference splits the fixture's INVOICE into two words.
     assert _visible_content(reference["text"], case), reference["text"]
+    forced = None
+    if manifest.get("quantization") is not None:
+        forced = (inputs.pixel_values.detach().cpu(),
+                  forced_log_probs(checkpoint, inputs, reference["token_ids"], "cuda", chart=chart))
     del inputs
     gc.collect()
     torch.cuda.empty_cache()
-    return reference
+    return reference, forced
 
 
 def _record_comparison(label, native_path, reference_path, native, reference, case=None):
@@ -172,8 +182,96 @@ def _record_comparison(label, native_path, reference_path, native, reference, ca
     })
 
 
-def _cases(precision):
-    return sorted(name for name in CASES if CASE_MANIFESTS[name]["precision"] == precision)
+def _read_section(bundle, name):
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        section = json.loads(built.read(header_size))["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_log_probs(bundle, pixel_values, token_ids):
+    """Engine log-probabilities along ``token_ids`` (teacher forcing), one decoder step per token like the runtime."""
+    import numpy as np
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    vision = runtime.deserialize_cuda_engine(_read_section(bundle, "vision.plan")).create_execution_context()
+    decoder = runtime.deserialize_cuda_engine(_read_section(bundle, "decoder.plan")).create_execution_context()
+    hidden = TEXT["hidden_size"]
+    embedding = torch.from_numpy(np.frombuffer(_read_section(bundle, "embedding.bin"), np.float32).reshape(-1, hidden))
+    layers, heads, size = TEXT["num_hidden_layers"], TEXT["num_key_value_heads"], TEXT["head_dim"]
+    stream = torch.cuda.current_stream().cuda_stream
+    pixels = pixel_values.to("cuda", torch.float32).contiguous()
+    features = torch.empty(IMAGE_TOKENS, hidden, device="cuda")
+    assert vision.set_tensor_address("pixel_values", pixels.data_ptr())
+    assert vision.set_tensor_address("image_features", features.data_ptr())
+    assert vision.execute_async_v3(stream)
+    prompt = torch.cat([embedding[config["prompt_prefix_ids"]].cuda(), features,
+                        embedding[config["prompt_suffix_ids"]].cuda()])
+    past = (torch.zeros(1, device="cuda"), torch.zeros(1, device="cuda"))
+    start, log_probs = 0, []
+    for step in range(len(token_ids)):
+        inputs = prompt if step == 0 else embedding[token_ids[step - 1]][None].cuda()
+        count = inputs.shape[0]
+        total = start + count
+        mask = torch.zeros(count, total, device="cuda")
+        mask[:, start:] = torch.triu(torch.full((count, count), -1e30, device="cuda"), 1)
+        tensors = {"inputs_embeds": inputs, "position_ids": torch.arange(start, total, dtype=torch.int32, device="cuda"),
+                   "attention_mask": mask, "past_key": past[0], "past_value": past[1],
+                   "logits": torch.empty(1, TEXT["vocab_size"], device="cuda"),
+                   "present_key": torch.empty(layers, heads, total, size, device="cuda"),
+                   "present_value": torch.empty(layers, heads, total, size, device="cuda")}
+        for name in ("inputs_embeds", "position_ids", "attention_mask"):
+            assert decoder.set_input_shape(name, tuple(tensors[name].shape))
+        for name in ("past_key", "past_value"):
+            assert decoder.set_input_shape(name, (layers, heads, start, size))
+        for name, tensor in tensors.items():
+            assert decoder.set_tensor_address(name, tensor.data_ptr())
+        assert decoder.execute_async_v3(stream)
+        torch.cuda.synchronize()
+        assert torch.isfinite(tensors["logits"]).all()
+        log_probs.append(torch.log_softmax(tensors["logits"][0], -1).cpu())
+        past, start = (tensors["present_key"], tensors["present_value"]), total
+    return torch.stack(log_probs)
+
+
+def _divergence_gap(native, reference, log_probs):
+    """Reference log-probability gap of the first native token that differs from the reference (0 if none)."""
+    for index, (token, wanted) in enumerate(zip(native, reference)):
+        if token != wanted:
+            return float(log_probs[index].max() - log_probs[index][token])
+    return 0.0 if native == reference else float("inf")
+
+
+def _check_quantized(bundle, case, native, reference, forced, native_path, reference_path):
+    """Near-tie token agreement, the expected visible text, and the teacher-forced KL bound."""
+    pixel_values, expected = forced
+    gap = _divergence_gap(native["token_ids"], reference["token_ids"], expected)
+    actual = _engine_log_probs(bundle, pixel_values, reference["token_ids"])
+    kl = float((expected.exp() * (expected - actual)).sum(-1).mean())
+    visible = _visible_content(native["text"], case)
+    checks = [
+        {"name": "near_tie", "label": "First differing token is a near tie of the reference",
+         "scope": "independent_reference", "actual": gap, "operator": "<=",
+         "expected": case["near_tie_logit_tolerance"], "passed": gap <= case["near_tie_logit_tolerance"]},
+        {"name": "teacher_forced_kl_mean", "label": "Teacher-forced KL(Transformers FP32 || engine)",
+         "scope": "independent_reference", "actual": kl, "operator": "<=",
+         "expected": case["kl_mean_max"], "passed": kl <= case["kl_mean_max"]},
+        {"name": "visible_content", "label": "Output contains the expected visible text and values",
+         "scope": "contract", "actual": visible, "operator": "==", "expected": True, "passed": visible},
+    ]
+    record_evidence("reference_comparison", {"label": "CLI", "scope": "independent_reference", "enforced": True,
+                                             "native": native_path, "reference": reference_path, "checks": checks})
+    assert all(check["passed"] for check in checks), checks
+
+
+def _cases(precision, quantization=None):
+    return sorted(name for name, manifest in CASE_MANIFESTS.items()
+                  if (manifest["precision"], manifest.get("quantization")) == (precision, quantization))
 
 
 @pytest.mark.gpu
@@ -195,6 +293,15 @@ def test_got_ocr2_fp16_e2e(case_name, tmp_path, request):
     _run_case(case_name, tmp_path, request)
 
 
+@pytest.mark.gpu
+@pytest.mark.trt
+@pytest.mark.e2e
+@covers_variant(precision="fp16", quantization="fp8")
+@pytest.mark.parametrize("case_name", _cases("fp16", "fp8"))
+def test_got_ocr2_fp8_e2e(case_name, tmp_path, request):
+    _run_case(case_name, tmp_path, request)
+
+
 def _run_case(case_name, tmp_path, request):
     _require_selected(request, case_name)
     from huggingface_hub import snapshot_download
@@ -212,7 +319,7 @@ def _run_case(case_name, tmp_path, request):
     record_evidence("inputs", {"image": image, "prompt": case["prompt"]})
     record_evidence("checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]})
     with evidence_stage("official_transformers"):
-        reference = _expected(checkpoint, image, manifest, case)
+        reference, forced = _expected(checkpoint, image, manifest, case)
         record_evidence("reference", reference)
         reference_path = tmp_path / "reference.json"
         reference_path.write_text(json.dumps(reference))
@@ -221,15 +328,21 @@ def _run_case(case_name, tmp_path, request):
         build(BuildRequest(model_dir=checkpoint, output_path=bundle, family=manifest["family"],
                            task=manifest["task"], precision=manifest["precision"],
                            max_sequence_length=manifest["max_sequence_length"],
-                           tensor_parallel_size=manifest["tensor_parallel_size"]))
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           quantization=manifest.get("quantization")))
     with evidence_stage("native_cli_and_sdk"):
         native_path = tmp_path / "cli-output.json"
         native = _run_json([binary, "run", bundle, "--runtime-root", runtime_root, "--image", image,
                             "--prompt", case["prompt"], "--max-new-tokens", case["max_new_tokens"]], native_path)
         record_evidence("native", native)
-        assert native["token_ids"] == reference["token_ids"]
-        assert native["text"] == reference["text"]
-        _record_comparison("CLI", native_path, reference_path, native, reference, case)
+        if forced is None:
+            assert native["token_ids"] == reference["token_ids"]
+            assert native["text"] == reference["text"]
+            _record_comparison("CLI", native_path, reference_path, native, reference, case)
+        else:
+            _check_quantized(bundle, case, native, reference, forced, native_path, reference_path)
+        # The SDKs must match the reference exactly, or the CLI output for a quantized bundle.
+        wanted = reference if forced is None else native
         for api in ("c", "cpp"):
             executable = native_build / f"test_got_ocr2_sdk_{api}"
             assert executable.is_file()
@@ -237,9 +350,10 @@ def _run_case(case_name, tmp_path, request):
             actual = _run_json([executable, bundle, runtime_root, image, case["max_new_tokens"], output],
                                output, separate_output=True)
             record_evidence(f"sdk_{api}", actual)
-            assert actual["token_ids"] == reference["token_ids"]
-            assert actual["text"] == reference["text"]
-            _record_comparison(f"SDK {api}", output, reference_path, actual, reference)
+            assert actual["token_ids"] == wanted["token_ids"]
+            assert actual["text"] == wanted["text"]
+            if forced is None:
+                _record_comparison(f"SDK {api}", output, reference_path, actual, reference)
             assert actual["result_retained_after_model_release"] is True
             if api == "cpp":
                 assert actual["repeat_matches"] is True and actual["rejection_recovery"] is True

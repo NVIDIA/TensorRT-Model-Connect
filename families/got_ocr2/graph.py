@@ -20,8 +20,8 @@ NUMPY_TYPES = {trt_type: numpy_type for trt_type, numpy_type in PRECISIONS.value
 class Graph:
     """Family-owned mathematical operators and constant-buffer lifetimes."""
 
-    def __init__(self, network, weights, precision="fp32"):
-        self.net, self.weights = network, weights
+    def __init__(self, network, weights, precision="fp32", quant=None):
+        self.net, self.weights, self.quant = network, weights, quant
         self.dtype, self.np_dtype = PRECISIONS[precision]
         self.buffers, self.constants = [], {}
 
@@ -92,7 +92,9 @@ class Graph:
         return self.reshape_dynamic(value, [1] + [self.dimension(value, axis) for axis in range(len(value.shape))])
 
     def linear(self, value, name, *, bias=False, dtype=trt.float32):
-        """``value @ weight.T (+ bias)`` in the build precision, returned as ``dtype``."""
+        """``value @ weight.T (+ bias)`` in the build precision (FP8 for the projections in ``quant``)."""
+        if self.quant is not None and name in self.quant.scales:
+            return self.quant.linear(self, value, name, bias=bias, dtype=dtype)
         weight = self.weight(name + ".weight", self.np_dtype)
         rank = len(value.shape)
         weight = self.reshape(weight, (1,) * (rank - 2) + tuple(weight.shape))
@@ -216,11 +218,13 @@ def _decoder_layer(graph, hidden, positions, mask, past_key, past_value, config,
     return graph.add(hidden, graph.mlp(normalized, prefix + ".mlp")), key, value
 
 
-def build_decoder_engine(weights, capacity, prompt_length, *, precision="fp32", verbose=False):
+def build_decoder_engine(weights, capacity, prompt_length, *, precision="fp32", quant=None, verbose=False):
     """All decoder layers with compact, explicit request-owned K/V tensors."""
     from .config import TEXT as text
     logger, builder, network, settings = create_network(verbose)
-    graph = Graph(network, weights, precision)
+    if quant is not None:
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, weights, precision, quant)
     hidden = network.add_input("inputs_embeds", trt.float32, (-1, text["hidden_size"]))
     positions = network.add_input("position_ids", trt.int32, (-1,))
     mask = network.add_input("attention_mask", trt.float32, (-1, -1))
