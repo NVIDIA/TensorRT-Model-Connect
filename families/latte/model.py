@@ -15,7 +15,7 @@ from .checkpoint import TEXT_ENCODER, Weights, validate_checkpoint
 PRECISIONS = ("fp16", "fp32")
 
 
-def _write_plan(writer, section, define, verbose, optimization_level=1):
+def _write_plan(writer, section, define, verbose, optimization_level=1, configure=None):
     import tensorrt as trt
 
     from .graph_ops import Graph
@@ -29,6 +29,8 @@ def _write_plan(writer, section, define, verbose, optimization_level=1):
     config.builder_optimization_level = optimization_level
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 << 30)
+    if configure is not None:
+        configure(config)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError(f"TensorRT could not build Latte section {section}")
@@ -55,7 +57,7 @@ def build(request, writer) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("latte does not support dynamic_kv_cache")
     if (
-        request.quantization not in (None, "none")
+        request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or request.graph_transform is not None
         or request.mtp_seq_len is not None
@@ -87,6 +89,23 @@ def build(request, writer) -> None:
         text = Weights(
             stack, root / "text_encoder", text_encoder_builder.expected_text_encoder_tensors(t5)
         )
+        quant = configure = None
+        if request.quantization == "fp8":
+            # FP8 covers the T5 encoder only; the denoiser and VAE keep the request precision.
+            from . import quantization
+            from .checkpoint import read_config
+
+            quant = quantization.calibrate_t5(
+                text,
+                d_model=t5.d_model,
+                num_layers=t5.num_layers,
+                d_ff=t5.d_ff,
+                quantization=request.quantization,
+                quantized_checkpoint=quantization.is_quantized_checkpoint(
+                    read_config(root / "text_encoder" / "config.json")
+                ),
+            )
+            configure = quantization.configure_build
         dit = Weights(stack, root / "transformer", transformer_builder.expected_tensors())
         vae = Weights(stack, root / "vae", vae_builder.expected_tensors())
         writer.set_header(family="latte", task=request.task, backend=request.backend)
@@ -94,8 +113,11 @@ def build(request, writer) -> None:
         _write_plan(
             writer,
             "text_encoder.plan",
-            lambda graph: text_encoder_builder.build_text_encoder_network(graph, text, t5, 120),
+            lambda graph: text_encoder_builder.build_text_encoder_network(
+                graph, text, t5, 120, quant
+            ),
             request.verbose,
+            configure=configure,
         )
         # The T5 encoder and the VAE decoder stay FP32 in every precision: the T5-XXL
         # feed-forward overflows FP16, and both run once per prompt or frame.
