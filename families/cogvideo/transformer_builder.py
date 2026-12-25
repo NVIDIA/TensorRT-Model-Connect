@@ -28,6 +28,10 @@ if TYPE_CHECKING:
     from .graph_ops import Graph
 
 _QK_NORM_EPS = 1e-6
+# FP16 builds run the attention output and feed-forward down projections with the weight
+# scaled by 1/32 and multiply the result by 32 in FP32: their outputs can pass the FP16 range
+# (65504) before the gated residual add, which runs in FP32.
+_RESIDUAL_PROJECTION_SCALE = 32.0
 
 
 def expected_transformer_tensors(config: TransformerConfig) -> dict[str, tuple[int, ...]]:
@@ -245,6 +249,17 @@ def build_transformer_network(
 
     q_scale_val = 1.0 / math.sqrt(float(head_dim))
 
+    def residual_project(tensor, name: str):
+        """A projection that feeds the gated FP32 residual stream."""
+        weight, bias = weights[f"{name}.weight"], weights[f"{name}.bias"]
+        if compute != trt.float16:
+            return graph.linear(tensor, weight, bias)
+        scale = _RESIDUAL_PROJECTION_SCALE
+        scaled = np.asarray(weight, dtype=np.float32) * np.float32(1.0 / scale)
+        product = graph.cast(graph.linear(tensor, scaled), trt.float32)
+        product = graph.mul(product, graph.scalar(scale, product))
+        return graph.add(product, graph.constant(bias.reshape(1, 1, -1), trt.float32))
+
     # 3. Spatio-temporal transformer blocks.
     for index in range(config.num_layers):
         prefix = f"transformer_blocks.{index}"
@@ -311,13 +326,7 @@ def build_transformer_network(
         else:
             attended = graph.attention(q, k, v)
         attended = graph.reshape(graph.transpose(attended, (0, 2, 1, 3)), (1, seq_len, d))
-        out_proj_dtype = trt.float32 if compute == trt.float16 else compute
-        attended = graph.linear(
-            attended,
-            weights[f"{prefix}.attn1.to_out.0.weight"],
-            weights[f"{prefix}.attn1.to_out.0.bias"],
-            dtype=out_proj_dtype,
-        )
+        attended = residual_project(attended, f"{prefix}.attn1.to_out.0")
         attn_e = graph.slice(attended, (0, 0, 0), (1, text_length, d))
         attn_h = graph.slice(attended, (0, text_length, 0), (1, num_patches, d))
         hidden_states = _gated_residual(graph, hidden_states, gate, attn_h)
@@ -359,13 +368,8 @@ def build_transformer_network(
             weights[f"{prefix}.ff.net.0.proj.weight"],
             weights[f"{prefix}.ff.net.0.proj.bias"],
         )
-        ff_mid = graph.gelu_tanh(ff_mid, output_dtype=out_proj_dtype)
-        ff_out = graph.linear(
-            ff_mid,
-            weights[f"{prefix}.ff.net.2.weight"],
-            weights[f"{prefix}.ff.net.2.bias"],
-            dtype=out_proj_dtype,
-        )
+        ff_mid = graph.gelu_tanh(ff_mid)
+        ff_out = residual_project(ff_mid, f"{prefix}.ff.net.2")
         ff_e = graph.slice(ff_out, (0, 0, 0), (1, text_length, d))
         ff_h = graph.slice(ff_out, (0, text_length, 0), (1, num_patches, d))
         hidden_states = _gated_residual(graph, hidden_states, gate_ff, ff_h)
