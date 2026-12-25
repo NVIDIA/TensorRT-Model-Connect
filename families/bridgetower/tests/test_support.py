@@ -24,6 +24,7 @@ def test_resolves_by_model_type() -> None:
     assert [(v.precision, v.quantization) for v in support.variants] == [
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     ]
 
 
