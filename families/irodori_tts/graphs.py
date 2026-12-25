@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from typing import Callable
 
+import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
@@ -15,23 +16,36 @@ from .config import DacvaeCodecConfig, IrodoriModelConfig, ModernBertBackboneCon
 from .weights import CheckpointReader
 
 _MASK_PENALTY = -1e9
+# Build precision -> TensorRT type of the DiT projections.
+WORK_TYPES = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
+_NUMPY_TYPES = {trt.float16: np.float16, trt.bfloat16: ml_dtypes.bfloat16}
 _WORKSPACE_BYTES = 4 << 30
 
 
 class _Graph:
-    """Strongly typed FP32 TensorRT network builder with owned weight buffers."""
+    """Strongly typed TensorRT network builder with owned weight buffers.
 
-    def __init__(self, *, verbose: bool = False) -> None:
+    Activations are FP32. With a 16-bit ``work`` type, ``linear`` casts its input to that type,
+    multiplies by weights stored in that type and casts the product back to FP32 before the
+    bias, so norms, attention, residual sums and every engine input and output stay FP32.
+    """
+
+    def __init__(self, *, verbose: bool = False, work: trt.DataType = trt.float32) -> None:
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         flags = 1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
         self.net = self.builder.create_network(flags)
         self._buffers: list[np.ndarray] = []
+        self.work = work
 
     def const(self, array: np.ndarray, *, dtype: np.dtype | type = np.float32) -> trt.ITensor:
         buf = np.ascontiguousarray(array, dtype=dtype)
         self._buffers.append(buf)
-        return self.net.add_constant(buf.shape, trt.Weights(buf)).get_output(0)
+        if buf.dtype == ml_dtypes.bfloat16:
+            weights = trt.Weights(trt.bfloat16, buf.ctypes.data, buf.size)
+        else:
+            weights = trt.Weights(buf)
+        return self.net.add_constant(buf.shape, weights).get_output(0)
 
     def scalar(self, value: float, *, rank: int = 1) -> trt.ITensor:
         shape = (1,) * rank
@@ -75,14 +89,19 @@ class _Graph:
         rank = len(x.shape)
         w = np.ascontiguousarray(weight, dtype=np.float32)
         if rank == 3:
-            w_t = self.const(w[None, :, :])
-        elif rank == 2:
+            w = w[None, :, :]
+        elif rank != 2:
+            raise ValueError(f"Unsupported linear input rank {rank}")
+        if self.work == trt.float32:
             w_t = self.const(w)
         else:
-            raise ValueError(f"Unsupported linear input rank {rank}")
+            x = self.net.add_cast(x, self.work).get_output(0)
+            w_t = self.const(w, dtype=_NUMPY_TYPES[self.work])
         out = self.net.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w_t, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+        if self.work != trt.float32:
+            out = self.net.add_cast(out, trt.float32).get_output(0)
         if bias is not None:
             b_shape = (1,) * (rank - 1) + (int(bias.shape[0]),)
             out = self.elem(out, self.const(bias.reshape(b_shape)), trt.ElementWiseOperation.SUM)
@@ -855,9 +874,11 @@ def build_dit_engine(
     max_ctx_len: int,
     max_cfg_batch: int = 5,
     verbose: bool = False,
+    precision: str = "fp32",
+    opt_level: int = 1,
 ) -> bytes:
     """Build ``dit.plan``: 12-layer RF-DiT with LowRankAdaLN, half-RoPE JointAttention, SwiGLU."""
-    g = _Graph(verbose=verbose)
+    g = _Graph(verbose=verbose, work=WORK_TYPES[precision])
     dim = model_cfg.model_dim
     num_heads = model_cfg.num_heads
     half_heads = num_heads // 2
@@ -1015,7 +1036,7 @@ def build_dit_engine(
                 (max_cfg_batch, 1, 1, max_latent_frames + max_ctx_len),
             ),
         },
-        opt_level=1,
+        opt_level=opt_level,
         expected_min_outputs={"velocity": (1, 1, model_cfg.latent_dim)},
         expected_max_outputs={"velocity": (max_cfg_batch, max_latent_frames, model_cfg.latent_dim)},
     )

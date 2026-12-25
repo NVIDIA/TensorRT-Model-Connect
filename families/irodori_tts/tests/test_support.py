@@ -18,7 +18,7 @@ def test_describe_matches_explicit_identity_and_v5_snapshot_layout() -> None:
     assert matched is not None
     assert matched.tasks == ("text_to_speech",)
     assert matched.default_task == "text_to_speech"
-    assert matched.default_precision == "fp32"
+    assert matched.default_precision == "fp16"
 
     snapshot = ModelMetadata(
         config={},

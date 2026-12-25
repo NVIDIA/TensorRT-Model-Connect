@@ -27,8 +27,8 @@ DISALLOWED_V4_FILES = ("EMOJI_ANNOTATIONS.md",)
 _SUPPORT = FamilySupport(
     tasks=("text_to_speech",),
     default_task="text_to_speech",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )
 
 _identity = family_support(
@@ -36,8 +36,8 @@ _identity = family_support(
     architectures=("TextToLatentRFDiT",),
     tasks=("text_to_speech",),
     default_task="text_to_speech",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )
 
 

@@ -158,8 +158,8 @@ def test_build_rejects_unsupported_requests(tmp_path: Path) -> None:
         task="text_to_speech",
         precision="fp32",
     )
-    with pytest.raises(ValueError, match="precision=fp32"):
-        model_mod.build(BuildRequest(**{**base, "precision": "fp16"}), None)
+    with pytest.raises(ValueError, match="fp16 and fp32 precision"):
+        model_mod.build(BuildRequest(**{**base, "precision": "bf16"}), None)
     with pytest.raises(ValueError, match="single-device"):
         model_mod.build(BuildRequest(**{**base, "tensor_parallel_size": 2}), None)
     with pytest.raises(NotImplementedError, match="dynamic_kv_cache"):
@@ -736,7 +736,7 @@ def test_staged_external_files_satisfy_support_describe(tmp_path: Path) -> None:
     desc = support.describe(load_model_metadata(tmp_path))
     assert desc is not None
     assert desc.tasks == ("text_to_speech",)
-    assert desc.default_precision == "fp32"
+    assert desc.default_precision == "fp16"
 
 
 def test_tokenizer_rejects_trailing_newline_byte_token_and_added_unk_id(tmp_path: Path) -> None:

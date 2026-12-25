@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""End-to-end validation for Irodori-TTS v5 Small against an independent PyTorch reference."""
+"""End-to-end validation for Irodori-TTS v5 Small against an independent PyTorch reference.
+
+The FP32 bundle must match the FP32 reference waveform (relative L2). A 16-bit bundle follows
+a slightly different sampling path, so its waveform drifts in phase while it sounds the same: a
+case with ``max_log_spectrum_distance`` compares log power spectra instead.
+"""
 
 from __future__ import annotations
 
@@ -31,10 +36,15 @@ from ..weights import CheckpointReader
 
 ROOT = Path(__file__).resolve().parent
 FAMILY = "irodori_tts"
-MANIFEST = json.loads(
-    (ROOT / "manifests/irodori-tts-v5-small-fp32.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "irodori-tts-v5-small-fp32")
+# Every manifest stages the same pinned checkpoint and codec files, at its own precision.
+assert all(m["external_files"] == MANIFEST["external_files"] for m in MANIFESTS)
+OWNER = {case["name"]: m for m in MANIFESTS for case in m["testcases"]}
+CASES = {case["name"]: case for m in MANIFESTS for case in m["testcases"]}
 SAMPLE_RATE = 48000
 HOP_LENGTH = 1920
 RELATIVE_L2_MAX = 0.02
@@ -59,11 +69,11 @@ def _selected_cases(config):
             for raw in Path(selection_file).read_text(encoding="utf-8").splitlines()
             if (line := raw.strip()) and not line.startswith("#")
         )
-    own_model = bool(models & {FAMILY, MANIFEST["name"], *CASES})
+    own_model = bool(models & {FAMILY, *(m["name"] for m in MANIFESTS), *CASES})
     selected = [
         case
         for case in CASES
-        if (not models or models & {FAMILY, MANIFEST["name"], case})
+        if (not models or models & {FAMILY, OWNER[case]["name"], case})
         and (not cases or case in cases)
     ]
     if not selected and (own_model or (not models and cases & CASES.keys())):
@@ -239,6 +249,26 @@ def _relative_l2(native: np.ndarray, reference: np.ndarray) -> float:
     return float(np.linalg.norm(native.astype(np.float64) - baseline) / energy)
 
 
+def _log_spectrum_distance(native: np.ndarray, reference: np.ndarray) -> float:
+    """Mean absolute difference of log power spectra (2048-sample Hann frames, hop 480)."""
+
+    def spectrum(samples: np.ndarray) -> np.ndarray:
+        window = np.hanning(2049)[:-1]
+        frames = np.lib.stride_tricks.sliding_window_view(samples.astype(np.float64), 2048)
+        power = np.abs(np.fft.rfft(frames[::480] * window, axis=-1)) ** 2
+        return np.log(power + 1e-5)
+
+    return float(np.mean(np.abs(spectrum(native) - spectrum(reference))))
+
+
+def _waveform_metric(case: dict) -> tuple[str, str, object, float]:
+    """Name, label, function and bound of the native-vs-reference waveform check."""
+    bound = case.get("max_log_spectrum_distance")
+    if bound is None:
+        return "relative_l2", "relative L2", _relative_l2, RELATIVE_L2_MAX
+    return "log_spectrum_distance", "log power spectrum distance", _log_spectrum_distance, bound
+
+
 def _run_checked(command, *, env=None):
     result = subprocess.run(command, env=env, capture_output=True, text=True)
     if result.returncode:
@@ -261,20 +291,27 @@ def built_bundle(tmp_path_factory):
     if not (staged_dir / CODEC_WEIGHTS_FILE).exists():
         (staged_dir / CODEC_WEIGHTS_FILE).symlink_to(dacvae_path)
 
-    bundle = root / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=staged_dir,
-                output_path=bundle,
-                family=FAMILY,
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return model_dir, dacvae_path, bundle, asset_source, verified_file_bytes
+    bundles: dict[str, Path] = {}
+
+    def bundle_for(manifest: dict) -> Path:
+        if manifest["name"] not in bundles:
+            bundle = root / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=staged_dir,
+                        output_path=bundle,
+                        family=FAMILY,
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        max_sequence_length=manifest["max_sequence_length"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            bundles[manifest["name"]] = bundle
+        return bundles[manifest["name"]]
+
+    return model_dir, dacvae_path, bundle_for, asset_source, verified_file_bytes
 
 
 def _build_checkpoint_evidence(
@@ -297,7 +334,10 @@ def _build_checkpoint_evidence(
 
 @covers_variant(precision="fp32")
 def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
-    model_dir, dacvae_path, bundle, asset_source, verified_file_bytes = built_bundle
+    model_dir, dacvae_path, bundle_for, asset_source, verified_file_bytes = built_bundle
+    manifest = OWNER[case_name]
+    metric_name, metric_label, metric, metric_max = _waveform_metric(CASES[case_name])
+    bundle = bundle_for(manifest)
     case_inputs = CASES[case_name]["inputs"]
     text = case_inputs["text"]
     voice_caption = case_inputs.get("voice_caption", "")
@@ -320,7 +360,7 @@ def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
     record_evidence(
         "thresholds",
         {
-            "max_relative_l2": RELATIVE_L2_MAX,
+            f"max_{metric_name}": metric_max,
             "min_rms": REFERENCE_MIN_RMS,
         },
     )
@@ -390,8 +430,8 @@ def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
         native_valid, native_rms = _waveform_stats(native)
         ref_valid, ref_rms = _waveform_stats(reference)
         same_length = native.shape == reference.shape
-        relative_l2 = (
-            _relative_l2(native, reference)
+        distance = (
+            metric(native, reference)
             if (native_valid and ref_valid and same_length)
             else float("inf")
         )
@@ -424,13 +464,13 @@ def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
                 "passed": same_length,
             },
             {
-                "name": "relative_l2",
-                "label": "Relative L2 waveform error",
+                "name": metric_name,
+                "label": f"Native vs reference waveform {metric_label}",
                 "scope": "independent_reference",
-                "actual": relative_l2,
+                "actual": distance,
                 "operator": "<=",
-                "expected": RELATIVE_L2_MAX,
-                "passed": relative_l2 <= RELATIVE_L2_MAX,
+                "expected": metric_max,
+                "passed": distance <= metric_max,
             },
         ]
         if voice_caption and style_caption:
@@ -476,8 +516,8 @@ def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
                 abl_valid, abl_rms = _waveform_stats(ablated)
                 abl_ref_valid, abl_ref_rms = _waveform_stats(ablated_ref)
                 abl_same_len = ablated.shape == ablated_ref.shape
-                abl_parity_l2 = (
-                    _relative_l2(ablated, ablated_ref)
+                abl_parity = (
+                    metric(ablated, ablated_ref)
                     if (abl_valid and abl_ref_valid and abl_same_len)
                     else float("inf")
                 )
@@ -511,13 +551,13 @@ def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
                             "passed": abl_same_len,
                         },
                         {
-                            "name": f"{label}_parity_relative_l2",
-                            "label": f"Conditioning ablation ({label}) native vs reference relative L2",
+                            "name": f"{label}_parity_{metric_name}",
+                            "label": f"Conditioning ablation ({label}) native vs reference {metric_label}",
                             "scope": "independent_reference",
-                            "actual": abl_parity_l2,
+                            "actual": abl_parity,
                             "operator": "<=",
-                            "expected": RELATIVE_L2_MAX,
-                            "passed": abl_parity_l2 <= RELATIVE_L2_MAX,
+                            "expected": metric_max,
+                            "passed": abl_parity <= metric_max,
                         },
                     ]
                 )
@@ -535,18 +575,18 @@ def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
                         }
                     )
                 else:
-                    ablation_l2 = (
-                        _relative_l2(ablated, native) if (abl_valid and native_valid) else 0.0
+                    ablation_distance = (
+                        metric(ablated, native) if (abl_valid and native_valid) else 0.0
                     )
                     comparison_checks.append(
                         {
-                            "name": f"{label}_relative_l2",
-                            "label": f"Conditioning ablation ({label}) native relative L2 divergence",
+                            "name": f"{label}_{metric_name}",
+                            "label": f"Conditioning ablation ({label}) native {metric_label} divergence",
                             "scope": "independent_reference",
-                            "actual": ablation_l2,
+                            "actual": ablation_distance,
                             "operator": ">",
-                            "expected": RELATIVE_L2_MAX,
-                            "passed": abl_valid and native_valid and ablation_l2 > RELATIVE_L2_MAX,
+                            "expected": metric_max,
+                            "passed": abl_valid and native_valid and ablation_distance > metric_max,
                         }
                     )
 

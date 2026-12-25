@@ -9,7 +9,31 @@ audio decoder).
 
 | Precision | Quantization | Task | Status |
 | --- | --- | --- | --- |
+| `fp16` (default) | none | `text_to_speech` | `supported` |
 | `fp32` | none | `text_to_speech` | `supported` |
+
+## Precision
+
+fp16 is the default (`--precision fp16`); `--precision fp32` builds the FP32 engines, which
+match the FP32 PyTorch reference waveform. The precision applies to the projections of the
+flow-matching DiT, about 90% of an FP32 request: in the fp16 build they cast their FP32
+input to fp16, multiply by fp16 weights and cast the product back to FP32. Norms, AdaLN,
+rotary, attention, residual sums and every engine input and output stay FP32, and the text and
+caption encoders, the duration predictor, the context projection and the DACVAE decoder stay
+FP32, so the runtime is the same for both precisions. The fp16 DiT is built at builder
+optimization level 3 (FP32 keeps level 1).
+
+TensorRT 11.5, GPU time of the DiT calls of a request (40 sampling steps with classifier-free
+guidance, mean over 8 Japanese prompts of 3 to 9 s of audio), fp16 against FP32 (B200 / B300):
+66 / 81 ms against 239 / 220 ms (3.6x / 2.7x; on B300 one of four fp16 builds took 64 ms);
+with the FP32 engines the whole request takes 88 / 102 ms against 261 / 241 ms (3.0x / 2.4x).
+The DiT plan takes 0.6 GiB instead of 1.2 GiB. Against the FP32 reference on the same prompts
+the fp16 DiT velocity has a relative L2 error of 3e-3 (mean per call, at most 1.4e-2) when both
+are fed the reference sampling path. Sampled freely, the fp16 audio has the same length, a log
+power spectrum distance of 0.02 to 0.03 on average and at most 0.06 (audio from another noise
+seed: 1.4 to 2.8) and no non-finite sample. The waveforms drift slightly in phase (relative L2
+up to 0.2), so the fp16 E2E cases compare log power spectra (bound 0.25) instead of waveforms.
+bf16 was measured too: about as fast, with 4 to 6 times the fp16 log-mel distance.
 
 ## Bundle sections
 
