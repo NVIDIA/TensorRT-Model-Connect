@@ -4,9 +4,9 @@
 """Compare the native Kyutai speech transcription task against the pinned Transformers model.
 
 Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
-Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 bundle, whose
-rounding can flip a near tie) passes when every generated token is within that margin of the
-FP32 model's largest logit given the same audio and the bundle's own earlier tokens.
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 or FP8 bundle,
+whose rounding can flip a near tie) passes when every generated token is within that margin of
+the FP32 model's largest logit given the same audio and the bundle's own earlier tokens.
 """
 
 import json
@@ -219,6 +219,7 @@ def test_e2e(request, tmp_path, case_name):
     build(BuildRequest(
         model_dir=checkpoint, output_path=bundle, family=FAMILY,
         task=manifest["task"], precision=manifest["precision"],
+        quantization=manifest.get("quantization"),
         max_sequence_length=case.get("test_max_sequence_length"),
         tensor_parallel_size=manifest["tensor_parallel_size"],
     ))

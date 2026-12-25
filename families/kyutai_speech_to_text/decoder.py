@@ -47,7 +47,7 @@ def append_cache(graph, old, current):
     return joined, graph.slice(joined, (1, 0), (saved, width))
 
 
-def build_decoder(weights, frames, verbose, precision="fp32"):
+def build_decoder(weights, frames, verbose, precision="fp32", quant=None):
     import tensorrt as trt
 
     from .graph import WORK_TYPES, compile_plan, rotary_tables
@@ -101,4 +101,4 @@ def build_decoder(weights, frames, verbose, precision="fp32"):
         graph.output("logits", graph.linear(normalized, "lm_head"))
         graph.output("present", graph.concat(present, axis=0))
 
-    return compile_plan(weights, verbose, configure, WORK_TYPES[precision])
+    return compile_plan(weights, verbose, configure, WORK_TYPES[precision], quant)

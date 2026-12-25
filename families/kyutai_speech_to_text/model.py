@@ -55,8 +55,10 @@ def build(request, writer):
     ):
         if value != default:
             raise ValueError(f"Kyutai does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise ValueError("Kyutai does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("Kyutai supports quantization none or fp8")
+    if request.quantization == "fp8" and request.precision != "bf16":
+        raise ValueError("Kyutai FP8 builds require bf16 precision")
     frames = request.max_sequence_length
     frames = MAX_FRAMES if frames is None else frames
     if type(frames) is not int or not 57 <= frames <= MAX_FRAMES:
@@ -71,7 +73,13 @@ def build(request, writer):
 
     writer.set_header(family="kyutai_speech_to_text", task=request.task, backend=request.backend)
     writer.add_bytes("mimi.plan", build_mimi(load_weights(root, mimi_weights()), frames, request.verbose))
+    weights = load_weights(root, decoder_weights())
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context
+
+        quant = make_quant_context(weights, read_json(root / "config.json"), request.quantization)
     # The Mimi encoder stays FP32 in every precision: its codes are discrete choices.
-    decoder = build_decoder(load_weights(root, decoder_weights()), frames, request.verbose, request.precision)
+    decoder = build_decoder(weights, frames, request.verbose, request.precision, quant)
     writer.add_bytes("decoder.plan", decoder)
     writer.add_json("runtime.json", {"version": 1, "frames": frames, "pieces": pieces})
