@@ -4,7 +4,8 @@
 """TensorRT graphs for the UDOP encoder and cached decoder.
 
 The graphs run in bf16 (default) or FP32 work tensors. The norm statistics and every engine
-input and output stay FP32."""
+input and output stay FP32. With
+``--quantization fp8`` the projections named by ``quantization.py`` run as FP8 W8A8."""
 
 import numpy as np
 import tensorrt as trt
@@ -13,6 +14,7 @@ WIDTH = 1024
 HEADS = 16
 HEAD_DIM = 64
 LAYERS = 24
+FEED_FORWARD = 4096
 VOCAB = 33201
 GRID = 14
 PATCHES = GRID**2
@@ -80,6 +82,54 @@ def _linear(net, value, weights):
     return _matmul(net, value, _constant(net, weights, value.dtype), transpose=True)
 
 
+def _fp8_input(net, value, scale):
+    """Quantize -> Dequantize of a GEMM input with its static per-tensor scale."""
+    factor = _constant(net, [scale])
+    quantized = net.add_quantize(value, factor, trt.DataType.FP8).get_output(0)
+    return net.add_dequantize(quantized, factor, value.dtype).get_output(0)
+
+
+def _fp8_weight(net, matrix, work):
+    """FP8 weight ``[out, in]`` with one scale per output row, dequantized to ``work``."""
+    from .quantization import quantize_fp8_weight
+
+    packed, row_scale = quantize_fp8_weight(matrix)
+    _BUFFERS.append(packed)
+    stored = net.add_constant(
+        packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+    ).get_output(0)
+    dequantize = net.add_dequantize(stored, _constant(net, row_scale), work)
+    dequantize.axis = 0
+    return dequantize.get_output(0)
+
+
+def _linears(net, value, weights, names, fp8, rows=WIDTH, columns=WIDTH):
+    """Projections ``[rows, columns]`` of one input. FP8 projections run as one per-row FP8
+    MatMul followed by slices: TensorRT 11.5 fails to build sibling FP8 MatMuls that share
+    one Quantize/Dequantize input and have per-row weight scales."""
+    matrices = [weights(name + ".weight", (rows, columns)) for name in names]
+    scales = {fp8.get(name) for name in names}
+    if None in scales:
+        if len(scales) > 1:
+            raise ValueError(f"{names} share one input and must all be FP8 or all not")
+        return [_linear(net, value, matrix) for matrix in matrices]
+    if len(scales) != 1:
+        raise ValueError(f"{names} share one input and must share one input scale")
+    merged = _matmul(
+        net,
+        _fp8_input(net, value, scales.pop()),
+        _fp8_weight(net, np.concatenate(matrices, axis=0), value.dtype),
+        transpose=True,
+    )
+    if len(names) == 1:
+        return [merged]
+    count = int(merged.shape[0])
+    return [
+        net.add_slice(merged, (0, index * rows), (count, rows), (1, 1)).get_output(0)
+        for index in range(len(names))
+    ]
+
+
 def _norm(net, value, weight):
     # Every intermediate stays FP32, including the square and mean; the result has the
     # input's type.
@@ -108,13 +158,13 @@ def _split_heads(net, rows):
     return _shape(net, rows, (1, int(rows.shape[0]), HEADS, HEAD_DIM), second=(0, 2, 1, 3))
 
 
-def _output_heads(net, heads, weight):
+def _output_heads(net, heads, weights, name, fp8):
     rows = _shape(net, heads, (int(heads.shape[2]), WIDTH), first=(0, 2, 1, 3))
-    return _linear(net, rows, weight)
+    return _linears(net, rows, weights, [name], fp8)[0]
 
 
-def _project(net, value, weights, prefix):
-    return _split_heads(net, _linear(net, value, weights(prefix + ".weight", (WIDTH, WIDTH))))
+def _project(net, value, weights, names, fp8):
+    return [_split_heads(net, rows) for rows in _linears(net, value, weights, names, fp8)]
 
 
 def _attend(net, q, k, v, bias):
@@ -127,16 +177,14 @@ def _attend(net, q, k, v, bias):
     return _matmul(net, softmax.get_output(0), v)
 
 
-def _feed_forward(net, value, weights, prefix):
+def _feed_forward(net, value, weights, prefix, fp8):
     residual = value
     value = _norm(net, value, weights(prefix + "layer_norm.weight", (WIDTH,)))
-    value = _linear(net, value, weights(prefix + "DenseReluDense.wi.weight", (4096, WIDTH)))
+    name = prefix + "DenseReluDense."
+    (value,) = _linears(net, value, weights, [name + "wi"], fp8, FEED_FORWARD, WIDTH)
     value = net.add_activation(value, trt.ActivationType.RELU).get_output(0)
-    return _sum(
-        net,
-        residual,
-        _linear(net, value, weights(prefix + "DenseReluDense.wo.weight", (WIDTH, 4096))),
-    )
+    (value,) = _linears(net, value, weights, [name + "wo"], fp8, WIDTH, FEED_FORWARD)
+    return _sum(net, residual, value)
 
 
 def _mask(net, mask, length):
@@ -216,8 +264,9 @@ def _encoder_embedding(net, weights, pixels, token_ids, patch_ids, cells, work):
     return _sum(net, hidden, cells)
 
 
-def build_encoder(weights, verbose, precision="fp32"):
+def build_encoder(weights, verbose, precision="fp32", fp8=None):
     work = WORK_TYPES[precision]
+    fp8 = fp8 or {}
     builder, net, config = _builder(verbose)
     length = SOURCE_CAPACITY
     pixels = net.add_input("pixel_values", trt.float32, (1, 3, IMAGE_SIZE, IMAGE_SIZE))
@@ -251,23 +300,23 @@ def build_encoder(weights, verbose, precision="fp32"):
         prefix = f"encoder.block.{layer}.layer."
         value = _norm(net, hidden, weights(prefix + "0.layer_norm.weight", (WIDTH,)))
         name = prefix + "0.SelfAttention."
-        q, k, v = (_project(net, value, weights, name + kind) for kind in "qkv")
+        q, k, v = _project(net, value, weights, [name + kind for kind in "qkv"], fp8)
         hidden = _sum(
-            net,
-            hidden,
-            _output_heads(
-                net, _attend(net, q, k, v, bias), weights(name + "o.weight", (WIDTH, WIDTH))
-            ),
+            net, hidden, _output_heads(net, _attend(net, q, k, v, bias), weights, name + "o", fp8)
         )
-        hidden = _feed_forward(net, hidden, weights, prefix + "1.")
+        hidden = _feed_forward(net, hidden, weights, prefix + "1.", fp8)
     hidden = _norm(net, hidden, weights("encoder.final_layer_norm.weight", (WIDTH,)))
-    outputs = {}
-    for kind, binding in (("k", "cross_key"), ("v", "cross_value")):
-        projections = [
-            _project(net, hidden, weights, f"decoder.block.{index}.layer.1.EncDecAttention.{kind}")
-            for index in range(LAYERS)
-        ]
-        outputs[binding] = _cast(net, _join(net, projections, 0), trt.float32)
+    # The decoder's cross-attention keys and values of every layer, in one group.
+    names = [
+        f"decoder.block.{index}.layer.1.EncDecAttention.{kind}"
+        for kind in "kv"
+        for index in range(LAYERS)
+    ]
+    projections = _project(net, hidden, weights, names, fp8)
+    outputs = {
+        "cross_key": _cast(net, _join(net, projections[:LAYERS], 0), trt.float32),
+        "cross_value": _cast(net, _join(net, projections[LAYERS:], 0), trt.float32),
+    }
     return _serialize(builder, net, config, "encoder", outputs)
 
 
@@ -298,8 +347,9 @@ def _decoder_bias(net, position, capacity, weights):
     return _sum(net, bias, _join(net, [mask, zero], 3))
 
 
-def build_decoder(weights, capacity, verbose, precision="fp32"):
+def build_decoder(weights, capacity, verbose, precision="fp32", fp8=None):
     work = WORK_TYPES[precision]
+    fp8 = fp8 or {}
     builder, net, config = _builder(verbose)
     token = net.add_input("token_id", trt.int32, (1,))
     position = net.add_input("position", trt.int32, (1,))
@@ -323,7 +373,7 @@ def build_decoder(weights, capacity, verbose, precision="fp32"):
         prefix = f"decoder.block.{layer}.layer."
         normed = _norm(net, hidden, weights(prefix + "0.layer_norm.weight", (WIDTH,)))
         self_name = prefix + "0.SelfAttention."
-        q, k, v = (_project(net, normed, weights, self_name + kind) for kind in "qkv")
+        q, k, v = _project(net, normed, weights, [self_name + kind for kind in "qkv"], fp8)
         keys.append(k)
         values.append(v)
         all_k = _join(net, [_cache_layer(net, cache_key, layer), k], 2)
@@ -332,14 +382,12 @@ def build_decoder(weights, capacity, verbose, precision="fp32"):
             net,
             hidden,
             _output_heads(
-                net,
-                _attend(net, q, all_k, all_v, self_bias),
-                weights(self_name + "o.weight", (WIDTH, WIDTH)),
+                net, _attend(net, q, all_k, all_v, self_bias), weights, self_name + "o", fp8
             ),
         )
         normed = _norm(net, hidden, weights(prefix + "1.layer_norm.weight", (WIDTH,)))
         cross_name = prefix + "1.EncDecAttention."
-        query = _project(net, normed, weights, cross_name + "q")
+        (query,) = _project(net, normed, weights, [cross_name + "q"], fp8)
         cross = _attend(
             net,
             query,
@@ -347,10 +395,8 @@ def build_decoder(weights, capacity, verbose, precision="fp32"):
             _cache_layer(net, cross_value, layer),
             cross_bias,
         )
-        hidden = _sum(
-            net, hidden, _output_heads(net, cross, weights(cross_name + "o.weight", (WIDTH, WIDTH)))
-        )
-        hidden = _feed_forward(net, hidden, weights, prefix + "2.")
+        hidden = _sum(net, hidden, _output_heads(net, cross, weights, cross_name + "o", fp8))
+        hidden = _feed_forward(net, hidden, weights, prefix + "2.", fp8)
     scales = _constant(net, [[WIDTH**-0.5]], work)
     hidden = _mul(
         net, _norm(net, hidden, weights("decoder.final_layer_norm.weight", (WIDTH,))), scales

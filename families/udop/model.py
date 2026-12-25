@@ -1,8 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build single-document UDOP-large bundles from local safetensors checkpoints."""
+"""Build single-document UDOP-large bundles from local safetensors checkpoints.
 
+With ``--quantization fp8`` (bf16 builds only) the projections named by
+``quantization.py`` run as FP8 W8A8."""
+
+import json
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +30,9 @@ class _Weights:
             raise ValueError(f"UDOP tensor {name} must be FP32 with shape {shape}")
         self._read.add(name)
         return tensor
+
+    def names(self):
+        return self._tensors.keys()
 
     def check_used(self):
         # The reference initializes these decoder entries but never executes
@@ -53,12 +60,16 @@ def build(request, writer):
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("udop does not support max_prefill_tokens")
     if (
-        request.quantization not in (None, "none")
+        request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise ValueError("UDOP does not support quantization, mixed precision, video, or MTP")
+        raise ValueError(
+            "UDOP supports no quantization other than FP8, and no mixed precision, video, or MTP"
+        )
+    if request.quantization == "fp8" and request.precision != "bf16":
+        raise NotImplementedError("UDOP FP8 quantization needs the bf16 build (--precision bf16)")
     if not all(
         size in (None, g.IMAGE_SIZE) for size in (request.image_width, request.image_height)
     ):
@@ -81,8 +92,15 @@ def build(request, writer):
     weight_file = directory / "model.safetensors"
     check_weight_header(weight_file)
     weights = _Weights(weight_file)
-    encoder = g.build_encoder(weights, request.verbose, request.precision)
-    decoder = g.build_decoder(weights, capacity, request.verbose, request.precision)
+    fp8 = None
+    if request.quantization == "fp8":
+        from . import quantization
+
+        config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+        quantization.reject_quantized_checkpoint(directory, config, weights.names())
+        fp8 = quantization.gemm_input_scales(g.LAYERS, quantization.load_activation_scales(config))
+    encoder = g.build_encoder(weights, request.verbose, request.precision, fp8)
+    decoder = g.build_decoder(weights, capacity, request.verbose, request.precision, fp8)
     weights.check_used()
 
     writer.set_header(family="udop", task=request.task, backend=request.backend)

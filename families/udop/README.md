@@ -43,3 +43,26 @@ instead of 1.46 / 1.35 ms (1.01x / 0.98x), the GPU time of an 8-token answer (en
 FP32 Transformers model on 40 held-out rendered forms (168 teacher-forced decoder steps)
 KL is 3.4e-4, top-1 agreement 99.4%, 39 of 40 greedy answers are identical, and no logit
 is non-finite.
+
+## FP8 quantization
+
+`--precision bf16 --quantization fp8` quantizes the original checkpoint while the engines
+are built; no FP8 weights are stored. Recipe (ModelOpt MLP-only recipe for dense text
+models; no official FP8 checkpoint exists): the MLP (`wi`, `wo`) of the 24 encoder and 24
+decoder layers (96 projections) W8A8 with FP8 e4m3 weights (one scale per output row,
+`amax / 448`, floor 2^-24) and static per-tensor input scales (`max(abs(input)) / 448` over
+48 rendered pages of cnn_dailymail articles and labeled forms and the model's own greedy
+outputs, `calibrate_fp8_scales.py`, stored in `fp8_activation_scales.json`). The attention
+projections, the embedding and tied LM head, the patch embedding, norms, attention products
+and Softmax stay bf16: quantizing all 384 projections raised the KL from 0.0017 to 0.0025
+with no further speedup.
+
+TensorRT 11.5, decoder capacity 64, FP8 against bf16 (B200 / B300): encoder 1.41 / 1.31 ms
+(1.07x / 1.08x), decoder step 1.42 / 1.38 ms (1.02x / 0.99x), GPU time of an 8-token answer
+12.8 / 12.4 ms (1.03x / 1.00x); the plans take 1.15 GiB instead of 1.52 GiB. On the 40
+held-out forms KL against the FP32 model is 0.0017 (bf16: 3.4e-4), top-1 agreement 99.4%
+(bf16: 99.4%), 39 of 40 greedy answers match the FP32 model, and no logit is non-finite.
+The one-token decoder step does not get faster with FP8 weights, so FP8 mainly shrinks the
+plans. The FP8 E2E cases (the two questions and two phone numbers, which change first when
+the activation scales are too small) bound the greedy logit gap (1.0, measured 0); with the
+activation scales multiplied by 0.1 or 0.3 they fail.
