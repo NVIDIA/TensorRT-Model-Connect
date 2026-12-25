@@ -28,17 +28,18 @@ def _ff(g, weights, hidden, name):
     w1 = weights[f"{name}.linear_1.weight"]
     w2 = weights[f"{name}.linear_2.weight"]
     fused_w = np.concatenate([w1, w2], axis=0)
-    fused = g.linear(hidden, fused_w)
+    fused = g.linear(hidden, fused_w, name=f"{name}.linear_1")
     ff_width = w1.shape[0]
     pair = g.reshape(fused, (0, hidden.shape[1], 2, ff_width))
     gate = g.silu(g.gather_index(pair, 0, 2))
     value = g.gather_index(pair, 1, 2)
-    return g.linear(g.mul(gate, value), weights[f"{name}.out_projection.weight"])
+    return g.linear(g.mul(gate, value), weights[f"{name}.out_projection.weight"], name=f"{name}.out_projection")
 
 
 def _qkv(g, weights, x, config, names):
     fused_w = np.concatenate([weights[f"{name}.weight"] for name in names], axis=0)
-    fused = g.linear(x, fused_w)
+    # The fused query, key and value GEMM is named after the query projection (one shared input).
+    fused = g.linear(x, fused_w, name=names[0])
     split = g.reshape(fused, (0, x.shape[1], 3, config.heads, config.head_dim))
     q = g.normalize(g.gather_index(split, 0, 2), 1e-5, center=True)
     k = g.normalize(g.gather_index(split, 1, 2), 1e-5, center=True)

@@ -1,0 +1,24 @@
+{
+  "name": "auraflow-v03-768-fp8",
+  "hf_id": "fal/AuraFlow-v0.3",
+  "hf_revision": "2cd8588f04c886002be4571697d84654a50e3af3",
+  "bundle": "auraflow-v03-768-fp8.bundle",
+  "family": "aura_flow",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "image_height": 768,
+  "image_width": 768,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "auraflow-v03-768-fp8",
+      "premerge": true,
+      "prompt": "A golden retriever puppy playing with a red ball on a green lawn, bright sunlight.",
+      "negative_prompt": "blurry, text, watermark",
+      "num_inference_steps": 50,
+      "guidance_scale": 3.5,
+      "seed": 700
+    }
+  ]
+}

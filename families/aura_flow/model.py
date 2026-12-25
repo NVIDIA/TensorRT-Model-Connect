@@ -5,15 +5,19 @@
 
 from __future__ import annotations
 
+import json
+
 from .checkpoint import ComponentWeights, load_checkpoint
 from .geometry import centered_position_indices
+from .quantization import SUPPORTED as SUPPORTED_QUANTIZATION
+from .quantization import recipe
 from .tokenizer_asset import validate_tokenizer
 from .weight_shapes import decoder_shapes, denoiser_shapes, encoder_shapes
 
 SUPPORTED_PRECISIONS = ("fp32", "bf16")
 
 
-def _write_plan(writer, name, precision, optimization_level, verbose, define):
+def _write_plan(writer, name, precision, optimization_level, verbose, define, fp8_scales=None):
     import tensorrt as trt
 
     from .graph import Graph
@@ -21,11 +25,15 @@ def _write_plan(writer, name, precision, optimization_level, verbose, define):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    graph = Graph(network, precision)
+    graph = Graph(network, precision, fp8_scales)
     define(graph)
+    if unused := sorted(set(graph.fp8_scales) - graph.quantized_used):
+        raise RuntimeError(f"AuraFlow {name} plan left {len(unused)} quantized projections unused, e.g. {unused[:3]}")
     config = builder.create_builder_config()
     config.builder_optimization_level = optimization_level
     config.clear_flag(trt.BuilderFlag.TF32)
+    if graph.fp8_scales:
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     if any(-1 in network.get_input(i).shape for i in range(network.num_inputs)):
         profile = builder.create_optimization_profile()
         for i in range(network.num_inputs):
@@ -48,11 +56,12 @@ def build(request, writer):
         raise ValueError("AuraFlow requires task=text_to_image, backend=trt, precision in ('fp32', 'bf16')")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("AuraFlow supports one image per request and one GPU")
-    if (
-        request.fp32_layers or request.video_num_frames is not None
-        or request.mtp_seq_len is not None or request.quantization not in (None, "none")
-    ):
+    if request.fp32_layers or request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise ValueError("unsupported AuraFlow build options")
+    if request.quantization not in (None, "none", *SUPPORTED_QUANTIZATION):
+        raise ValueError("AuraFlow supports quantization fp8 or none")
+    if request.quantization in SUPPORTED_QUANTIZATION and request.precision != "bf16":
+        raise ValueError("AuraFlow fp8 quantization needs precision bf16")
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("aura_flow does not support dynamic_kv_cache")
@@ -79,6 +88,12 @@ def build(request, writer):
         raise ValueError("AuraFlow checkpoint exceeds the runtime metadata limits")
     tokenizer = (request.model_dir / "tokenizer/tokenizer.json").read_bytes()
     validate_tokenizer(tokenizer, checkpoint.encoder.vocabulary)
+
+    # The checkpoint weights of the denoiser blocks are quantized while its plan is built; the
+    # calibrated activation scales come from the family (see quantization.py).
+    fp8_scales = None
+    if request.quantization in SUPPORTED_QUANTIZATION:
+        fp8_scales = recipe(json.loads((request.model_dir / "transformer/config.json").read_text(encoding="utf-8")))
 
     centered_position_indices(height // patch_stride, width // patch_stride, checkpoint.denoiser.positions)
     from .decoder import build_decoder
@@ -115,6 +130,7 @@ def build(request, writer):
             g, denoiser, checkpoint.denoiser, height // scale, width // scale,
             length,
         ),
+        fp8_scales,
     )
     # Keep AutoencoderKL VAE decoder in FP32 to preserve pixel fidelity and avoid color banding.
     _write_plan(
