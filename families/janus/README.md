@@ -62,3 +62,45 @@ teacher-forced answer positions), they give a mean KL divergence of 0.00003 to
 0.00004 and 99.6% top-1 agreement with the FP32 features, and the same greedy
 answer (24 tokens) for 44 to 45 of 48 images. No non-finite value occurred
 there or for noise, black, white and strongly letterboxed inputs.
+
+## FP8 quantization study (not shipped)
+
+No FP8 or NVFP4 checkpoint of Janus-Pro exists, so FP8 was measured by
+quantizing the original checkpoint while the fp16 engine is built: W8A8 with a
+per-tensor weight scale `amax / 448` and static per-tensor input scales
+calibrated with ModelOpt `FP8_DEFAULT_CFG` (max) on 512 COCO validation
+images (every fourth one a wide strip, for heavy letterboxing), fp16
+Dequantize. The recipe follows the ModelOpt small-encoder guideline: the q, k,
+v, `fc1` and `fc2` projections of all 24 encoder layers and both aligner
+layers; the attention output projection, the patch embedding, the positions
+and the norms stay fp16. No input scale is above 20 times the median of its
+kind. The plan size (596 to 328 MiB) shows that the weights stay 8-bit; no
+non-finite value occurred.
+
+Same images, prompts and harness as the precision section (TensorRT 11.5,
+48 held-out images, FP32 Janus language model fed the engine features):
+
+| GPU | Recipe | Image fp16 / FP8 | Plan | Feature error | KL | Top-1 | Same greedy answer |
+|---|---|---|---|---|---|---|---|
+| B200 | fp16 (default) | 1.20 ms | 596 MiB | 0.029 | 0.00003 | 99.6% | 44 / 48 |
+| B200 | FP8 recipe | 1.04 ms (1.15x) | 328 MiB | 0.267 | 0.0051 | 97.9% | 33 / 48 |
+| B300 | fp16 (default) | 1.29 ms | 599 MiB | 0.036 | 0.00004 | 99.6% | 45 / 48 |
+| B300 | FP8 recipe | 0.96 ms (1.35x) | 328 MiB | 0.267 | 0.0053 | 97.5% | 31 / 48 |
+
+Every projection kind alone already moves the features far more than fp16
+(B200, speed against fp16):
+
+| FP8 projections | Speed | Feature error | KL | Same greedy answer |
+|---|---|---|---|---|
+| q, k, v | 1.03x | 0.164 | 0.0026 | 38 / 48 |
+| `fc1` | 1.04x | 0.202 | 0.0029 | 35 / 48 |
+| `fc2` | 1.05x | 0.145 | 0.0014 | 38 / 48 |
+| aligner | 1.01x | 0.055 | 0.0003 | 45 / 48 |
+| `fc1` and `fc2` | 1.11x | 0.232 | 0.0031 | 33 / 48 |
+| recipe plus attention output | 1.16x | 0.281 | 0.0071 | 31 / 48 |
+
+FP8 is 1.15x to 1.35x faster, but the feature error grows from about 3% to
+27% and the language model answers differently for a third of the images
+(KL about 150 times the fp16 KL), and no projection subset keeps the loss small
+while giving more than 5% speed. FP8 is therefore not added. Smaller input
+scales make it worse (times 0.3 and 0.1: KL 0.17 and 1.1).
