@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("Idefics2ForConditionalGeneration",),
     tasks=("images_text_to_text", "vision_language_generation"),
     default_task="images_text_to_text",
-    default_precision="fp32",
+    default_precision="fp16",
 )

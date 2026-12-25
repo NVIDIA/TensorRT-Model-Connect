@@ -10,4 +10,5 @@ def test_idefics2_owner():
     )
     assert family == "idefics2" and support.default_task == "images_text_to_text"
     assert support.tasks == ("images_text_to_text", "vision_language_generation")
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "mistral"}, model_index={})) is None

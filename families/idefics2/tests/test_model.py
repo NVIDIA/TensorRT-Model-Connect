@@ -8,7 +8,7 @@ from families.idefics2.graph import Graph
 
 def test_unsupported_profiles(tmp_path):
     for extra, message in (
-        ({"precision": "fp16"}, "FP32"),
+        ({"precision": "int8"}, "fp32, fp16 or bf16"),
         ({"image_width": 980}, "378x378"),
         ({"max_sequence_length": 64}, "512-token"),
     ):
