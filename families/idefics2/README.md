@@ -33,8 +33,12 @@ a checkerboard, a different prompt, repeat requests, rejection recovery, and
 CLI execution. The FP16 case runs the same requests; the Transformers FP32
 model, forced through the native tokens, must rank each of them within 0.5
 logit of its top token, and the bundle plans must stay within a mean KL of
-0.002 of the FP32 model on a 48-token teacher-forced passage. Native
-preprocessing and tokenizer fixtures have separate oracles.
+0.002 of the FP32 model on a 48-token teacher-forced passage. The FP8 case
+uses bounds of 4.0 logit and a mean KL of 0.012. Its largest gap changes
+from build to build (0.10 to 1.81 measured), so the KL bound is the main
+check: FP8 builds measure 0.004 to 0.005, and builds with every activation
+scale multiplied by 0.3 (KL 0.034 to 0.037) or 0.1 (KL 2.1) fail it.
+Native preprocessing and tokenizer fixtures have separate oracles.
 
 ## Precision
 
@@ -80,9 +84,41 @@ FP32 top logit minus the FP32 logit of the engine's argmax:
 FP16 is the default: as fast as or faster than BF16 with a 4 to 6 times
 lower KL. No engine produced a non-finite logit.
 
+## Quantization
+
+`--quantization fp8` (with `--precision fp16` or `bf16`) quantizes the original
+checkpoint while the text plan is built: W8A8 FP8 with per-tensor scales on
+the q, k, v, o, gate, up and down projections of all 32 decoder layers (223
+of 224; the layer 1 down projection stays FP16 because its calibrated input
+range is an outlier). Weight scales come from the weights. The static
+activation scales are in `fp8_activation_scales.json`, calibrated once with
+ModelOpt FP8 max calibration by `calibrate_scales.py` on 256 COCO 2017 images
+(not the evaluation images), each with a question and an answer-style text;
+users do not run calibration. The vision encoder, connector, embeddings,
+norms and the vocabulary projection keep the build precision. Same setup as
+above, FP16 default against FP8:
+
+| GPU | Build | Text call | Request | Text plan | KL mean | Top-1 | Largest gap | Equal greedy answers |
+|---|---|---|---|---|---|---|---|---|
+| B200 | FP16 | 7.97 ms | 522 ms | 14067 MiB | 0.00009 | 99.4% | 0.07 | 25/27 |
+| B200 | FP8 | 5.33 ms | 353 ms (1.48x) | 7475 MiB | 0.0187 | 93.7% | 1.64 | 11/27 |
+| B300 | FP16 | 7.14 ms | 468 ms | 14066 MiB | 0.00017 | 98.5% | 0.14 | 20/27 |
+| B300 | FP8 | 5.07 ms | 336 ms (1.39x) | 7475 MiB | 0.0179 | 94.2% | 2.34 | 11/27 |
+
+FP8 answers differ from the FP32 model more often than FP16 ones. Leaving the
+down and o projections in FP16 lowers the KL to 0.011, but the text call is
+then 1.30x faster than FP16 instead of 1.50x (B200: 6.13 against 5.33 ms).
+No FP8 engine produced a non-finite logit.
+
+`--quantization nvfp4` (W4A4 NVFP4, same projections) builds but is not
+recommended: its KL is 0.153 (top-1 84%, largest gap 5.7 to 8.0, 5 to 8 of
+27 greedy answers equal), eight times FP8, for a text call only 1.07 times
+faster than FP8 (B300: 4.73 against 5.06 ms). NVFP4 on the MLP projections
+only (4.68 ms) still has a KL of 0.11 to 0.12.
+
 Build `trtmc`, `trtmc_backend_trt`, `trtmc_model_idefics2`, `idefics2_e2e`,
 `idefics2_tokenizer`, and `idefics2_preprocess`, then run
 `pytest families/idefics2/tests --e2e-model idefics2 -q` with
 `TRTMC_IDEFICS2_MODEL_DIR`, `TRTMC_RUNTIME_ROOT`, and `TRTMC_BINARY` set.
-Quantization, mixed precision, sharding, chat templating, and dynamic KV caches
-are outside this profile.
+Mixed precision, sharding, chat templating, and dynamic KV caches are outside
+this profile.

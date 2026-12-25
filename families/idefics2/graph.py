@@ -11,13 +11,16 @@ class Graph:
 
     Weights and activations use ``dtype``. Norm statistics, the tanh GELU, the
     attention scaling, mask and softmax, and the patch convolution stay fp32 in
-    every precision; graph inputs and outputs are fp32.
+    every precision; graph inputs and outputs are fp32. ``quant`` (a
+    ``quantization.QuantContext``) replaces the matrix product of the
+    projections it lists.
     """
 
-    def __init__(self, network, weights, dtype=trt.float32):
+    def __init__(self, network, weights, dtype=trt.float32, quant=None):
         self.n = network
         self.w = weights
         self.dtype = dtype
+        self.quant = quant
         self.storage = []
 
     def weight(self, name):
@@ -103,12 +106,15 @@ class Graph:
         """``x @ W.T (+ b)`` in the type of ``x``; ``fp32`` makes it an fp32 GEMM."""
         if fp32:
             x = self.cast(x, trt.float32)
-        weight = self.weight(name + ".weight")
-        weight = weight.reshape((1,) * (len(x.shape) - 2) + weight.shape)
-        w = self.constant(weight) if x.dtype == trt.float32 else self.typed(weight, x.dtype)
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if not fp32 and self.quant is not None and self.quant.quantized(name):
+            y = self.quant.project(self.n, x, self.w[name + ".weight"], name)
+        else:
+            weight = self.weight(name + ".weight")
+            weight = weight.reshape((1,) * (len(x.shape) - 2) + weight.shape)
+            w = self.constant(weight) if x.dtype == trt.float32 else self.typed(weight, x.dtype)
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         if bias:
             b = self.weight(name + ".bias").reshape((1,) * (len(x.shape) - 1) + (-1,))
             y = self.add(y, self.constant(b) if y.dtype == trt.float32 else self.typed(b, y.dtype))
