@@ -31,9 +31,10 @@ def layer_tensor_name(stem: str, layer: int) -> str:
 class _Graph:
     """Network plus the host arrays its raw-pointer constants reference."""
 
-    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType) -> None:
+    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType, quant=None) -> None:
         self.net = network
         self.work = work
+        self.quant = quant
         self._keep: list[np.ndarray] = []
 
     def const(self, array: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -77,6 +78,12 @@ class _Graph:
             self.cast(x, trt.float32), _NONE, self.cast(w, trt.float32), _TRANSPOSE
         )
         return self.cast(gemm.get_output(0), dtype)
+
+    def product(self, x: trt.ITensor, w: dict, key: str) -> trt.ITensor:
+        """``x @ w[key].T``; quantized when the build has a quantization context."""
+        if self.quant is not None:
+            return self.quant.matmul(self, x, w[key], key)
+        return self.linear(x, w[key])
 
     def rms_norm(self, x: trt.ITensor, gamma: np.ndarray, eps: float, axis: int) -> trt.ITensor:
         """``(gamma * x / sqrt(mean(x^2) + eps)).to(dtype)`` with FP32 statistics."""
@@ -262,11 +269,12 @@ def _attention_gate(g: _Graph, context: trt.ITensor, gate: trt.ITensor) -> trt.I
     return g.ew(context, g.cast(_sigmoid_f32(g, gate), context.dtype), _EW.PROD)
 
 
-def _swiglu(g: _Graph, x: trt.ITensor, w: dict[str, np.ndarray], prefix: str) -> trt.ITensor:
-    gate = g.cast(g.linear(x, w[f"{prefix}.gate_proj.weight"]), trt.float32)
-    up = g.linear(x, w[f"{prefix}.up_proj.weight"])
+def _swiglu(g: _Graph, x: trt.ITensor, w: dict, prefix: str) -> trt.ITensor:
+    """SwiGLU feed-forward; every feed-forward product follows the quantization recipe."""
+    gate = g.cast(g.product(x, w, f"{prefix}.gate_proj.weight"), trt.float32)
+    up = g.product(x, w, f"{prefix}.up_proj.weight")
     activated = g.cast(g.ew(gate, _sigmoid_f32(g, gate), _EW.PROD), g.work)
-    return g.linear(g.ew(activated, up, _EW.PROD), w[f"{prefix}.down_proj.weight"])
+    return g.product(g.ew(activated, up, _EW.PROD), w, f"{prefix}.down_proj.weight")
 
 
 def _routing_weights(
@@ -352,10 +360,14 @@ def define_network(
     cfg: AfmoeConfig,
     w: dict[str, np.ndarray],
     max_cache: int,
+    quant=None,
 ) -> _Graph:
-    """Populate ``network``; the returned graph must live until the engine is built."""
+    """Populate ``network``; the returned graph must live until the engine is built.
+
+    ``quant`` (a ``quantization.QuantContext``) quantizes the feed-forward products.
+    """
     work = trt.bfloat16
-    g = _Graph(network, work)
+    g = _Graph(network, work, quant)
     kv_width = cfg.kv_width
 
     token_id = network.add_input("token_id", trt.int32, (-1,))

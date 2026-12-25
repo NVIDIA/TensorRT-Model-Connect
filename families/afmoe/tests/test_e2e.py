@@ -1,7 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build Trinity-Mini and compare native text continuation with Transformers."""
+"""Build Trinity-Mini and compare native text continuation with Transformers.
+
+An unquantized bundle must reproduce the Transformers BF16 greedy tokens and
+text exactly. A quantized bundle (``quantization`` in its manifest) must give the
+expected answer; Transformers BF16 of the original checkpoint, forced through
+the native tokens, must rank each of them within ``near_tie_logit_tolerance`` of
+its top logit; and the bundle's engine, teacher-forced along a Transformers BF16
+greedy continuation of ``teacher_forced_prompt``, must stay within
+``teacher_forced_kl_mean`` (``thresholds/<case>.json``).
+"""
 
 from __future__ import annotations
 
@@ -22,8 +31,15 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 from families.afmoe.tests.tokenizer_reference import PROMPTS, assert_native_tokenizer
 
-_MANIFEST = json.loads((Path(__file__).parent / "manifests/trinity-mini.json").read_text())
-_CASES = {case["name"]: case for case in _MANIFEST["testcases"]}
+_TEST_DIR = Path(__file__).resolve().parent
+_MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((_TEST_DIR / "manifests").glob("*.json"))
+]
+_CASES = {
+    case["name"]: (manifest, case) for manifest in _MANIFESTS for case in manifest["testcases"]
+}
+assert len(_CASES) == sum(len(manifest["testcases"]) for manifest in _MANIFESTS)
 
 
 def _selection(config, key: str) -> set[str]:
@@ -47,8 +63,13 @@ def _require_selected(case_name: str, request) -> None:
     testcases = _selection(request.config, "--e2e-testcase")
     if not models and not testcases and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("select an AFMoE E2E case")
-    family_ids = {_MANIFEST["family"], _MANIFEST["name"]}
-    model_cases = set(_CASES) if family_ids & models else set(_CASES) & models
+    manifest = _CASES[case_name][0]
+    if manifest["family"] in models:
+        model_cases = set(_CASES)
+    else:
+        model_cases = {name for name, (owner, _) in _CASES.items() if owner["name"] in models} | (
+            set(_CASES) & models
+        )
     if models and not model_cases:
         pytest.skip("another family was selected")
     if testcases:
@@ -70,28 +91,25 @@ def bundles(tmp_path_factory):
     return tmp_path_factory.mktemp("afmoe-bundles")
 
 
-def _checkpoint() -> Path:
+def _checkpoint(hf_id: str, revision: str) -> Path:
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            _MANIFEST["hf_id"], revision=_MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
+    return Path(snapshot_download(hf_id, revision=revision, local_files_only=True))
 
 
-def _bundle(path: Path, checkpoint: Path) -> Path:
-    output = path / _MANIFEST["bundle"]
+def _bundle(path: Path, manifest: dict, checkpoint: Path) -> Path:
+    output = path / manifest["bundle"]
     if not output.is_file():
         build(
             BuildRequest(
                 model_dir=checkpoint,
                 output_path=output,
-                family=_MANIFEST["family"],
-                task=_MANIFEST["task"],
-                precision=_MANIFEST["precision"],
-                max_sequence_length=_MANIFEST["max_sequence_length"],
-                tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
+                family=manifest["family"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     assert output.is_file() and output.stat().st_size > 0
@@ -112,7 +130,9 @@ def _verify_bundle_license(bundle: Path, checkpoint: Path) -> None:
         assert stream.read(len(source)) == source
 
 
-def _reference(checkpoint: Path, prompt: str, max_tokens: int) -> tuple[list[int], str, list[int]]:
+def _reference(
+    checkpoint: Path, prompt: str, max_tokens: int, precision: str
+) -> tuple[list[int], str, list[int]]:
     import torch
     from tokenizers import Tokenizer
     from transformers import AutoModelForCausalLM, GenerationConfig
@@ -131,7 +151,7 @@ def _reference(checkpoint: Path, prompt: str, max_tokens: int) -> tuple[list[int
             checkpoint,
             local_files_only=True,
             trust_remote_code=False,
-            dtype={"bf16": torch.bfloat16}[_MANIFEST["reference_precision"]],
+            dtype={"bf16": torch.bfloat16}[precision],
             attn_implementation="sdpa",
         )
         .to("cuda")
@@ -210,25 +230,188 @@ def _record_comparison(
     )
 
 
+def _quantized_reference(checkpoint: Path, prompt_ids, native_ids, forced_prompt, forced_tokens):
+    """Transformers BF16 logit gaps of the native tokens, and a teacher-forced continuation.
+
+    A gap is the top logit minus the logit of the native token, the model forced
+    through the preceding native tokens. The continuation is the greedy answer of
+    ``forced_tokens`` tokens to ``forced_prompt`` with its log-probabilities.
+    """
+    import torch
+    from tokenizers import Tokenizer
+    from transformers import AutoModelForCausalLM
+
+    tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
+    model = (
+        AutoModelForCausalLM.from_pretrained(
+            checkpoint,
+            local_files_only=True,
+            trust_remote_code=False,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+        )
+        .to("cuda")
+        .eval()
+    )
+
+    def forced_logits(prefix: list[int], tokens: list[int]):
+        sequence = torch.tensor([prefix + tokens], device="cuda")
+        return model(input_ids=sequence).logits[0, len(prefix) - 1 : len(prefix) - 1 + len(tokens)]
+
+    try:
+        with torch.inference_mode():
+            logits = forced_logits(prompt_ids, native_ids).float()
+            chosen = logits.gather(1, torch.tensor(native_ids, device="cuda")[:, None])[:, 0]
+            gaps = (logits.max(-1).values - chosen).tolist()
+            ids = torch.tensor([tokenizer.encode(forced_prompt).ids], device="cuda")
+            output = model.generate(
+                ids,
+                attention_mask=torch.ones_like(ids),
+                do_sample=False,
+                max_new_tokens=forced_tokens,
+                min_new_tokens=forced_tokens,
+            )
+            tokens = output[0, ids.shape[1] :].tolist()
+            log_probs = torch.log_softmax(forced_logits(ids[0].tolist(), tokens).float(), -1)
+    finally:
+        model = None
+        gc.collect()
+        torch.cuda.empty_cache()
+    return gaps, {"prompt_ids": ids[0].tolist(), "tokens": tokens, "log_probs": log_probs.cpu()}
+
+
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as stream:
+        assert stream.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+        (header_length,) = struct.unpack("<Q", stream.read(8))
+        header = json.loads(stream.read(header_length))
+        section = header["sections"][name]
+        stream.seek(len(BUNDLE_MAGIC) + 8 + header_length + section["offset"])
+        return stream.read(section["length"])
+
+
+def _engine_kl(bundle: Path, reference: dict) -> float:
+    """Mean KL(Transformers BF16 || engine) along the teacher-forced continuation.
+
+    The bundle's engine runs like the native runtime: profile 0 prefills the
+    prompt in chunks, profile 1 decodes one row; the new K/V rows are copied
+    behind the cache.
+    """
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(
+        _read_section(bundle, "engine.plan")
+    )
+    stream = torch.cuda.Stream()
+    contexts = []
+    for profile in (0, 1):
+        context = engine.create_execution_context()
+        context.set_optimization_profile_async(profile, stream.cuda_stream)
+        contexts.append(context)
+    capacity, layers = config["max_cache_length"], config["num_hidden_layers"]
+    width, chunk = config["num_key_value_heads"] * config["head_dim"], config["prefill_chunk_rows"]
+    caches = {
+        f"cache_{kind}_{layer}": torch.zeros(capacity, width, dtype=torch.bfloat16, device="cuda")
+        for layer in range(layers)
+        for kind in ("k", "v")
+    }
+    position = 0
+
+    def step(ids: list[int]):
+        nonlocal position
+        rows = len(ids)
+        context = contexts[0 if rows > 1 else 1]
+        mask = torch.full((rows, capacity + rows), -1e4, device="cuda")
+        mask[:, :position] = 0
+        mask[:, capacity:] = torch.triu(torch.full((rows, rows), -1e4, device="cuda"), 1)
+        tensors = {
+            "token_id": torch.tensor(ids, dtype=torch.int32, device="cuda"),
+            "position_id": torch.arange(
+                position, position + rows, dtype=torch.int32, device="cuda"
+            ),
+            "attention_mask": mask,
+            **caches,
+        }
+        for name, tensor in tensors.items():
+            context.set_input_shape(name, tuple(tensor.shape))
+            context.set_tensor_address(name, tensor.data_ptr())
+        outputs = {}
+        for index in range(engine.num_io_tensors):
+            name = engine.get_tensor_name(index)
+            if engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
+                dtype = torch.float32 if name == "logits" else torch.bfloat16
+                shape = tuple(context.get_tensor_shape(name))
+                outputs[name] = torch.empty(shape, dtype=dtype, device="cuda")
+                context.set_tensor_address(name, outputs[name].data_ptr())
+        stream.wait_stream(torch.cuda.current_stream())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        for layer in range(layers):
+            for kind in ("k", "v"):
+                cache = caches[f"cache_{kind}_{layer}"]
+                cache[position : position + rows] = outputs[f"present_{kind}_{layer}"]
+        position += rows
+        return torch.log_softmax(outputs["logits"].reshape(-1), -1)
+
+    prompt, tokens = reference["prompt_ids"], reference["tokens"]
+    for start in range(0, len(prompt), chunk):
+        log_probs = [step(prompt[start : start + chunk])]
+    for token in tokens[:-1]:
+        log_probs.append(step([token]))
+    actual = torch.stack(log_probs)
+    expected = reference["log_probs"].cuda()
+    assert torch.isfinite(actual).all()
+    return float((expected.exp() * (expected - actual)).sum(-1).mean())
+
+
+def _check_quantized(case_name, case, checkpoint, bundle, prompt, native_ids, native_text):
+    """Answer, near-tie gaps of the native tokens and teacher-forced KL of a quantized bundle.
+
+    The reference is Transformers BF16 of the same original checkpoint.
+    """
+    from tokenizers import Tokenizer
+
+    tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
+    prompt_ids = tokenizer.encode(prompt).ids
+    gaps, teacher_forced = _quantized_reference(
+        checkpoint,
+        prompt_ids,
+        native_ids,
+        case["teacher_forced_prompt"],
+        case["teacher_forced_tokens"],
+    )
+    kl = _engine_kl(bundle, teacher_forced)
+    record_evidence("teacher_forced", {"kl_mean": kl, "largest_gap": max(gaps), "gaps": gaps})
+    thresholds = json.loads((_TEST_DIR / "thresholds" / f"{case_name}.json").read_text())
+    thresholds = thresholds["threshold_overrides"]
+    assert len(native_ids) >= 2, "the case must exercise decoding beyond prefill"
+    assert len(prompt_ids) >= case.get("min_prompt_tokens", 1)
+    assert _answer(case["expected_answer"]) in _answer(native_text), native_text
+    assert max(gaps) <= thresholds["near_tie_logit_tolerance"], {"gaps": gaps}
+    assert kl <= thresholds["teacher_forced_kl_mean"], {"teacher_forced_kl_mean": kl}
+
+
 @pytest.mark.parametrize("case_name", sorted(_CASES))
 def test_afmoe_e2e(case_name, request, bundles, tmp_path):
     _require_selected(case_name, request)
-    case = _CASES[case_name]
+    manifest, case = _CASES[case_name]
     binary = Path(os.environ["TRTMC_BINARY"]).resolve()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
     assert binary.is_file()
     assert (runtime / "libtrtmc_model_afmoe.so").is_file()
-    checkpoint = _checkpoint()
+    checkpoint = _checkpoint(manifest["hf_id"], manifest["hf_revision"])
     _verify_tokenizer(checkpoint, Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]).resolve())
     prompt = case["prompt"]
     max_tokens = case["max_new_tokens"]
     record_evidence("inputs", {"prompt": prompt, "max_new_tokens": max_tokens})
     record_evidence(
-        "checkpoint", {"hf_id": _MANIFEST["hf_id"], "hf_revision": _MANIFEST["hf_revision"]}
+        "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
     )
 
     with evidence_stage("build"):
-        bundle = _bundle(bundles, checkpoint)
+        bundle = _bundle(bundles, manifest, checkpoint)
         _verify_bundle_license(bundle, checkpoint)
     with evidence_stage("native"):
         native = subprocess.run(
@@ -254,8 +437,14 @@ def test_afmoe_e2e(case_name, request, bundles, tmp_path):
         output = json.loads(native.stdout)
         native_ids, native_text = output["token_ids"], output["text"]
         record_evidence("native", {"token_ids": native_ids, "text": native_text})
+    if manifest.get("quantization") not in (None, "none"):
+        with evidence_stage("compare"):
+            _check_quantized(case_name, case, checkpoint, bundle, prompt, native_ids, native_text)
+        return
     with evidence_stage("reference"):
-        reference_ids, reference_text, prompt_ids = _reference(checkpoint, prompt, max_tokens)
+        reference_ids, reference_text, prompt_ids = _reference(
+            checkpoint, prompt, max_tokens, manifest["reference_precision"]
+        )
         record_evidence(
             "reference", {"reference_ids": reference_ids, "reference_text": reference_text}
         )
@@ -272,7 +461,7 @@ def test_afmoe_e2e(case_name, request, bundles, tmp_path):
 
 
 def verify_pinned_tokenizer(probe: Path, checkpoint: Path) -> None:
-    prompts = PROMPTS + [case["prompt"] for case in _CASES.values()]
+    prompts = PROMPTS + [case["prompt"] for _, case in _CASES.values()]
     assert_native_tokenizer(probe, checkpoint / "tokenizer.json", prompts)
 
 
