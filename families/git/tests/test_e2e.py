@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned GIT checkpoint -> TensorRT bundle -> native Task -> exact image captions."""
+"""Pinned GIT checkpoint -> TensorRT bundle (FP16 and FP32) -> native Task -> exact image captions."""
 
 import json
 import os
@@ -13,9 +13,15 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.variant_coverage import covers_variant
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/git-base.json").read_text())
+MANIFESTS = {path.name: json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))}
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS.values() for case in manifest["testcases"]}
+# All manifests share one checkpoint.
+_SOURCES = {(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS.values()}
+assert len(_SOURCES) == 1, _SOURCES
+((HF_ID, HF_REVISION),) = _SOURCES
 
 
 def pytest_generate_tests(metafunc):
@@ -31,9 +37,12 @@ def pytest_generate_tests(metafunc):
     for value in metafunc.config.getoption("--e2e-testcase"):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
+    variant = getattr(metafunc.function, "trtmc_variant", None)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"git", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if (manifest["precision"], manifest.get("quantization") or "none") != variant:
+            continue
+        if model_filters and not model_filters.intersection({"git", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -47,8 +56,7 @@ def _checkpoint():
     if path:
         return Path(path)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
-                                  local_files_only=True))
+    return Path(snapshot_download(repo_id=HF_ID, revision=HF_REVISION, local_files_only=True))
 
 
 def _images():
@@ -110,8 +118,20 @@ def _reference(model_dir, requests, limit):
     return expected
 
 
+@pytest.mark.gpu
+@covers_variant(precision="fp32")
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    _check_case(case_name, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+def test_official_checkpoint_fp16_e2e(case_name, tmp_path):
+    _check_case(case_name, tmp_path)
+
+
+def _check_case(case_name, tmp_path):
+    manifest, case = CASES[case_name]
     import numpy as np
     from families.git.tests.math_check import check_math
 
@@ -128,19 +148,19 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     _check_tokenizer(model_dir, native_build, tmp_path)
     first, second = _images()
     inputs = [(first, ""), (second, ""), (first, case["prefix"]), (first, "")]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    checkpoint = {"model_dir": str(model_dir), "source": "local_override", "precision": manifest["precision"]}
     if not os.environ.get("TRTMC_GIT_MODEL_DIR"):
-        checkpoint.update(source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"])
+        checkpoint.update(source="hub_snapshot", hf_id=HF_ID, hf_revision=HF_REVISION)
     record_evidence("checkpoint", checkpoint)
     with evidence_stage("reference"):
         expected = _reference(model_dir, inputs, case["max_new_tokens"])
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its image"
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"], max_sequence_length=MANIFEST["max_sequence_length"]))
+        build(BuildRequest(model_dir, bundle, manifest["family"], manifest["task"], manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"], max_sequence_length=manifest["max_sequence_length"]))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps([{"prompt": prompt, "height": image.shape[0], "width": image.shape[1],
         "pixels": (image.astype(np.float32) / 255).reshape(-1).tolist(), "max_new_tokens": case["max_new_tokens"]}

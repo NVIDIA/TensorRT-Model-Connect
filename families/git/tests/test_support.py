@@ -10,4 +10,6 @@ def test_git_owner():
     family, support = resolve_family(metadata)
     assert family == "git"
     assert support.default_task == "vision_language_generation"
+    assert support.default_precision == "fp16"
+    assert [variant.precision for variant in support.variants] == ["fp16", "fp32"]
     assert describe(ModelMetadata(config={"model_type": "clip"}, model_index={})) is None

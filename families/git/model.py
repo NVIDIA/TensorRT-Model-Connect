@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GIT's CLIP vision tower, bidirectional visual prefix, and cached caption decoder."""
+"""GIT's CLIP vision tower, bidirectional visual prefix, and cached caption decoder.
+
+The projections, the attention matrix products, the word embedding table and the LM head run in
+the build precision (fp16 by default, or FP32). The patch convolution, the embedding sums, the
+residual stream, the layer norms, the activations, the masked softmax and every engine input and
+output (including the key/value cache) stay FP32 in every precision.
+"""
 
 import json
 from pathlib import Path
@@ -9,6 +15,8 @@ from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
+
+PRECISIONS = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
 
 
 def geometry(config):
@@ -87,8 +95,9 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    def __init__(self, network, config, weights, capacity, precision="fp32"):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
+        self.dtype, self.np_dtype = PRECISIONS[precision]
         self.patches = geometry(config)
         self.constants = []
 
@@ -96,6 +105,9 @@ class Graph:
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -107,10 +119,12 @@ class Graph:
             layer.second_transpose = transpose
         return layer.get_output(0)
 
-    def linear(self, x, name):
-        x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE, self.constant(self.w[name + ".weight"].T),
-                                      trt.MatrixOperation.NONE).get_output(0)
-        return self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
+    def linear(self, x, name, dtype=trt.float32):
+        """``x @ weight.T + bias`` in the build precision, returned as ``dtype``."""
+        x = self.n.add_matrix_multiply(self.cast(x, self.dtype), trt.MatrixOperation.NONE,
+                                       self.constant(self.w[name + ".weight"].T, self.np_dtype),
+                                       trt.MatrixOperation.NONE).get_output(0)
+        return self.cast(self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1), self.np_dtype)), dtype)
 
     def norm(self, x, name, epsilon=None):
         layer = self.n.add_normalization(x, self.constant(self.w[name + ".weight"].reshape(1, -1)),
@@ -122,15 +136,16 @@ class Graph:
         dim = width // heads
         query, key, value = [self.reshape(tensor, (length, heads, dim), (1, 0, 2))
                              for tensor, length in ((query, query_length), (key, key_length), (value, key_length))]
-        scores = self.n.add_matrix_multiply(query, trt.MatrixOperation.NONE, key,
-                                            trt.MatrixOperation.TRANSPOSE).get_output(0)
+        query, key, value = [self.cast(tensor, self.dtype) for tensor in (query, key, value)]
+        scores = self.cast(self.n.add_matrix_multiply(query, trt.MatrixOperation.NONE, key,
+                                                      trt.MatrixOperation.TRANSPOSE).get_output(0), trt.float32)
         scores = self.binary(scores, self.constant([[[dim ** (-0.5 if vision else 0.5)]]]),
                              trt.ElementWiseOperation.PROD if vision else trt.ElementWiseOperation.DIV)
         if mask is not None:
             scores = self.binary(scores, mask)
         probabilities = self.n.add_softmax(scores)
         probabilities.axes = 1 << 2
-        context = self.n.add_matrix_multiply(probabilities.get_output(0), trt.MatrixOperation.NONE, value,
+        context = self.n.add_matrix_multiply(self.cast(probabilities.get_output(0), self.dtype), trt.MatrixOperation.NONE, value,
                                              trt.MatrixOperation.NONE).get_output(0)
         merged = self.n.add_shuffle(context)
         merged.first_transpose, merged.reshape_dims = (1, 0, 2), (query_length, width)
@@ -152,7 +167,7 @@ class Graph:
         for layer in range(config["num_hidden_layers"]):
             name = prefix + f".encoder.layers.{layer}"
             normal = self.norm(x, name + ".layer_norm1", config["layer_norm_eps"])
-            query, key, value = [self.linear(normal, name + ".self_attn." + component)
+            query, key, value = [self.linear(normal, name + ".self_attn." + component, self.dtype)
                                  for component in ("q_proj", "k_proj", "v_proj")]
             context = self.attention(query, key, value, self.patches, self.patches, config["num_attention_heads"], width,
                                      vision=True)
@@ -180,9 +195,10 @@ class Graph:
         x = self.n.add_input("visual_features", trt.float32, (self.patches, width))
         for layer in range(self.c["num_hidden_layers"]):
             prefix = f"git.encoder.layer.{layer}"
-            query, key, value = [self.linear(x, prefix + ".attention.self." + component)
+            query, key, value = [self.linear(x, prefix + ".attention.self." + component, self.dtype)
                                  for component in ("query", "key", "value")]
             for component, tensor in (("k", key), ("v", value)):
+                tensor = self.cast(tensor, trt.float32)
                 tensor.name = f"visual_{component}_{layer}"
                 self.n.mark_output(tensor)
             context = self.attention(query, key, value, self.patches, self.patches, heads, width)
@@ -195,7 +211,8 @@ class Graph:
         total = self.patches + self.capacity
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
-        x = self.n.add_gather(self.constant(self.w["git.embeddings.word_embeddings.weight"]), ids, 0).get_output(0)
+        x = self.cast(self.n.add_gather(self.constant(self.w["git.embeddings.word_embeddings.weight"], self.np_dtype),
+                                        ids, 0).get_output(0), trt.float32)
         positions = self.n.add_gather(self.constant(self.w["git.embeddings.position_embeddings.weight"]), position, 0).get_output(0)
         x = self.norm(self.binary(x, positions), "git.embeddings.LayerNorm")
         absolute = self.binary(position, self.constant([self.patches], np.int32))
@@ -205,12 +222,12 @@ class Graph:
         insert = self.reshape(self.binary(indices, absolute, trt.ElementWiseOperation.EQUAL), (total, 1))
         for layer in range(self.c["num_hidden_layers"]):
             prefix = f"git.encoder.layer.{layer}"
-            query, key, value = [self.linear(x, prefix + ".attention.self." + component)
+            query, key, value = [self.linear(x, prefix + ".attention.self." + component, self.dtype)
                                  for component in ("query", "key", "value")]
             cached = []
             for component, current in (("k", key), ("v", value)):
                 past = self.n.add_input(f"past_{component}_{layer}", trt.float32, (total, width))
-                present = self.n.add_select(insert, current, past).get_output(0)
+                present = self.n.add_select(insert, self.cast(current, trt.float32), past).get_output(0)
                 present.name = f"present_{component}_{layer}"
                 self.n.mark_output(present)
                 cached.append(present)
@@ -220,14 +237,14 @@ class Graph:
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, component, verbose=False):
+def compile_engine(config, weights, capacity, component, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    graph = Graph(network, config, weights, capacity, precision)
     getattr(graph, component)()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -240,8 +257,9 @@ def build(request, writer):
         raise NotImplementedError("git does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("git does not support max_prefill_tokens")
-    if request.task != "vision_language_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("git requires vision_language_generation, precision=fp32, backend=trt")
+    if (request.task != "vision_language_generation" or request.precision not in PRECISIONS
+            or request.backend != "trt"):
+        raise ValueError("git requires vision_language_generation, precision fp16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -271,7 +289,8 @@ def build(request, writer):
     weights = load_weights(root, config)
     writer.set_header(family="git", task=request.task, backend=request.backend)
     for component in ("vision", "prefill", "decoder"):
-        writer.add_bytes(component + ".plan", compile_engine(config, weights, capacity, component, request.verbose))
+        writer.add_bytes(component + ".plan",
+                         compile_engine(config, weights, capacity, component, request.verbose, request.precision))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "hidden_size": config["hidden_size"],
         "num_layers": config["num_hidden_layers"], "visual_tokens": patches, "max_sequence_length": capacity,
