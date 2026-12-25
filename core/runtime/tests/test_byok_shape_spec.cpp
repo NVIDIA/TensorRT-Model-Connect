@@ -134,16 +134,17 @@ nvinfer1::IPluginV3OneRuntime* runtime_capability(nvinfer1::IPluginV3* plugin) {
 
 std::unique_ptr<nvinfer1::IPluginV3>
 create_with_phase(const std::string& spec,
-                  nvinfer1::TensorRTPhase phase = nvinfer1::TensorRTPhase::kBUILD) {
+                  nvinfer1::TensorRTPhase phase = nvinfer1::TensorRTPhase::kBUILD,
+                  bool terminated = false) {
     auto* creator = find_v3_creator();
     if (creator == nullptr)
         return nullptr;
     const std::string kernel = "test.kernel";
     nvinfer1::PluginField fields[] = {
         {"kernel_name", kernel.data(), nvinfer1::PluginFieldType::kCHAR,
-         static_cast<int32_t>(kernel.size())},
+         static_cast<int32_t>(kernel.size() + terminated)},
         {"shape_spec", spec.data(), nvinfer1::PluginFieldType::kCHAR,
-         static_cast<int32_t>(spec.size())},
+         static_cast<int32_t>(spec.size() + terminated)},
     };
     nvinfer1::PluginFieldCollection collection{2, fields};
     return std::unique_ptr<nvinfer1::IPluginV3>(
@@ -235,6 +236,19 @@ const nvinfer1::PluginFieldCollection* two_serialized_fields(nvinfer1::IPluginV3
     if (fields == nullptr || fields->nbFields != 2 || fields->fields == nullptr)
         return nullptr;
     return fields;
+}
+
+void test_onnx_char_terminators() {
+    const std::string spec =
+        R"({"num_inputs":1,"num_outputs":1,"outputs":[{"dims":"same_as_input_0","dtype":"float32"}],"workspace_bytes":0})";
+    auto plugin = create_with_phase(spec, nvinfer1::TensorRTPhase::kBUILD, true);
+    check(plugin != nullptr, "ONNX CHAR terminators accepted");
+    const auto* fields = plugin ? two_serialized_fields(plugin.get()) : nullptr;
+    check(fields != nullptr, "ONNX plugin exposes serialized CHAR fields");
+    if (fields) {
+        check_serialized_char_field(fields->fields[0], "kernel_name", "test.kernel");
+        check_serialized_char_field(fields->fields[1], "shape_spec", spec);
+    }
 }
 
 void verify_deserialized_plugin(nvinfer1::IPluginV3* deserialized,
@@ -332,6 +346,7 @@ int main(int argc, char** argv) {
     test_same_as_input_shape_spec();
     test_heterogeneous_outputs_and_workspace();
     test_serialization_and_clone_lifetime();
+    test_onnx_char_terminators();
     test_invalid_shape_specs();
     return failures == 0 ? 0 : 1;
 }
