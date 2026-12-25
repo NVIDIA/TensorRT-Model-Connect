@@ -7,6 +7,9 @@ fp16 (the default) runs the linear layers and the QuickGELU in float16. The resi
 the RMS normalizations, the attention scores, softmax and context and the output stay float32:
 the residual stream reaches about 25,000, and float16 attention scores lose so much precision
 that the features change (cosine 0.72 to FP32). fp32 runs every layer in float32.
+
+``quantization="fp8"`` (fp16 only) runs the two feed-forward linears of every layer as FP8
+GEMMs; see ``quantization.py``.
 """
 
 import json
@@ -70,7 +73,7 @@ def resolve(root):
     }
 
 
-def build_engine(weights, cfg, *, precision="fp16", verbose=False):
+def build_engine(weights, cfg, *, precision="fp16", quant_ctx=None, verbose=False):
     if precision not in PRECISIONS:
         raise ValueError(f"imagegpt supports precision {list(PRECISIONS)}, got {precision!r}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -79,6 +82,9 @@ def build_engine(weights, cfg, *, precision="fp16", verbose=False):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        # Keep per-layer tactic names so the FP8 lowering can be inspected.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     width, heads, length = cfg["n_embd"], cfg["n_head"], cfg["n_positions"]
     head_dim = width // heads
     # dtype of the linear layers and the feed-forward activation.
@@ -114,12 +120,15 @@ def build_engine(weights, cfg, *, precision="fp16", verbose=False):
             cfg.get("n_inner") or 4 * width,
         ):
             raise ValueError("imagegpt feed-forward width disagrees with checkpoint metadata")
-        result = network.add_matrix_multiply(
-            source,
-            trt.MatrixOperation.NONE,
-            constant(weight[None], linear_dtype),
-            trt.MatrixOperation.NONE,
-        ).get_output(0)
+        if quant_ctx is not None and quant_ctx.should_quantize(prefix):
+            result = quant_ctx.matmul(network, source, prefix)
+        else:
+            result = network.add_matrix_multiply(
+                source,
+                trt.MatrixOperation.NONE,
+                constant(weight[None], linear_dtype),
+                trt.MatrixOperation.NONE,
+            ).get_output(0)
         return add(result, constant(weights[prefix + ".bias"][None, None], linear_dtype))
 
     def norm(source, prefix):
@@ -199,8 +208,10 @@ def build_engine(weights, cfg, *, precision="fp16", verbose=False):
 def build(request, writer):
     if request.task != "image_to_token_features" or request.backend != "trt":
         raise ValueError("imagegpt supports image_to_token_features on TensorRT")
-    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
-        raise NotImplementedError("imagegpt supports unquantized fp16 or fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("imagegpt supports fp16 or fp32, unquantized or FP8")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("imagegpt FP8 needs precision fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -231,9 +242,16 @@ def build(request, writer):
         Path(request.model_dir) / "pytorch_model.bin", map_location="cpu", weights_only=True
     )
     weights = {key: value.float().numpy() for key, value in tensors.items()}
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import quant_context
+
+        quant_ctx = quant_context(cfg, weights, "fp8", precision=request.precision)
     writer.set_header(family="imagegpt", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",
-        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+        build_engine(
+            weights, cfg, precision=request.precision, quant_ctx=quant_ctx, verbose=request.verbose
+        ),
     )
     writer.add_json("runtime.json", runtime)

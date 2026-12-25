@@ -1,0 +1,21 @@
+{
+  "name": "imagegpt-small-fp8",
+  "hf_id": "openai/imagegpt-small",
+  "hf_revision": "10c8a8402cf80c0eaaf31fb5bc86012b34169481",
+  "family": "imagegpt",
+  "task": "image_to_token_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "imagegpt-small-fp8.bundle",
+  "testcases": [
+    {
+      "name": "imagegpt-small-fp8",
+      "premerge": true,
+      "atol": 2.5,
+      "rtol": 0.0,
+      "min_token_cosine": 0.98,
+      "max_mean_abs_error": 0.02
+    }
+  ],
+  "quantization": "fp8"
+}

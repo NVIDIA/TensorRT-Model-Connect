@@ -28,7 +28,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select imagegpt with an explicit E2E selector")
     MANIFEST, case = CASES[case_name]
-    # FP32 plans match Transformers to 1e-3; fp16 linear layers need a wider bound.
+    # FP32 plans match Transformers to 1e-3; fp16 and FP8 linear layers need wider bounds.
     atol, rtol = case.get("atol", 0.001), case.get("rtol", 0.0001)
     record_evidence("inputs", {"manifest": MANIFEST})
     import torch
@@ -52,6 +52,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             family=FAMILY,
             task=MANIFEST["task"],
             precision=MANIFEST["precision"],
+            quantization=MANIFEST.get("quantization", "none"),
             tensor_parallel_size=MANIFEST["tensor_parallel_size"],
         )
     )
@@ -110,6 +111,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 np.linalg.norm(values, axis=1) * np.linalg.norm(expected, axis=1)
             )
             assert cosine.min() >= case["min_token_cosine"], cosine.min()
+        if "max_mean_abs_error" in case:
+            error = float(np.abs(values - expected).mean())
+            assert error <= case["max_mean_abs_error"], error
         assert actual["grid_shape"] == [32, 32]
         assert len(actual["tokens"]) == 1024
         for slot, token in enumerate(actual["tokens"]):
