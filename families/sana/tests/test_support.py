@@ -9,6 +9,11 @@ def test_sana_has_a_text_to_image_default():
     support = describe(ModelMetadata(config={}, model_index={"_class_name": "SanaPipeline"}))
     assert support.tasks == ("text_to_image",)
     assert support.default_task == "text_to_image"
+    assert support.default_precision == "bf16"
+    assert {(variant.precision, variant.quantization) for variant in support.variants} >= {
+        ("bf16", None),
+        ("fp32", None),
+    }
 
 
 def test_other_flow_pipelines_are_not_claimed():
