@@ -27,3 +27,31 @@ offered: the FP16 denoiser gives non-finite outputs. Measured with TensorRT
 
 PyTorch with the whole pipeline in BF16 moves the video about as far from
 PyTorch FP32 (LPIPS 0.112).
+
+## FP8 quantization (not shipped)
+
+No FP8 or NVFP4 checkpoint and no official quantization config exist for
+Motif-Video-2B, so FP8 was measured by quantizing the BF16 denoiser at build
+time. It is not offered: the gain is too small for the quality loss.
+
+Recipe tried: FP8 Q/DQ (`input -> Quantize -> Dequantize(bf16) -> MatMul`,
+FP8 weight constant) on the denoiser linears, per-tensor weight scale
+amax / 448, static per-tensor input scale from max calibration over 32 prompts
+(50 steps, PyTorch FP32). Text encoder and VAE stay BF16. TensorRT 11.5.0.63,
+one GPU per job.
+
+| Denoiser | Call B200 / B300 | Plan | LPIPS vs PyTorch FP32 | LPIPS vs BF16 build |
+|---|---|---|---|---|
+| BF16 (default) | 11.50 / 11.23 ms | 3888 MiB | 0.151 | |
+| FP8 MLP linears (72) | 11.00 / 10.76 ms (1.05x / 1.04x) | 3242 MiB (-17%) | 0.149 | 0.096 |
+| FP8 MLP + q/k/v | | 2811 MiB (-28%) | 0.142 | 0.155 |
+| FP8 MLP + q/k/v + output projections | 10.50 / 10.15 ms (1.10x / 1.11x) | 2455 MiB (-37%) | 0.168 | 0.184 |
+
+A request is 2 text calls, 100 denoiser calls (50 steps with APG) and one VAE
+call, so the request is at most 1.10x faster. LPIPS over 8 held-out prompts
+(none in the calibration set), 9 frames at 256x256, 50 steps, B300, with the
+denoiser plans inside the Diffusers pipeline; the quality runs used the first
+BF16 graph, with RMS norm statistics in BF16 (its LPIPS 0.151; the shipped
+BF16 graph gives 0.124). FP8 moves the video away from the BF16 build by
+LPIPS 0.10 to 0.18, about as far as BF16 moves it from FP32, for at most 1.11x
+per denoiser call and a 17% to 37% smaller denoiser plan.
