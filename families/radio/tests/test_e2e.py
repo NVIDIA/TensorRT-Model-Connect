@@ -19,11 +19,20 @@ from tools.e2e_evidence import record_evidence
 from tools.variant_coverage import covers_variant
 
 
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests" / "c-radio-vith16.json").read_text(encoding="utf-8")
-)
-FAMILY = MANIFEST["family"]
-CASE = MANIFEST["testcases"][0]["name"]
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+}
+CASES = {
+    case["name"]: (name, case)
+    for name, manifest in MANIFESTS.items()
+    for case in manifest["testcases"]
+}
+FAMILY = "radio"
+# Gates of the fp32 engine; the fp16 case states its own in the manifest testcase.
 MIN_COSINE = 0.9999
 MAX_RELATIVE_L2 = 0.005
 
@@ -35,6 +44,10 @@ def _values(config, option):
         for part in str(value).split(",")
         if part.strip()
     }
+
+
+def _variant(manifest):
+    return manifest["precision"], manifest.get("quantization") or "none"
 
 
 def pytest_generate_tests(metafunc):
@@ -51,15 +64,26 @@ def pytest_generate_tests(metafunc):
             if (name := line.strip()) and not name.startswith("#")
         )
     if not (selected_models or selected_cases):
-        cases = [pytest.param(CASE, marks=pytest.mark.skip(reason="select an explicit E2E case"))]
-    elif (not selected_models or {FAMILY, CASE} & selected_models) and (
-        not selected_cases or CASE in selected_cases
-    ):
-        cases = [CASE]
-    elif {FAMILY, CASE} & selected_models:
+        skip = pytest.mark.skip(reason="select an explicit E2E case")
+        metafunc.parametrize("case_name", [pytest.param(None, marks=skip)])
+        return
+
+    def selected(case):
+        source = CASES[case][0]
+        return (not selected_models or {FAMILY, source, case} & selected_models) and (
+            not selected_cases or case in selected_cases
+        )
+
+    matched = [case for case in CASES if selected(case)]
+    owned = {FAMILY, *MANIFESTS, *CASES}
+    if not matched and owned & selected_models:
         raise pytest.UsageError("C-RADIO selection matches none of its testcases")
-    else:
-        cases = []
+    # Each E2E test covers the cases of the manifests of its variant.
+    variant = getattr(metafunc.function, "trtmc_variant", None)
+    cases = [case for case in matched if _variant(MANIFESTS[CASES[case][0]]) == variant]
+    if matched and not cases:
+        skip = pytest.mark.skip(reason="no selected case of this variant")
+        cases = [pytest.param(None, marks=skip)]
     metafunc.parametrize("case_name", cases)
 
 
@@ -214,33 +238,46 @@ def _grid_indices(tokens):
 @covers_variant(precision="fp32")
 @pytest.mark.gpu
 def test_radio_e2e(case_name, tmp_path):
-    assert case_name == CASE
+    _check_case(case_name, tmp_path)
+
+
+@covers_variant(precision="fp16")
+@pytest.mark.gpu
+def test_radio_fp16_e2e(case_name, tmp_path):
+    _check_case(case_name, tmp_path)
+
+
+def _check_case(case_name, tmp_path):
+    source, case = CASES[case_name]
+    manifest = MANIFESTS[source]
+    min_cosine = case.get("min_cosine", MIN_COSINE)
+    max_relative_l2 = case.get("max_relative_l2", MAX_RELATIVE_L2)
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
     assert (runtime_root / "libtrtmc_model_radio.so").is_file()
     build_dir = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
-    model_dir = resolve_model(MANIFEST["hf_id"], MANIFEST["hf_revision"])
+    model_dir = resolve_model(manifest["hf_id"], manifest["hf_revision"])
     family, support = resolve_family(load_model_metadata(model_dir))
     assert family == FAMILY
-    assert support.default_task == MANIFEST["task"]
+    assert support.default_task == manifest["task"]
 
     image_path = tmp_path / "landscape.png"
     pixels = _image(image_path)
     record_evidence("inputs", {"prompt": "432 × 432 RGB landscape", "image": image_path})
     reference_patches, reference_summary = _reference(model_dir, pixels)
 
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=model_dir,
             output_path=bundle,
             family=family,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
-    paired = _run_json(binary, runtime_root, bundle, MANIFEST["task"], image_path)
+    paired = _run_json(binary, runtime_root, bundle, manifest["task"], image_path)
     assert paired["last_hidden_state_shape"] == [1, 729, 1280]
     assert paired["grid_shape"] == [27, 27]
     assert paired["pooling"] == "cls"
@@ -303,8 +340,8 @@ def test_radio_e2e(case_name, tmp_path):
                         "scope": "independent_reference",
                         "actual": cosine,
                         "operator": ">=",
-                        "expected": MIN_COSINE,
-                        "passed": cosine >= MIN_COSINE,
+                        "expected": min_cosine,
+                        "passed": cosine >= min_cosine,
                     },
                     {
                         "name": "relative_l2",
@@ -312,11 +349,11 @@ def test_radio_e2e(case_name, tmp_path):
                         "scope": "independent_reference",
                         "actual": relative_l2,
                         "operator": "<=",
-                        "expected": MAX_RELATIVE_L2,
-                        "passed": relative_l2 <= MAX_RELATIVE_L2,
+                        "expected": max_relative_l2,
+                        "passed": relative_l2 <= max_relative_l2,
                     },
                 ],
             },
         )
-        assert cosine >= MIN_COSINE, label
-        assert relative_l2 <= MAX_RELATIVE_L2, label
+        assert cosine >= min_cosine, f"{label}: cosine {cosine}"
+        assert relative_l2 <= max_relative_l2, f"{label}: relative L2 {relative_l2}"

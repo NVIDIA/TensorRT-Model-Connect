@@ -21,6 +21,6 @@ def metadata(version="radio_v2.1", architecture="RADIOModel"):
 def test_resolve_only_released_topology():
     support = describe(metadata())
     assert support.default_task == "image_to_token_and_pooled_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert describe(metadata("c-radio_v4-so400m")) is None
     assert describe(metadata(architecture="RadioModel")) is None
