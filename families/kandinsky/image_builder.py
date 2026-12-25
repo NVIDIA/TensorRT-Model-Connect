@@ -8,11 +8,6 @@ import tensorrt as trt
 from .prior_builder import time_embedding
 
 
-def _output(graph, tensor, name):
-    tensor.name = name
-    graph.net.mark_output(tensor)
-
-
 def _resample(graph, x, direction):
     height, width = x.shape[-2:]
     if direction == "up":
@@ -62,10 +57,10 @@ def _unet_attention(graph, x, prefix, context, groups, head_dim):
 
 
 def _unet_condition(graph, cfg, text_length):
-    enc = graph.net.add_input("hidden", trt.float32, (1, text_length, cfg["encoder_hid_dim"]))
+    enc = graph.input("hidden", (1, text_length, cfg["encoder_hid_dim"]))
     context_width = cfg["cross_attention_dim"]
-    pooled = graph.net.add_input("pooled", trt.float32, (1, context_width))
-    image = graph.net.add_input("image_embedding", trt.float32, (1, context_width))
+    pooled = graph.input("pooled", (1, context_width))
+    image = graph.input("image_embedding", (1, context_width))
     text_time = graph.norm(graph.linear(pooled, "add_embedding.text_proj"), "add_embedding.text_norm")
     image_time = graph.linear(image, "add_embedding.image_proj")
     image_tokens = graph.linear(image, "encoder_hid_proj.image_embeds")
@@ -76,7 +71,7 @@ def _unet_condition(graph, cfg, text_length):
 
 
 def build_unet(graph, cfg, text_length, height, width):
-    latent = graph.net.add_input("sample", trt.float32, (1, cfg["in_channels"], height, width))
+    latent = graph.input("sample", (1, cfg["in_channels"], height, width))
     timestep = graph.net.add_input("timestep", trt.float32, (1, 1))
     aug_time, context = _unet_condition(graph, cfg, text_length)
     time = graph.add(time_embedding(graph, timestep, cfg["block_out_channels"][0]), aug_time)
@@ -110,7 +105,7 @@ def build_unet(graph, cfg, text_length, height, width):
         if index + 1 < len(cfg["up_block_types"]):
             x = _unet_resnet(graph, x, time, f"{block}.upsamplers.0", groups, eps, "up")
     x = graph.silu(graph.group_norm(x, "conv_norm_out", groups, eps))
-    _output(graph, graph.conv(x, "conv_out", padding=1), "prediction")
+    graph.output(graph.conv(x, "conv_out", padding=1), "prediction")
 
 
 def _spatial_norm(graph, x, quant, prefix, groups):
@@ -137,7 +132,7 @@ def _movq_attention(graph, x, quant, prefix, groups):
 
 
 def build_movq(graph, config, height, width):
-    quant = graph.net.add_input("sample", trt.float32, (1, config["vq_embed_dim"], height, width))
+    quant = graph.input("sample", (1, config["vq_embed_dim"], height, width))
     groups = config["norm_num_groups"]
     x = graph.conv(quant, "post_quant_conv")
     x = graph.conv(x, "decoder.conv_in", padding=1)
@@ -156,4 +151,4 @@ def build_movq(graph, config, height, width):
     x = graph.conv(x, "decoder.conv_out", padding=1)
     x = graph.scalar(x, 0.5, trt.ElementWiseOperation.PROD)
     x = graph.scalar(x, 0.5, trt.ElementWiseOperation.SUM)
-    _output(graph, x, "image")
+    graph.output(x, "image")

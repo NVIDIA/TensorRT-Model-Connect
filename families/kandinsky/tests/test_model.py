@@ -3,13 +3,20 @@
 
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
-from families.kandinsky.model import _require_embedding_tables, _require_profile, _runtime_sampling
+from families.kandinsky.model import (
+    _require_embedding_tables,
+    _require_profile,
+    _runtime_sampling,
+    build,
+)
+from tensorrt_model_connect import BuildRequest
 
 
 def test_scheduler_defaults_accept_omission_but_reject_wrong_explicit_type():
@@ -19,6 +26,19 @@ def test_scheduler_defaults_accept_omission_but_reject_wrong_explicit_type():
     _require_profile("DDIM", {"thresholding": False}, required, defaults)
     with pytest.raises(ValueError, match="thresholding"):
         _require_profile("DDIM", {"thresholding": 0}, required, defaults)
+
+
+@pytest.mark.parametrize("change", [{"precision": "bf16"}, {"quantization": "fp8"}])
+def test_unsupported_precision_is_rejected_before_loading_weights(tmp_path, change):
+    request = BuildRequest(
+        model_dir=tmp_path,
+        output_path=tmp_path / "model.bundle",
+        family="kandinsky",
+        task="text_to_image",
+        precision="fp16",
+    )
+    with pytest.raises(ValueError, match="fp16 or FP32"):
+        build(replace(request, **change), None)
 
 
 @pytest.mark.parametrize("value", [0.0, -1.0, np.inf, np.nan])

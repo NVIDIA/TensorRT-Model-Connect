@@ -1,22 +1,43 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 TensorRT graph operations used by Kandinsky's component builders."""
+"""TensorRT graph operations used by Kandinsky's component builders.
+
+A graph has one work type, FP32 or fp16. Engine inputs and outputs stay FP32, and LayerNorm
+and GroupNorm statistics and affine parameters stay FP32 in both work types.
+"""
 
 import numpy as np
 import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, dtype=trt.float32):
+        if dtype not in (trt.float32, trt.float16):
+            raise ValueError("Kandinsky graphs run in FP32 or fp16")
         self.net = network
         self.weights = weights
         self.constants = []
+        self.dtype = dtype
+        self.np_dtype = np.float16 if dtype == trt.float16 else np.float32
 
-    def constant(self, value, dtype=np.float32):
-        array = np.ascontiguousarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        array = np.ascontiguousarray(value, dtype=self.np_dtype if dtype is None else dtype)
         self.constants.append(array)
         return self.net.add_constant(array.shape, trt.Weights(array)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.net.add_cast(x, dtype).get_output(0)
+
+    def input(self, name, shape):
+        """An FP32 engine input in the work type."""
+        return self.cast(self.net.add_input(name, trt.float32, tuple(shape)), self.dtype)
+
+    def output(self, tensor, name):
+        """Mark ``tensor`` as an FP32 engine output."""
+        tensor = self.cast(tensor, trt.float32)
+        tensor.name = name
+        self.net.mark_output(tensor)
 
     def weight(self, name):
         return self.constant(self.weights[name])
@@ -25,7 +46,8 @@ class Graph:
         return self.net.add_elementwise(lhs, rhs, operation).get_output(0)
 
     def scalar(self, x, value, operation):
-        return self.binary(x, self.constant(np.full((1,) * len(x.shape), value)), operation)
+        dtype = np.float16 if x.dtype == trt.float16 else np.float32
+        return self.binary(x, self.constant(np.full((1,) * len(x.shape), value), dtype), operation)
 
     def add(self, lhs, rhs):
         return self.binary(lhs, rhs, trt.ElementWiseOperation.SUM)
@@ -93,23 +115,26 @@ class Graph:
         return layer.get_output(0)
 
     def norm(self, x, name, epsilon=1e-5):
+        # LayerNorm statistics and affine parameters stay FP32 in both work types.
         shape = (1,) * (len(x.shape) - 1) + (int(x.shape[-1]),)
-        scale = self.constant(self.weights[f"{name}.weight"].reshape(shape))
-        shift = self.constant(self.weights[f"{name}.bias"].reshape(shape))
-        return self.normalization(x, scale, shift, 1 << (len(shape) - 1), epsilon)
+        scale = self.constant(self.weights[f"{name}.weight"].reshape(shape), np.float32)
+        shift = self.constant(self.weights[f"{name}.bias"].reshape(shape), np.float32)
+        y = self.normalization(self.cast(x, trt.float32), scale, shift, 1 << (len(shape) - 1), epsilon)
+        return self.cast(y, x.dtype)
 
     def group_norm(self, x, name, groups, epsilon=1e-5):
         batch, channels, height, width = x.shape
         if channels % groups:
             raise ValueError(f"GroupNorm cannot split {channels} channels into {groups} groups")
-        grouped = self.reshape(x, (batch, groups, channels // groups, height, width))
-        ones = self.constant(np.ones((1, groups, 1, 1, 1), dtype=np.float32))
-        zeros = self.constant(np.zeros((1, groups, 1, 1, 1), dtype=np.float32))
+        work = x.dtype
+        grouped = self.reshape(self.cast(x, trt.float32), (batch, groups, channels // groups, height, width))
+        ones = self.constant(np.ones((1, groups, 1, 1, 1)), np.float32)
+        zeros = self.constant(np.zeros((1, groups, 1, 1, 1)), np.float32)
         y = self.normalization(grouped, ones, zeros, 0b11100, epsilon)
         y = self.reshape(y, x.shape)
-        scale = self.constant(self.weights[f"{name}.weight"].reshape(1, channels, 1, 1))
-        shift = self.constant(self.weights[f"{name}.bias"].reshape(1, channels, 1, 1))
-        return self.add(self.mul(y, scale), shift)
+        scale = self.constant(self.weights[f"{name}.weight"].reshape(1, channels, 1, 1), np.float32)
+        shift = self.constant(self.weights[f"{name}.bias"].reshape(1, channels, 1, 1), np.float32)
+        return self.cast(self.add(self.mul(y, scale), shift), work)
 
     def attention(self, q, k, v, heads, mask=None):
         batch, queries, channels = q.shape
@@ -128,11 +153,11 @@ class Graph:
         return self.reshape(out, (batch, queries, channels), first=(0, 2, 1, 3))
 
     def conv(self, x, name, padding=0, stride=1):
-        weight = np.ascontiguousarray(self.weights[f"{name}.weight"])
+        weight = np.ascontiguousarray(self.weights[f"{name}.weight"], dtype=self.np_dtype)
         self.constants.append(weight)
         bias_weights = trt.Weights()
         if f"{name}.bias" in self.weights:
-            bias = np.ascontiguousarray(self.weights[f"{name}.bias"])
+            bias = np.ascontiguousarray(self.weights[f"{name}.bias"], dtype=self.np_dtype)
             self.constants.append(bias)
             bias_weights = trt.Weights(bias)
         layer = self.net.add_convolution_nd(
