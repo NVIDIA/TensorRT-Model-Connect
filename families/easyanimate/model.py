@@ -1,19 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the complete pinned EasyAnimate generation profile."""
+"""Build the complete pinned EasyAnimate generation profile in BF16 (default) or FP32."""
 
 from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
 
+PRECISIONS = ("bf16", "fp32")
+
 
 def build(request, writer):
     if request.task != "text_to_video":
         raise ValueError("easyanimate supports text_to_video")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("easyanimate builds backend=trt with precision=fp32")
+    precision = request.precision.lower()
+    if request.backend != "trt" or precision not in PRECISIONS:
+        raise NotImplementedError("easyanimate builds backend=trt with precision=bf16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("easyanimate does not support dynamic_kv_cache")
     if (
@@ -23,7 +26,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("easyanimate builds one video on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("easyanimate builds unquantized FP32")
+        raise NotImplementedError("easyanimate builds unquantized BF16 or FP32")
     if request.video_num_frames not in (None, 9) or request.mtp_seq_len is not None:
         raise NotImplementedError("easyanimate accepts video generation requests")
     if request.max_sequence_length not in (None, 256):
@@ -41,11 +44,12 @@ def build(request, writer):
     from . import graph
     from .checkpoint import load_transformer
 
+    dtype = torch.bfloat16 if precision == "bf16" else torch.float32
     pipeline = EasyAnimatePipeline.from_pretrained(
         directory,
         local_files_only=True,
-        torch_dtype=torch.float32,
-        transformer=load_transformer(directory / "transformer"),
+        torch_dtype=dtype,
+        transformer=load_transformer(directory / "transformer", dtype),
     )
     pipeline.text_encoder.eval()
     pipeline.text_encoder.set_attn_implementation("eager")
@@ -71,7 +75,9 @@ def build(request, writer):
         or pipeline.scheduler.config.get("invert_sigmas", False)
         or pipeline.scheduler.config.get("stochastic_sampling", False)
     ):
-        raise NotImplementedError("easyanimate requires deterministic dynamically shifted flow Euler sampling")
+        raise NotImplementedError(
+            "easyanimate requires deterministic dynamically shifted flow Euler sampling"
+        )
     marker = "PROMPT_PLACEHOLDER"
     messages = [{"role": "user", "content": [{"type": "text", "text": marker}]}]
     template = pipeline.tokenizer.apply_chat_template(
@@ -80,7 +86,9 @@ def build(request, writer):
     if template.count(marker) != 1:
         raise ValueError("easyanimate prompt template is malformed")
     prefix, suffix = template.split(marker)
-    writer.record_build(replace(request, image_height=256, image_width=256, video_num_frames=9))
+    writer.record_build(
+        replace(request, precision=precision, image_height=256, image_width=256, video_num_frames=9)
+    )
     writer.set_header(family="easyanimate", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="easyanimate-") as temporary:
         root = Path(temporary)

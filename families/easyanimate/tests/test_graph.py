@@ -37,3 +37,27 @@ def test_penultimate_features_keep_padding_positions_and_values():
         actual = TextGraph(model)(ids, mask)
     assert actual[:, 19:].abs().max() > 0
     torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+
+def test_bf16_norms_use_fp32_statistics_and_keep_the_input_type():
+    import torch
+    from families.easyanimate.graph import GroupNorm, RootMeanSquareNorm
+
+    torch.manual_seed(5)
+    hidden = (torch.randn(1, 8, 3, 4, 4) * 30 + 7).to(torch.bfloat16)
+    original = torch.nn.GroupNorm(4, 8, eps=1e-6)
+    torch.nn.init.normal_(original.weight)
+    torch.nn.init.normal_(original.bias)
+    actual = GroupNorm(original.to(torch.bfloat16))(hidden)
+    expected = torch.nn.functional.group_norm(
+        hidden.float(), 4, original.weight.float(), original.bias.float(), 1e-6
+    )
+    assert actual.dtype == torch.bfloat16
+    torch.testing.assert_close(actual.float(), expected, atol=0.05, rtol=0.02)
+
+    rows = (torch.randn(2, 5, 64) * 50).to(torch.bfloat16)
+    norm = torch.nn.RMSNorm(64, eps=1e-6).to(torch.bfloat16)
+    actual = RootMeanSquareNorm(norm)(rows)
+    expected = rows.float() * torch.rsqrt(rows.float().square().mean(-1, keepdim=True) + 1e-6)
+    assert actual.dtype == torch.bfloat16
+    torch.testing.assert_close(actual.float(), expected, atol=0.02, rtol=0.02)
