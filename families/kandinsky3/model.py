@@ -14,6 +14,7 @@ TEXT_WIDTH = 4096
 VOCABULARY_SIZE = 32128
 LATENT_CHANNELS = 4
 SIZES = (512, 1024)
+PRECISIONS = ("fp16", "fp32")
 
 
 def _read_json(path):
@@ -190,7 +191,18 @@ def _make_attention_decomposable(network):
         layer.attention.decomposable = True
 
 
-def _compile(writer, section, module, inputs, names, output, verbose, *, dynamic_context=False):
+def _compile(
+    writer,
+    section,
+    module,
+    inputs,
+    names,
+    output,
+    verbose,
+    *,
+    dynamic_context=False,
+    workspace_gib=4,
+):
     import tensorrt as trt
 
     with TemporaryDirectory(prefix="kandinsky3-onnx-") as directory:
@@ -208,7 +220,7 @@ def _compile(writer, section, module, inputs, names, output, verbose, *, dynamic
             _make_attention_decomposable(network)
             config = builder.create_builder_config()
             config.builder_optimization_level = 3
-            config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 * 1024**3)
+            config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gib * 1024**3)
             config.clear_flag(trt.BuilderFlag.TF32)
             if dynamic_context:
                 profile = builder.create_optimization_profile()
@@ -233,7 +245,7 @@ def build(request, writer):
     if (
         request.backend != "trt"
         or request.task != "text_to_image"
-        or request.precision != "fp32"
+        or request.precision not in PRECISIONS
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
@@ -243,7 +255,9 @@ def build(request, writer):
         or request.mtp_seq_len is not None
         or request.graph_transform is not None
     ):
-        raise ValueError("Kandinsky 3 supports single-device, single-image FP32 TensorRT builds")
+        raise ValueError(
+            "Kandinsky 3 supports single-device, single-image fp16 or FP32 TensorRT builds"
+        )
     if request.max_sequence_length not in (None, TEXT_LENGTH):
         raise ValueError("Kandinsky 3 uses 128 text tokens")
     size = 1024 if request.image_height is None else request.image_height
@@ -264,6 +278,8 @@ def build(request, writer):
 
     from .graphs import Decoder, Denoiser, TextEncoder
 
+    # fp16 builds run the UNet and MoVQ in fp16; the T5 encoder stays FP32.
+    dtype = torch.float16 if request.precision == "fp16" else torch.float32
     alphas = _scheduler(root)
     tokenizer = T5Tokenizer.from_pretrained(root / "tokenizer", local_files_only=True)
     if tokenizer.pad_token_id != 0 or tokenizer.eos_token_id != 1:
@@ -321,7 +337,7 @@ def build(request, writer):
     _compile(
         writer,
         "unet.plan",
-        Denoiser(unet),
+        Denoiser(unet, dtype),
         (
             latent,
             torch.ones(1, dtype=torch.int32),
@@ -344,4 +360,14 @@ def build(request, writer):
     ).eval()
     if movq.config.norm_type != "spatial" or movq.config.latent_channels != LATENT_CHANNELS:
         raise ValueError("Unexpected Kandinsky 3 spatial decoder configuration")
-    _compile(writer, "movq.plan", Decoder(movq), (latent,), ["latents"], "image", request.verbose)
+    # TensorRT 11.5 finds no MoVQ tactic for the 1024 profile within 4 GiB of workspace.
+    _compile(
+        writer,
+        "movq.plan",
+        Decoder(movq, dtype),
+        (latent,),
+        ["latents"],
+        "image",
+        request.verbose,
+        workspace_gib=16,
+    )

@@ -13,7 +13,7 @@ def test_pipeline_support(tmp_path):
     assert family == "kandinsky3"
     assert support.tasks == ("text_to_image",)
     assert support.default_task == "text_to_image"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
     for pipeline in ("Kandinsky3Img2ImgPipeline", "KandinskyPipeline", "KandinskyV22Pipeline"):
         index.write_text(f'{{"_class_name": "{pipeline}"}}', encoding="utf-8")
