@@ -174,8 +174,13 @@ def build_transformer_network(
     latent_height: int,
     latent_width: int,
     text_length: int,
+    quant=None,
 ) -> None:
-    """Build the strongly typed CogVideoX 3D DiT denoiser network."""
+    """Build the strongly typed CogVideoX 3D DiT denoiser network.
+
+    ``quant`` (a ``quantization.QuantContext``) turns the block projections it names into
+    FP8 GEMMs; without it the network is unchanged.
+    """
     import tensorrt as trt
 
     weights.require_tensors(expected_transformer_tensors(config))
@@ -249,14 +254,21 @@ def build_transformer_network(
 
     q_scale_val = 1.0 / math.sqrt(float(head_dim))
 
+    def project(tensor, name: str, bias: np.ndarray | None, weight_multiplier: float = 1.0):
+        weight = weights[f"{name}.weight"]
+        if quant is not None and quant.quantized(name):
+            return quant.linear(graph, tensor, weight, bias, name, weight_multiplier)
+        if weight_multiplier != 1.0:
+            weight = np.asarray(weight, dtype=np.float32) * np.float32(weight_multiplier)
+        return graph.linear(tensor, weight, bias)
+
     def residual_project(tensor, name: str):
         """A projection that feeds the gated FP32 residual stream."""
-        weight, bias = weights[f"{name}.weight"], weights[f"{name}.bias"]
+        bias = weights[f"{name}.bias"]
         if compute != trt.float16:
-            return graph.linear(tensor, weight, bias)
+            return project(tensor, name, bias)
         scale = _RESIDUAL_PROJECTION_SCALE
-        scaled = np.asarray(weight, dtype=np.float32) * np.float32(1.0 / scale)
-        product = graph.cast(graph.linear(tensor, scaled), trt.float32)
+        product = graph.cast(project(tensor, name, None, 1.0 / scale), trt.float32)
         product = graph.mul(product, graph.scalar(scale, product))
         return graph.add(product, graph.constant(bias.reshape(1, 1, -1), trt.float32))
 
@@ -296,9 +308,9 @@ def build_transformer_network(
         # Joint attention across [encoder_hidden_states, hidden_states]
         joint = graph.concat([norm_e, norm_h], axis=1)
         q, k, v = (
-            graph.linear(
+            project(
                 joint,
-                weights[f"{prefix}.attn1.{proj}.weight"],
+                f"{prefix}.attn1.{proj}",
                 weights[f"{prefix}.attn1.{proj}.bias"] if config.attention_bias else None,
             )
             for proj in ("to_q", "to_k", "to_v")
@@ -363,9 +375,9 @@ def build_transformer_network(
 
         # Feed-forward (GELU-tanh in FP32)
         ff_in = graph.concat([norm_e, norm_h], axis=1)
-        ff_mid = graph.linear(
+        ff_mid = project(
             ff_in,
-            weights[f"{prefix}.ff.net.0.proj.weight"],
+            f"{prefix}.ff.net.0.proj",
             weights[f"{prefix}.ff.net.0.proj.bias"],
         )
         ff_mid = graph.gelu_tanh(ff_mid)
