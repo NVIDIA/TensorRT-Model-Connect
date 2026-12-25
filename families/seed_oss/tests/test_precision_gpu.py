@@ -62,6 +62,11 @@ def test_rms_swiglu_and_projection_precision():
         ("norm", net.cast(net.rms_norm(x, bf16_bits([1.0, 1.0]), 1e-6), trt.float32), (1, 2)),
         ("product", net.swiglu(gate, up), (1, 2)),
         ("logits", net.linear(dot, bf16_bits([[1.0, 0.5, 1.0]]), output_dtype=trt.float32), (2, 1)),
+        (
+            "projection",
+            net.cast(net.linear(dot, bf16_bits([[1.0, 0.5, 1.0]]), fp32_gemm=False), trt.float32),
+            (2, 1),
+        ),
     )
     tensors = _execute(
         trt,
@@ -90,6 +95,9 @@ def test_rms_swiglu_and_projection_precision():
     expected_logits = torch.tensor([[0.5], [256.5]], dtype=torch.float32, device="cuda")
     assert expected_logits[1].to(torch.bfloat16).float().item() != 256.5
     torch.testing.assert_close(tensors["logits"], expected_logits, atol=0, rtol=0)
+    # A decoder projection accumulates in FP32 and rounds only its output to BF16.
+    expected_projection = expected_logits.to(torch.bfloat16).float()
+    torch.testing.assert_close(tensors["projection"], expected_projection, atol=0, rtol=0)
 
 
 @pytest.mark.gpu

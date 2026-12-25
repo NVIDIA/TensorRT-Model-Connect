@@ -55,14 +55,20 @@ class _Network:
         layer.reshape_dims = dims
         return layer.get_output(0)
 
-    def linear(self, tensor, weight, bias=None, *, output_dtype=None):
-        lhs = self.cast(tensor, trt.float32)
-        rhs = self.cast(self.constant(weight), trt.float32)
+    def linear(self, tensor, weight, bias=None, *, output_dtype=None, fp32_gemm=True):
+        if fp32_gemm:
+            lhs = self.cast(tensor, trt.float32)
+            rhs = self.cast(self.constant(weight), trt.float32)
+        else:
+            # BF16 operands and output, FP32 accumulation: the GEMM Transformers runs.
+            lhs = self.cast(tensor, self.dtype)
+            rhs = self.constant(weight)
         result = self.network.add_matrix_multiply(
             lhs, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         if bias is not None:
-            result = self.add(result, self.cast(self.constant(bias.reshape(1, -1)), trt.float32))
+            bias = self.cast(self.constant(bias.reshape(1, -1)), trt.float32)
+            result = self.add(self.cast(result, trt.float32), bias)
         return self.cast(result, self.dtype if output_dtype is None else output_dtype)
 
     def rms_norm(self, tensor, weight, epsilon):
@@ -222,9 +228,13 @@ def _rope(
 def _decoder_layer(net, cfg, w, hidden, caches, io):
     normed = net.rms_norm(hidden, w["input_layernorm.weight"], cfg.epsilon)
 
+    def dense(source, name, bias=None):
+        # Decoder projections are BF16 GEMMs; the LM head keeps its FP32 GEMM.
+        return net.linear(source, w[name + ".weight"], bias, fp32_gemm=False)
+
     def project(name, heads, rotary):
         prefix = "self_attn." + name
-        rows = net.linear(normed, w[prefix + ".weight"], w[prefix + ".bias"])
+        rows = dense(normed, prefix, w[prefix + ".bias"])
         rows = _rows_to_heads(net, rows, heads, cfg.head_dim)
         if rotary:
             rows = _rope(
@@ -247,11 +257,11 @@ def _decoder_layer(net, cfg, w, hidden, caches, io):
     keys, values = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
     context = _attention(net, cfg, query, keys, values, io["masks"])
     attended = _heads_to_rows(net, context, cfg.query_width)
-    hidden = net.add(hidden, net.linear(attended, w["self_attn.o_proj.weight"]))
+    hidden = net.add(hidden, dense(attended, "self_attn.o_proj"))
     normed = net.rms_norm(hidden, w["post_attention_layernorm.weight"], cfg.epsilon)
-    gate = net.linear(normed, w["mlp.gate_proj.weight"])
-    up = net.linear(normed, w["mlp.up_proj.weight"])
-    hidden = net.add(hidden, net.linear(net.swiglu(gate, up), w["mlp.down_proj.weight"]))
+    gate = dense(normed, "mlp.gate_proj")
+    up = dense(normed, "mlp.up_proj")
+    hidden = net.add(hidden, dense(net.swiglu(gate, up), "mlp.down_proj"))
     return hidden, updates
 
 
