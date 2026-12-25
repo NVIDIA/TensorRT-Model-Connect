@@ -10,6 +10,7 @@ from safetensors.numpy import load_file
 import tensorrt as trt
 
 from .graph import Graph
+from .quantization import QUANTIZATIONS, decoder_quantization
 
 
 def vision(g, config, size, debug=False):
@@ -131,15 +132,19 @@ def compile_engine(
     verbose=False,
     debug=False,
     dtype=trt.float32,
+    quant=None,
 ):
-    """One plan in ``dtype``."""
+    """One plan in ``dtype``; ``quant`` (text plan only) quantizes the decoder projections."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights, dtype)
+    quant = quant if mode == "text" else None
+    if quant is not None:
+        quant.configure(options)
+    graph = Graph(network, weights, dtype, quant)
     if mode == "vision":
         vision(graph, config, size, debug)
     elif mode == "text":
@@ -201,13 +206,17 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise ValueError("idefics2 supports batch one without parallel sharding")
+    quantization = request.quantization or "none"
+    if quantization not in {"none", *QUANTIZATIONS}:
+        raise ValueError("idefics2 quantization must be none, fp8 or nvfp4")
+    if quantization != "none" and request.precision not in {"fp16", "bf16"}:
+        raise ValueError("idefics2 fp8 and nvfp4 builds need fp16 or bf16 precision")
     if (
-        request.quantization not in {None, "none"}
-        or request.fp32_layers
+        request.fp32_layers
         or request.mtp_seq_len is not None
         or request.video_num_frames is not None
     ):
-        raise ValueError("idefics2 does not support quantization, mixed precision, MTP or video")
+        raise ValueError("idefics2 does not support mixed precision, MTP or video")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("idefics2 does not support max_prefill_tokens")
     if request.image_height not in {None, 378} or request.image_width not in {None, 378}:
@@ -251,6 +260,14 @@ def build(request, writer):
     ]:
         raise ValueError("idefics2 unsupported generation stopping or token suppression")
     weights = load_weights(root)
+    if quantization != "none" and any(k.endswith(("_scale", ".scales")) for k in weights):
+        raise ValueError(
+            "idefics2 quantizes the original checkpoint; this one is already quantized"
+        )
+    quant = None
+    if quantization != "none":
+        norm = weights["model.text_model.norm.weight"]
+        quant = decoder_quantization(config, norm, quantization)
     dtype = PRECISIONS[request.precision]
     writer.set_header(family="idefics2", task=request.task, backend=request.backend)
     writer.add_bytes(
@@ -259,7 +276,9 @@ def build(request, writer):
     )
     writer.add_bytes(
         "text.plan",
-        compile_engine(weights, config, 512, 378, "text", request.verbose, dtype=dtype),
+        compile_engine(
+            weights, config, 512, 378, "text", request.verbose, dtype=dtype, quant=quant
+        ),
     )
     writer.add_bytes("tokenizer.model", tokenizer_model(root))
     writer.add_json(

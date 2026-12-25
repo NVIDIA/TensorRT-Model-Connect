@@ -3,7 +3,7 @@
 """Pinned Idefics2 checkpoint through the native abstract multimodal Task.
 
 The FP32 bundle must reproduce the Transformers FP32 greedy tokens and text
-exactly. A 16-bit bundle (``precision`` other than fp32 in its
+exactly. A 16-bit or quantized bundle (``precision`` other than fp32 in its
 manifest) must give native tokens that the Transformers FP32 model, forced
 through them, ranks within ``near_tie_logit_tolerance`` of its top logit, and
 its plans must stay within ``teacher_forced_kl_mean`` of the FP32 model on a
@@ -29,7 +29,7 @@ MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests"
 MANIFEST = next(m for m in MANIFESTS if m["name"] == "idefics2-8b")
 CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS}) == 1
-# Teacher-forced passage for the plan KL check of 16-bit bundles.
+# Teacher-forced passage for the plan KL check of 16-bit and quantized bundles.
 PASSAGE = (
     "The photograph was taken on a quiet afternoon. In the foreground there is a small "
     "vehicle parked near the edge of the road, and behind it a row of trees casts long "
