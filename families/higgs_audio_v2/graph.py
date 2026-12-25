@@ -10,10 +10,11 @@ _NUMPY = {trt.float32: np.float32, trt.float16: np.float16}
 
 
 class Graph:
-    def __init__(self, network, weights, dtype=trt.float32):
+    def __init__(self, network, weights, dtype=trt.float32, quant=None):
         self.n = network
         self.w = weights
         self.dtype = dtype
+        self.quant = quant
         self.storage = []
 
     def weight(self, name):
@@ -97,6 +98,10 @@ class Graph:
 
     def linear(self, x, name, bias=True):
         weight = self.weight(name + ".weight")
+        if self.quant is not None and self.quant.quantized(name):
+            if bias:
+                raise ValueError(f"HiggsAudioV2 quantized projection {name} must be unbiased")
+            return self.quant.matmul(self, x, weight, name)
         w = self.typed(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape), x.dtype)
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE

@@ -278,6 +278,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 case.get("precision", MANIFEST["precision"]),
                 tensor_parallel_size=MANIFEST["tensor_parallel_size"],
                 max_sequence_length=MANIFEST["max_sequence_length"],
+                quantization=case.get("quantization"),
             )
         )
     inputs = tmp_path / "requests.json"

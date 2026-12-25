@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Teacher-forced decoder comparison of a bundle against the float32 reference logits.
 
-A 16-bit decoder does not reproduce the float32 greedy codes exactly, so its
+A 16-bit or quantized decoder does not reproduce the float32 greedy codes exactly, so its
 E2E case feeds the reference codes back step by step, exactly as the native loop feeds its own
 codes, and compares the decoder logits with the reference logits of each step.
 """
