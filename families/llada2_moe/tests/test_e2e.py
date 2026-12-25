@@ -6,6 +6,7 @@ import gc
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 
 import pytest
@@ -109,6 +110,38 @@ def check_tokenizer(root, native_build, tmp_path):
     assert json.loads(result.stdout) == expected
 
 
+MASK_ID = 156895
+BLOCK = 8
+
+
+def kl_windows(tokenizer, texts):
+    """Prefixes of each text ending in a masked block: fully masked, and every other position.
+
+    The last four block ends of the first 128 tokens of each text, as block diffusion decoding
+    sees them before and during the denoising of a block.
+    """
+    windows = []
+    for text in texts:
+        ids = tokenizer(text).input_ids
+        length = min(len(ids), 128) // BLOCK * BLOCK
+        assert length >= 6 * BLOCK, text
+        for end in range(length, length - 4 * BLOCK, -BLOCK):
+            block = ids[end - BLOCK : end]
+            windows.append(ids[: end - BLOCK] + [MASK_ID] * BLOCK)
+            windows.append(
+                ids[: end - BLOCK] + [MASK_ID if i % 2 == 0 else t for i, t in enumerate(block)]
+            )
+    return windows
+
+
+def block_mask(length, device, dtype):
+    import torch
+
+    blocks = torch.tril(torch.ones(length // BLOCK, length // BLOCK, device=device))
+    mask = blocks.repeat_interleave(BLOCK, 0).repeat_interleave(BLOCK, 1)
+    return mask[None, None].to(dtype)
+
+
 def reference(root, case):
     import torch
     import transformers
@@ -170,10 +203,105 @@ def reference(root, case):
             results.append(
                 dict(tokens=tokens, text=tokenizer.decode(tokens, skip_special_tokens=True))
             )
+        # FP32 logits of the last (masked) block of each KL window, as generate() calls forward.
+        logits = []
+        for window in kl_windows(tokenizer, case.get("kl_texts", [])):
+            length = len(window)
+            output = model(
+                torch.tensor([window], device="cuda"),
+                attention_mask=block_mask(length, "cuda", torch.bfloat16),
+                position_ids=torch.arange(length, device="cuda")[None],
+            )
+            logits.append(output.logits[0, -BLOCK:].float().cpu())
     del model
     gc.collect()
     torch.cuda.empty_cache()
-    return results
+    return results, logits
+
+
+def read_section(bundle, name):
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def bundle_logits(bundle, windows):
+    """Logits of the last block of each window through the bundle's embedding, decoder and head."""
+    import tensorrt as trt
+    import torch
+
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    engines = {}
+    for name in ("embedding", "decoder", "head"):
+        engine = runtime.deserialize_cuda_engine(read_section(bundle, name + ".plan"))
+        engines[name] = engine, engine.create_execution_context()
+    stream = torch.cuda.Stream()
+
+    def run(name, **inputs):
+        engine, context = engines[name]
+        for key, value in inputs.items():
+            assert context.set_input_shape(key, tuple(value.shape))
+            assert context.set_tensor_address(key, value.data_ptr())
+        outputs = {}
+        for i in range(engine.num_io_tensors):
+            key = engine.get_tensor_name(i)
+            if engine.get_tensor_mode(key) == trt.TensorIOMode.OUTPUT:
+                dtype = torch.int32 if engine.get_tensor_dtype(key) == trt.int32 else torch.float32
+                shape = tuple(context.get_tensor_shape(key))
+                outputs[key] = torch.empty(shape, dtype=dtype, device="cuda")
+                assert context.set_tensor_address(key, outputs[key].data_ptr())
+        stream.wait_stream(torch.cuda.current_stream())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        return outputs
+
+    result = []
+    for window in windows:
+        length = len(window)
+        index = torch.arange(length, device="cuda")
+        hidden = run("embedding", input_ids=torch.tensor([window], dtype=torch.int32).cuda())
+        hidden = run(
+            "decoder",
+            hidden=hidden["hidden"],
+            positions=index.to(torch.int32)[None],
+            attention_bias=block_mask(length, "cuda", torch.float32).contiguous(),
+        )["next_hidden"]
+        block = index[-BLOCK:].to(torch.int32).contiguous()
+        result.append(run("head", hidden=hidden, block_indices=block)["logits"][0].cpu())
+    engines.clear()
+    gc.collect()
+    torch.cuda.empty_cache()
+    return result
+
+
+def check_logits(root, case, bundle, reference_logits):
+    """KL(FP32 PyTorch || bundle) and top-1 agreement over the masked-block logits."""
+    import torch
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        root, trust_remote_code=MANIFEST["trust_remote_code"], local_files_only=True
+    )
+    actual = bundle_logits(bundle, kl_windows(tokenizer, case["kl_texts"]))
+    kl, agree = [], []
+    for expected, value in zip(reference_logits, actual, strict=True):
+        target = torch.log_softmax(expected.double(), -1)
+        logits = torch.log_softmax(value.double(), -1)
+        assert torch.isfinite(logits).all()
+        kl += (target.exp() * (target - logits)).sum(-1).tolist()
+        agree += (target.argmax(-1) == logits.argmax(-1)).tolist()
+    kl_mean, top1 = sum(kl) / len(kl), sum(agree) / len(agree)
+    print(
+        f"LLaDA2 {case['name']} masked-block logits over {len(kl)} positions: "
+        f"KL mean {kl_mean:.4f} max {max(kl):.4f}, top-1 {top1:.4f}"
+    )
+    record_evidence("metrics", {"kl_mean": kl_mean, "kl_max": max(kl), "top1_agreement": top1})
+    assert top1 >= case["top1_min"], f"top-1 {top1:.4f}"
+    assert kl_mean <= case["kl_mean_max"], f"KL mean {kl_mean:.4f}"
 
 
 def check_small_math(root):
@@ -214,7 +342,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
     )
     with evidence_stage("reference"):
-        expected = reference(root, case)
+        expected, reference_logits = reference(root, case)
     assert expected[0] == expected[-1]
     record_evidence("reference", expected)
     bundle = tmp_path / manifest["bundle"]
@@ -228,8 +356,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 manifest["precision"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
                 max_sequence_length=manifest["max_sequence_length"],
+                quantization=manifest.get("quantization"),
             )
         )
+    if case.get("kl_texts"):
+        with evidence_stage("logits"):
+            check_logits(root, case, bundle, reference_logits)
     requests = [
         dict(
             prompt=prompt,
@@ -248,7 +380,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
-    assert actual == expected
+    if "token_agreement_min" in case:
+        # Quantized builds: the masked-block logit check bounds the quality; the native tokens
+        # must mostly agree with FP32, and the SDK and CLI must reproduce the native output.
+        assert actual[0] == actual[-1]
+        same = total = 0
+        for native, reference_output in zip(actual, expected, strict=True):
+            same += sum(a == b for a, b in zip(native["tokens"], reference_output["tokens"]))
+            total += max(len(native["tokens"]), len(reference_output["tokens"]))
+        print(f"LLaDA2 {case['name']} native tokens equal to FP32: {same}/{total}")
+        record_evidence("metrics", {"native_token_agreement": same / total})
+        assert same / total >= case["token_agreement_min"], f"token agreement {same}/{total}"
+        expected = actual
+    else:
+        assert actual == expected
     with evidence_stage("sdk"):
         from transformers import AutoTokenizer
 

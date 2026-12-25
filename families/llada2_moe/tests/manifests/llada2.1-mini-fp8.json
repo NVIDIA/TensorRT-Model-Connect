@@ -1,0 +1,77 @@
+{
+  "name": "llada2.1-mini-fp8",
+  "hf_id": "inclusionAI/LLaDA2.1-mini",
+  "hf_revision": "20e64e2ad21644d0e5248586ed9c942cdd45de0f",
+  "bundle": "llada2.1-mini-fp8.bundle",
+  "family": "llada2_moe",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "trust_remote_code": false,
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 160,
+  "transformers_version": "5.19.0",
+  "testcases": [
+    {
+      "name": "llada2.1-mini-fp8",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompts": [
+        "Hello",
+        "Hi.",
+        "Café",
+        "Hello"
+      ],
+      "system_prompts": [
+        "",
+        "",
+        "",
+        ""
+      ],
+      "modes": [
+        "quality",
+        "quality",
+        "speed",
+        "quality"
+      ],
+      "thresholds": [
+        0.7,
+        0.7,
+        0.5,
+        0.7
+      ],
+      "token_budgets": [
+        8,
+        8,
+        8,
+        8
+      ],
+      "chat_templates": [
+        false,
+        true,
+        false,
+        false
+      ],
+      "inputs": {
+        "prompt": "Hello",
+        "max_new_tokens": 8,
+        "temperature": 0,
+        "use_chat_template": false,
+        "generation_mode": "quality",
+        "block_length": 8,
+        "threshold": 0.7
+      },
+      "kl_texts": [
+        "The water cycle describes how water moves between the oceans, the air and the land. Heat from the sun evaporates water from seas, lakes and rivers, and plants release water vapor through their leaves. As the warm, moist air rises it cools, and the vapor condenses into tiny droplets that form clouds. When the droplets grow heavy enough they fall as rain or snow. Some of this water soaks into the ground and refills underground aquifers, while the rest flows over the surface into streams that carry it back to the sea, where the cycle begins again.",
+        "To make a simple loaf of bread, mix five hundred grams of flour with a teaspoon of salt and a packet of dry yeast. Add about three hundred milliliters of warm water and stir until a rough dough forms. Knead the dough on a floured table for ten minutes, until it feels smooth and springs back when pressed. Place it in an oiled bowl, cover it with a towel and let it rise for an hour, or until it has doubled in size. Shape it into a loaf, let it rest for another thirty minutes, and bake it in a hot oven for about forty minutes.",
+        "def binary_search(items, target):\n    low, high = 0, len(items) - 1\n    while low <= high:\n        middle = (low + high) // 2\n        if items[middle] == target:\n            return middle\n        if items[middle] < target:\n            low = middle + 1\n        else:\n            high = middle - 1\n    return -1\n\n\ndef insertion_sort(items):\n    for index in range(1, len(items)):\n        value = items[index]\n        position = index - 1\n        while position >= 0 and items[position] > value:\n            items[position + 1] = items[position]\n            position -= 1\n        items[position + 1] = value\n    return items\n",
+        "A train leaves the station at nine in the morning and travels at sixty kilometers per hour. A second train leaves the same station two hours later on a parallel track and travels at ninety kilometers per hour. To find when the second train catches up, note that the first train is one hundred and twenty kilometers ahead when the second one starts. The second train closes the gap at thirty kilometers per hour, so it needs four hours. It therefore catches up at three in the afternoon, three hundred and sixty kilometers from the station.",
+        "The library opened in a small brick building near the market square in the spring of 1902. At first it held only a few hundred books donated by local families, and it was open two evenings a week. Over the following decades the town grew, and the collection grew with it. A reading room for children was added in 1931, and a new wing with space for newspapers and maps followed after the war. Today the library lends books, music and films, offers free courses in computing and languages, and hosts a weekly story hour for young readers.",
+        "Photosynthesis takes place mainly in the leaves of green plants. Chlorophyll in the chloroplasts absorbs red and blue light and uses its energy to split water molecules, which releases oxygen into the air. The energy captured in this step is stored in two carrier molecules. In a second set of reactions, called the Calvin cycle, the plant uses these carriers to turn carbon dioxide from the air into sugars. The sugars provide energy for growth and are also used to build cellulose, the main material of plant cell walls."
+      ],
+      "top1_min": 0.88,
+      "kl_mean_max": 0.04,
+      "token_agreement_min": 0.75
+    }
+  ]
+}
