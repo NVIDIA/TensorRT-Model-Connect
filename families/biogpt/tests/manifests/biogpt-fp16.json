@@ -1,0 +1,26 @@
+{
+  "name": "biogpt-fp16",
+  "hf_id": "microsoft/biogpt",
+  "hf_revision": "eb0d815e95434dc9e3b78f464e52b899bee7d923",
+  "family": "biogpt",
+  "task": "text_generation",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "biogpt-fp16.bundle",
+  "testcases": [
+    {
+      "name": "biogpt-fp16",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "prompts": [
+        "The patient was diagnosed with",
+        "Aspirin inhibits",
+        "Tumor necrosis factor alpha is"
+      ],
+      "logit_margin": 1.0,
+      "min_token_agreement": 0.5,
+      "max_engine_kl": 0.001
+    }
+  ]
+}

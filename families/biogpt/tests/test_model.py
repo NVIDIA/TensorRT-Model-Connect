@@ -72,3 +72,21 @@ def test_builder_validates_cache_bounds(tmp_path, monkeypatch, capacity):
         with pytest.raises(ValueError, match="cache capacity"):
             model.build(request, writer)
         weights.assert_not_called()
+
+
+@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+def test_half_precision_cached_decoder(precision):
+    from families.biogpt.tests.decoder_check import check_cached_decoder
+
+    check_cached_decoder(precision)
+
+
+def test_unsupported_precision_fails_before_weights(tmp_path):
+    from tensorrt_model_connect import BuildRequest
+    from families.biogpt import model
+
+    with pytest.raises(ValueError, match="precision"):
+        model.build(
+            BuildRequest(tmp_path, tmp_path / "out.bundle", "biogpt", "text_generation", "int8"),
+            None,
+        )

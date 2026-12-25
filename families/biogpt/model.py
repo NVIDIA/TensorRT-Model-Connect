@@ -1,6 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""BioGPT learned positions, pre-normalized decoder, and Moses word BPE."""
+"""BioGPT learned positions, pre-normalized decoder, and Moses word BPE.
+
+The projections, the MLP activation and the language head run in the build precision (fp16
+by default, bf16 or FP32). The embeddings are added, and the residual stream, the layer
+norms, the attention scores and softmax and the key/value cache stay FP32 in every
+precision; the engine inputs and outputs (cache and logits) are FP32.
+"""
 
 import json
 import math
@@ -9,16 +15,33 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
+
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
-        self.n, self.c, self.w, self.capacity = network, config, weights, capacity
+    def __init__(self, network, config, weights, capacity, dtype=trt.float32):
+        self.n, self.c, self.w, self.capacity, self.dtype = (
+            network,
+            config,
+            weights,
+            capacity,
+            dtype,
+        )
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
+
+    def weight(self, value):
+        """A constant in the compute type (bf16 through a cast TensorRT folds at build)."""
+        if self.dtype == trt.float16:
+            return self.constant(value, np.float16)
+        return self.cast(self.constant(value), self.dtype)
 
     def binary(self, x, y, op=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, op).get_output(0)
@@ -31,14 +54,15 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
+        """``x @ weight.T + bias`` in the compute type."""
         x = self.n.add_matrix_multiply(
-            x,
+            self.cast(x, self.dtype),
             trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"]),
+            self.weight(self.w[name + ".weight"]),
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
         if name + ".bias" in self.w:
-            x = self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
+            x = self.binary(x, self.weight(self.w[name + ".bias"].reshape(1, -1)))
         return x
 
     def norm(self, x, name):
@@ -66,9 +90,12 @@ class Graph:
         dim = width // heads
         token = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
-        hidden = self.n.add_gather(
-            self.constant(self.w["biogpt.embed_tokens.weight"]), token, 0
-        ).get_output(0)
+        hidden = self.cast(
+            self.n.add_gather(
+                self.weight(self.w["biogpt.embed_tokens.weight"]), token, 0
+            ).get_output(0),
+            trt.float32,
+        )
         if c.get("scale_embedding", True):
             hidden = self.binary(
                 hidden, self.constant([[math.sqrt(width)]]), trt.ElementWiseOperation.PROD
@@ -76,9 +103,12 @@ class Graph:
         pos = self.binary(position, self.constant([2], np.int32))
         hidden = self.binary(
             hidden,
-            self.n.add_gather(
-                self.constant(self.w["biogpt.embed_positions.weight"]), pos, 0
-            ).get_output(0),
+            self.cast(
+                self.n.add_gather(
+                    self.weight(self.w["biogpt.embed_positions.weight"]), pos, 0
+                ).get_output(0),
+                trt.float32,
+            ),
         )
         indices = self.constant(np.arange(cap), np.int32)
         future = self.binary(indices, position, trt.ElementWiseOperation.GREATER)
@@ -94,9 +124,10 @@ class Graph:
         for layer in range(c["num_hidden_layers"]):
             prefix = f"biogpt.layers.{layer}"
             normalized = self.norm(hidden, prefix + ".self_attn_layer_norm")
-            q = self.linear(normalized, prefix + ".self_attn.q_proj")
-            k = self.linear(normalized, prefix + ".self_attn.k_proj")
-            v = self.linear(normalized, prefix + ".self_attn.v_proj")
+            q, k, v = [
+                self.cast(self.linear(normalized, f"{prefix}.self_attn.{n}_proj"), trt.float32)
+                for n in ("q", "k", "v")
+            ]
             cached = []
             for kind, value in (("k", k), ("v", v)):
                 past = self.n.add_input(f"past_{kind}_{layer}", trt.float32, (cap, width))
@@ -118,21 +149,15 @@ class Graph:
                 softmax.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
             ).get_output(0)
             attended = self.reshape(attended, (1, width))
-            hidden = self.binary(hidden, self.linear(attended, prefix + ".self_attn.out_proj"))
+            attended = self.linear(attended, prefix + ".self_attn.out_proj")
+            hidden = self.binary(hidden, self.cast(attended, trt.float32))
             inner = self.linear(self.norm(hidden, prefix + ".final_layer_norm"), prefix + ".fc1")
-            erf = self.n.add_unary(
-                self.binary(inner, self.constant([[math.sqrt(2.0)]]), trt.ElementWiseOperation.DIV),
-                trt.UnaryOperation.ERF,
-            ).get_output(0)
-            inner = self.binary(
-                self.binary(inner, self.constant([[0.5]]), trt.ElementWiseOperation.PROD),
-                self.binary(erf, self.constant([[1.0]])),
-                trt.ElementWiseOperation.PROD,
+            inner = self.n.add_activation(inner, trt.ActivationType.GELU_ERF).get_output(0)
+            hidden = self.binary(
+                hidden, self.cast(self.linear(inner, prefix + ".fc2"), trt.float32)
             )
-            hidden = self.binary(hidden, self.linear(inner, prefix + ".fc2"))
-        self.output(
-            self.linear(self.norm(hidden, "biogpt.layer_norm"), "output_projection"), "logits"
-        )
+        logits = self.linear(self.norm(hidden, "biogpt.layer_norm"), "output_projection")
+        self.output(self.cast(logits, trt.float32), "logits")
 
 
 def validate_config(config):
@@ -188,11 +213,11 @@ def load_weights(root, config):
     return weights
 
 
-def compile_engine(config, weights, capacity, verbose=False):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    network = builder.create_network(0)
-    graph = Graph(network, config, weights, capacity)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    graph = Graph(network, config, weights, capacity, PRECISIONS[precision])
     graph.build()
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
@@ -247,8 +272,14 @@ def build(request, writer):
         raise NotImplementedError("biogpt does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("biogpt does not support max_prefill_tokens")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("biogpt requires text_generation, precision=fp32, backend=trt")
+    if (
+        request.task != "text_generation"
+        or request.precision not in PRECISIONS
+        or request.backend != "trt"
+    ):
+        raise ValueError(
+            "biogpt requires text_generation, precision fp16, bf16 or fp32, backend=trt"
+        )
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -270,7 +301,7 @@ def build(request, writer):
     if not 2 <= capacity <= config["max_position_embeddings"]:
         raise ValueError("biogpt cache capacity requires 2 to max_position_embeddings positions")
     weights = load_weights(root, config)
-    plan = compile_engine(config, weights, capacity, request.verbose)
+    plan = compile_engine(config, weights, capacity, request.verbose, request.precision)
     writer.set_header(family="biogpt", task=request.task, backend=request.backend)
     writer.add_bytes("decoder.plan", plan)
     writer.add_json("tokenizer.json", tokenizer_spec(root))

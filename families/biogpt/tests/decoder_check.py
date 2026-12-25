@@ -2,8 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare learned positions, every cache tensor, and all decoder logits."""
 
+# Largest error relative to max(1, largest reference value), per precision.
+TOLERANCE = {"fp16": 1e-2, "bf16": 5e-2}
 
-def check_cached_decoder():
+
+def _close(observed, expected, precision):
+    import torch
+
+    if precision == "fp32":
+        torch.testing.assert_close(observed, expected, rtol=5e-5, atol=5e-5)
+    else:
+        error = float((observed - expected).abs().max()) / max(1.0, float(expected.abs().max()))
+        assert error <= TOLERANCE[precision], (precision, error)
+
+
+def check_cached_decoder(precision="fp32"):
+    """Build the small decoder in ``precision`` and compare every step with FP32 Transformers."""
     import torch
     import tensorrt as trt
     from transformers import BioGptConfig, BioGptForCausalLM
@@ -27,7 +41,9 @@ def check_cached_decoder():
     weights = {name: value.detach().numpy() for name, value in model.state_dict().items()}
     logger = trt.Logger(trt.Logger.WARNING)
     runtime = trt.Runtime(logger)
-    engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, 16))
+    engine = runtime.deserialize_cuda_engine(
+        compile_engine(config.to_dict(), weights, 16, precision=precision)
+    )
     assert engine is not None
     context = engine.create_execution_context()
     model.cuda()
@@ -56,16 +72,12 @@ def check_cached_decoder():
                     assert context.set_tensor_address(name, value.data_ptr())
                 assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
                 torch.cuda.synchronize()
-                torch.testing.assert_close(
-                    tensors["logits"], expected.logits[:, -1], rtol=5e-5, atol=5e-5
-                )
+                _close(tensors["logits"], expected.logits[:, -1], precision)
                 for layer in range(2):
                     upstream = expected.past_key_values.layers[layer]
                     for kind, values in (("k", upstream.keys), ("v", upstream.values)):
                         observed = tensors[f"present_{kind}_{layer}"]
                         reference = values[0].transpose(0, 1).reshape(position + 1, 32)
-                        torch.testing.assert_close(
-                            observed[: position + 1], reference, rtol=5e-5, atol=5e-5
-                        )
+                        _close(observed[: position + 1], reference, precision)
                         assert torch.count_nonzero(observed[position + 1 :]) == 0
                         cache[f"past_{kind}_{layer}"] = observed
