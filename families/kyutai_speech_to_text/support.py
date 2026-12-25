@@ -7,6 +7,6 @@ describe = family_support(
     architectures=("KyutaiSpeechToTextForConditionalGeneration",),
     tasks=("speech_transcription",),
     default_task="speech_transcription",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="bf16",
+    variants=(Variant(precision="bf16"), Variant(precision="fp32")),
 )

@@ -36,8 +36,10 @@ def load_weights(root, required):
 
 
 def build(request, writer):
-    if (request.task, request.precision, request.backend) != ("speech_transcription", "fp32", "trt"):
-        raise ValueError("Kyutai requires the speech_transcription task, FP32 and the TRT backend")
+    if (request.task, request.backend) != ("speech_transcription", "trt"):
+        raise ValueError("Kyutai requires the speech_transcription task and the TRT backend")
+    if request.precision not in ("bf16", "fp32"):
+        raise ValueError("Kyutai supports bf16 and fp32 precision")
     if request.dynamic_kv_cache:
         raise NotImplementedError("kyutai_speech_to_text does not support dynamic_kv_cache")
     for field, value, default in (
@@ -69,5 +71,7 @@ def build(request, writer):
 
     writer.set_header(family="kyutai_speech_to_text", task=request.task, backend=request.backend)
     writer.add_bytes("mimi.plan", build_mimi(load_weights(root, mimi_weights()), frames, request.verbose))
-    writer.add_bytes("decoder.plan", build_decoder(load_weights(root, decoder_weights()), frames, request.verbose))
+    # The Mimi encoder stays FP32 in every precision: its codes are discrete choices.
+    decoder = build_decoder(load_weights(root, decoder_weights()), frames, request.verbose, request.precision)
+    writer.add_bytes("decoder.plan", decoder)
     writer.add_json("runtime.json", {"version": 1, "frames": frames, "pieces": pieces})

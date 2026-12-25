@@ -93,3 +93,48 @@ def test_decoder_cache_excludes_exactly_one_expired_frame():
     np.testing.assert_allclose(run_window(TEXT_WINDOW), expected, rtol=0, atol=2e-4)
     for wrong_window in (374, 376):
         assert np.max(np.abs(run_window(wrong_window) - expected)) > 0.4
+
+
+def test_build_refuses_other_precisions(tmp_path):
+    from tensorrt_model_connect import BuildRequest
+
+    from families.kyutai_speech_to_text import model
+
+    request = BuildRequest(model_dir=tmp_path, output_path=tmp_path / "b",
+                           family="kyutai_speech_to_text", task="speech_transcription",
+                           precision="fp16")
+    with pytest.raises(ValueError, match="bf16 and fp32"):
+        model.build(request, None)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_bf16_linear_keeps_fp32_io_and_tracks_fp32():
+    torch = pytest.importorskip("torch")
+    trt = pytest.importorskip("tensorrt")
+    if not torch.cuda.is_available():
+        pytest.skip("TensorRT precision regression requires CUDA")
+
+    from families.kyutai_speech_to_text.graph import compile_plan
+
+    rng = np.random.default_rng(5)
+    weights = {"p.weight": rng.normal(0.0, 0.05, (64, 128)).astype(np.float32)}
+    rows = rng.normal(0.0, 1.0, (4, 128)).astype(np.float32)
+    outputs = []
+    for work in (trt.float32, trt.bfloat16):
+        def configure(graph):
+            source = graph.net.add_input("rows", trt.float32, rows.shape)
+            graph.output("out", graph.linear(source, "p"))
+
+        engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(
+            compile_plan(weights, False, configure, work))
+        assert engine.get_tensor_dtype("out") == trt.float32
+        context = engine.create_execution_context()
+        source = torch.from_numpy(rows).cuda()
+        out = torch.empty((4, 64), device="cuda")
+        assert context.set_tensor_address("rows", source.data_ptr())
+        assert context.set_tensor_address("out", out.data_ptr())
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        outputs.append(out)
+    torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0.02)
