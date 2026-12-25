@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""One-tile Qianfan-OCR vision transformer and multimodal projector."""
+"""One-tile Qianfan-OCR vision transformer and multimodal projector.
+
+The linear layers multiply in the network dtype: with FP32 operand copies the
+vision GEMMs ran as FP32 GEMMs, about ten times slower per tile in BF16 builds.
+"""
 
 from __future__ import annotations
 
@@ -23,17 +27,17 @@ def _layer(net: Net, ck: Checkpoint, config: QianfanOcrConfig,
     head_dim = v.hidden_size // heads
     seq = x.shape[0]
     n = net.layer_norm(x, weight("norm1.weight"), weight("norm1.bias"), v.layer_norm_eps)
-    qkv = net.linear(n, weight("attn.qkv.weight"), weight("attn.qkv.bias"))
+    qkv = net.linear(n, weight("attn.qkv.weight"), weight("attn.qkv.bias"), wide=False)
     # Checkpoint packs Q, K and V as three contiguous hidden-width matrices.
     qkv = net.reshape(qkv, (seq, 3, heads, head_dim), second_transpose=(1, 2, 0, 3))
     q, k, value = (net.gather(qkv, net.indices([part]), 0) for part in range(3))
     attended = net.attention(q, k, value, causal=False, scale=head_dim ** -0.5)
     attended = net.transpose_reshape(attended, (0, 2, 1, 3), (seq, v.hidden_size))
-    projected = net.linear(attended, weight("attn.proj.weight"), weight("attn.proj.bias"))
+    projected = net.linear(attended, weight("attn.proj.weight"), weight("attn.proj.bias"), wide=False)
     x = net.add(x, net.mul(projected, net.constant(weight("ls1").reshape(1, v.hidden_size))))
     n = net.layer_norm(x, weight("norm2.weight"), weight("norm2.bias"), v.layer_norm_eps)
-    mlp = net.gelu(net.linear(n, weight("mlp.fc1.weight"), weight("mlp.fc1.bias")))
-    mlp = net.linear(mlp, weight("mlp.fc2.weight"), weight("mlp.fc2.bias"))
+    mlp = net.gelu(net.linear(n, weight("mlp.fc1.weight"), weight("mlp.fc1.bias"), wide=False))
+    mlp = net.linear(mlp, weight("mlp.fc2.weight"), weight("mlp.fc2.bias"), wide=False)
     return net.add(x, net.mul(mlp, net.constant(weight("ls2").reshape(1, v.hidden_size))))
 
 
@@ -46,7 +50,7 @@ def _populate(net: Net, ck: Checkpoint, config: QianfanOcrConfig) -> None:
     prefix = "vision_model.embeddings"
     x = net.linear(net.cast(pixels, net.dtype),
                    ck.get(f"{prefix}.patch_embedding.weight").reshape(v.hidden_size, patch_width),
-                   ck.get(f"{prefix}.patch_embedding.bias"))
+                   ck.get(f"{prefix}.patch_embedding.bias"), wide=False)
     cls = net.constant(ck.get(f"{prefix}.class_embedding").reshape(1, v.hidden_size))
     pos = ck.get(f"{prefix}.position_embedding").reshape(patches + 1, v.hidden_size)
     x = net.add(net.concat([cls, x], 0), net.constant(pos))
@@ -61,8 +65,8 @@ def _populate(net: Net, ck: Checkpoint, config: QianfanOcrConfig) -> None:
     x = net.reshape(x, (v.image_tokens, 4 * v.hidden_size))
     # The projector is independently constructed with torch.nn.LayerNorm's epsilon.
     x = net.layer_norm(x, ck.get("mlp1.0.weight"), ck.get("mlp1.0.bias"), 1e-5)
-    x = net.gelu(net.linear(x, ck.get("mlp1.1.weight"), ck.get("mlp1.1.bias")))
-    x = net.linear(x, ck.get("mlp1.3.weight"), ck.get("mlp1.3.bias"))
+    x = net.gelu(net.linear(x, ck.get("mlp1.1.weight"), ck.get("mlp1.1.bias"), wide=False))
+    x = net.linear(x, ck.get("mlp1.3.weight"), ck.get("mlp1.3.bias"), wide=False)
     output = net.cast(x, trt.float32)
     output.name = "image_embeds"
     net.network.mark_output(output)
