@@ -446,12 +446,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
             cosine = np.sum(actual * expected, axis=1) / (
                 np.linalg.norm(actual, axis=1) * np.linalg.norm(expected, axis=1)
             )
+            relative_l2 = float(np.linalg.norm(actual - expected) / np.linalg.norm(expected))
             record_evidence(
                 "metrics",
                 {
                     "sample": label,
                     "max_abs_error": float(np.max(np.abs(actual - expected))),
                     "min_cosine": float(cosine.min()),
+                    "relative_l2": relative_l2,
                 },
             )
             cosine_passed = True
@@ -460,6 +462,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
             except AssertionError as error:
                 cosine_passed = False
                 comparison_failures.append(f"{label} full-feature cosine: {error}")
+            # 16-bit builds also bound the error of the whole feature matrix.
+            relative_passed = relative_l2 <= case.get("max_relative_l2", float("inf"))
+            if not relative_passed:
+                comparison_failures.append(
+                    f"{label} full-feature relative L2 {relative_l2:.6g} > {case['max_relative_l2']}"
+                )
             if evidence_enabled():
                 record_evidence(
                     "reference_comparison",
@@ -485,11 +493,26 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
                                 "expected": case["min_cosine"],
                                 "passed": cosine_passed,
                             },
+                            *(
+                                [
+                                    {
+                                        "name": "max_relative_l2",
+                                        "scope": "independent_reference",
+                                        "actual": relative_l2,
+                                        "operator": "<=",
+                                        "expected": case["max_relative_l2"],
+                                        "passed": relative_passed,
+                                    }
+                                ]
+                                if "max_relative_l2" in case
+                                else []
+                            ),
                         ],
                     },
                 )
         print(
-            f"V-JEPA2 {label}: max_abs={np.max(np.abs(actual - expected)):.7g}, min_cosine={cosine.min():.8f}"
+            f"V-JEPA2 {label}: max_abs={np.max(np.abs(actual - expected)):.7g}, "
+            f"min_cosine={cosine.min():.8f}, relative_l2={relative_l2:.6g}"
         )
 
     with evidence_stage("comparison"):
