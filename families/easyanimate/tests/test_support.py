@@ -13,6 +13,8 @@ def test_text_conditioned_images_have_a_meaningful_default():
     assert [(variant.precision, variant.quantization) for variant in support.variants] == [
         ("bf16", None),
         ("fp32", None),
+        ("bf16", "fp8"),
+        ("bf16", "nvfp4"),
     ]
 
 

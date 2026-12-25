@@ -18,6 +18,9 @@ from families.easyanimate.model import build
         {"image_width": 640},
         {"image_height": 32},
         {"max_sequence_length": 128},
+        {"quantization": "int8"},
+        {"quantization": "fp8"},
+        {"quantization": "nvfp4", "fp32_layers": (0,)},
     ],
 )
 def test_unimplemented_profiles_are_rejected(tmp_path, change):
