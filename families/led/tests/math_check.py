@@ -4,7 +4,11 @@
 """Check local/global encoder windows and every cached decoder output upstream."""
 
 
-def check_led_graph():
+# Tolerance of the TensorRT graph against PyTorch FP32 per build precision.
+TOLERANCES = {"fp32": 5e-5, "fp16": 2e-2}
+
+
+def check_led_graph(precision="fp32"):
     import tensorrt as trt
     import torch
     from transformers import LEDConfig, LEDForConditionalGeneration
@@ -20,8 +24,10 @@ def check_led_graph():
     reference = LEDForConditionalGeneration(config).eval()
     weights = {name: tensor.numpy() for name, tensor in reference.state_dict().items()}
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
-    engines = {name: runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, 16, decoder=name == "decoder"))
+    engines = {name: runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, 16, decoder=name == "decoder",
+                                                                    precision=precision))
                for name in ("encoder", "decoder")}
+    tolerance = TOLERANCES[precision]
     contexts = {name: engine.create_execution_context() for name, engine in engines.items()}
     reference.cuda()
 
@@ -46,7 +52,7 @@ def check_led_graph():
         with torch.inference_mode():
             expected = reference.led.encoder(input_ids=ids.long()[None], attention_mask=valid[None],
                                              global_attention_mask=global_mask).last_hidden_state[0]
-        torch.testing.assert_close(encoded, expected, atol=5e-5, rtol=5e-5)
+        torch.testing.assert_close(encoded, expected, atol=tolerance, rtol=tolerance)
         cache = {f"past_{component}_{layer}": torch.zeros(16, 32, device="cuda")
                  for layer in range(2) for component in ("k", "v")}
         tokens = [2, 5, 7, 9, 11, 13, 17, 19]
@@ -58,6 +64,6 @@ def check_led_graph():
                 expected = reference(input_ids=ids.long()[None], attention_mask=valid[None],
                     global_attention_mask=global_mask, decoder_input_ids=torch.tensor([tokens[:position + 1]], device="cuda"),
                     use_cache=False).logits[:, -1]
-            torch.testing.assert_close(outputs["logits"], expected, atol=5e-5, rtol=5e-5)
+            torch.testing.assert_close(outputs["logits"], expected, atol=tolerance, rtol=tolerance)
             cache = {name.replace("present_", "past_"): tensor for name, tensor in outputs.items()
                      if name.startswith("present_")}

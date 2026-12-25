@@ -47,6 +47,23 @@ def test_build_uses_separate_source_and_decode_capacity(tmp_path, monkeypatch):
         build(replace(request, max_sequence_length=72), writer)
 
 
+@pytest.mark.parametrize("precision", ["fp16", "fp32"])
+def test_build_compiles_both_engines_at_the_requested_precision(tmp_path, monkeypatch, precision):
+    from transformers import AutoTokenizer, LEDConfig
+
+    (tmp_path / "config.json").write_text(LEDConfig(attention_window=8, max_encoder_position_embeddings=64,
+                                                    max_decoder_position_embeddings=16).to_json_string())
+    tokenizer = Mock()
+    tokenizer.backend_tokenizer.to_str.return_value = "{}"
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: tokenizer)
+    monkeypatch.setattr(model, "load_weights", lambda *args: {})
+    calls = []
+    monkeypatch.setattr(model, "compile_engine", lambda *args, **kwargs: calls.append(kwargs) or b"plan")
+    build(BuildRequest(tmp_path, tmp_path / "out.bundle", "led", "conditional_text_generation", precision,
+                       max_sequence_length=64), Mock())
+    assert [(call["decoder"], call["precision"]) for call in calls] == [(False, precision), (True, precision)]
+
+
 def test_checkpoint_requires_global_projections(tmp_path):
     import torch
     from transformers import LEDConfig, LEDForConditionalGeneration
