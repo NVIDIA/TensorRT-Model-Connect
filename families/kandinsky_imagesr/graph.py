@@ -46,11 +46,17 @@ class Graph:
         *,
         workspace_bytes: int | None = None,
         opt_level: int = 3,
+        quantized: dict[str, float] | None = None,
     ) -> None:
         import tensorrt as trt
 
         self.trt = trt
         self.store = store
+        # Projections built as FP8 GEMMs: {name: activation scale} from
+        # quantization.quantized_projections; every other linear stays as declared.
+        self.quantized = dict(quantized or {})
+        # Buffers that TensorRT constants point to until the plan is built.
+        self.keep_alive: list = []
         self.builder = trt.Builder(logger)
         self.net = self.builder.create_network(
             1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
@@ -183,6 +189,18 @@ class Graph:
         assert self.store is not None
         dtype = x.dtype if compute_dtype is None else compute_dtype
         x_in = self.cast(x, dtype)
+        input_scale = self.quantized.get(prefix)
+        if input_scale is not None:
+            from .quantization import quantized_linear
+
+            has_bias = bias and f"{prefix}.bias" in self.store.headers
+            return quantized_linear(
+                self,
+                x_in,
+                self.store.read_f32(f"{prefix}.weight"),
+                self.store.read_f32(f"{prefix}.bias") if has_bias else None,
+                input_scale,
+            )
         w = self.const(self.store.read_f32(f"{prefix}.weight"), dtype)
         if len(x_in.shape) > 2:
             w = self.reshape(w, (1,) * (len(x_in.shape) - 2) + tuple(w.shape))
@@ -490,6 +508,9 @@ class Graph:
         config = self.builder.create_builder_config()
         config.builder_optimization_level = self.opt_level
         config.clear_flag(trt.BuilderFlag.TF32)
+        if self.quantized:
+            # Keep per-layer tactic names so the FP8 lowering can be inspected.
+            config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
         if self.workspace_bytes is not None:
             config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, self.workspace_bytes)
         if hasattr(self.builder, "build_serialized_network_to_stream"):
