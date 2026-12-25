@@ -102,16 +102,29 @@ def load_weights(root, config):
     return weights
 
 
+# Build precision -> TensorRT dtype of the projection, embedding and head weights.
+DTYPES = {"fp16": trt.float16, "fp32": trt.float32}
+# NumPy storage of each TensorRT weight dtype.
+_NUMPY = {trt.float32: np.float32, trt.float16: np.float16}
+
+
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    """The decoder network. With a 16-bit ``dtype`` the projection, embedding and head weights
+    and their GEMMs use that dtype; the residual stream, norms, attention and cache stay float32."""
+
+    def __init__(self, network, config, weights, capacity, dtype=trt.float32):
         self.n, self.c, self.w, self.capacity = network, canonical_config(config), weights, capacity
         self.key_width, self.value_width = geometry(config)
+        self.dtype = dtype
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -124,8 +137,10 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
+        weight = self.constant(self.w[name + ".weight"].T, _NUMPY[self.dtype])
+        x = self.n.add_matrix_multiply(self.cast(x, self.dtype), trt.MatrixOperation.NONE,
+            weight, trt.MatrixOperation.NONE).get_output(0)
+        x = self.cast(x, trt.float32)
         if name + ".bias" in self.w:
             x = self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
         return x
@@ -158,7 +173,8 @@ class Graph:
             ("num_attention_heads", "qk_head_dim", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim"))
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
-        x = self.n.add_gather(self.constant(self.w["model.embed_tokens.weight"]), ids, 0).get_output(0)
+        table = self.constant(self.w["model.embed_tokens.weight"], _NUMPY[self.dtype])
+        x = self.cast(self.n.add_gather(table, ids, 0).get_output(0), trt.float32)
         x = self.binary(x, self.constant([[self.c["scale_emb"]]]), trt.ElementWiseOperation.PROD)
         tables = rotary_tables(self.c, self.capacity)
         cos, sin = [self.reshape(self.n.add_gather(self.constant(table), position, 0).get_output(0),
@@ -224,14 +240,14 @@ class Graph:
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False):
+def compile_engine(config, weights, capacity, verbose=False, dtype=trt.float32):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    graph = Graph(network, config, weights, capacity, dtype)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -244,8 +260,8 @@ def build(request, writer):
         raise NotImplementedError("minicpm3 does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("minicpm3 does not support max_prefill_tokens")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("minicpm3 requires text_generation, precision=fp32, backend=trt")
+    if request.task != "text_generation" or request.precision not in DTYPES or request.backend != "trt":
+        raise ValueError("minicpm3 requires text_generation, precision fp16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -265,7 +281,7 @@ def build(request, writer):
         raise ValueError("minicpm3 sequence capacity exceeds checkpoint positions")
     weights = load_weights(root, config)
     writer.set_header(family="minicpm3", task=request.task, backend=request.backend)
-    plan = compile_engine(config, weights, capacity, request.verbose)
+    plan = compile_engine(config, weights, capacity, request.verbose, DTYPES[request.precision])
     writer.add_bytes("decoder.plan", memoryview(plan))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
