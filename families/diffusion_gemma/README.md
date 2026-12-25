@@ -71,15 +71,20 @@ routed experts:
 | Part | FP8 build |
 | --- | --- |
 | Packed expert gate/up and down weights (96% of the weights) | FP8 E4M3, one scale `amax / 448` per packed weight |
-| Expert inputs | FP8 E4M3, one static scale per packed product |
+| Expert inputs | FP8 E4M3 with a calibrated scale, per-row rescaling, and rounding correction |
 | Attention, shared MLP, router, embeddings, norms, self-conditioning | build precision (FP32) |
 
 The static input scales are in
 [fp8_activation_scales.json](fp8_activation_scales.json). They are taken from
 the `input_scale` tensors of the published NVFP4 checkpoint (`6 x` the NVFP4
 scale, the largest over the experts of a layer); see
-[calibrate_scales.py](calibrate_scales.py). The builder refuses another model
-config, another checkpoint, and an already quantized checkpoint.
+[calibrate_scales.py](calibrate_scales.py). Before quantization, a row whose
+maximum magnitude exceeds the calibrated range is divided by the smallest
+power of two that brings it into range. The builder quantizes the row and its
+rounding residual separately, multiplies both by the same packed expert
+weights, and restores the scale after adding the two products. The builder
+refuses another model config, another checkpoint, and an already quantized
+checkpoint.
 
 One scale per packed `[experts, out, in]` weight is required: with one scale
 per expert, TensorRT 11.5 does not fuse the per-axis Dequantize into the FP8
@@ -93,7 +98,8 @@ PYTHONPATH=core/builder:. python3 -m tensorrt_model_connect build \
   --output /tmp/diffusiongemma-26b-a4b-fp8-512.bundle
 ```
 
-Measured with TensorRT 11.5.0.63. "Request" is the median wall time of three
+Measured with TensorRT 11.5.0.63 before per-row rescaling and rounding correction.
+"Request" is the median wall time of three
 interleaved runs of the Paris instruction request (one 256-token canvas) through
 the native C++ Task API. Quality compares the two fixed decoder canvases of the
 E2E case with the official FP32 model (KL is the mean of
@@ -110,9 +116,9 @@ The reference outputs of this table were computed once, on B300. The B200 FP32
 bundle differs from them in the logits only (same token choices).
 
 The runtime loads every stage engine for every denoising step, so a request is
-bound by engine loading; FP8 is faster mainly because its layer plans are
-3.6x smaller. On one layer, the FP32 expert GEMM takes 7.2 ms and the FP8 one
-0.7 ms. The `diffusiongemma-26b-a4b-fp8-512` E2E case checks the FP8 bundle
+bound by engine loading. In the measurements above, the FP8 layer plans were
+3.6x smaller, and the expert GEMM on one layer took 7.2 ms in FP32 and 0.7 ms
+in FP8. The `diffusiongemma-26b-a4b-fp8-512` E2E case checks the FP8 bundle
 with the thresholds in
 [tests/thresholds/diffusiongemma-26b-a4b-fp8-512.json](tests/thresholds/diffusiongemma-26b-a4b-fp8-512.json).
 

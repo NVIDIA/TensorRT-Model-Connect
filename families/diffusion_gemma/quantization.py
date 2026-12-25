@@ -12,13 +12,13 @@ the shared MLP, the router and self-conditioning: the packed expert gate/up and
 down weights of every layer (96% of the weights). Each packed ``[experts, out,
 in]`` weight has one scale ``amax / 448``; a scale per expert needs a per-axis
 Dequantize, which TensorRT 11.5 does not fuse into the FP8 GEMM (the weights
-are then dequantized on every call). Each packed product has one static input
-scale from ``fp8_activation_scales.json`` (see ``calibrate_scales.py``). The
-attention, the shared MLP, the router, embeddings, norms and self-conditioning
-keep the build precision. Each quantized product becomes::
-
-    activation -> Quantize -> Dequantize -> MatMul (build precision)
-    FP8 weight -> Dequantize -------------^
+are then dequantized on every call). Each packed product has one calibrated
+input scale from ``fp8_activation_scales.json`` (see ``calibrate_scales.py``).
+Rows outside that range are rescaled around the FP8 product to avoid clipping.
+Each expert product also quantizes the activation's rounding residual and adds
+its contribution using the same packed weights.
+The attention, the shared MLP, the router, embeddings, norms and self-conditioning
+keep the build precision.
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ def quantize_fp8_weight(weight) -> tuple[np.ndarray, float]:
 
 @dataclass
 class LayerQuantization:
-    """Static FP8 input scales of one layer's packed expert products."""
+    """Calibrated FP8 input scales of one layer's packed expert products."""
 
     gate_up_scale: float
     down_scale: float
@@ -127,18 +127,66 @@ class LayerQuantization:
             array.shape, trt.Weights(dtype, array.ctypes.data, array.size)
         ).get_output(0)
 
+    def _activation_factor(self, network, x, input_scale):
+        # Shift only overflowing rows by powers of two, retaining the calibrated
+        # FP8 rounding grid for the remaining rows. Q/DQ still uses a constant
+        # scale so TensorRT can lower the product to an FP8 GEMM.
+        shape = (1,) * len(x.shape)
+        limit = self._constant(network, np.full(shape, FP8_E4M3_MAX * input_scale, np.float32))
+        one = self._constant(network, np.ones(shape, np.float32))
+        two = self._constant(network, np.full(shape, 2.0, np.float32))
+        log_two = self._constant(network, np.full(shape, np.log(2.0), np.float32))
+        magnitude = network.add_unary(x, trt.UnaryOperation.ABS).get_output(0)
+        maximum = network.add_reduce(
+            magnitude, trt.ReduceOperation.MAX, 1 << (len(shape) - 1), True
+        ).get_output(0)
+        ratio = network.add_elementwise(maximum, limit, trt.ElementWiseOperation.DIV).get_output(0)
+        ratio = network.add_elementwise(ratio, one, trt.ElementWiseOperation.MAX).get_output(0)
+        log_ratio = network.add_unary(ratio, trt.UnaryOperation.LOG).get_output(0)
+        log2_ratio = network.add_elementwise(log_ratio, log_two, trt.ElementWiseOperation.DIV).get_output(0)
+        exponent = network.add_unary(log2_ratio, trt.UnaryOperation.CEIL).get_output(0)
+        return network.add_elementwise(two, exponent, trt.ElementWiseOperation.POW).get_output(0)
+
     def matmul(self, network, x, weight, input_scale):
-        """``x @ weight.T`` over the last two axes as an FP8 GEMM in ``x.dtype``."""
+        """``x @ weight.T`` over the last two axes using FP8 GEMMs."""
         packed, weight_scale = quantize_fp8_weight(weight)
         constant = self._constant(network, packed, trt.DataType.FP8)
         w_scale = self._constant(network, np.asarray([weight_scale], np.float32))
         w = network.add_dequantize(constant, w_scale, x.dtype).get_output(0)
         a_scale = self._constant(network, np.asarray([input_scale], np.float32))
-        q = network.add_quantize(x, a_scale, trt.DataType.FP8).get_output(0)
-        a = network.add_dequantize(q, a_scale, x.dtype).get_output(0)
-        return network.add_matrix_multiply(
-            a, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        # E4M3 rounding error is at most 16 units of the calibrated scale.
+        # Scaling the residual by 16 retains smaller differences and stays
+        # well inside the [-448, 448] quantized range.
+        residual_scale = self._constant(network, np.full((1,) * len(x.shape), 16.0, np.float32))
+        activation = network.add_cast(x, trt.float32).get_output(0)
+
+        def elementwise(left, right, operation):
+            return network.add_elementwise(left, right, operation).get_output(0)
+
+        def quantize_dequantize(value):
+            value = network.add_cast(value, x.dtype).get_output(0)
+            quantized = network.add_quantize(value, a_scale, trt.DataType.FP8).get_output(0)
+            return network.add_dequantize(quantized, a_scale, x.dtype).get_output(0)
+
+        def multiply(value):
+            product = network.add_matrix_multiply(
+                value, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
+            return network.add_cast(product, trt.float32).get_output(0)
+
+        factor = self._activation_factor(network, activation, input_scale)
+        scaled = elementwise(activation, factor, trt.ElementWiseOperation.DIV)
+        rounded = quantize_dequantize(scaled)
+        rounded_fp32 = network.add_cast(rounded, trt.float32).get_output(0)
+        residual = elementwise(scaled, rounded_fp32, trt.ElementWiseOperation.SUB)
+        scaled_residual = elementwise(residual, residual_scale, trt.ElementWiseOperation.PROD)
+        correction = quantize_dequantize(scaled_residual)
+        main_product = multiply(rounded)
+        correction_product = elementwise(multiply(correction), residual_scale,
+                                         trt.ElementWiseOperation.DIV)
+        product = elementwise(main_product, correction_product, trt.ElementWiseOperation.SUM)
+        restored = elementwise(product, factor, trt.ElementWiseOperation.PROD)
+        return network.add_cast(restored, x.dtype).get_output(0)
 
 
 def layer_quantization(scales: dict[str, float], layer: int) -> LayerQuantization:

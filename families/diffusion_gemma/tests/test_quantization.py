@@ -146,6 +146,34 @@ def test_calibration_tool_converts_nvfp4_input_scales():
 
 @pytest.mark.gpu
 @pytest.mark.trt
+def test_fp8_expert_matmul_preserves_outliers_and_small_values():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("a CUDA GPU is required")
+    trt = pytest.importorskip("tensorrt")
+    from families.diffusion_gemma.graph import _create, _serialize
+    from families.diffusion_gemma.tests.test_graph_reference import _run
+
+    # The large row needs additional exponent range. The next row contains
+    # a rounding midpoint and the smallest subnormal, so it needs the
+    # correction product and its own scale.
+    values = np.zeros((1, 3, 32), np.float32)
+    values[0, 0, :2] = (32768.0, -512.0)
+    values[0, 1, :2] = (1.0625, 2.0**-9)
+    weights = np.stack((np.eye(32, dtype=np.float32), -np.eye(32, dtype=np.float32)))
+    _, builder, network, settings = _create("fp32", False)
+    activation = network.add_input("activation", trt.float32, values.shape)
+    quantization = LayerQuantization(1.0, 1.0)
+    output = quantization.matmul(network, activation, weights, input_scale=1.0)
+    output.name = "product"
+    network.mark_output(output)
+    plan = _serialize(builder, network, settings, builder.create_optimization_profile(), [])
+    actual = _run(plan, {"activation": values})["product"]
+    np.testing.assert_allclose(actual, values @ weights.transpose(0, 2, 1), rtol=1e-6, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
 def test_fp8_experts_build_real_fp8_weights_and_track_the_unquantized_graph():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
