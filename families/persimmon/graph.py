@@ -216,9 +216,10 @@ def build_engine(config, weights, capacity, *, verbose=False):
         x = residual(x, g.affine(mixed, weights, attn + "dense"))
 
         normalized = norm(x, prefix + "post_attention_layernorm")
-        widened = g.affine(normalized, weights, prefix + "mlp.dense_h_to_4h", dtype=FP32)
+        # BF16 GEMMs; the squared ReLU and the residual sum stay FP32.
+        widened = g.affine(normalized, weights, prefix + "mlp.dense_h_to_4h")
         activated = g.squared_relu(widened)
-        x = residual(x, g.affine(activated, weights, prefix + "mlp.dense_4h_to_h", dtype=FP32))
+        x = residual(x, g.affine(activated, weights, prefix + "mlp.dense_4h_to_h"))
 
     # The native Task only samples the final position of each launch.
     shape = g.net.add_shape(x).get_output(0)
