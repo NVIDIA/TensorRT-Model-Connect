@@ -8,5 +8,5 @@ def describe(metadata):
     if metadata.model_type == "kosmos-2.5" and metadata.architectures == (
         "Kosmos2_5ForConditionalGeneration",
     ):
-        return FamilySupport(("image_to_spatial_features",), "image_to_spatial_features", "fp32")
+        return FamilySupport(("image_to_spatial_features",), "image_to_spatial_features", "fp16")
     return None

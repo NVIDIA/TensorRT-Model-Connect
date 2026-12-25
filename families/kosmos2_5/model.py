@@ -10,6 +10,9 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+# Graph precision -> NumPy and TensorRT type of the work tensors.
+WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
 
 def resolve(root):
     root = Path(root)
@@ -61,7 +64,9 @@ def resolve(root):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    """Serialize the encoder; in fp16 the RMS statistics stay FP32, the input and output
+    are FP32 in every precision."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -73,10 +78,18 @@ def build_engine(weights, cfg, *, verbose=False):
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     width, heads, dim = (cfg[k] for k in ("hidden_size", "num_attention_heads", "head_dim"))
     grid, patch, length = 64, 16, 4096
+    dtype, work = WORK_TYPES[precision]
+    arrays = []
 
-    def constant(values):
-        array = np.ascontiguousarray(values, dtype=np.float32)
+    def constant(values, kind=None):
+        array = np.ascontiguousarray(values, dtype=kind or dtype)
+        arrays.append(array)
         return network.add_constant(array.shape, array).get_output(0)
+
+    def cast(source, kind):
+        if source.dtype == kind:
+            return source
+        return network.add_cast(source, kind).get_output(0)
 
     def multiply(a, b):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
@@ -103,22 +116,23 @@ def build_engine(weights, cfg, *, verbose=False):
         return output
 
     def norm(source, prefix):
+        # RMS statistics in FP32: the squared residual stream overflows fp16.
+        source = cast(source, trt.float32)
         variance = network.add_reduce(
             multiply(source, source), trt.ReduceOperation.AVG, 1 << 2, True
         ).get_output(0)
-        shifted = add(variance, constant(np.full((1, 1, 1), cfg["layer_norm_eps"])))
+        shifted = add(variance, constant(np.full((1, 1, 1), cfg["layer_norm_eps"]), np.float32))
         denominator = network.add_unary(shifted, trt.UnaryOperation.SQRT).get_output(0)
         inverse = network.add_elementwise(
-            constant(np.ones((1, 1, 1))), denominator, trt.ElementWiseOperation.DIV
+            constant(np.ones((1, 1, 1)), np.float32), denominator, trt.ElementWiseOperation.DIV
         ).get_output(0)
-        return multiply(
-            multiply(source, inverse), constant(weights[prefix + ".weight"].reshape(1, 1, width))
-        )
+        normalized = cast(multiply(source, inverse), work)
+        return multiply(normalized, constant(weights[prefix + ".weight"].reshape(1, 1, width)))
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, 1024, 1024))
     # Reference patches are row/column-major, with RGB innermost within each patch.
     patches = shuffle(pixels, (1, 3, grid, patch, grid, patch), (0, 2, 4, 3, 5, 1))
-    patches = shuffle(patches, (1, length, 768))
+    patches = cast(shuffle(patches, (1, length, 768)), work)
     hidden = linear(patches, "embeddings.patch_projection")
     rows = np.repeat(np.arange(1, grid + 1), grid)
     columns = np.tile(np.arange(1, grid + 1), grid)
@@ -166,7 +180,7 @@ def build_engine(weights, cfg, *, verbose=False):
             hidden, linear(multiply(gate, linear(source, prefix + ".mlp.wi_1")), prefix + ".mlp.wo")
         )
     hidden = norm(hidden, "layernorm")
-    output = shuffle(hidden, (1, grid, grid, width), (0, 3, 1, 2))
+    output = cast(shuffle(hidden, (1, grid, grid, width), (0, 3, 1, 2)), trt.float32)
     output.name = "document_features"
     network.mark_output(output)
     plan = builder.build_serialized_network(network, settings)
@@ -178,8 +192,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("kosmos2_5 supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("kosmos2_5 supports unquantized fp32")
+    if request.precision not in WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("kosmos2_5 supports unquantized fp16 and fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("kosmos2_5 does not support dynamic_kv_cache")
     if (
@@ -217,5 +231,6 @@ def build(request, writer):
     if not weights:
         raise ValueError("kosmos2_5 checkpoint has no vision encoder weights")
     writer.set_header(family="kosmos2_5", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)

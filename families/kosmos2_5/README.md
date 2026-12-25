@@ -2,7 +2,7 @@
 
 This family builds the full document vision encoder of `microsoft/kosmos-2.5`
 at revision `ec3c8051b697166514a31d646cfa36d6ef4c93d7` for
-`image_to_spatial_features`, FP32, batch one, and one GPU.
+`image_to_spatial_features` in fp16 (default) or FP32, batch one, and one GPU.
 It implements per-image standardization, 16-pixel RGB patch packing,
 patch projections, learned row/column embeddings, all 18 bidirectional
 attention and gated tanh-GELU blocks, and final RMS normalization.
@@ -17,9 +17,34 @@ source size the default 4096-patch processor preserves dimensions and
 needs no patch padding. Rows and columns are numbered from one.
 The source-to-processed transform is identity. Other source sizes are rejected.
 
+## Precision
+
+`--precision fp16` (default) runs the weights, projections, attention and
+gated MLP in fp16; the RMS-normalization statistics and the engine input and
+output stay FP32, so the runtime contract is unchanged. `--precision fp32`
+builds the FP32 engine (TF32 off).
+
+TensorRT 11.5, one 1024x1024 document; 18 held-out documents (6 CORD
+receipts, 6 FUNSD forms, 6 invoices) with the `<ocr>` and `<md>` prompts.
+The FP32 Transformers language model reads the engine features:
+teacher-forced KL and top-1 along its FP32 greedy output (2,505 tokens),
+and the free-running output (160 new tokens) against the FP32 output
+(exact text, character error rate). GPU time, B200 / B300:
+
+| Build | Encoder ms | Plan MiB | Feature cosine | KL | Top-1 | Same text | CER |
+|---|---|---|---|---|---|---|---|
+| FP32 | 155.3 / 129.8 | 1957 | 1.0 / 1.0 | ~0 / ~0 | 100% / 100% | 18 / 18 of 18 | 0 / 0 |
+| fp16 (default) | 7.4 / 6.7 | 981 | 0.99994 / 0.99957 | 1.3e-5 / 1.0e-4 | 99.96% / 99.92% | 17 / 16 of 18 | 0.09% / 0.38% |
+
+fp16 is 21x (B200) and 19x (B300) faster, with no non-finite value.
+
+## Validation
+
 The direct test compares two images to the independent Transformers 5.2
 `Kosmos2_5ForConditionalGeneration.vision_model` and complete published
-processor defaults at `atol=0.001`, `rtol=0.0001`. CPU tests separately
+processor defaults: the FP32 bundle at `atol=0.001`, `rtol=0.0001`, the fp16
+bundle by the mean and smallest per-position cosine similarity and the
+relative L2 distance of the features. CPU tests separately
 compare standardization and patch coordinates, including a uniform image.
 The builder reads only vision tensors from the indexed checkpoint shards.
 
