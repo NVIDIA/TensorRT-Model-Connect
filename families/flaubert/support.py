@@ -3,7 +3,7 @@
 
 """Identify the FlauBERT masked language modeling head."""
 
-from tensorrt_model_connect.model_support import family_support
+from tensorrt_model_connect.model_support import Variant, family_support
 
 _TASK = "masked_text_to_token_scores"
 _ARCHITECTURE = "FlaubertWithLMHeadModel"
@@ -11,6 +11,11 @@ _describe_head = family_support(
     architectures=(_ARCHITECTURE,),
     tasks=(_TASK,),
     default_task=_TASK,
+    default_precision="fp16",
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+    ),
 )
 
 
