@@ -373,6 +373,13 @@ def test_transformer_fp16_large_gelu_and_gate_no_overflow(tmp_path: Path) -> Non
                 gelu_layers.append(layer)
     assert gelu_layers, "expected GELU_TANH activation layers in transformer"
     assert all(layer.get_input(0).dtype == trt.float32 for layer in gelu_layers)
+    # Every projection of an FP16 build is an FP16 GEMM; the residual stream stays FP32.
+    matmuls = [
+        net.get_layer(i)
+        for i in range(net.num_layers)
+        if net.get_layer(i).type == trt.LayerType.MATRIX_MULTIPLY
+    ]
+    assert matmuls and all(layer.get_output(0).dtype == trt.float16 for layer in matmuls)
 
     plan = _plan(
         "dit_overflow",
