@@ -16,11 +16,23 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import record_evidence
 
 FAMILY = "lilt"
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests" / "lilt-roberta-en-base.json").read_text()
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
-LENGTH = MANIFEST["max_sequence_length"]
+MANIFESTS = {
+    path.name: json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+}
+CASES = {
+    case["name"]: (source, case)
+    for source, manifest in MANIFESTS.items()
+    for case in manifest["testcases"]
+}
+# Every manifest uses one checkpoint and one sequence profile.
+_SOURCES = {
+    (manifest["hf_id"], manifest["hf_revision"], manifest["max_sequence_length"])
+    for manifest in MANIFESTS.values()
+}
+assert len(_SOURCES) == 1, _SOURCES
+((HF_ID, HF_REVISION, LENGTH),) = _SOURCES
+NAMES = {manifest["name"] for manifest in MANIFESTS.values()}
 
 
 def _selections(config):
@@ -50,10 +62,10 @@ def pytest_generate_tests(metafunc):
     selected = [
         name
         for name in CASES
-        if (not models or models & {FAMILY, MANIFEST["name"], name})
+        if (not models or models & {FAMILY, MANIFESTS[CASES[name][0]]["name"], name})
         and (not cases or name in cases)
     ]
-    if models & {FAMILY, MANIFEST["name"], *CASES} and not selected:
+    if models & {FAMILY, *NAMES, *CASES} and not selected:
         raise pytest.UsageError("LiLT selectors matched no case")
     if not models and not cases:
         selected = [
@@ -120,25 +132,29 @@ def engine_and_reference(tmp_path_factory):
     runtime = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
     assert (runtime / "libtrtmc_model_lilt.so").is_file()
-    directory = Path(
-        snapshot_download(
-            repo_id=MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
-            local_files_only=True,
-        )
-    )
-    bundle = tmp_path_factory.mktemp("lilt-engine") / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=directory,
-            output_path=bundle,
-            family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            max_sequence_length=LENGTH,
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
-    )
+    directory = Path(snapshot_download(repo_id=HF_ID, revision=HF_REVISION, local_files_only=True))
+    bundles = {}
+
+    def bundle(source):
+        """Build the bundle of one manifest once per session."""
+        if source not in bundles:
+            manifest = MANIFESTS[source]
+            path = tmp_path_factory.mktemp("lilt-engine") / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=directory,
+                    output_path=path,
+                    family=FAMILY,
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    max_sequence_length=LENGTH,
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                    quantization=manifest.get("quantization"),
+                )
+            )
+            bundles[source] = path
+        return bundles[source]
+
     model = LiltModel.from_pretrained(
         directory, local_files_only=True, use_safetensors=True, add_pooling_layer=False
     ).eval()
@@ -262,15 +278,23 @@ def test_document_features_e2e(case_name, request, tmp_path):
 
     import torch
 
-    case = CASES[case_name]
-    bundle, runtime, model, tokenizer_path, tokenizer = request.getfixturevalue(
+    source, case = CASES[case_name]
+    manifest = MANIFESTS[source]
+    build_bundle, runtime, model, tokenizer_path, tokenizer = request.getfixturevalue(
         "engine_and_reference"
     )
+    bundle = build_bundle(source)
     image = tmp_path / "document.png"
     (width, height), words = draw_document(case["document"], image)
     record_evidence("inputs", {"image": image, "words": words})
     record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+        "checkpoint",
+        {
+            "hf_id": HF_ID,
+            "hf_revision": HF_REVISION,
+            "precision": manifest["precision"],
+            "quantization": manifest.get("quantization") or "none",
+        },
     )
     ids, mask, boxes, word_indices = _assert_tokenizer_parity(
         tokenizer_path, tokenizer, model.config.vocab_size, words, width, height
