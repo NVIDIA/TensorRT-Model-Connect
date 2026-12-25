@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build an FP32 TensorRT encoder and tied-vocabulary projection."""
+"""Build an fp16 or fp32 TensorRT encoder and tied-vocabulary projection.
+
+The encoder and the vocabulary projection run in fp16 (default) or fp32. The integer inputs and
+the float32 ``logits`` output keep their types at both precisions; the layer norms take their
+statistics in float32.
+"""
 
 from __future__ import annotations
 
@@ -11,20 +16,29 @@ import numpy as np
 
 from .checkpoint import load_config, load_weights
 
+# Numpy storage type of the work-precision constants per build precision.
+PRECISIONS = {"fp16": np.float16, "fp32": np.float32}
+
 
 class _Encoder:
-    def __init__(self, trt, network, config, weights, length):
+    def __init__(self, trt, network, config, weights, length, precision="fp16"):
         self.trt = trt
         self.network = network
         self.config = config
         self.weights = weights
         self.length = length
+        self.work_numpy = PRECISIONS[precision]
+        self.work = trt.float16 if precision == "fp16" else trt.float32
 
-    def constant(self, values, rank=0):
-        array = np.asarray(values, dtype=np.float32)
+    def constant(self, values, rank=0, dtype=None):
+        """A constant in the work precision (or numpy type ``dtype``)."""
+        array = np.asarray(values, dtype=self.work_numpy if dtype is None else dtype)
         shape = (1,) * max(0, rank - array.ndim) + array.shape
         array = np.ascontiguousarray(array.reshape(shape))
         return self.network.add_constant(shape, array).get_output(0)
+
+    def cast(self, source, dtype):
+        return source if source.dtype == dtype else self.network.add_cast(source, dtype).get_output(0)
 
     def operation(self, left, right, op):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -47,18 +61,22 @@ class _Encoder:
         return self.add(projected, self.constant(self.weights[f"{name}.bias"], 2))
 
     def normalize(self, source, name):
+        """Layer norm with float32 statistics; the output has the work type."""
         trt = self.trt
         operations = trt.ElementWiseOperation
+        source = self.cast(source, trt.float32)
         mean = self.network.add_reduce(source, trt.ReduceOperation.AVG, 2, True).get_output(0)
         centered = self.operation(source, mean, operations.SUB)
         variance = self.network.add_reduce(
             self.multiply(centered, centered), trt.ReduceOperation.AVG, 2, True
         ).get_output(0)
-        stabilized = self.add(variance, self.constant(self.config.epsilon, 2))
+        stabilized = self.add(variance, self.constant(self.config.epsilon, 2, np.float32))
         denominator = self.network.add_unary(stabilized, trt.UnaryOperation.SQRT).get_output(0)
         normalized = self.operation(centered, denominator, operations.DIV)
-        scaled = self.multiply(normalized, self.constant(self.weights[f"{name}.weight"], 2))
-        return self.add(scaled, self.constant(self.weights[f"{name}.bias"], 2))
+        weight = self.constant(self.weights[f"{name}.weight"], 2, np.float32)
+        scaled = self.multiply(normalized, weight)
+        bias = self.constant(self.weights[f"{name}.bias"], 2, np.float32)
+        return self.cast(self.add(scaled, bias), self.work)
 
     def gelu(self, source):
         argument = self.multiply(source, self.constant(1 / math.sqrt(2), 2))
@@ -85,7 +103,7 @@ class _Encoder:
         query = self.multiply(query, self.constant(1 / math.sqrt(head_width), 3))
         scores = self.matmul(query, key, transpose=True)
         masked_scores = self.network.add_select(
-            key_mask, scores, self.constant(np.finfo(np.float32).min, 3)
+            key_mask, scores, self.constant(np.finfo(self.work_numpy).min, 3)
         ).get_output(0)
         probabilities = self.network.add_softmax(masked_scores)
         probabilities.axes = 1 << 2
@@ -119,10 +137,11 @@ class _Encoder:
             ff_output = self.project(intermediate, f"{root}.lin2")
             hidden = self.normalize(self.add(hidden, ff_output), f"transformer.layer_norm2.{index}")
             hidden = clear_padding(hidden)
-        return self.project(hidden, "pred_layer.proj", weight=table)
+        logits = self.project(hidden, "pred_layer.proj", weight=table)
+        return self.cast(logits, self.trt.float32)
 
 
-def build_engine(config, weights, length, verbose):
+def build_engine(config, weights, length, verbose, precision="fp16"):
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -132,7 +151,7 @@ def build_engine(config, weights, length, verbose):
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    logits = _Encoder(trt, network, config, weights, length).logits()
+    logits = _Encoder(trt, network, config, weights, length, precision).logits()
     logits.name = "logits"
     network.mark_output(logits)
     plan = builder.build_serialized_network(network, options)
@@ -145,8 +164,12 @@ def build(request, writer):
     """Build one single-GPU, single-sequence FlauBERT bundle."""
     if request.task != "masked_text_to_token_scores" or request.backend != "trt":
         raise ValueError("FlauBERT requires masked_text_to_token_scores and the TensorRT backend")
-    if request.precision != "fp32" or request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("FlauBERT supports FP32 without quantization")
+    if (
+        request.precision not in PRECISIONS
+        or request.quantization not in (None, "none")
+        or request.fp32_layers
+    ):
+        raise ValueError("FlauBERT supports fp16 or fp32 without quantization")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("FlauBERT supports one sequence on one GPU")
     if request.dynamic_kv_cache:
@@ -164,7 +187,7 @@ def build(request, writer):
     if type(length) is not int or not 2 <= length <= config.positions:
         raise ValueError(f"FlauBERT sequence length must be in [2, {config.positions}]")
     weights = load_weights(request.model_dir, config)
-    plan = build_engine(config, weights, length, request.verbose)
+    plan = build_engine(config, weights, length, request.verbose, request.precision)
     writer.set_header(family="flaubert", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json(
