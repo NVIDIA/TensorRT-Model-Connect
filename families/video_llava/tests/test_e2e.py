@@ -104,7 +104,11 @@ def _make_video_frames(num_frames: int, directory: Path) -> list[Path]:
 
 
 def _inputs(case: dict, directory: Path, task: str) -> tuple[list[Path], list[Path]]:
-    images = [ROOT / case["test_image"]] if task in ("images_text_to_text", "image_video_text_to_text") else []
+    images = (
+        [ROOT / case["test_image"]]
+        if task in ("images_text_to_text", "image_video_text_to_text")
+        else []
+    )
     frames = (
         _make_video_frames(int(case.get("num_frames", 8)), directory)
         if task in ("video_text_to_text", "image_video_text_to_text")
@@ -134,7 +138,11 @@ def _mode_for_task(task: str) -> str:
     }[task]
 
 
-def _run_native(runtime, bundle, directory, image_paths, frame_paths, prompt, task):
+def _run_native(
+    runtime, bundle, directory, image_paths, frame_paths, prompt, task, max_new_tokens=None
+):
+    """Greedy native answer. With ``max_new_tokens`` only the C++ SDK runs (the C SDK
+    driver generates ``MAX_NEW_TOKENS``)."""
     build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
     runner = build_dir / "families" / FAMILY / "video_llava_inference_test"
     c_runner = build_dir / "families" / FAMILY / "video_llava_c_sdk_test"
@@ -149,13 +157,21 @@ def _run_native(runtime, bundle, directory, image_paths, frame_paths, prompt, ta
     payload = {
         "mode": mode,
         "prompt": prompt,
-        "max_new_tokens": MAX_NEW_TOKENS,
+        "max_new_tokens": max_new_tokens or MAX_NEW_TOKENS,
         "images": image_specs,
         "video_frames": frame_specs,
     }
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = str(runtime) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     command = [str(runner), str(bundle), str(runtime), str(source), str(destination)]
+
+    if max_new_tokens is not None:
+        source.write_text(json.dumps(payload), encoding="utf-8")
+        result = subprocess.run(
+            command, capture_output=True, encoding="utf-8", timeout=300, env=env, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(destination.read_text(encoding="utf-8"))
 
     # Sampling validation must fail before prompt validation or any forward pass.
     source.write_text(json.dumps({**payload, "prompt": "<image>", "top_p": 0.0}), encoding="utf-8")
@@ -211,7 +227,9 @@ def _fp32_reference(torch):
         torch.set_float32_matmul_precision(matmul_precision)
 
 
-def _reference(checkpoint, image_paths, frame_paths, prompt, task, *, precision="bf16", device="cuda"):
+def _reference(
+    checkpoint, image_paths, frame_paths, prompt, task, *, precision="bf16", device="cuda"
+):
     import numpy as np
     import torch
     from PIL import Image
@@ -255,13 +273,68 @@ def _reference(checkpoint, image_paths, frame_paths, prompt, task, *, precision=
     }
 
 
+def _reference_gaps(checkpoint, image_paths, frame_paths, runs, task, *, precision):
+    """Per ``(prompt, native ids)`` run: the reference greedy ids and text, and the logit
+    gaps along the native ids (top logit minus the logit of the native token, with the
+    reference forced through the preceding native tokens)."""
+    import numpy as np
+    import torch
+    from PIL import Image
+    from transformers import VideoLlavaForConditionalGeneration, VideoLlavaProcessor
+
+    processor = VideoLlavaProcessor.from_pretrained(checkpoint, local_files_only=True)
+    media: dict[str, object] = {}
+    if image_paths:
+        media["images"] = [Image.open(path).convert("RGB") for path in image_paths]
+    if frame_paths:
+        media["videos"] = [
+            np.stack([np.asarray(Image.open(path).convert("RGB")) for path in frame_paths])
+        ]
+    markers = "<image>" * len(image_paths) + ("<video>" if frame_paths else "")
+    dtype = torch.float32 if precision == "fp32" else torch.bfloat16
+    results = []
+    with torch.inference_mode(), _fp32_reference(torch):
+        model = (
+            VideoLlavaForConditionalGeneration.from_pretrained(
+                checkpoint, local_files_only=True, dtype=dtype, attn_implementation="eager"
+            )
+            .eval()
+            .to("cuda")
+        )
+        for prompt, native_ids in runs:
+            text = f"USER: {markers}\n{prompt} ASSISTANT:"
+            inputs = processor(text=text, **media, return_tensors="pt").to("cuda")
+            rows = inputs.input_ids.shape[1]
+            output = model.generate(**inputs, max_new_tokens=len(native_ids), do_sample=False)
+            ids = output[0, rows:].tolist()
+            forced = torch.tensor([native_ids], device="cuda")
+            sequence = torch.cat([inputs.input_ids, forced], dim=1)
+            pixels = {k: v for k, v in inputs.items() if k.startswith("pixel_values")}
+            logits = (
+                model(input_ids=sequence, attention_mask=torch.ones_like(sequence), **pixels)
+                .logits[0, rows - 1 : rows - 1 + len(native_ids)]
+                .float()
+            )
+            gaps = logits.max(-1).values - logits.gather(1, forced[0, :, None])[:, 0]
+            results.append(
+                {
+                    "reference_ids": ids,
+                    "reference_text": processor.tokenizer.decode(ids, skip_special_tokens=True),
+                    "logit_gaps": [round(float(gap), 4) for gap in gaps],
+                }
+            )
+    return results
+
+
 def _record_comparison(directory, actual, reference, expected_answer):
     native_path, reference_path = directory / "native.json", directory / "reference.json"
     for path, result in ((native_path, actual), (reference_path, reference)):
         path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     native_ids, reference_ids = actual["token_ids"], reference["reference_ids"]
     native_answer = actual["text"].strip().removesuffix(".").casefold() == expected_answer
-    reference_answer = reference["reference_text"].strip().removesuffix(".").casefold() == expected_answer
+    reference_answer = (
+        reference["reference_text"].strip().removesuffix(".").casefold() == expected_answer
+    )
     mismatches = sum(left != right for left, right in zip_longest(native_ids, reference_ids))
     record_evidence(
         "reference_comparison",
@@ -305,15 +378,20 @@ def _record_comparison(directory, actual, reference, expected_answer):
     assert native_ids == reference_ids
 
 
-@pytest.mark.gpu
-@covers_variant(precision="bf16")
-@pytest.mark.parametrize("case_name", sorted(MANIFESTS))
-def test_e2e(case_name, request, tmp_path):
+def _cases(quantized):
+    return sorted(
+        name
+        for name, manifest in MANIFESTS.items()
+        if bool(manifest.get("quantization")) == quantized
+    )
+
+
+def _build_and_run(case_name, request, tmp_path):
+    """Check the tokenizer and media, build the manifest bundle and run the native answer."""
     _check_selection(request, case_name)
     manifest = MANIFESTS[case_name]
     (case,) = manifest["testcases"]
     assert case["reference_backend"] == "hf_transformers"
-    assert case["oracle"] == "token_exact"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     checkpoint = _checkpoint(manifest)
     build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
@@ -341,6 +419,7 @@ def test_e2e(case_name, request, tmp_path):
                 family=FAMILY,
                 task=task,
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=manifest["tensor_parallel_size"],
                 max_sequence_length=manifest["max_sequence_length"],
             )
@@ -348,14 +427,101 @@ def test_e2e(case_name, request, tmp_path):
     with evidence_stage("native"):
         actual = _run_native(runtime, bundle, tmp_path, image_paths, frame_paths, prompt, task)
         record_evidence("native", actual)
+    return case, checkpoint, runtime, bundle, image_paths, frame_paths, task, actual
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16")
+@pytest.mark.parametrize("case_name", _cases(quantized=False))
+def test_e2e(case_name, request, tmp_path):
+    case, checkpoint, _, _, image_paths, frame_paths, task, actual = _build_and_run(
+        case_name, request, tmp_path
+    )
+    assert case["oracle"] == "token_exact"
     with evidence_stage("reference"):
         reference = _reference(
             checkpoint,
             image_paths,
             frame_paths,
-            prompt,
+            case["prompt"],
             task,
             precision=case["reference_precision"],
         )
         record_evidence("reference", reference)
     _record_comparison(tmp_path, actual, reference, case["expected_answer"])
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16", quantization="fp8")
+@pytest.mark.parametrize("case_name", _cases(quantized=True))
+def test_e2e_fp8(case_name, request, tmp_path):
+    """FP8 decoder: the short answer must still be right, and along the native short
+    answer and a longer description every native token must be at most
+    ``max_logit_gap`` below the reference's top logit (``mean_logit_gap`` on average)."""
+    case, checkpoint, runtime, bundle, image_paths, frame_paths, task, actual = _build_and_run(
+        case_name, request, tmp_path
+    )
+    assert case["oracle"] == "teacher_forced_logit_gap"
+    describe = tmp_path / "describe"
+    describe.mkdir()
+    with evidence_stage("native_description"):
+        description = _run_native(
+            runtime,
+            bundle,
+            describe,
+            image_paths,
+            frame_paths,
+            case["description_prompt"],
+            task,
+            max_new_tokens=case["description_tokens"],
+        )
+        record_evidence("native_description", description)
+    runs = [
+        (case["prompt"], actual["token_ids"]),
+        (case["description_prompt"], description["token_ids"]),
+    ]
+    with evidence_stage("reference"):
+        answer, described = _reference_gaps(
+            checkpoint, image_paths, frame_paths, runs, task, precision=case["reference_precision"]
+        )
+        record_evidence("reference", {"answer": answer, "description": described})
+    gaps = answer["logit_gaps"] + described["logit_gaps"]
+    native_answer = actual["text"].strip().removesuffix(".").casefold() == case["expected_answer"]
+    checks = [
+        ("native_answer", native_answer, "==", True),
+        ("max_logit_gap", max(gaps), "<=", case["max_logit_gap"]),
+        ("mean_logit_gap", sum(gaps) / len(gaps), "<=", case["mean_logit_gap"]),
+    ]
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Native FP8 tokens under the teacher-forced reference",
+            "scope": "independent_reference",
+            "enforced": True,
+            "checks": [
+                {
+                    "name": name,
+                    "label": name.replace("_", " "),
+                    "scope": "independent_reference",
+                    "actual": value,
+                    "operator": operator,
+                    "expected": expected,
+                    "passed": value == expected if operator == "==" else value <= expected,
+                }
+                for name, value, operator, expected in checks
+            ],
+        },
+    )
+    print(
+        "fp8 logit gaps",
+        case_name,
+        "max",
+        max(gaps),
+        "mean",
+        sum(gaps) / len(gaps),
+        description["text"],
+    )
+    assert native_answer, (actual["text"], case["expected_answer"])
+    assert description["token_ids"], description
+    assert max(gaps) <= case["max_logit_gap"], gaps
+    assert sum(gaps) / len(gaps) <= case["mean_logit_gap"], gaps

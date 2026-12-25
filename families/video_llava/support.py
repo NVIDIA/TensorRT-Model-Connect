@@ -11,5 +11,5 @@ describe = family_support(
     tasks=("images_text_to_text", "video_text_to_text", "image_video_text_to_text"),
     default_task="images_text_to_text",
     default_precision="bf16",
-    variants=(Variant(precision="bf16"),),
+    variants=(Variant(precision="bf16"), Variant(precision="bf16", quantization="fp8")),
 )
