@@ -9,7 +9,7 @@ def test_legacy_checkpoint_resolves_to_image_features():
     family, support = resolve_family(ModelMetadata({"model_type": "imagegpt"}, {}))
     assert family == "imagegpt"
     assert support.default_task == "image_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert (
         describe(
             ModelMetadata(
