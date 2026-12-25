@@ -12,6 +12,7 @@ from families.kandinsky22.model import build
     [
         {"precision": "bf16"},
         {"quantization": "fp8"},
+        {"precision": "fp16", "quantization": "nvfp4"},
         {"dynamic_kv_cache": True},
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},

@@ -21,8 +21,11 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("kandinsky22 builds one image on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("kandinsky22 builds unquantized fp16 or FP32")
+    quantization_mode = request.quantization or "none"
+    if quantization_mode not in ("none", "fp8") or request.fp32_layers:
+        raise NotImplementedError("kandinsky22 builds fp16 or FP32, optionally FP8 quantized")
+    if quantization_mode == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("kandinsky22 FP8 quantization builds with precision fp16")
     if (
         request.video_num_frames is not None
         or request.mtp_seq_len is not None
@@ -39,7 +42,7 @@ def build(request, writer):
         raise ValueError("kandinsky22 requires KandinskyV22Pipeline")
     import torch
     from diffusers import KandinskyV22Pipeline
-    from . import graph
+    from . import graph, quantization
 
     pipeline = KandinskyV22Pipeline.from_pretrained(
         directory, local_files_only=True, torch_dtype=torch.float32
@@ -54,6 +57,8 @@ def build(request, writer):
         raise NotImplementedError("kandinsky22 requires the published UNet and MoVQ geometry")
     schedules = graph.compile_schedules(pipeline.scheduler)
     dtype = torch.float16 if request.precision == "fp16" else torch.float32
+    # FP32 weights of the quantized convolutions, taken before the fp16 conversion.
+    quant = quantization.quant_context(pipeline.unet) if quantization_mode == "fp8" else None
     writer.set_header(family="kandinsky22", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="kandinsky22-") as temporary:
         root = Path(temporary)
@@ -66,6 +71,7 @@ def build(request, writer):
                 "prediction",
                 root / "denoiser",
                 bool(request.verbose),
+                quant=quant,
             ),
         )
         writer.add_bytes(

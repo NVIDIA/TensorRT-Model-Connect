@@ -6,7 +6,7 @@
 import numpy as np
 import pytest
 
-from families.kandinsky22 import graph
+from families.kandinsky22 import graph, quantization
 from tools.variant_coverage import covers_variant
 
 pytestmark = [pytest.mark.gpu, pytest.mark.trt]
@@ -72,7 +72,31 @@ def _run(plan, tensors, output, shape):
     return result.cpu().numpy()
 
 
-def _max_errors(precision, tmp_path):
+def _fp8_context(unet, inputs):
+    """FP8 context of the tiny UNet with max-calibrated scales of one denoiser call."""
+    import torch
+
+    weights = quantization.quantized_weights(unet)
+    modules = dict(unet.named_modules())
+    amax = {}
+    hooks = [
+        modules[name].register_forward_pre_hook(
+            lambda _module, args, name=name: amax.__setitem__(name, float(args[0].abs().max()))
+        )
+        for name in weights
+    ]
+    try:
+        with torch.inference_mode():
+            graph.DenoisingGraph(unet)(*inputs)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    return quantization.QuantContext(
+        weights, {name: value / quantization.FP8_E4M3_MAX for name, value in amax.items()}
+    )
+
+
+def _max_errors(precision, tmp_path, quantized=False):
     """Largest absolute UNet-prediction and image errors of the engines against PyTorch FP32."""
     import torch
 
@@ -88,13 +112,24 @@ def _max_errors(precision, tmp_path):
         with torch.inference_mode():
             expected_prediction = graph.DenoisingGraph(_tiny_unet())(sample, timestep, embedding)
             expected_image = graph.DecodeGraph(_tiny_movq())(latents)
+        unet = _tiny_unet()
+        quant = _fp8_context(unet, (sample, timestep, embedding)) if quantized else None
         denoiser = graph.export_plan(
-            graph.DenoisingGraph(_tiny_unet(), dtype),
+            graph.DenoisingGraph(unet, dtype),
             (sample, timestep, embedding),
             ("sample", "timestep", "embedding"),
             "prediction",
             tmp_path / "denoiser",
+            quant=quant,
         )
+        if quantized:
+            import tensorrt as trt
+
+            engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(denoiser)
+            information = engine.create_engine_inspector().get_engine_information(
+                trt.LayerInformationFormat.JSON
+            )
+            assert "FP8" in information
         decoder = graph.export_plan(
             graph.DecodeGraph(_tiny_movq(), dtype),
             (latents,),
@@ -128,3 +163,9 @@ def test_tiny_decoder_matches_diffusers_fp32(tmp_path):
 def test_tiny_decoder_matches_diffusers_fp16(tmp_path):
     prediction, image = _max_errors("fp16", tmp_path)
     assert prediction < 2e-2 and image < 1e-2
+
+
+@covers_variant(precision="fp16", quantization="fp8")
+def test_tiny_decoder_fp8_stays_close_to_diffusers(tmp_path):
+    prediction, image = _max_errors("fp16", tmp_path, quantized=True)
+    assert prediction < 0.15 and image < 1e-2
