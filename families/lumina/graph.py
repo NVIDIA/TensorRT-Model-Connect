@@ -21,12 +21,14 @@ COMPUTE_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
 class Graph:
     """One strongly typed network plus the host arrays its constants borrow."""
 
-    def __init__(self, network: trt.INetworkDefinition, precision: str) -> None:
+    def __init__(self, network: trt.INetworkDefinition, precision: str, quant=None) -> None:
         if precision not in COMPUTE_TYPES:
             raise ValueError(f"unsupported compute precision {precision!r}")
         self.network = network
         self.precision = precision
         self.dtype = COMPUTE_TYPES[precision]
+        # ``quantization.QuantContext`` of an FP8 denoiser build, else None.
+        self.quant = quant
         # TensorRT reads constant buffers during the build; they must stay alive.
         self._owners: list[np.ndarray] = []
 
@@ -282,6 +284,8 @@ class Graph:
     def project(self, tensor, weights, name, width, bias=False):
         matrix = weights.get(name + ".weight", (width, tensor.shape[-1]))
         offset = weights.get(name + ".bias", (width,)) if bias else None
+        if self.quant is not None and self.quant.quantized(name):
+            return self.quant.linear(self, tensor, matrix, offset, name)
         return self.linear(tensor, matrix, offset)
 
     def norm(self, tensor, weights, name, eps, *, rms=False, offset=False):

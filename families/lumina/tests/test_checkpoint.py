@@ -37,7 +37,7 @@ def test_configuration_preserves_checkpoint_metadata(tmp_path):
         {"tensor_parallel_size": 2},
         {"context_parallel_size": 2},
         {"max_batch_size": 2},
-        {"quantization": "fp8"},
+        {"quantization": "nvfp4"},
         {"precision": "fp16"},
         {"video_num_frames": 1},
     ],

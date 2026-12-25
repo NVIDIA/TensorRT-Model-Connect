@@ -20,6 +20,9 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "lumina"
 CASE = "lumina-next-sft-1024"
+FP8_CASE = "lumina-next-sft-1024-fp8"
+# The FP8 case quantizes the denoiser at build time (``quantization`` in its manifest).
+CASES = (CASE, FP8_CASE)
 TEST_ROOT = Path(__file__).parent
 ELSEWHERE = "lumina-other-family"
 
@@ -44,10 +47,12 @@ def pytest_generate_tests(metafunc):
         params = [
             pytest.param(CASE, marks=pytest.mark.skip(reason="select the Lumina-Next E2E case"))
         ]
-    elif models and not models.intersection({FAMILY, CASE}):
+    elif models and not models.intersection({FAMILY, *CASES}):
         params = []
-    elif CASE in cases or not cases:
-        params = [CASE]
+    elif not cases:
+        params = list(CASES)
+    elif cases.intersection(CASES):
+        params = [name for name in CASES if name in cases]
     elif models:
         raise pytest.UsageError("Lumina-Next selectors matched no case")
     else:
@@ -152,6 +157,7 @@ def _check_tokenizer(binary, tokenizer_dir, tmp_path, prompt):
 
 
 @covers_variant(precision="bf16")
+@covers_variant(precision="bf16", quantization="fp8")
 def test_e2e(case_name, tmp_path, request):
     _require_known_case(case_name, request)
 
@@ -185,6 +191,7 @@ def test_e2e(case_name, tmp_path, request):
             image_height=manifest["image_height"],
             image_width=manifest["image_width"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
 
@@ -246,7 +253,9 @@ def test_e2e(case_name, tmp_path, request):
     psnr = float(10 * np.log10(255**2 / max(mse, 1e-12)))
     # GB300 with TensorRT 11.5: three matched requests scored 35.78–38.33 dB.
     # CFG disabled, wrong caption and swapped rotary axes scored 3.57–12.60 dB.
-    min_psnr = 22.0
+    # FP8, TensorRT 11.5: 32.57 dB on B200 and 32.51 dB on B300; activation
+    # scales x0.1 and x0.3 scored 20.13 and 26.52 dB on B200.
+    min_psnr = 29.0 if case_name == FP8_CASE else 22.0
     record_evidence(
         "reference_comparison",
         {
