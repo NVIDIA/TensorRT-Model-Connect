@@ -1,11 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned InstructBLIP checkpoint -> TensorRT bundle -> native Task -> exact image-conditioned text."""
+"""Pinned InstructBLIP checkpoint -> TensorRT bundle -> native Task -> image-conditioned text.
+
+Unquantized bundles must reproduce the Transformers FP32 greedy tokens exactly.
+A quantized bundle (``quantization`` in its manifest) is checked against the
+FP32 model with the case's ``quantized_thresholds``: the FP32 model, forced
+through the native tokens, must rank each native token within
+``near_tie_logit_tolerance`` of its top logit, and the bundle's engines, run on
+the reference answer, must give a mean KL divergence and a lowest logit cosine
+within ``teacher_forced_kl_mean`` and ``teacher_forced_cosine_min``.
+"""
 
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 
 import pytest
@@ -123,6 +133,109 @@ def _check_tokenizers(root, consumer, tmp_path):
     assert actual == expected
 
 
+def _read_section(bundle, name):
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_logits(bundle, pixels, request, sequence):
+    """Decoder logits of the bundle's engines fed ``sequence``, with inputs laid out like the runtime."""
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    stream = torch.cuda.current_stream().cuda_stream
+    engines = []
+
+    def context(plan):
+        engines.append(runtime.deserialize_cuda_engine(_read_section(bundle, plan)))
+        outputs = {}
+        for index in range(engines[-1].num_io_tensors):
+            name = engines[-1].get_tensor_name(index)
+            if engines[-1].get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
+                outputs[name] = torch.empty(tuple(engines[-1].get_tensor_shape(name)), device="cuda")
+        return engines[-1].create_execution_context(), outputs
+
+    def bind(execution, tensors):
+        for name, tensor in tensors.items():
+            assert execution.set_tensor_address(name, tensor.data_ptr()), name
+
+    source, queries = config["source_capacity"], config["num_queries"]
+    text_ids, qformer_ids = request["text_ids"], request["qformer_ids"]
+    words = torch.full((source - queries,), config["pad_token_id"], dtype=torch.int32, device="cuda")
+    words[: len(text_ids)] = torch.tensor(text_ids, dtype=torch.int32)
+    source_mask = torch.zeros(source, device="cuda")
+    source_mask[: queries + len(text_ids)] = 1
+    instruction = torch.zeros(config["qformer_capacity"], dtype=torch.int32, device="cuda")
+    instruction[: len(qformer_ids)] = torch.tensor(qformer_ids, dtype=torch.int32)
+    instruction_mask = torch.zeros(config["qformer_capacity"], device="cuda")
+    instruction_mask[: len(qformer_ids)] = 1
+    encoder, encoded = context("encoder.plan")
+    bind(encoder, {"pixel_values": torch.from_numpy(pixels).float().cuda().contiguous(),
+                   "qformer_ids": instruction, "qformer_mask": instruction_mask, "text_ids": words,
+                   "source_mask": source_mask, **encoded})
+    assert encoder.execute_async_v3(stream)
+    decoder, stepped = context("decoder.plan")
+    shape = (config["decoder_capacity"], config["kv_width"])
+    past = {f"past_{kind}_{layer}": torch.zeros(shape, device="cuda")
+            for layer in range(config["num_layers"]) for kind in "kv"}
+    token, position = (torch.zeros(1, dtype=torch.int32, device="cuda") for _ in range(2))
+    bind(decoder, {**{name: value for name, value in encoded.items() if name.startswith("cross_")}, **past,
+                   "input_ids": token, "position": position, "source_mask": source_mask, **stepped})
+    logits = []
+    for index, value in enumerate(sequence):
+        token.fill_(value)
+        position.fill_(index)
+        assert decoder.execute_async_v3(stream)
+        logits.append(stepped["logits"].reshape(-1).clone())
+        for name, tensor in past.items():
+            tensor.copy_(stepped["present" + name[4:]])
+    torch.cuda.synchronize()
+    return torch.stack(logits)
+
+
+def _quantized_checks(root, bundle, images, prompts, pixels, actual, expected, thresholds):
+    """Near-tie gaps of the native tokens and teacher-forced engine metrics, against FP32."""
+    import torch
+    from transformers import AutoProcessor, InstructBlipForConditionalGeneration
+
+    processor = AutoProcessor.from_pretrained(root, trust_remote_code=False, use_fast=False)
+    model = InstructBlipForConditionalGeneration.from_pretrained(root, torch_dtype=torch.float32,
+        attn_implementation="eager", trust_remote_code=False).cuda().eval()
+    start = model.config.text_config.decoder_start_token_id
+    gaps, kls, cosines = [], [], []
+    for image, prompt, image_pixels, native, reference in zip(images, prompts, pixels, actual, expected):
+        inputs = processor(images=image, text=prompt, return_tensors="pt").to("cuda")
+
+        def logits(tokens):
+            ids = torch.tensor([[start, *tokens]], device="cuda")
+            with torch.inference_mode():
+                return model(**inputs, decoder_input_ids=ids).logits[0, : len(tokens)].float()
+
+        forced = logits(native["token_ids"])
+        chosen = forced[torch.arange(len(native["token_ids"])), torch.tensor(native["token_ids"])]
+        gaps.extend((forced.max(-1).values - chosen).tolist())
+        expected_logits = logits(reference["token_ids"])
+        engine = _engine_logits(bundle, image_pixels, reference, [start, *reference["token_ids"][:-1]])
+        assert torch.isfinite(engine).all(), "quantized engine logits are nonfinite"
+        log_expected = torch.log_softmax(expected_logits.double(), -1)
+        log_actual = torch.log_softmax(engine.double(), -1)
+        kls.extend((log_expected.exp() * (log_expected - log_actual)).sum(-1).tolist())
+        cosines.extend(torch.nn.functional.cosine_similarity(engine, expected_logits, dim=-1).tolist())
+    kl = sum(kls) / len(kls)
+    return [
+        ("largest_gap", max(gaps), "<=", thresholds["near_tie_logit_tolerance"]),
+        ("teacher_forced_kl_mean", kl, "<=", thresholds["teacher_forced_kl_mean"]),
+        ("teacher_forced_cosine_min", min(cosines), ">=", thresholds["teacher_forced_cosine_min"]),
+    ]
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     manifest, case = CASES[case_name]
     import numpy as np
@@ -171,8 +284,26 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
     record_evidence("native", actual)
+    quantized = manifest.get("quantization") not in (None, "none")
+    if quantized:
+        thresholds = case["quantized_thresholds"]
+        record_evidence("thresholds", thresholds)
+        with evidence_stage("compare"):
+            checks = _quantized_checks(root, bundle, images, prompts, pixels, actual, expected, thresholds)
+        results = [{"name": name, "actual": value, "operator": operator, "expected": bound,
+                    "passed": value <= bound if operator == "<=" else value >= bound}
+                   for name, value, operator, bound in checks]
+        record_evidence("comparison", results)
+        print(f"METRIC {case_name}: {[item['text'] for item in actual]} {results}")
     with evidence_stage("compare"):
-        assert actual == expected
+        if quantized:
+            assert all(result["passed"] for result in results), results
+            for native, reference in zip(actual, expected):
+                assert native["text"].strip()
+                assert {key: native[key] for key in ("text_ids", "qformer_ids")} == {
+                    key: reference[key] for key in ("text_ids", "qformer_ids")}
+        else:
+            assert actual == expected
         assert actual[0] == actual[-1]
         for index, expected_pixels in enumerate(pixels):
             native_pixels = np.fromfile(str(prefix) + f"{index}.pixels", dtype=np.float32).reshape(expected_pixels.shape)

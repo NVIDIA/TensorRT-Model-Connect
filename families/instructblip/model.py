@@ -45,8 +45,8 @@ class Graph:
     block are 16-bit; the residual stream, norms, attention scores, masks and softmax
     stay fp32, and the engine inputs and outputs stay fp32."""
 
-    def __init__(self, network, config, weights, precision="fp32"):
-        self.n, self.c, self.w = network, config, weights
+    def __init__(self, network, config, weights, precision="fp32", quant=None):
+        self.n, self.c, self.w, self.quant = network, config, weights, quant
         self.constants, self.cached = [], {}
         self.parts = PRECISIONS[precision]
         self.use("fp32")
@@ -107,9 +107,16 @@ class Graph:
         return self.binary(x, self.cast(y, x.dtype))
 
     def linear(self, x, name):
-        """``x @ W^T + b`` in the work precision; returns the work precision."""
-        result = self.n.add_matrix_multiply(self.cast(x, self.work), trt.MatrixOperation.NONE,
-                    self.weight(name + ".weight"), trt.MatrixOperation.TRANSPOSE).get_output(0)
+        """``x @ W^T + b`` in the work precision; returns the work precision.
+
+        A projection the quantization context has a scale for runs as an FP8 GEMM.
+        """
+        matmul = None if self.quant is None else self.quant.matmul(name, self.w[name + ".weight"], self.work)
+        if matmul is not None:
+            result = matmul(self.n, x)
+        else:
+            result = self.n.add_matrix_multiply(self.cast(x, self.work), trt.MatrixOperation.NONE,
+                        self.weight(name + ".weight"), trt.MatrixOperation.TRANSPOSE).get_output(0)
         if name + ".bias" in self.w:
             result = self.binary(result, self.reshape(self.weight(name + ".bias"), (1, -1)))
         return result
@@ -331,14 +338,16 @@ class Graph:
 
 
 def compile_engine(config, weights, source_capacity, qformer_capacity, decoder_capacity,
-                   mode, verbose=False, debug=False, precision="fp32"):
+                   mode, verbose=False, debug=False, precision="fp32", quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, precision)
+    if quant is not None:
+        quant.configure(options)
+    graph = Graph(network, config, weights, precision, quant)
     if mode == "encoder":
         graph.encoder(source_capacity, qformer_capacity, debug)
     elif mode == "decoder":
@@ -501,8 +510,11 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"instructblip does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("instructblip does not support quantization")
+    quantization = str(request.quantization or "none").lower()
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError("instructblip quantization must be none or fp8")
+    if quantization == "fp8" and precision != "bf16":
+        raise NotImplementedError("instructblip FP8 requires the bf16 precision")
     root = Path(request.model_dir)
     config = resolve_config(json.loads((root / "config.json").read_text()))
     image_size = config["vision_config"]["image_size"]
@@ -519,10 +531,16 @@ def build(request, writer):
         raise ValueError("instructblip prompt capacities do not match the checkpoint geometry")
     text_tokenizer, qformer_tokenizer = tokenizer_bytes(root)
     weights = load_weights(root, config)
+    quant = None
+    if quantization == "fp8":
+        from .quantization import language_quantization
+
+        quant = language_quantization(config, weights, quantization)
     writer.set_header(family="instructblip", task=request.task, backend=request.backend)
     for mode in ("encoder", "decoder"):
         writer.add_bytes(mode + ".plan", compile_engine(config, weights, source_capacity, qformer_capacity,
-                                                        capacity, mode, request.verbose, precision=precision))
+                                                        capacity, mode, request.verbose, precision=precision,
+                                                        quant=quant))
     writer.add_bytes("tokenizer.json", text_tokenizer)
     writer.add_bytes("qformer_tokenizer.json", qformer_tokenizer)
     text = config["text_config"]
