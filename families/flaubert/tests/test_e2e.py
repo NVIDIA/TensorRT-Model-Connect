@@ -19,7 +19,7 @@ from tools.e2e_evidence import record_evidence
 from tools.variant_coverage import covers_variant
 
 FAMILY = "flaubert"
-# Every manifest pins the same checkpoint; they differ in build precision and
+# Every manifest pins the same checkpoint; they differ in build precision, quantization and
 # tolerance. The fp32 manifest keeps the default bounds below.
 MANIFESTS = {
     path.name: json.loads(path.read_text(encoding="utf-8"))
@@ -114,6 +114,7 @@ def artifacts(tmp_path_factory):
                 precision=manifest["precision"],
                 max_sequence_length=manifest["max_sequence_length"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             ))
             bundles[manifest["name"]] = path
         return bundles[manifest["name"]]
@@ -148,6 +149,13 @@ def test_e2e(case_name, request, tmp_path):
 @pytest.mark.trt
 @covers_variant(precision="fp16")
 def test_fp16_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@covers_variant(precision="fp16", quantization="fp8")
+def test_fp8_e2e(case_name, request, tmp_path):
     _check_case(case_name, request, tmp_path)
 
 
