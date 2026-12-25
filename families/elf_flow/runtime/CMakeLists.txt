@@ -4,6 +4,7 @@
 add_library(trtmc_model_elf_flow SHARED
   unigram_tokenizer.cpp
   pipeline.cpp
+  task_sdk.cpp
   plugin.cpp
   plugin_helpers.cpp
   sampling_kernels.cu
@@ -41,6 +42,19 @@ install(TARGETS trtmc_model_elf_flow
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_elf_flow_numeric ../tests/cpp/numeric_consumer.cpp)
+  target_link_libraries(test_elf_flow_numeric PRIVATE trtmc_runtime trtmc_c)
+  target_compile_options(test_elf_flow_numeric PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  set_target_properties(test_elf_flow_numeric PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+  add_executable(test_elf_flow_sdk
+    ../tests/cpp/sdk_consumer.c
+    ../tests/cpp/sdk_consumer.cpp
+  )
+  target_link_libraries(test_elf_flow_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  target_compile_options(test_elf_flow_sdk PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  set_target_properties(test_elf_flow_sdk PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
   add_executable(test_elf_flow_runtime_config
     ${PROJECT_SOURCE_DIR}/families/elf_flow/tests/cpp/test_elf_flow_runtime_config.cpp
   )
@@ -64,5 +78,7 @@ if(TRTMC_BUILD_TESTS)
   )
   target_link_libraries(test_elf_flow_pipeline PRIVATE trtmc_model_elf_flow)
   target_compile_options(test_elf_flow_pipeline PRIVATE -Wall -Wextra -Wpedantic)
+  add_dependencies(test_elf_flow_pipeline test_elf_flow_sdk test_elf_flow_numeric)
   add_test(NAME test_elf_flow_pipeline COMMAND test_elf_flow_pipeline)
+  set_tests_properties(elf_flow_runtime_config test_elf_flow_pipeline PROPERTIES LABELS "cpu")
 endif()
