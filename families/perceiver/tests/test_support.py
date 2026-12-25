@@ -12,7 +12,8 @@ def test_language_checkpoint_resolves_to_masked_scores_only():
     family, support = resolve_family(metadata)
     assert family == "perceiver"
     assert support.default_task == "masked_text_to_token_scores"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert [variant.precision for variant in support.variants] == ["fp16", "fp32"]
     assert (
         describe(
             ModelMetadata(
