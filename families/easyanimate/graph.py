@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Penultimate Qwen2-VL features, full video denoising and Magvit decoding."""
+"""Penultimate Qwen2-VL features, full video denoising and Magvit decoding.
+
+Each graph computes in the type of its module parameters (BF16 or FP32) and reads and
+writes FP32 tensors, so the runtime does not depend on the build precision. In BF16
+the normalization statistics and the rotary embedding run in FP32 and are cast back,
+as in the Diffusers and Transformers BF16 models.
+"""
 
 from pathlib import Path
 import torch
@@ -16,22 +22,27 @@ class TextGraph(torch.nn.Module):
         self.register_buffer("causal", positions[None, :] <= positions[:, None])
 
     def forward(self, input_ids, attention_mask):
+        dtype = self.model.dtype
         allowed = self.causal[None, None] & attention_mask[:, None, None, :].bool()
-        mask = torch.where(allowed, 0.0, torch.finfo(torch.float32).min)
+        mask = torch.where(allowed, 0.0, torch.finfo(dtype).min).to(dtype)
         # The public non-generating Qwen2-VL forward uses sequential positions
         # for padding too; EasyAnimate retains all penultimate-layer rows.
-        return self.model(
-            input_ids=input_ids.to(torch.int64),
-            attention_mask=mask,
-            position_ids=self.positions,
-            use_cache=False,
-            output_hidden_states=True,
-            return_dict=True,
-        ).hidden_states[-2]
+        return (
+            self.model(
+                input_ids=input_ids.to(torch.int64),
+                attention_mask=mask,
+                position_ids=self.positions,
+                use_cache=False,
+                output_hidden_states=True,
+                return_dict=True,
+            )
+            .hidden_states[-2]
+            .float()
+        )
 
 
 class RootMeanSquareNorm(torch.nn.Module):
-    """Explicit FP32 RMS math, including affine-free attention norms."""
+    """Explicit FP32 RMS math, including affine-free attention norms; the result keeps the input type."""
 
     def __init__(self, original):
         super().__init__()
@@ -39,7 +50,9 @@ class RootMeanSquareNorm(torch.nn.Module):
         self.epsilon = original.eps if original.eps is not None else torch.finfo(torch.float32).eps
 
     def forward(self, hidden):
-        normalized = hidden * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + self.epsilon)
+        values = hidden.float()
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + self.epsilon)
+        normalized = normalized.to(hidden.dtype)
         return normalized if self.weight is None else normalized * self.weight
 
 
@@ -70,14 +83,19 @@ class DenoisingGraph(torch.nn.Module):
         model.rope_embedding = FixedRotary(model.rope_embedding)
 
     def forward(self, sample, conditioning, timestep):
+        dtype = self.model.dtype
         # The published pipeline passes all 256 text rows without a denoiser mask.
-        return self.model(sample, timestep, encoder_hidden_states=conditioning, return_dict=False)[
-            0
-        ]
+        prediction = self.model(
+            sample.to(dtype),
+            timestep,
+            encoder_hidden_states=conditioning.to(dtype),
+            return_dict=False,
+        )[0]
+        return prediction.float()
 
 
 class GroupNorm(torch.nn.Module):
-    """Export the decoder's FP32 group mean and variance explicitly."""
+    """Export the decoder's group mean and variance explicitly in FP32; the result keeps the input type."""
 
     def __init__(self, original):
         super().__init__()
@@ -87,14 +105,19 @@ class GroupNorm(torch.nn.Module):
         self.bias = original.bias
 
     def forward(self, hidden):
+        dtype = hidden.dtype
+        hidden = hidden.float()
         groups = hidden.reshape(hidden.shape[0], self.num_groups, -1)
         centered = groups - groups.mean(-1, keepdim=True)
         normalized = centered * torch.rsqrt(centered.square().mean(-1, keepdim=True) + self.epsilon)
         normalized = normalized.reshape(hidden.shape)
         if self.weight is None:
-            return normalized
+            return normalized.to(dtype)
         affine_shape = (1, -1, *((1,) * (hidden.ndim - 2)))
-        return normalized * self.weight.view(affine_shape) + self.bias.view(affine_shape)
+        return (
+            normalized * self.weight.float().view(affine_shape)
+            + self.bias.float().view(affine_shape)
+        ).to(dtype)
 
 
 def lower_group_norms(module):
@@ -113,7 +136,8 @@ class DecodeGraph(torch.nn.Module):
         lower_group_norms(model)
 
     def forward(self, latents):
-        video = self.model.decode(latents / self.scale, return_dict=False)[0]
+        latents = (latents / self.scale).to(self.model.dtype)
+        video = self.model.decode(latents, return_dict=False)[0].float()
         return (video / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 4, 1)
 
 

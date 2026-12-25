@@ -14,10 +14,19 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence, record_reference_comparison
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/easyanimate-v51-12b-fp32.json").read_text())
+MANIFESTS = {
+    path.stem: json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))
+}
+CASES = {
+    case["name"]: (name, case)
+    for name, manifest in MANIFESTS.items()
+    for case in manifest["testcases"]
+}
+# FP32 parity bounds; a case may set its own (reduced-precision builds).
+THRESHOLDS = {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     models = {
         value.strip()
         for raw in config.getoption("--e2e-model") or []
@@ -39,7 +48,7 @@ def selected(config, case):
         )
     if not models and not cases:
         return os.environ.get("TRTMC_E2E") == "1"
-    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"], case["name"]})) and (
+    return (not models or bool(models & {manifest["family"], manifest["name"], case["name"]})) and (
         not cases or case["name"] in cases
     )
 
@@ -71,28 +80,42 @@ def checkpoint():
         return Path(explicit)
     from huggingface_hub import snapshot_download
 
+    manifest = next(iter(MANIFESTS.values()))
     return Path(
         snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("easyanimate") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    """Build each manifest's bundle once, when its first case runs; keep one at a time."""
+    built = {}
+
+    def get(name):
+        if name not in built:
+            for previous in built.values():
+                previous.unlink(missing_ok=True)
+            built.clear()
+            manifest = MANIFESTS[name]
+            target = tmp_path_factory.mktemp("easyanimate") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        quantization=manifest.get("quantization"),
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[name] = target
+        return built[name]
+
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -107,21 +130,22 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest_name, case = CASES[case_name]
+    manifest = MANIFESTS[manifest_name]
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest_name)
     pipeline = request.getfixturevalue("reference")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(directory),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
         },
     )
     noise = initial_noise(case["seed"])
@@ -132,13 +156,16 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     source.write_text(json.dumps(data))
     record_evidence("inputs", {"request": source})
     thresholds = record_evidence(
-        "thresholds", {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
+        "thresholds", {key: case.get(key, value) for key, value in THRESHOLDS.items()}
     )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_easyanimate_sdk_cpp"),
+                str(
+                    Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
+                    / "test_easyanimate_sdk_cpp"
+                ),
                 str(target),
                 str(runtime),
                 str(source),

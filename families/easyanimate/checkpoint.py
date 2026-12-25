@@ -37,8 +37,10 @@ def convert_state_dict(state):
     return converted
 
 
-def load_transformer(directory):
+def load_transformer(directory, dtype=None):
     import torch
+
+    dtype = dtype or torch.float32
     from accelerate import init_empty_weights
     from diffusers import EasyAnimateTransformer3DModel
     from safetensors.torch import load_file
@@ -57,6 +59,6 @@ def load_transformer(directory):
     if any(expected[key].shape != value.shape for key, value in state.items()):
         raise ValueError("easyanimate checkpoint parameter shape does not match its configuration")
     model.load_state_dict(
-        {key: value.to(torch.float32) for key, value in state.items()}, strict=True, assign=True
+        {key: value.to(dtype) for key, value in state.items()}, strict=True, assign=True
     )
     return model.eval()

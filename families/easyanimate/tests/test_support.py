@@ -9,6 +9,11 @@ def test_text_conditioned_images_have_a_meaningful_default():
     support = describe(ModelMetadata(config={}, model_index={"_class_name": "EasyAnimatePipeline"}))
     assert support.tasks == ("text_to_video",)
     assert support.default_task == "text_to_video"
+    assert support.default_precision == "bf16"
+    assert [(variant.precision, variant.quantization) for variant in support.variants] == [
+        ("bf16", None),
+        ("fp32", None),
+    ]
 
 
 def test_other_image_pipelines_are_not_claimed():
