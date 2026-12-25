@@ -110,6 +110,11 @@ def _reference(model, case, latents_path, shape, precision):
         torch.cuda.empty_cache()
 
 
+def _psnr(actual, expected):
+    mse = float(np.mean(np.square(actual.astype(np.float64) - expected.astype(np.float64))))
+    return 99.0 if mse == 0.0 else 10.0 * math.log10(255.0**2 / mse)
+
+
 @pytest.mark.gpu
 def test_checkpoint_e2e(case_name, tmp_path):
     from huggingface_hub import snapshot_download
@@ -127,11 +132,16 @@ def test_checkpoint_e2e(case_name, tmp_path):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", str(runtime)))
     bundle = tmp_path / manifest["bundle"]
-    build(BuildRequest(
-        model_dir=model, output_path=bundle, family=FAMILY, task=manifest["task"],
-        precision=manifest["precision"], image_height=height, image_width=width,
-        tensor_parallel_size=manifest["tensor_parallel_size"],
-    ))
+    quantization = manifest.get("quantization")
+
+    def build_bundle(path, quantization):
+        build(BuildRequest(
+            model_dir=model, output_path=path, family=FAMILY, task=manifest["task"],
+            precision=manifest["precision"], image_height=height, image_width=width,
+            tensor_parallel_size=manifest["tensor_parallel_size"], quantization=quantization,
+        ))
+
+    build_bundle(bundle, quantization)
 
     shape = (1, 4, height // 8, width // 8)
     latents_path = tmp_path / "latents.f32"
@@ -141,43 +151,63 @@ def test_checkpoint_e2e(case_name, tmp_path):
         "height": height, "width": width,
     })
     native_path, reference_path = tmp_path / "native.png", tmp_path / "reference.png"
-    command = [
-        str(binary), "generate-image", str(bundle), "--runtime-root", str(runtime),
-        "--prompt", case["prompt"], "--output", str(native_path), "--initial-latents-raw", str(latents_path),
-        "--set", f"negative_prompt={case['negative_prompt']}",
-        "--set", f"num_steps={case['num_inference_steps']}",
-        "--set", f"guidance_scale={case['guidance_scale']}",
-    ]
-    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=1800)
-    assert result.returncode == 0, result.stderr
-    with Image.open(native_path) as native_file:
-        native = np.asarray(native_file.convert("RGB"))
+
+    def generate(path, output):
+        command = [
+            str(binary), "generate-image", str(path), "--runtime-root", str(runtime),
+            "--prompt", case["prompt"], "--output", str(output), "--initial-latents-raw", str(latents_path),
+            "--set", f"negative_prompt={case['negative_prompt']}",
+            "--set", f"num_steps={case['num_inference_steps']}",
+            "--set", f"guidance_scale={case['guidance_scale']}",
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=1800)
+        assert result.returncode == 0, result.stderr
+        with Image.open(output) as image_file:
+            return np.asarray(image_file.convert("RGB"))
+
+    native = generate(bundle, native_path)
     record_evidence("native", {"image": native_path})
+    unquantized_psnr = None
+    if quantization is not None:
+        # The quantization error alone: the same replay through the unquantized build on this GPU.
+        baseline, baseline_path = tmp_path / "unquantized.bundle", tmp_path / "unquantized.png"
+        build_bundle(baseline, None)
+        unquantized_psnr = _psnr(native, generate(baseline, baseline_path))
+        baseline.unlink()
+        record_evidence("unquantized", {"image": baseline_path})
     reference = _reference(model, case, latents_path, shape, manifest["precision"])
     Image.fromarray(reference).save(reference_path)
     record_evidence("reference", {"image": reference_path})
     assert native.shape == reference.shape == (height, width, 3)
 
-    threshold = json.loads((ROOT / "thresholds" / f"{case_name}.json").read_text(encoding="utf-8"))
-    minimum = threshold["threshold_overrides"]["min_psnr_db"]
+    limits = json.loads((ROOT / "thresholds" / f"{case_name}.json").read_text(encoding="utf-8"))["threshold_overrides"]
+    minimum = limits["min_psnr_db"]
     # Compare every RGB channel across the complete 768 x 768 image.
-    mse = float(np.mean(np.square(native.astype(np.float64) - reference)))
-    psnr = 99.0 if mse == 0.0 else 10.0 * math.log10(255.0**2 / mse)
+    psnr = _psnr(native, reference)
+    checks = [("psnr", "RGB PSNR (dB)", psnr, minimum, "independent_reference")]
+    if unquantized_psnr is not None:
+        checks.append((
+            "unquantized_psnr", f"RGB PSNR against the unquantized {manifest['precision']} build on this GPU (dB)",
+            unquantized_psnr, limits["min_unquantized_psnr_db"], "contract",
+        ))
+    label = f"AuraFlow v0.3 text-to-image ({manifest['precision']}"
+    label += f", {quantization})" if quantization else ")"
     record_evidence("reference_comparison", {
-        "label": f"AuraFlow v0.3 text-to-image ({manifest['precision']})",
+        "label": label,
         "scope": "independent_reference",
         "enforced": True,
         "native": native_path,
         "reference": reference_path,
-        "checks": [{
-            "name": "psnr", "label": "RGB PSNR (dB)", "scope": "independent_reference",
-            "actual": psnr, "operator": ">=", "expected": minimum, "passed": psnr >= minimum,
-        }],
+        "checks": [
+            {"name": name, "label": text, "scope": scope,
+             "actual": actual, "operator": ">=", "expected": expected, "passed": actual >= expected}
+            for name, text, actual, expected, scope in checks
+        ],
     })
-    assert psnr >= minimum, f"native vs Diffusers PSNR {psnr:.3f} dB is below {minimum:.1f} dB"
+    for _, text, actual, expected, _ in checks:
+        assert actual >= expected, f"{text}: {actual:.3f} is below {expected:.1f}"
 
-    swapped_mse = float(np.mean(np.square(native[..., ::-1].astype(np.float64) - reference)))
-    swapped_psnr = 99.0 if swapped_mse == 0.0 else 10.0 * math.log10(255.0**2 / swapped_mse)
+    swapped_psnr = _psnr(native[..., ::-1], reference)
     record_evidence("negative_control", {
         "name": "RGB channel swap",
         "rgb_samples": native.size,

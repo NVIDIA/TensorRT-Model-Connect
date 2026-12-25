@@ -16,13 +16,23 @@ COMPUTE_TYPES = {
 
 
 class Graph:
-    def __init__(self, net: trt.INetworkDefinition, precision: str = "fp32") -> None:
+    def __init__(
+        self,
+        net: trt.INetworkDefinition,
+        precision: str = "fp32",
+        fp8_scales: dict[str, float] | None = None,
+    ) -> None:
         if precision not in COMPUTE_TYPES:
             raise ValueError(f"unsupported AuraFlow compute precision {precision!r}")
         self.net = net
         self.precision = precision
         self.dtype = COMPUTE_TYPES[precision]
         self.weights: list[np.ndarray] = []
+        # Projection name -> static activation scale of each projection that runs quantized.
+        self.fp8_scales = dict(fp8_scales or {})
+        if self.fp8_scales and self.dtype != trt.bfloat16:
+            raise ValueError("AuraFlow quantization needs a BF16 graph")
+        self.quantized_used: set[str] = set()
 
     def constant(self, value, dtype: trt.DataType | None = None) -> trt.ITensor:
         target = self.dtype if dtype is None else dtype
@@ -117,10 +127,16 @@ class Graph:
         bias: np.ndarray | None = None,
         *,
         dtype: trt.DataType | None = None,
+        name: str | None = None,
     ) -> trt.ITensor:
         out_width, in_width = weight.shape
         if x.shape[-1] != in_width:
             raise ValueError(f"linear input width {x.shape[-1]} differs from weight width {in_width}")
+        if name is not None and name in self.fp8_scales:
+            if bias is not None or dtype is not None:
+                raise ValueError(f"quantized AuraFlow projection {name} must be a BF16 projection without bias")
+            self.quantized_used.add(name)
+            return self._fp8_linear(self.cast(x, trt.bfloat16), weight, self.fp8_scales[name])
         target = self.dtype if dtype is None else dtype
         x_in = self.cast(x, target)
         rank = len(x_in.shape)
@@ -131,6 +147,25 @@ class Graph:
         if bias is None:
             return product
         return self.add(product, self.constant(bias.reshape((1,) * (rank - 1) + (out_width,)), target))
+
+    def _bf16_scalar(self, value: float) -> trt.ITensor:
+        return self.constant(np.array(value, dtype=np.float32), trt.bfloat16)
+
+    def _fp8_linear(self, x: trt.ITensor, weight: np.ndarray, input_scale: float) -> trt.ITensor:
+        from .quantization import quantize_fp8_weight
+
+        quantized, weight_scale = quantize_fp8_weight(weight)
+        rank = len(x.shape)
+        stored = np.ascontiguousarray(quantized.reshape((1,) * (rank - 2) + weight.shape)).view(np.uint8)
+        self.weights.append(stored)
+        matrix = self.net.add_constant(stored.shape, trt.Weights(trt.fp8, stored.ctypes.data, stored.size)).get_output(0)
+        matrix = self.net.add_dequantize(matrix, self._bf16_scalar(weight_scale), trt.bfloat16).get_output(0)
+        scale = self._bf16_scalar(input_scale)
+        activation = self.net.add_quantize(x, scale, trt.fp8).get_output(0)
+        activation = self.net.add_dequantize(activation, scale, trt.bfloat16).get_output(0)
+        return self.net.add_matrix_multiply(
+            activation, trt.MatrixOperation.NONE, matrix, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
 
     def attention(
         self,
