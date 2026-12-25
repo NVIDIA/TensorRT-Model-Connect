@@ -4,7 +4,7 @@
 """Compare recurrent hidden states and logits under bidirectional and causal masks."""
 
 
-def check_math():
+def check_math(precision="fp32"):
     import numpy as np
     import tensorrt as trt
     import torch
@@ -22,7 +22,9 @@ def check_math():
         reference.model.z_L_init.copy_(torch.linspace(-0.02, 0.03, 16))
     weights = {name: value.numpy() for name, value in reference.state_dict().items()}
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
-    engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, 8))
+    engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, 8, precision=precision))
+    # fp16 rounds the projections and the attention; the FP32 build must match the reference closely.
+    tolerance = 5e-5 if precision == "fp32" else 1e-2
     assert engine is not None
     context = engine.create_execution_context()
     reference.cuda()
@@ -47,8 +49,8 @@ def check_math():
             expected = reference.model(input_ids=ids[:length].long()[None], attention_mask=torch.ones(1, length, device="cuda"),
                 token_type_ids=torch.tensor([[1] * prefix + [0] * (length - prefix)], device="cuda"), use_cache=False).last_hidden_state
             logits = reference.lm_head(expected[:, -1])
-        torch.testing.assert_close(outputs["hidden_states"][:length], expected[0], atol=5e-5, rtol=5e-5)
-        torch.testing.assert_close(outputs["logits"], logits, atol=5e-5, rtol=5e-5)
+        torch.testing.assert_close(outputs["hidden_states"][:length], expected[0], atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(outputs["logits"], logits, atol=tolerance, rtol=tolerance)
         observed.append(outputs["logits"].clone())
     assert not torch.equal(observed[1], observed[2]), "prefix visibility must change the recurrent result"
     torch.testing.assert_close(observed[0], observed[3], atol=0, rtol=0)

@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""HRM-Text's H/L recurrence, parameterless RMS norms, gated attention, and PrefixLM mask."""
+"""HRM-Text's H/L recurrence, parameterless RMS norms, gated attention, and PrefixLM mask.
+
+The projections, the attention, the gates, the SwiGLU product, the embedding table and the LM head run in the
+build precision (fp16 by default, or FP32). The recurrent H/L states, the residual sums, the RMS norms, RoPE and
+every engine input and output stay FP32 in every precision.
+"""
 
 import json
 from pathlib import Path
@@ -11,6 +16,7 @@ import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
 
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 def geometry(config):
     if config.get("model_type") != "hrm_text":
@@ -82,8 +88,9 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    def __init__(self, network, config, weights, capacity, precision="fp32"):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
+        self.dtype, self.np_dtype = PRECISIONS[precision]
         self.layers = geometry(config)
         self.constants, self.weight_tensors = [], {}
 
@@ -92,11 +99,14 @@ class Graph:
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
 
-    def weight(self, name, transpose=False):
-        key = name, transpose
+    def weight(self, name, transpose=False, dtype=np.float32):
+        key = name, transpose, dtype
         if key not in self.weight_tensors:
-            self.weight_tensors[key] = self.constant(self.w[name].T if transpose else self.w[name])
+            self.weight_tensors[key] = self.constant(self.w[name].T if transpose else self.w[name], dtype)
         return self.weight_tensors[key]
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -109,10 +119,13 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        return self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE, self.weight(name + ".weight", True),
+        """``x @ weight.T`` in the build precision."""
+        return self.n.add_matrix_multiply(self.cast(x, self.dtype), trt.MatrixOperation.NONE,
+                                          self.weight(name + ".weight", True, self.np_dtype),
                                           trt.MatrixOperation.NONE).get_output(0)
 
     def norm(self, x):
+        x = self.cast(x, trt.float32)
         variance = self.n.add_reduce(self.binary(x, x, trt.ElementWiseOperation.PROD),
                                      trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
         variance = self.binary(variance, self.constant([[self.c["rms_norm_eps"]]]))
@@ -122,14 +135,14 @@ class Graph:
 
     def rotate(self, x, cos, sin):
         length, heads, dim = self.capacity, self.c["num_attention_heads"], self.c["head_dim"]
-        x = self.reshape(x, (length, heads, dim))
+        x = self.reshape(self.cast(x, trt.float32), (length, heads, dim))
         first = self.n.add_slice(x, (0, 0, 0), (length, heads, dim // 2), (1, 1, 1)).get_output(0)
         second = self.n.add_slice(x, (0, 0, dim // 2), (length, heads, dim // 2), (1, 1, 1)).get_output(0)
         rotated = self.n.add_concatenation([self.n.add_unary(second, trt.UnaryOperation.NEG).get_output(0), first])
         rotated.axis = 2
         x = self.binary(self.binary(x, cos, trt.ElementWiseOperation.PROD),
                         self.binary(rotated.get_output(0), sin, trt.ElementWiseOperation.PROD))
-        return self.reshape(x, (length, heads, dim), (1, 0, 2))
+        return self.cast(self.reshape(x, (length, heads, dim), (1, 0, 2)), self.dtype)
 
     def stack(self, x, prefix, mask, cos, sin):
         length, width = self.capacity, self.c["hidden_size"]
@@ -142,7 +155,7 @@ class Graph:
             value = self.reshape(self.linear(normal, name + ".self_attn.v_proj"), (length, heads, dim), (1, 0, 2))
             scores = self.n.add_matrix_multiply(query, trt.MatrixOperation.NONE, key,
                                                 trt.MatrixOperation.TRANSPOSE).get_output(0)
-            scores = self.binary(scores, self.constant([[[dim ** -0.5]]]), trt.ElementWiseOperation.PROD)
+            scores = self.binary(scores, self.constant([[[dim ** -0.5]]], self.np_dtype), trt.ElementWiseOperation.PROD)
             probabilities = self.n.add_softmax(self.binary(scores, mask))
             probabilities.axes = 1 << 2
             context = self.n.add_matrix_multiply(probabilities.get_output(0), trt.MatrixOperation.NONE, value,
@@ -152,21 +165,24 @@ class Graph:
             gate = self.n.add_activation(self.linear(normal, name + ".self_attn.gate_proj"),
                                          trt.ActivationType.SIGMOID).get_output(0)
             context = self.binary(merged.get_output(0), gate, trt.ElementWiseOperation.PROD)
-            x = self.binary(x, self.linear(context, name + ".self_attn.o_proj"))
+            x = self.binary(x, self.cast(self.linear(context, name + ".self_attn.o_proj"), trt.float32))
             normal = self.norm(x)
             gate = self.linear(normal, name + ".mlp.gate_proj")
             gate = self.binary(gate, self.n.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0),
                                trt.ElementWiseOperation.PROD)
             up = self.linear(normal, name + ".mlp.up_proj")
-            x = self.binary(x, self.linear(self.binary(gate, up, trt.ElementWiseOperation.PROD), name + ".mlp.down_proj"))
+            down = self.linear(self.binary(gate, up, trt.ElementWiseOperation.PROD), name + ".mlp.down_proj")
+            x = self.binary(x, self.cast(down, trt.float32))
         return self.norm(x)
 
     def build(self):
         length, width, dim = self.capacity, self.c["hidden_size"], self.c["head_dim"]
         ids = self.n.add_input("input_ids", trt.int32, (length,))
         mask = self.n.add_input("attention_mask", trt.float32, (1, length, length))
+        attention_mask = self.cast(mask, self.dtype)
         last = self.n.add_input("last_position", trt.int32, (1,))
-        high = self.n.add_gather(self.weight("model.embed_tokens.weight"), ids, 0).get_output(0)
+        high = self.cast(self.n.add_gather(self.weight("model.embed_tokens.weight", dtype=self.np_dtype), ids, 0)
+                         .get_output(0), trt.float32)
         scale = self.c.get("embedding_scale")
         if scale is None:
             scale = 1 / self.c.get("initializer_range", 0.02)
@@ -175,24 +191,24 @@ class Graph:
         cos, sin = [self.constant(table.reshape(length, 1, dim)) for table in rotary_tables(self.c, length)]
         for _ in range(self.c["H_cycles"]):
             for _ in range(self.c["L_cycles"]):
-                low = self.stack(self.binary(low, high), "model.L_module", mask, cos, sin)
-            high = self.stack(self.binary(high, low), "model.H_module", mask, cos, sin)
+                low = self.stack(self.binary(low, high), "model.L_module", attention_mask, cos, sin)
+            high = self.stack(self.binary(high, low), "model.H_module", attention_mask, cos, sin)
         high.name = "hidden_states"
         self.n.mark_output(high)
         selected = self.n.add_gather(high, last, 0).get_output(0)
-        logits = self.linear(selected, "lm_head")
+        logits = self.cast(self.linear(selected, "lm_head"), trt.float32)
         logits.name = "logits"
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    graph = Graph(network, config, weights, capacity, precision)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -203,8 +219,8 @@ def compile_engine(config, weights, capacity, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("hrm_text does not support dynamic_kv_cache")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("hrm_text requires text_generation, precision=fp32, backend=trt")
+    if request.task != "text_generation" or request.precision not in PRECISIONS or request.backend != "trt":
+        raise ValueError("hrm_text requires text_generation, precision fp16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -224,7 +240,7 @@ def build(request, writer):
         raise ValueError("hrm_text sequence capacity must allow a prompt token and a continuation")
     weights = load_weights(root, config)
     writer.set_header(family="hrm_text", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", compile_engine(config, weights, capacity, request.verbose))
+    writer.add_bytes("model.plan", compile_engine(config, weights, capacity, request.verbose, request.precision))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "max_sequence_length": capacity, "prefix_lm": True, "pad_token_id": config["pad_token_id"],

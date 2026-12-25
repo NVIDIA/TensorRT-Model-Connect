@@ -10,4 +10,5 @@ def test_hrm_text_owner():
     family, support = resolve_family(metadata)
     assert family == "hrm_text"
     assert support.default_task == "text_generation"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "llama"}, model_index={})) is None

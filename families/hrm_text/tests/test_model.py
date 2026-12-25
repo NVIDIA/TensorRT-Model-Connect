@@ -8,6 +8,7 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest
 from families.hrm_text.model import build, geometry, load_weights
+from tools.variant_coverage import covers_variant
 
 
 def test_recurrent_cache_slot_count_is_not_the_stack_depth():
@@ -51,3 +52,30 @@ def test_unsupported_profiles_fail_before_weights(tmp_path):
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **update), None)
+
+
+def test_precision_is_checked_before_weights(tmp_path):
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "hrm_text", "text_generation", "fp16")
+    with pytest.raises(FileNotFoundError):
+        build(request, None)
+    for precision in ("bf16", "int8", "fp8"):
+        with pytest.raises(ValueError, match="fp16 or fp32"):
+            build(replace(request, precision=precision), None)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@covers_variant(precision="fp16")
+def test_fp16_engine_matches_reference_math():
+    from families.hrm_text.tests.math_check import check_math
+
+    check_math("fp16")
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@covers_variant(precision="fp32")
+def test_fp32_engine_matches_reference_math():
+    from families.hrm_text.tests.math_check import check_math
+
+    check_math("fp32")
