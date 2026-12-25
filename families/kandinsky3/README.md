@@ -55,3 +55,25 @@ engines match the pipeline at PSNR 80 dB. For scale, the PyTorch UNet and MoVQ i
 publisher's fp16 variant) differ from FP32 by LPIPS 0.017 mean, 0.057 worst: the sampler
 amplifies small fp16 differences over the steps. No output was non-finite. A bf16 UNet does not build with TensorRT 11.5 (no bf16 tactic for the 2×2
 stride-2 transposed convolution in a strongly typed network).
+
+## FP8 quantization study (not shipped)
+
+FP8 was measured on the fp16 build and is not shipped: every UNet recipe moved the images far
+more than fp16 itself. Setup: TensorRT 11.5, 1024×1024, 25 steps, guidance 3, 16 held-out Parti
+prompts. Per-tensor FP8 weights (`amax / 448`) and static per-tensor input scales calibrated by
+max over 64 Parti prompts through the Diffusers FP32 pipeline; each selected Conv2d became
+Quantize, fp16 Dequantize and Convolution (the kandinsky22 and stable_diffusion recipe). conv_in,
+conv_out, shortcuts, attention, T5 and MoVQ stayed in their build precision. LPIPS is against
+the fp16 engine; the fp16 engine itself is at LPIPS 0.028 to 0.034 from the FP32 pipeline.
+
+| FP8 convolutions | Layers | UNet call vs fp16 | LPIPS mean (worst) |
+|---|---|---|---|
+| resnet projections and attention feed-forward | 240 | 1.16x (B200) | 0.213 (0.499) |
+| resnet projections (3×3 and 1×1) | 192 | 1.10x (B200) | 0.190 (0.335) |
+| resnet 3×3 projections only | 96 | 1.08x (B200) | 0.099 (0.227) |
+| attention feed-forward (1×1) only | 48 | 1.04x (B300) | 0.130 (0.279) |
+
+The UNet call is 10.15 ms in fp16, so the best recipe saves at most 1.4 ms per call (about 70 ms
+of a 600 ms image) at three to eight times the fp16 image error. No output was non-finite. NVFP4
+was not measured: about 88% of the UNet work is in convolutions, and FP8 of the same layers
+already fails the quality bar.
