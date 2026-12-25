@@ -88,9 +88,10 @@ def load_weights(root, config):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity, precision="fp32"):
+    def __init__(self, network, config, weights, capacity, precision="fp32", quant=None):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.dtype, self.np_dtype = PRECISIONS[precision]
+        self.quant = quant
         self.layers = geometry(config)
         self.constants, self.weight_tensors = [], {}
 
@@ -119,7 +120,9 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        """``x @ weight.T`` in the build precision."""
+        """``x @ weight.T`` in the build precision, or FP8 for the projections in ``quant``."""
+        if self.quant is not None and name in self.quant.scales:
+            return self.quant.linear(self, x, name)
         return self.n.add_matrix_multiply(self.cast(x, self.dtype), trt.MatrixOperation.NONE,
                                           self.weight(name + ".weight", True, self.np_dtype),
                                           trt.MatrixOperation.NONE).get_output(0)
@@ -201,14 +204,16 @@ class Graph:
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32", quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity, precision)
+    if quant is not None:
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, capacity, precision, quant)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -230,17 +235,26 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"hrm_text does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("hrm_text does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError("hrm_text supports quantization none or fp8")
+    if quantization == "fp8" and request.precision != "fp16":
+        raise ValueError("hrm_text builds FP8 with precision fp16")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
-    geometry(config)
+    layers = geometry(config)
+    if quantization != "none" and "quantization_config" in config:
+        raise ValueError("hrm_text FP8 quantizes the original checkpoint; this checkpoint is already quantized")
     capacity = 128 if request.max_sequence_length is None else request.max_sequence_length
     if not 2 <= capacity <= config["max_position_embeddings"]:
         raise ValueError("hrm_text sequence capacity must allow a prompt token and a continuation")
     weights = load_weights(root, config)
+    quant = None
+    if quantization == "fp8":
+        from .quantization import QuantContext, load_scales
+        quant = QuantContext(load_scales(config, layers, weights))
     writer.set_header(family="hrm_text", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", compile_engine(config, weights, capacity, request.verbose, request.precision))
+    writer.add_bytes("model.plan", compile_engine(config, weights, capacity, request.verbose, request.precision, quant))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "max_sequence_length": capacity, "prefix_lm": True, "pad_token_id": config["pad_token_id"],
