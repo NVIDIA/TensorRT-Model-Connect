@@ -12,7 +12,7 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights, dtype=trt.float32):
+    def __init__(self, network, weights, dtype=trt.float32, fp8_scales=None):
         if dtype not in (trt.float32, trt.float16):
             raise ValueError("Kandinsky graphs run in FP32 or fp16")
         self.net = network
@@ -20,6 +20,8 @@ class Graph:
         self.constants = []
         self.dtype = dtype
         self.np_dtype = np.float16 if dtype == trt.float16 else np.float32
+        # Static activation scales of the convolutions that run in FP8, by weight prefix.
+        self.fp8_scales = dict(fp8_scales or {})
 
     def constant(self, value, dtype=None):
         array = np.ascontiguousarray(value, dtype=self.np_dtype if dtype is None else dtype)
@@ -153,6 +155,10 @@ class Graph:
         return self.reshape(out, (batch, queries, channels), first=(0, 2, 1, 3))
 
     def conv(self, x, name, padding=0, stride=1):
+        if name in self.fp8_scales:
+            from .quantization import fp8_convolution
+
+            return fp8_convolution(self, x, name, self.fp8_scales[name], padding, stride)
         weight = np.ascontiguousarray(self.weights[f"{name}.weight"], dtype=self.np_dtype)
         self.constants.append(weight)
         bias_weights = trt.Weights()

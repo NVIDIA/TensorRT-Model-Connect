@@ -83,6 +83,12 @@ def test_fp16_e2e(case_name, tmp_path, monkeypatch):
     _check_case(case_name, tmp_path, monkeypatch)
 
 
+@pytest.mark.gpu
+@covers_variant(precision="fp16", quantization="fp8")
+def test_fp8_e2e(case_name, tmp_path, monkeypatch):
+    _check_case(case_name, tmp_path, monkeypatch)
+
+
 def _check_case(case_name, tmp_path, monkeypatch):
     import numpy as np
     from huggingface_hub import snapshot_download

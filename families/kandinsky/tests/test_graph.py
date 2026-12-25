@@ -50,7 +50,7 @@ def _reference(weights, x):
     return F.linear(tokens, w["proj.weight"], w["proj.bias"]).numpy()
 
 
-def _run_block(weights, x, dtype):
+def _run_block(weights, x, dtype, fp8_scales=None):
     import tensorrt as trt
     import torch
 
@@ -59,16 +59,21 @@ def _run_block(weights, x, dtype):
     logger = trt.Logger(trt.Logger.ERROR)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    graph = Graph(network, weights, dtype)
+    graph = Graph(network, weights, dtype, fp8_scales)
     y = graph.group_norm(graph.input("x", x.shape), "norm", 8)
     y = graph.conv(graph.silu(y), "conv", padding=1)
     tokens = graph.reshape(y, (1, 16, x.shape[2] * x.shape[3]), second=(0, 2, 1))
     graph.output(graph.linear(graph.norm(tokens, "ln"), "proj"), "y")
     config = builder.create_builder_config()
     config.clear_flag(trt.BuilderFlag.TF32)
+    config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     plan = builder.build_serialized_network(network, config)
     assert plan is not None
     engine = trt.Runtime(logger).deserialize_cuda_engine(plan)
+    if fp8_scales:
+        inspector = engine.create_engine_inspector()
+        layers = inspector.get_engine_information(trt.LayerInformationFormat.JSON)
+        assert "FP8" in layers
     context = engine.create_execution_context()
     inputs = torch.from_numpy(x).cuda()
     outputs = torch.empty(tuple(engine.get_tensor_shape("y")), dtype=torch.float32, device="cuda")
@@ -80,11 +85,11 @@ def _run_block(weights, x, dtype):
     return outputs.cpu().numpy()
 
 
-def _relative_error(dtype):
+def _relative_error(dtype, fp8_scales=None):
     weights = _block_weights()
     x = np.random.default_rng(4).normal(0, 2, (1, 32, 8, 8)).astype(np.float32)
     expected = _reference(weights, x)
-    actual = _run_block(weights, x, dtype)
+    actual = _run_block(weights, x, dtype, fp8_scales)
     assert actual.dtype == np.float32 and np.isfinite(actual).all()
     return float(np.abs(actual - expected).max() / np.abs(expected).max())
 
@@ -103,3 +108,20 @@ def test_fp16_block_keeps_fp32_io_and_normalization():
     import tensorrt as trt
 
     assert _relative_error(trt.float16) < 1e-2
+
+
+@pytest.mark.trt
+@covers_variant(precision="fp16", quantization="fp8")
+def test_fp8_convolution_uses_static_input_scale():
+    import tensorrt as trt
+    import torch
+    import torch.nn.functional as F
+
+    weights = _block_weights()
+    x = np.random.default_rng(4).normal(0, 2, (1, 32, 8, 8)).astype(np.float32)
+    w = {name: torch.from_numpy(value) for name, value in weights.items()}
+    normalized = F.silu(
+        F.group_norm(torch.from_numpy(x), 8, w["norm.weight"], w["norm.bias"], 1e-5)
+    )
+    scale = float(normalized.abs().max()) / 448
+    assert _relative_error(trt.float16, {"conv": scale}) < 0.1

@@ -77,7 +77,7 @@ def _scheduler_configs(root, prior):
     return decoder
 
 
-def _write_component(writer, section, path, populate, verbose, dtype=None):
+def _write_component(writer, section, path, populate, verbose, dtype=None, fp8=None):
     import tensorrt as trt
 
     from .graph import Graph
@@ -89,7 +89,12 @@ def _write_component(writer, section, path, populate, verbose, dtype=None):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 1024**3)
-    graph = Graph(network, _read_weights(path), trt.float32 if dtype is None else dtype)
+    weights = _read_weights(path)
+    # ``fp8`` maps the weights to the static activation scales of the FP8 convolutions.
+    graph = Graph(network, weights, trt.float32 if dtype is None else dtype, fp8 and fp8(weights))
+    if graph.fp8_scales:
+        # Keep layer names in the plan so the FP8 kernels can be inspected.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     populate(graph)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
@@ -127,8 +132,11 @@ def build(request, writer):
         raise NotImplementedError("kandinsky does not support dynamic_kv_cache")
     if request.task != "text_to_image" or request.backend != "trt":
         raise ValueError("Kandinsky supports only the TensorRT text_to_image Task")
-    if request.precision not in ("fp16", "fp32") or request.quantization not in (None, "none"):
-        raise ValueError("Kandinsky requires unquantized fp16 or FP32")
+    quantization_mode = request.quantization or "none"
+    if request.precision not in ("fp16", "fp32") or quantization_mode not in ("none", "fp8"):
+        raise ValueError("Kandinsky requires fp16 or FP32, optionally FP8 quantized")
+    if quantization_mode == "fp8" and request.precision != "fp16":
+        raise ValueError("Kandinsky FP8 quantization builds with precision fp16")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise ValueError("Kandinsky supports one image per request on one GPU")
     if any(
@@ -198,6 +206,15 @@ def build(request, writer):
          "up_block_types": ["AttnUpDecoderBlock2D"] + ["UpDecoderBlock2D"] * 3},
         {"lookup_from_codebook": False, "mid_block_add_attention": True},
     )
+    fp8 = None
+    if quantization_mode == "fp8":
+        from . import quantization
+
+        quantization.require_calibrated(unet, height, width)
+
+        def fp8(weights):
+            return quantization.activation_scales(unet, height, width, weights)
+
     scheduler = _scheduler_configs(root, prior)
     source = prior / "prior" / DIFFUSERS_WEIGHTS
     sampling = _runtime_sampling(source, scheduler)
@@ -255,6 +272,7 @@ def build(request, writer):
             root / "unet" / DIFFUSERS_WEIGHTS,
             lambda graph: build_unet(graph, unet, decoder_length, height // 8, width // 8),
             work_dtype,
+            fp8,
         ),
         (
             "movq.plan",
@@ -263,5 +281,5 @@ def build(request, writer):
             work_dtype,
         ),
     )
-    for section, path, populate, *dtype in components:
-        _write_component(writer, section, path, populate, request.verbose, *dtype)
+    for section, path, populate, *extra in components:
+        _write_component(writer, section, path, populate, request.verbose, *extra)

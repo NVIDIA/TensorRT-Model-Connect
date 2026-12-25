@@ -17,6 +17,7 @@ def test_decoder_routes_to_text_to_image():
     assert [(variant.precision, variant.quantization) for variant in result.variants] == [
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     ]
 
 
