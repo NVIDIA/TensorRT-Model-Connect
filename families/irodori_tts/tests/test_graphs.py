@@ -1039,3 +1039,31 @@ def test_synthetic_fp32_engines_build_and_execute() -> None:
     mutated_pcm[:, :, -codec_cfg.hop_length :] = 0.0
     with pytest.raises(AssertionError):
         np.testing.assert_allclose(mutated_pcm, exp_max_pcm, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.trt
+@covers_variant(precision="fp16")
+def test_synthetic_fp16_dit_keeps_fp32_io_and_tracks_fp32_reference() -> None:
+    rng = np.random.default_rng(4321)
+    mcfg, bcfg = _tiny_configs()
+    synth_weights = _make_synthetic_weights(mcfg, bcfg, rng)
+    reader = _DictReader(synth_weights)
+    plan = graphs_mod.build_dit_engine(
+        reader, mcfg, max_latent_frames=16, max_ctx_len=24, max_cfg_batch=3, precision="fp16"
+    )
+    t_lat, s_ctx = 5, 7
+    shape = (mcfg.num_layers, 2, mcfg.num_heads, s_ctx, mcfg.head_dim)
+    ctx_k = rng.standard_normal(shape).astype(np.float32)
+    ctx_v = rng.standard_normal(shape).astype(np.float32)
+    x_t = rng.standard_normal((2, t_lat, mcfg.latent_dim)).astype(np.float32)
+    t = np.array([0.3, 0.9], dtype=np.float32)
+    mask = np.zeros((2, 1, 1, t_lat + s_ctx), dtype=np.float32)
+    mask[1, 0, 0, t_lat + 3 :] = -1e9
+    out = _run_trt_engine(
+        plan, {"x_t": x_t, "t": t, "ctx_k": ctx_k, "ctx_v": ctx_v, "attn_mask": mask}
+    )["velocity"]
+    expected = _reference_dit(synth_weights, mcfg, x_t, t, ctx_k, ctx_v, mask)
+    assert out.dtype == np.float32
+    assert np.isfinite(out).all()
+    error = np.linalg.norm(out - expected) / np.linalg.norm(expected)
+    assert 0 < error < 1e-2, error

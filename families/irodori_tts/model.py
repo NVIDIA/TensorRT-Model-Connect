@@ -209,11 +209,14 @@ def _pack_duration_unit_head(reader: CheckpointReader, hidden_dim: int) -> bytes
 
 
 def build(request, writer) -> None:
-    """Build an FP32 pure-TensorRT bundle for ``text_to_speech``."""
-    if (request.task, request.backend, request.precision) != ("text_to_speech", "trt", "fp32"):
-        raise ValueError(
-            "Irodori-TTS requires task=text_to_speech, backend=trt, and precision=fp32"
-        )
+    """Build a pure-TensorRT bundle for ``text_to_speech``.
+
+    ``precision`` sets the DiT projections (fp16 or fp32); every other engine is FP32.
+    """
+    if (request.task, request.backend) != ("text_to_speech", "trt"):
+        raise ValueError("Irodori-TTS requires task=text_to_speech and backend=trt")
+    if request.precision not in ("fp16", "fp32"):
+        raise ValueError("Irodori-TTS supports fp16 and fp32 precision")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -403,6 +406,9 @@ def build(request, writer) -> None:
                 max_ctx_len=max_ctx_len,
                 max_cfg_batch=_MAX_CFG_BATCH,
                 verbose=request.verbose,
+                precision=request.precision,
+                # FP32 keeps level 1 as before; fp16 tactics at level 1 are up to 1.5x slower.
+                opt_level=1 if request.precision == "fp32" else 3,
             ),
         )
 

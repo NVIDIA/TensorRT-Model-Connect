@@ -1,0 +1,59 @@
+{
+  "name": "irodori-tts-v5-small-fp16",
+  "external_files": [
+    {
+      "path": "model.safetensors",
+      "url": "https://huggingface.co/Aratako/Irodori-TTS-v5-Small/resolve/4d96f8a7c51ae62c70b89ee34b735e521eb074c6/model.safetensors"
+    },
+    {
+      "path": "architecture.svg",
+      "url": "https://huggingface.co/Aratako/Irodori-TTS-v5-Small/resolve/4d96f8a7c51ae62c70b89ee34b735e521eb074c6/architecture.svg"
+    },
+    {
+      "path": "tokenizer/tokenizer.json",
+      "url": "https://huggingface.co/Aratako/Irodori-TTS-v5-Small/resolve/4d96f8a7c51ae62c70b89ee34b735e521eb074c6/tokenizer/tokenizer.json"
+    },
+    {
+      "path": "tokenizer/tokenizer_config.json",
+      "url": "https://huggingface.co/Aratako/Irodori-TTS-v5-Small/resolve/4d96f8a7c51ae62c70b89ee34b735e521eb074c6/tokenizer/tokenizer_config.json"
+    },
+    {
+      "path": "weights.pth",
+      "url": "https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim/resolve/47376ee24834d7a05a48ebabfe3cde29b3c5e214/weights.pth"
+    }
+  ],
+  "bundle": "irodori-tts-v5-small-fp16.bundle",
+  "family": "irodori_tts",
+  "task": "text_to_speech",
+  "precision": "fp16",
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "irodori-tts-v5-small-fp16-plain",
+      "premerge": true,
+      "inputs": {
+        "text": "こんにちは、今日はとてもいい天気ですね。"
+      },
+      "max_log_spectrum_distance": 0.25
+    },
+    {
+      "name": "irodori-tts-v5-small-fp16-tagged",
+      "premerge": true,
+      "inputs": {
+        "text": "<whisper>こんにちは。</whisper>今日もいい天気ですね。"
+      },
+      "max_log_spectrum_distance": 0.25
+    },
+    {
+      "name": "irodori-tts-v5-small-fp16-captioned",
+      "premerge": true,
+      "inputs": {
+        "text": "明日の朝は少し早く出発しましょう。",
+        "voice_caption": "落ち着いた若い女性の声、クリアで自然な話し方",
+        "style_caption": "優しく丁寧に語りかけるように"
+      },
+      "max_log_spectrum_distance": 0.25
+    }
+  ]
+}
