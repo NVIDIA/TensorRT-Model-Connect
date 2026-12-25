@@ -16,8 +16,11 @@ class TextGraph(torch.nn.Module):
     def forward(self, input_ids, attention_mask):
         # At 512 positions every pair fits the encoder's 1024-position
         # bidirectional local window. Its full/local RoPE remain distinct.
+        dtype = next(self.model.parameters()).dtype
         mask = torch.where(
-            attention_mask[:, None, None, :].bool(), 0.0, torch.finfo(torch.float32).min
+            attention_mask[:, None, None, :].bool(),
+            torch.zeros((), dtype=dtype),
+            torch.tensor(torch.finfo(dtype).min, dtype=dtype),
         )
         return self.model(
             input_ids=input_ids.to(torch.int64),
@@ -35,7 +38,10 @@ class RootMeanSquareNorm(torch.nn.Module):
         self.epsilon = original.eps if original.eps is not None else torch.finfo(torch.float32).eps
 
     def forward(self, hidden):
-        normalized = hidden * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + self.epsilon)
+        # FP32 statistics for every input type, rounded once to the input type.
+        value = hidden.float()
+        normalized = value * torch.rsqrt(value.square().mean(-1, keepdim=True) + self.epsilon)
+        normalized = normalized.to(hidden.dtype)
         return normalized if self.weight is None else normalized * self.weight
 
 
@@ -76,6 +82,27 @@ class DenoisingGraph(torch.nn.Module):
             timestep=timestep,
             return_dict=False,
         )[0]
+
+
+class Precision(torch.nn.Module):
+    """Run ``inner`` in ``dtype`` while the engine keeps FP32 floating-point inputs and output.
+
+    Inputs at the positions in ``exact`` stay FP32 (the denoiser timestep: the time projection
+    computes its sinusoid in FP32 and casts it to the weight type itself).
+    """
+
+    def __init__(self, inner, dtype, exact=()):
+        super().__init__()
+        self.inner = inner.to(dtype)
+        self.dtype = dtype
+        self.exact = frozenset(exact)
+
+    def forward(self, *inputs):
+        inputs = [
+            value.to(self.dtype) if value.is_floating_point() and index not in self.exact else value
+            for index, value in enumerate(inputs)
+        ]
+        return self.inner(*inputs).float()
 
 
 class ExactSpatialDouble(torch.nn.Module):
@@ -184,7 +211,8 @@ class DecodeGraph(torch.nn.Module):
 
     def forward(self, latents):
         video = self.model.decoder(self.model.post_quant_conv(latents * self.std + self.mean))
-        video = video.clamp(-1.0, 1.0)
+        # The output range mapping runs in FP32 for every decoder type.
+        video = video.float().clamp(-1.0, 1.0)
         return (video / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 4, 1)
 
 
