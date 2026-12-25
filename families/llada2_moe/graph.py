@@ -7,11 +7,13 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights, work=trt.float32):
+    def __init__(self, network, weights, work=trt.float32, quant=None):
         self.n = network
         self.w = weights
         # Precision of the weight GEMMs (FP32 or BF16); activations stay FP32.
         self.work = work
+        # FP8 routed experts (``quantization.QuantContext``) or None.
+        self.quant = quant
         self.storage = []
 
     def weight_constant(self, value):
@@ -27,7 +29,7 @@ class Graph:
 
     def weight_matmul(self, x, weight):
         """``x @ weight.T`` with a float32 result; BF16 inputs and FP32 accumulation in BF16."""
-        if self.work != trt.float32:
+        if self.work != trt.float32 and x.dtype != self.work:
             x = self.n.add_cast(x, self.work).get_output(0)
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE

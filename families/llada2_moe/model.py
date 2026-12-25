@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""FP32 TensorRT graph construction for block diffusion generation."""
+"""TensorRT graph construction for block diffusion generation.
+
+``quantization="fp8"`` (bf16 only) runs the routed experts as FP8 GEMMs, see ``quantization.py``.
+"""
 
 import tensorrt as trt
 from .graph import Graph
@@ -38,14 +41,16 @@ def compile_engine(weights, c, mode, layer=0, capacity=160, debug=False, verbose
     return bytes(plan)
 
 
-def compile_full_decoder(c, load_layer, capacity=160, verbose=False, work=trt.float32):
+def compile_full_decoder(c, load_layer, capacity=160, verbose=False, work=trt.float32, quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, {}, work)
+    if quant is not None:
+        quant.configure(options)
+    graph = Graph(network, {}, work, quant)
     x = network.add_input("hidden", trt.float32, (1, -1, c["hidden_size"]))
     positions = network.add_input("positions", trt.int32, (1, -1))
     mask = network.add_input("attention_bias", trt.float32, (1, 1, -1, -1))
@@ -124,14 +129,11 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("llada2_moe supports one request without parallel sharding")
-    if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
-        or request.mtp_seq_len is not None
-    ):
-        raise NotImplementedError(
-            "llada2_moe does not support quantization, precision overrides or MTP"
-        )
+    if request.fp32_layers or request.mtp_seq_len is not None:
+        raise NotImplementedError("llada2_moe does not support precision overrides or MTP")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and (quantization != "fp8" or request.precision != "bf16"):
+        raise NotImplementedError("llada2_moe supports quantization fp8 with precision bf16 only")
     if request.max_sequence_length not in (None, 160):
         raise ValueError("llada2_moe requires its 160-token prefix profile")
     if (
@@ -181,6 +183,12 @@ def build(request, writer):
         raise ValueError("llada2_moe requires its published byte BPE tokenizer")
     if tokenizer.convert_tokens_to_ids("<|mask|>") != 156895 or tokenizer.eos_token_id != 156892:
         raise ValueError("llada2_moe invalid mask or EOS token")
+    quant = None
+    if quantization is not None:
+        from .quantization import experts_fp8, refuse_quantized_checkpoint
+
+        refuse_quantized_checkpoint(root, c)
+        quant = experts_fp8(c, weights_for(root, ("model.norm.",))["model.norm.weight"])
     writer.set_header(family="llada2_moe", task=request.task, backend=request.backend)
     writer.add_bytes(
         "embedding.plan",
@@ -193,7 +201,9 @@ def build(request, writer):
         return weights_for(root, (f"model.layers.{layer}.",))
 
     work = trt.bfloat16 if request.precision == "bf16" else trt.float32
-    plan = compile_full_decoder(c, load_layer, verbose=request.verbose, work=work)
+    plan = compile_full_decoder(c, load_layer, verbose=request.verbose, work=work, quant=quant)
+    # The FP8 weight bytes in ``quant.keep_alive`` are no longer needed once the plan exists.
+    quant = None
     with writer.open_section("decoder.plan") as section:
         section.write(memoryview(plan))
     del plan

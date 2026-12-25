@@ -94,15 +94,25 @@ def moe(g, x, p, c, debug=False):
     route = g.reshape(g.transpose(route, (1, 0)), (experts, -1, 1))
     feature = g.reshape(flat, (1, -1, c["hidden_size"]))
 
+    layer = int(p.split(".")[2])
+
     def expert_projection(value, name):
         stack = np.stack(
             [g.weight(p + f".experts.{i}." + name + ".weight") for i in range(experts)]
         )
-        return g.weight_matmul(value, g.weight_constant(stack))
+        if g.quant is None:
+            return g.weight_matmul(value, g.weight_constant(stack))
+        # FP8 expert stack; the input already went through its static-scale Quantize/Dequantize.
+        return g.weight_matmul(value, g.quant.weight(g.n, stack))
 
+    if g.quant is not None:
+        feature = g.quant.activation(g.n, feature, layer, "gate_up")
     gate = g.silu(expert_projection(feature, "gate_proj"))
     up = expert_projection(feature, "up_proj")
-    out = expert_projection(g.mul(gate, up), "down_proj")
+    hidden = g.mul(gate, up)
+    if g.quant is not None:
+        hidden = g.quant.activation(g.n, hidden, layer, "down")
+    out = expert_projection(hidden, "down_proj")
     out = g.n.add_reduce(g.mul(out, route), trt.ReduceOperation.SUM, 1, False).get_output(0)
     out = g.reshape(out, (1, -1, c["hidden_size"]))
     if c["num_shared_experts"] is not None:
