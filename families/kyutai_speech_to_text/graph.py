@@ -18,11 +18,13 @@ WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
 
 
 class Graph:
-    def __init__(self, net, weights, work=trt.float32):
+    def __init__(self, net, weights, work=trt.float32, quant=None):
         self.net = net
         self.weights = weights
         self.constants = []
         self.work = work
+        # FP8 projections (quantization.KyutaiQuantContext) or None.
+        self.quant = quant
 
     def constant(self, value):
         value = np.ascontiguousarray(value)
@@ -86,7 +88,11 @@ class Graph:
     def linear(self, x, key):
         """``x @ weight.T`` in the work type, with FP32 input and output."""
         weight = self.weights[key + ".weight"]
-        product = self.matmul(self.cast(x, self.work), self.work_constant(weight), transpose=True)
+        x = self.cast(x, self.work)
+        if self.quant is not None and self.quant.should_quantize(key):
+            product = self.quant.matmul(self.net, x, key, weight)
+        else:
+            product = self.matmul(x, self.work_constant(weight), transpose=True)
         return self.cast(product, trt.float32)
 
     def rms_norm(self, x, key, epsilon):
@@ -135,7 +141,7 @@ def rotary_tables(length, width, theta):
     return np.cos(angles), np.sin(angles)
 
 
-def compile_plan(weights, verbose, make_network, work=trt.float32):
+def compile_plan(weights, verbose, make_network, work=trt.float32, quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -143,7 +149,10 @@ def compile_plan(weights, verbose, make_network, work=trt.float32):
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 * 2**30)
-    graph = Graph(net, weights, work)
+    if quant is not None:
+        # Kernel names in the plan show that the projections run as FP8 GEMMs.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(net, weights, work, quant)
     make_network(graph)
     plan = builder.build_serialized_network(net, options)
     if plan is None:
