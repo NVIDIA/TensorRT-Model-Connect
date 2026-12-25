@@ -46,3 +46,27 @@ The label probe is a logistic regression trained on fp32 features of the 149 FUN
 it measures how often the fp16 features give the same label as the fp32 features. The fp16 E2E
 cases check the two synthetic documents with a cosine floor of 0.9999 and an absolute error bound
 of 0.15 (measured: cosine >= 0.99999, error <= 0.03 on B200 and B300).
+
+## FP8 quantization study (not shipped)
+
+No FP8 or NVFP4 checkpoint of this model exists on Hugging Face, so FP8 W8A8 self-quantization
+was measured on top of the fp16 build with TensorRT 11.5 and is not shipped: it is not faster than
+fp16 and it changes the features much more than fp16 does.
+
+Recipe: per-tensor weight scale `max(abs(weight)) / 448`, static per-tensor input scale from
+ModelOpt `FP8_DEFAULT_CFG` max calibration on every 512-token window of the 149 FUNSD training
+forms (no outlier scale), fp16 Dequantize; LayerNorms, residual streams, attention scores and
+softmax unchanged. Same harness and test forms as the precision table above:
+
+| Projections in FP8 | Plan MiB | B200 128 / 512 ms | B300 128 / 512 ms | Feature cosine, worst token | Label probe agreement |
+|---|---|---|---|---|---|
+| none (fp16) | 252 | 0.65 / 0.95 | 0.66 / 0.86 | 0.990 to 0.9994 | 99.67% to 99.81% |
+| all of both streams, attention output kept fp16 | 175 | 0.67 / 0.91 | 0.67 / 0.82 | 0.75 to 0.78 | 91.6% to 91.9% |
+| text stream, attention output kept fp16 | 178 | 0.64 / 0.93 | 0.63 / 0.84 | 0.73 to 0.78 | 91.6% to 92.1% |
+| text MLP only | 199 | 0.63 / 0.92 | 0.62 / 0.86 | 0.77 to 0.84 | 93.6% to 93.9% |
+| text q/k/v only | 231 | 0.64 / 0.95 | 0.64 / 0.87 | 0.75 | 94.6% to 94.8% |
+
+All FP8 variants run at 0.95x to 1.05x of fp16 and give a largest absolute feature error of about
+5 (fp16: below 1). With the attention output projections in FP8 as well, the engine builds and
+runs, with the same quality and no speed gain. The encoder is small (0.13 B parameters, at most
+512 positions), so the GEMMs are not the main cost of the fp16 engine.
