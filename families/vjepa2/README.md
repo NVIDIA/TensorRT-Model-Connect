@@ -49,3 +49,32 @@ a clip have a lower cosine (lowest 0.28, 0.1th percentile 0.81). PyTorch with
 fp16 or bf16 SDPA attention gives 0.047 or 0.21 on the same clips, so this is
 the 16-bit error of the model, not of TensorRT. The fp16 E2E case bounds the
 relative L2 error at 0.06 (measured 0.009 to 0.035 on B200 and B300).
+
+## FP8 quantization (not shipped)
+
+FP8 was measured and is not offered, because it loses too much accuracy. No
+FP8 or NVFP4 checkpoint of V-JEPA2 exists and there is no official
+quantization config, so the study quantized the original checkpoint at build
+time: per-tensor FP8 weights (amax / 448), static activation scales calibrated
+with ModelOpt `FP8_DEFAULT_CFG` (max) on 64 UCF101 training clips, fp16
+Dequantize and GEMMs, everything else as in the fp16 build.
+
+TensorRT 11.5, one 64-frame 256x256 clip, engine time; quality on the same 24
+UCF101 test clips as above (not used for calibration):
+
+| FP8 projections | B200 engine | B300 engine | Plan | Relative L2 mean / largest |
+|---|---|---|---|---|
+| none (fp16 default) | 15.5 ms | 15.6 ms | 590 MiB | 0.029 / 0.048 |
+| query/key/value, MLP | 13.9 ms (1.11x) | not measured | 330 MiB | 0.38 / 0.46 |
+| MLP (`fc1`, `fc2`) | 14.2 ms (1.09x) | 12.5 ms (1.25x) | 402 MiB | 0.30 / 0.39 |
+| `fc1` | 15.0 ms (1.03x) | 13.1 ms (1.19x) | 496 MiB | 0.25 / 0.34 |
+| query/key/value | 15.1 ms (1.03x) | 15.4 ms (1.01x) | 518 MiB | 0.32 / 0.41 |
+| all, with the attention output | build fails on TensorRT 11.5 | | | |
+
+Every FP8 choice is fast enough, but the error is 9 to 13 times the fp16
+error and the lowest token cosine falls below 0.1 (fp16: 0.28). The same
+FP8 rounding simulated in PyTorch gives 0.27 (`fc1`), 0.31 (MLP) and 0.42
+(all projections), so the loss comes from FP8 and not from TensorRT. With an
+FP8 attention output projection, TensorRT 11.5 cannot build the FP8 Quantize
+that follows the fused attention. NVFP4 was not tried, because FP8 already
+loses too much.
