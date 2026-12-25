@@ -102,7 +102,15 @@ class DecodeGraph(torch.nn.Module):
 
 
 def export_plan(
-    module, inputs, names, output, directory: Path, *, text_lengths=None, verbose=False
+    module,
+    inputs,
+    names,
+    output,
+    directory: Path,
+    *,
+    text_lengths=None,
+    verbose=False,
+    detailed=False,
 ):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "graph.onnx"
@@ -142,6 +150,8 @@ def export_plan(
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if detailed:
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     if text_lengths is not None:
         minimum, maximum = text_lengths
         profile = builder.create_optimization_profile()
