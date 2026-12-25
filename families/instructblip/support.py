@@ -4,7 +4,7 @@
 from tensorrt_model_connect.model_support import family_support
 
 _describe = family_support(model_types=("instructblip",), tasks=("vision_language_generation",),
-    default_task="vision_language_generation", default_precision="fp32")
+    default_task="vision_language_generation", default_precision="bf16")
 
 
 def describe(metadata):

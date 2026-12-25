@@ -10,7 +10,7 @@ import copy
 import json
 from pathlib import Path
 
-import ml_dtypes  # noqa: F401 -- registers BF16 checkpoint storage
+import ml_dtypes
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
@@ -35,20 +35,46 @@ def _bucket_relative_positions(relative, bidirectional, count, maximum):
     return buckets + np.where(distance < exact, distance, np.minimum(large, count - 1))
 
 
+WORK_TYPES = {"fp32": np.float32, "fp16": np.float16, "bf16": ml_dtypes.bfloat16}
+# Work precision per part (vision transformer and Q-Former, T5) for each build precision.
+PRECISIONS = {"fp32": ("fp32", "fp32"), "bf16": ("bf16", "bf16")}
+
+
 class Graph:
-    def __init__(self, network, config, weights):
+    """Network helpers. In 16-bit builds the weights, GEMMs and activations inside a
+    block are 16-bit; the residual stream, norms, attention scores, masks and softmax
+    stay fp32, and the engine inputs and outputs stay fp32."""
+
+    def __init__(self, network, config, weights, precision="fp32"):
         self.n, self.c, self.w = network, config, weights
         self.constants, self.cached = [], {}
+        self.parts = PRECISIONS[precision]
+        self.use("fp32")
+
+    def use(self, precision):
+        self.dtype = WORK_TYPES[precision]
+        self.work = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}[precision]
 
     def constant(self, value, dtype=np.float32):
-        value = np.ascontiguousarray(value, dtype=dtype)
+        value = np.ascontiguousarray(np.asarray(value, dtype=np.float32) if dtype == ml_dtypes.bfloat16 else value, dtype=dtype)
         self.constants.append(value)
-        return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+        if dtype == ml_dtypes.bfloat16:
+            weights = trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+        else:
+            weights = trt.Weights(value)
+        return self.n.add_constant(value.shape, weights).get_output(0)
 
-    def weight(self, name):
-        if name not in self.cached:
-            self.cached[name] = self.constant(self.w[name])
-        return self.cached[name]
+    def weight(self, name, dtype=None):
+        dtype = self.dtype if dtype is None else dtype
+        key = (name, np.dtype(dtype).name)
+        if key not in self.cached:
+            self.cached[key] = self.constant(self.w[name], dtype)
+        return self.cached[key]
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -72,29 +98,38 @@ class Graph:
         return layer.get_output(0)
 
     def output(self, x, name):
+        x = self.cast(x, trt.float32)
         x.name = name
         self.n.mark_output(x)
 
+    def add(self, x, y):
+        """Residual add: ``y`` joins the fp32 residual stream ``x``."""
+        return self.binary(x, self.cast(y, x.dtype))
+
     def linear(self, x, name):
-        result = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
+        """``x @ W^T + b`` in the work precision; returns the work precision."""
+        result = self.n.add_matrix_multiply(self.cast(x, self.work), trt.MatrixOperation.NONE,
                     self.weight(name + ".weight"), trt.MatrixOperation.TRANSPOSE).get_output(0)
         if name + ".bias" in self.w:
             result = self.binary(result, self.reshape(self.weight(name + ".bias"), (1, -1)))
         return result
 
     def norm(self, x, name, epsilon, rms=False):
-        source = x
+        """Layer or RMS norm in fp32; returns fp32."""
+        source = self.cast(x, trt.float32)
         if not rms:
-            mean = self.n.add_reduce(x, trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
-            source = self.binary(x, mean, trt.ElementWiseOperation.SUB)
+            mean = self.n.add_reduce(source, trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
+            source = self.binary(source, mean, trt.ElementWiseOperation.SUB)
         squared = self.binary(source, source, trt.ElementWiseOperation.PROD)
         variance = self.n.add_reduce(squared, trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
         variance = self.binary(variance, self.constant([[epsilon]]))
         deviation = self.n.add_unary(variance, trt.UnaryOperation.SQRT).get_output(0)
         normalized = self.binary(source, deviation, trt.ElementWiseOperation.DIV)
-        scaled = self.binary(normalized, self.reshape(self.weight(name + ".weight"), (1, -1)),
+        scaled = self.binary(normalized, self.reshape(self.weight(name + ".weight", np.float32), (1, -1)),
                              trt.ElementWiseOperation.PROD)
-        return scaled if rms else self.binary(scaled, self.reshape(self.weight(name + ".bias"), (1, -1)))
+        if rms:
+            return scaled
+        return self.binary(scaled, self.reshape(self.weight(name + ".bias", np.float32), (1, -1)))
 
     def activation(self, x, name):
         if name == "gelu":
@@ -107,7 +142,9 @@ class Graph:
         return self.reshape(x, (int(x.shape[0]), heads, int(x.shape[1]) // heads), (1, 0, 2))
 
     def attention(self, query, key, value, heads, mask=None, factor=1.0):
-        q, k, v = [self.heads(x, heads) for x in (query, key, value)]
+        """Scores, mask and softmax in fp32; the context product in the work precision."""
+        q, k = [self.heads(self.cast(x, trt.float32), heads) for x in (query, key)]
+        v = self.heads(self.cast(value, self.work), heads)
         scores = self.n.add_matrix_multiply(q, trt.MatrixOperation.NONE, k,
                     trt.MatrixOperation.TRANSPOSE).get_output(0)
         if factor != 1:
@@ -116,8 +153,8 @@ class Graph:
             scores = self.binary(scores, mask)
         probabilities = self.n.add_softmax(scores)
         probabilities.axes = 1 << 2
-        context = self.n.add_matrix_multiply(probabilities.get_output(0), trt.MatrixOperation.NONE,
-                                            v, trt.MatrixOperation.NONE).get_output(0)
+        context = self.n.add_matrix_multiply(self.cast(probabilities.get_output(0), self.work),
+                                            trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE).get_output(0)
         merged = self.n.add_shuffle(context)
         merged.first_transpose = (1, 0, 2)
         merged.reshape_dims = (int(query.shape[0]), int(query.shape[1]))
@@ -130,16 +167,20 @@ class Graph:
     def vision(self, pixels):
         cfg = self.c["vision_config"]
         prefix = "vision_model"
-        weight = self.w[prefix + ".embeddings.patch_embedding.weight"]
-        bias = self.w[prefix + ".embeddings.patch_embedding.bias"]
+        weight = np.ascontiguousarray(self.w[prefix + ".embeddings.patch_embedding.weight"], np.float32)
+        bias = np.ascontiguousarray(self.w[prefix + ".embeddings.patch_embedding.bias"], np.float32)
         self.constants.extend([weight, bias])
         convolution = self.n.add_convolution_nd(pixels, cfg["hidden_size"],
                         (cfg["patch_size"],) * 2, trt.Weights(weight), trt.Weights(bias))
         convolution.stride_nd = (cfg["patch_size"],) * 2
         size = (cfg["image_size"] // cfg["patch_size"]) ** 2
         patches = self.reshape(convolution.get_output(0), (cfg["hidden_size"], size), (1, 0))
-        x = self.concat([self.reshape(self.weight(prefix + ".embeddings.class_embedding"), (1, -1)), patches])
-        x = self.binary(x, self.reshape(self.weight(prefix + ".embeddings.position_embedding"), (size + 1, -1)))
+
+        def embedding(name):
+            return self.weight(prefix + ".embeddings." + name, np.float32)
+
+        x = self.concat([self.reshape(embedding("class_embedding"), (1, -1)), patches])
+        x = self.binary(x, self.reshape(embedding("position_embedding"), (size + 1, -1)))
         width = cfg["hidden_size"]
         for layer in range(cfg["num_hidden_layers"]):
             p = f"{prefix}.encoder.layers.{layer}"
@@ -148,19 +189,24 @@ class Graph:
             q, k, v = [self.slice(qkv, (0, index * width), (size + 1, width)) for index in range(3)]
             context = self.attention(q, k, v, cfg["num_attention_heads"],
                                      factor=(width // cfg["num_attention_heads"]) ** -0.5)
-            x = self.binary(x, self.linear(context, p + ".self_attn.projection"))
+            x = self.add(x, self.linear(context, p + ".self_attn.projection"))
             normalized = self.norm(x, p + ".layer_norm2", cfg["layer_norm_eps"])
             hidden = self.activation(self.linear(normalized, p + ".mlp.fc1"), cfg["hidden_act"])
-            x = self.binary(x, self.linear(hidden, p + ".mlp.fc2"))
+            x = self.add(x, self.linear(hidden, p + ".mlp.fc2"))
         return self.norm(x, prefix + ".post_layernorm", cfg["layer_norm_eps"])
 
     def qformer(self, image, ids, mask):
         cfg = self.c["qformer_config"]
         queries, words, width = self.c["num_query_tokens"], int(ids.shape[0]), cfg["hidden_size"]
-        embedded = self.n.add_gather(self.weight("qformer.embeddings.word_embeddings.weight"), ids, 0).get_output(0)
+
+        def table(name):
+            return self.weight(f"qformer.embeddings.{name}.weight", np.float32)
+
+        embedded = self.n.add_gather(table("word_embeddings"), ids, 0).get_output(0)
         positions = self.constant(np.arange(words), np.int32)
-        position = self.n.add_gather(self.weight("qformer.embeddings.position_embeddings.weight"), positions, 0).get_output(0)
-        x = self.concat([self.reshape(self.weight("query_tokens"), (queries, width)), self.binary(embedded, position)])
+        position = self.n.add_gather(table("position_embeddings"), positions, 0).get_output(0)
+        x = self.concat([self.reshape(self.weight("query_tokens", np.float32), (queries, width)),
+                         self.binary(embedded, position)])
         x = self.norm(x, "qformer.embeddings.layernorm", cfg["layer_norm_eps"])
         mask = self.key_mask(self.concat([self.constant(np.ones(queries)), mask]))
 
@@ -170,13 +216,13 @@ class Graph:
             v = self.linear(key_source, prefix + ".attention.value")
             context = self.attention(q, k, v, cfg["num_attention_heads"], additive,
                                     factor=(width // cfg["num_attention_heads"]) ** -0.5)
-            return self.norm(self.binary(source, self.linear(context, prefix + ".output.dense")),
+            return self.norm(self.add(source, self.linear(context, prefix + ".output.dense")),
                              prefix + ".output.LayerNorm", cfg["layer_norm_eps"])
 
         def feedforward(source, prefix, suffix):
             hidden = self.activation(self.linear(source, prefix + ".intermediate" + suffix + ".dense"), cfg["hidden_act"])
             hidden = self.linear(hidden, prefix + ".output" + suffix + ".dense")
-            return self.norm(self.binary(source, hidden), prefix + ".output" + suffix + ".LayerNorm", cfg["layer_norm_eps"])
+            return self.norm(self.add(source, hidden), prefix + ".output" + suffix + ".LayerNorm", cfg["layer_norm_eps"])
 
         for layer in range(cfg["num_hidden_layers"]):
             p = f"qformer.encoder.layer.{layer}"
@@ -187,7 +233,7 @@ class Graph:
                 query = attention(query, image, p + ".crossattention")
             x = self.concat([feedforward(query, p, "_query"), feedforward(text, p, "")])
         query = self.slice(x, (0, 0), (queries, width))
-        return self.linear(query, "language_projection")
+        return self.cast(self.linear(query, "language_projection"), trt.float32)
 
     def t5_feedforward(self, x, prefix):
         cfg = self.c["text_config"]
@@ -195,7 +241,7 @@ class Graph:
         p = prefix + ".DenseReluDense"
         gate = self.activation(self.linear(normal, p + ".wi_0"), cfg["dense_act_fn"])
         hidden = self.binary(gate, self.linear(normal, p + ".wi_1"), trt.ElementWiseOperation.PROD)
-        return self.binary(x, self.linear(hidden, p + ".wo"))
+        return self.add(x, self.linear(hidden, p + ".wo"))
 
     def position_bias(self, length, bidirectional):
         cfg = self.c["text_config"]
@@ -213,16 +259,18 @@ class Graph:
         words = source_capacity - self.c["num_query_tokens"]
         ids = self.n.add_input("text_ids", trt.int32, (words,))
         source_mask = self.n.add_input("source_mask", trt.float32, (source_capacity,))
+        self.use(self.parts[0])
         image = self.vision(pixels)
         projected = self.qformer(image, instruction, instruction_mask)
+        self.use(self.parts[1])
         text = self.n.add_gather(self.weight("language_model.shared.weight"), ids, 0).get_output(0)
-        x = self.concat([projected, text])
+        x = self.concat([projected, self.cast(text, trt.float32)])
         mask = self.binary(self.constant(self.position_bias(source_capacity, True)), self.key_mask(source_mask))
         for layer in range(text_cfg["num_layers"]):
             p = f"language_model.encoder.block.{layer}.layer"
             normalized = self.norm(x, p + ".0.layer_norm", text_cfg["layer_norm_epsilon"], rms=True)
             q, k, v = [self.linear(normalized, p + ".0.SelfAttention." + name) for name in ("q", "k", "v")]
-            x = self.binary(x, self.linear(self.attention(q, k, v, text_cfg["num_heads"], mask), p + ".0.SelfAttention.o"))
+            x = self.add(x, self.linear(self.attention(q, k, v, text_cfg["num_heads"], mask), p + ".0.SelfAttention.o"))
             x = self.t5_feedforward(x, p + ".1")
         x = self.norm(x, "language_model.encoder.final_layer_norm", text_cfg["layer_norm_epsilon"], rms=True)
         for layer in range(text_cfg["num_decoder_layers"]):
@@ -235,11 +283,12 @@ class Graph:
 
     def decoder(self, source_capacity, capacity):
         cfg = self.c["text_config"]
+        self.use(self.parts[1])
         width = cfg["num_heads"] * cfg["d_kv"]
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
         source_mask = self.n.add_input("source_mask", trt.float32, (source_capacity,))
-        x = self.n.add_gather(self.weight("language_model.shared.weight"), ids, 0).get_output(0)
+        x = self.cast(self.n.add_gather(self.weight("language_model.shared.weight"), ids, 0).get_output(0), trt.float32)
         indices = self.constant(np.arange(capacity), np.int32)
         future = self.binary(indices, position, trt.ElementWiseOperation.GREATER)
         future = self.n.add_cast(future, trt.float32).get_output(0)
@@ -250,7 +299,8 @@ class Graph:
         distance = self.binary(position, indices, trt.ElementWiseOperation.SUB)
         distance = self.binary(distance, self.constant([0], np.int32), trt.ElementWiseOperation.MAX)
         buckets = self.n.add_gather(by_distance, distance, 0).get_output(0)
-        table = self.weight("language_model.decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
+        table = self.weight("language_model.decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight",
+                            np.float32)
         bias = self.n.add_gather(table, buckets, 0).get_output(0)
         bias = self.reshape(bias, (1, capacity, cfg["num_heads"]), (2, 0, 1))
         mask = self.binary(mask, bias)
@@ -261,18 +311,18 @@ class Graph:
             query = self.linear(normalized, p + ".0.SelfAttention.q")
             cache = []
             for name in ("k", "v"):
-                current = self.linear(normalized, p + ".0.SelfAttention." + name)
+                current = self.cast(self.linear(normalized, p + ".0.SelfAttention." + name), trt.float32)
                 past = self.n.add_input(f"past_{name}_{layer}", trt.float32, (capacity, width))
                 present = self.n.add_select(insert, current, past).get_output(0)
                 self.output(present, f"present_{name}_{layer}")
                 cache.append(present)
             context = self.attention(query, *cache, cfg["num_heads"], mask)
-            x = self.binary(x, self.linear(context, p + ".0.SelfAttention.o"))
+            x = self.add(x, self.linear(context, p + ".0.SelfAttention.o"))
             normal = self.norm(x, p + ".1.layer_norm", cfg["layer_norm_epsilon"], rms=True)
             query = self.linear(normal, p + ".1.EncDecAttention.q")
             cross = [self.n.add_input(f"cross_{name}_{layer}", trt.float32, (source_capacity, width)) for name in ("k", "v")]
             context = self.attention(query, *cross, cfg["num_heads"], self.key_mask(source_mask))
-            x = self.binary(x, self.linear(context, p + ".1.EncDecAttention.o"))
+            x = self.add(x, self.linear(context, p + ".1.EncDecAttention.o"))
             x = self.t5_feedforward(x, p + ".2")
         x = self.norm(x, "language_model.decoder.final_layer_norm", cfg["layer_norm_epsilon"], rms=True)
         if cfg.get("scale_decoder_outputs", False):
@@ -281,14 +331,14 @@ class Graph:
 
 
 def compile_engine(config, weights, source_capacity, qformer_capacity, decoder_capacity,
-                   mode, verbose=False, debug=False):
+                   mode, verbose=False, debug=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights)
+    graph = Graph(network, config, weights, precision)
     if mode == "encoder":
         graph.encoder(source_capacity, qformer_capacity, debug)
     elif mode == "decoder":
@@ -441,8 +491,9 @@ def build(request, writer):
         raise NotImplementedError("instructblip does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("instructblip does not support max_prefill_tokens")
-    if request.task != "vision_language_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("instructblip requires vision_language_generation, FP32, and backend=trt")
+    precision = str(request.precision).lower()
+    if request.task != "vision_language_generation" or precision not in PRECISIONS or request.backend != "trt":
+        raise ValueError("instructblip requires vision_language_generation, BF16 or FP32, and backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1), ("video_num_frames", request.video_num_frames, None),
@@ -471,7 +522,7 @@ def build(request, writer):
     writer.set_header(family="instructblip", task=request.task, backend=request.backend)
     for mode in ("encoder", "decoder"):
         writer.add_bytes(mode + ".plan", compile_engine(config, weights, source_capacity, qformer_capacity,
-                                                        capacity, mode, request.verbose))
+                                                        capacity, mode, request.verbose, precision=precision))
     writer.add_bytes("tokenizer.json", text_tokenizer)
     writer.add_bytes("qformer_tokenizer.json", qformer_tokenizer)
     text = config["text_config"]

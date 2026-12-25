@@ -15,7 +15,11 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/instructblip-flan-t5-xl.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+# Every manifest pins the same checkpoint; the fp32 manifest names it.
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "instructblip-flan-t5-xl")
+assert all((m["hf_id"], m["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"]) for m in MANIFESTS)
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +36,8 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"instructblip", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if model_filters and not model_filters.intersection({"instructblip", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -120,7 +124,7 @@ def _check_tokenizers(root, consumer, tmp_path):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    manifest, case = CASES[case_name]
     import numpy as np
 
     from families.instructblip.tests.graph_check import check_graph
@@ -140,17 +144,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     _check_tokenizers(root, consumer, tmp_path)
     images = _images()
     prompts = [*case["prompts"], case["prompts"][0]]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence("checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"], "model_dir": str(root)})
     with evidence_stage("reference"):
         expected, pixels = _reference(root, images, prompts, case["max_new_tokens"])
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its image"
     assert expected[1]["token_ids"] != expected[2]["token_ids"], "reference must respond to its instruction"
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(root, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
-            max_sequence_length=MANIFEST["max_sequence_length"], tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(root, bundle, manifest["family"], manifest["task"], manifest["precision"],
+            max_sequence_length=manifest["max_sequence_length"], tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization")))
     requests = []
     for index, (image, prompt) in enumerate(zip(images, prompts)):
         path = tmp_path / f"image{index}.f32"

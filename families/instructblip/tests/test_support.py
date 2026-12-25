@@ -11,7 +11,7 @@ def test_support_requires_instructblip_t5():
     support = describe(metadata)
     assert support.default_task == "vision_language_generation"
     assert support.tasks == ("vision_language_generation",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
     assert describe(ModelMetadata(config={"model_type": "instructblip", "text_config": {"model_type": "opt"}}, model_index={})) is None
     for config in (
         {"model_type": "t5", "text_config": {"model_type": "t5"}},
