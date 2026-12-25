@@ -9,5 +9,5 @@ def describe(metadata):
         (),
         ("ImageGPTForCausalImageModeling",),
     ):
-        return FamilySupport(("image_to_token_features",), "image_to_token_features", "fp32")
+        return FamilySupport(("image_to_token_features",), "image_to_token_features", "fp16")
     return None

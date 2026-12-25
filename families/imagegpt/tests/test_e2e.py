@@ -16,13 +16,20 @@ from tools.e2e_evidence import record_allclose_comparison, record_evidence
 
 FAMILY = "imagegpt"
 TASKS = frozenset({"image_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/imagegpt-small.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select imagegpt with an explicit E2E selector")
+    MANIFEST, case = CASES[case_name]
+    # FP32 plans match Transformers to 1e-3; fp16 linear layers need a wider bound.
+    atol, rtol = case.get("atol", 0.001), case.get("rtol", 0.0001)
     record_evidence("inputs", {"manifest": MANIFEST})
     import torch
     from PIL import Image
@@ -78,10 +85,14 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=180,
         )
         actual = json.loads(result.stdout)
-        record_evidence("native", {
-            "features": actual.get("last_hidden_state"), "shape": actual.get("last_hidden_state_shape"),
-            "grid_shape": actual.get("grid_shape"),
-        })
+        record_evidence(
+            "native",
+            {
+                "features": actual.get("last_hidden_state"),
+                "shape": actual.get("last_hidden_state_shape"),
+                "grid_shape": actual.get("grid_shape"),
+            },
+        )
         with torch.inference_mode():
             expected = reference(
                 **processor(images=image, return_tensors="pt"), use_cache=False
@@ -90,10 +101,15 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert actual["last_hidden_state_shape"] == [1, *expected.shape] == [1, 1024, 512]
         values = np.asarray(actual["last_hidden_state"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(values).all()
-        np.testing.assert_allclose(values, expected, atol=0.001, rtol=0.0001)
+        np.testing.assert_allclose(values, expected, atol=atol, rtol=rtol)
         record_allclose_comparison(
-            f"Token features for image {index}", values, expected, atol=0.001, rtol=0.0001
+            f"Token features for image {index}", values, expected, atol=atol, rtol=rtol
         )
+        if "min_token_cosine" in case:
+            cosine = np.sum(values * expected, axis=1) / (
+                np.linalg.norm(values, axis=1) * np.linalg.norm(expected, axis=1)
+            )
+            assert cosine.min() >= case["min_token_cosine"], cosine.min()
         assert actual["grid_shape"] == [32, 32]
         assert len(actual["tokens"]) == 1024
         for slot, token in enumerate(actual["tokens"]):

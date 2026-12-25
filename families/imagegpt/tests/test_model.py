@@ -72,7 +72,7 @@ def test_changed_preprocessing_is_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"backend": "trt_rtx"},
         {"task": "image_to_class_scores"},
         {"max_batch_size": 2},

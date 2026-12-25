@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Causal ImageGPT backbone over quantized, row-major image pixels."""
+"""Causal ImageGPT backbone over quantized, row-major image pixels.
+
+fp16 (the default) runs the linear layers and the QuickGELU in float16. The residual stream,
+the RMS normalizations, the attention scores, softmax and context and the output stay float32:
+the residual stream reaches about 25,000, and float16 attention scores lose so much precision
+that the features change (cosine 0.72 to FP32). fp32 runs every layer in float32.
+"""
 
 import json
 import math
@@ -13,6 +19,8 @@ import tensorrt as trt
 from tensorrt_model_connect.model_support import ModelMetadata
 
 from .support import describe
+
+PRECISIONS = ("fp16", "fp32")
 
 
 def resolve(root):
@@ -62,7 +70,9 @@ def resolve(root):
     }
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, precision="fp16", verbose=False):
+    if precision not in PRECISIONS:
+        raise ValueError(f"imagegpt supports precision {list(PRECISIONS)}, got {precision!r}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -71,9 +81,16 @@ def build_engine(weights, cfg, *, verbose=False):
     settings.clear_flag(trt.BuilderFlag.TF32)
     width, heads, length = cfg["n_embd"], cfg["n_head"], cfg["n_positions"]
     head_dim = width // heads
+    # dtype of the linear layers and the feed-forward activation.
+    linear_dtype = np.float16 if precision == "fp16" else np.float32
+    trt_dtypes = {np.float16: trt.float16, np.float32: trt.float32}
+
+    # The network refers to the constant buffers until the plan is built.
+    buffers = []
 
     def constant(values, dtype=np.float32):
         values = np.ascontiguousarray(values, dtype=dtype)
+        buffers.append(values)
         return network.add_constant(values.shape, values).get_output(0)
 
     def scalar(value, rank):
@@ -85,7 +102,12 @@ def build_engine(weights, cfg, *, verbose=False):
     def add(a, b):
         return element(a, b, trt.ElementWiseOperation.SUM)
 
+    def cast(source, dtype):
+        target = trt_dtypes[dtype]
+        return source if source.dtype == target else network.add_cast(source, target).get_output(0)
+
     def linear(source, prefix):
+        source = cast(source, linear_dtype)
         weight = weights[prefix + ".weight"]
         if prefix.endswith(".mlp.c_fc") and weight.shape != (
             width,
@@ -93,9 +115,12 @@ def build_engine(weights, cfg, *, verbose=False):
         ):
             raise ValueError("imagegpt feed-forward width disagrees with checkpoint metadata")
         result = network.add_matrix_multiply(
-            source, trt.MatrixOperation.NONE, constant(weight[None]), trt.MatrixOperation.NONE
+            source,
+            trt.MatrixOperation.NONE,
+            constant(weight[None], linear_dtype),
+            trt.MatrixOperation.NONE,
         ).get_output(0)
-        return add(result, constant(weights[prefix + ".bias"][None, None]))
+        return add(result, constant(weights[prefix + ".bias"][None, None], linear_dtype))
 
     def norm(source, prefix):
         squared = element(source, source, trt.ElementWiseOperation.PROD)
@@ -136,7 +161,9 @@ def build_engine(weights, cfg, *, verbose=False):
             sliced = network.add_slice(
                 qkv, (0, 0, slot * width), (1, length, width), (1, 1, 1)
             ).get_output(0)
-            projections.append(shuffle(sliced, (1, length, heads, head_dim), (0, 2, 1, 3)))
+            projections.append(
+                shuffle(cast(sliced, np.float32), (1, length, heads, head_dim), (0, 2, 1, 3))
+            )
         q, k, v = projections
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
@@ -152,12 +179,14 @@ def build_engine(weights, cfg, *, verbose=False):
         ).get_output(0)
         context = shuffle(context, (1, heads, length, head_dim), (0, 2, 1, 3))
         attention = linear(shuffle(context, (1, length, width)), prefix + ".attn.c_proj")
-        hidden = add(attention, hidden)
+        hidden = add(cast(attention, np.float32), hidden)
         inner = linear(norm(hidden, prefix + ".ln_2"), prefix + ".mlp.c_fc")
-        scaled = element(inner, scalar(1.702, 3), trt.ElementWiseOperation.PROD)
+        scaled = element(
+            inner, constant(np.full((1, 1, 1), 1.702), linear_dtype), trt.ElementWiseOperation.PROD
+        )
         gate = network.add_activation(scaled, trt.ActivationType.SIGMOID).get_output(0)
         activated = element(inner, gate, trt.ElementWiseOperation.PROD)
-        hidden = add(hidden, linear(activated, prefix + ".mlp.c_proj"))
+        hidden = add(hidden, cast(linear(activated, prefix + ".mlp.c_proj"), np.float32))
     hidden = norm(hidden, "transformer.ln_f")
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
@@ -170,8 +199,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_token_features" or request.backend != "trt":
         raise ValueError("imagegpt supports image_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("imagegpt supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("imagegpt supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -203,5 +232,8 @@ def build(request, writer):
     )
     weights = {key: value.float().numpy() for key, value in tensors.items()}
     writer.set_header(family="imagegpt", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+    )
     writer.add_json("runtime.json", runtime)
