@@ -19,3 +19,45 @@ Self-contained TensorRT family for `Kandinsky6TI2VAPipeline` checkpoints such as
 - `audio_vae/` + `vocoder/`: `MMAudioVAE` and `MMAudioVocoder` producing synchronized 44.1 kHz mono audio
 
 Test fixture origins and licenses are recorded in the repository root `ASSET_LICENSES.md`, and upstream attributions are recorded in `NOTICE`.
+
+## FP8 Quantization Study (Not Shipped)
+
+Only `quantization=none` is offered. A self-quantized FP8 diffusion
+transformer was built and measured with TensorRT 11.5 and is not shipped:
+the request is not faster and the video changes visibly. No FP8 or NVFP4
+export of this checkpoint is published.
+
+Recipe measured: in the 32 visual blocks, the video self-attention q/k/v,
+the video cross-attention q, the video-to-audio cross-attention q, the
+audio-to-video cross-attention k/v and the video feed-forward up and down
+projections as FP8 (e4m3) GEMMs (288 GEMMs), per-tensor weight scale
+amax / 448, static per-tensor activation scales from max calibration
+(16 video and audio prompts, all 10 steps, 480x864x121 and 288x512x25).
+Attention output projections (after the fused attention), the audio
+stream, text encoders, VAEs and vocoder stayed BF16.
+
+Speed, one request, 10 steps, native runtime:
+
+| GPU, profile | BF16 request | FP8 request | FP8 + NVFP4 feed-forward | Bundle BF16 / FP8 / NVFP4 |
+|---|---|---|---|---|
+| B300, 480x864x121 | 82.6 s | 82.1 s (1.01x) | 80.4 s (1.03x) | 23.2 / 21.9 / 21.6 GiB |
+| B200, 288x512x25 | 20.4 s | 19.9 s (1.03x) | not built | 23.2 / 21.9 GiB |
+
+The diffusion transformer is only a small part of a request (on B200 at
+480x864x121 about 13 s of 76 s; FP8 makes it about 1.24x faster); the
+FP32 video VAE decoder and plan loading take most of the time.
+
+Quality, 6 held-out prompts, the same seeds for Diffusers and all builds:
+
+| Build | LPIPS / PSNR vs Diffusers, B200, 288x512x25 | LPIPS / PSNR vs Diffusers, B300, 480x864x121 |
+|---|---|---|
+| BF16 (default) | 0.028 / 34.0 dB | 0.085 / 27.7 dB |
+| FP8 | 0.101 / 26.8 dB | 0.180 / 24.0 dB |
+| FP8 + NVFP4 feed-forward | not built | 0.249 / 21.0 dB |
+
+FP8 LPIPS is 2 to 3.6 times the BF16 floor (one prompt 0.33 at
+480x864x121). Smaller FP8 sets do not stay near the floor either (LPIPS
+against the BF16 build at 288x512x25: all 288 GEMMs 0.087, feed-forward
+up and down only 0.048, feed-forward up only 0.064, attention projections
+only 0.052). With the feed-forward in NVFP4 the audio is lost (audio SNR
+against the BF16 build -0.4 dB, FP8 7.4 dB).
