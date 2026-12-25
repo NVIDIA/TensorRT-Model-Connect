@@ -11,4 +11,5 @@ def test_biogpt_owner_and_task():
     family, support = resolve_family(metadata)
     assert family == "biogpt"
     assert support.default_task == "text_generation"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "gpt2"}, model_index={})) is None

@@ -6,5 +6,5 @@ describe = family_support(
     model_types=("biogpt",),
     tasks=("text_generation",),
     default_task="text_generation",
-    default_precision="fp32",
+    default_precision="fp16",
 )
