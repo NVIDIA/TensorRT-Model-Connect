@@ -120,14 +120,18 @@ def decoder(g, c, capacity=512, debug=False):
     g.output(g.reshape(logits, (1, channels, vocab)), "logits")
 
 
-def compile_engine(weights, config, capacity=512, debug=False, verbose=False, dtype=trt.float32):
+def compile_engine(
+    weights, config, capacity=512, debug=False, verbose=False, dtype=trt.float32, quant=None
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    decoder(Graph(network, weights, dtype), config, capacity, debug)
+    if quant is not None:
+        quant.configure(options)
+    decoder(Graph(network, weights, dtype, quant), config, capacity, debug)
     plan = builder.build_serialized_network(network, options)
     if plan is None:
         raise RuntimeError("higgs_audio_v2 decoder TensorRT build failed")
@@ -170,14 +174,13 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("higgs_audio_v2 supports one utterance without parallel sharding")
-    if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
-        or request.mtp_seq_len is not None
-    ):
-        raise NotImplementedError(
-            "higgs_audio_v2 does not support quantization, precision overrides or MTP"
-        )
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"higgs_audio_v2 quantization must be none or fp8, not {quantization!r}")
+    if quantization != "none" and request.precision != "fp16":
+        raise ValueError("higgs_audio_v2 FP8 quantization requires fp16 precision")
+    if request.fp32_layers or request.mtp_seq_len is not None:
+        raise NotImplementedError("higgs_audio_v2 does not support precision overrides or MTP")
     if (
         request.image_height is not None
         or request.image_width is not None
@@ -272,15 +275,29 @@ def build(request, writer):
     if probe != expected:
         raise ValueError("higgs_audio_v2 unsupported chat template")
     writer.set_header(family="higgs_audio_v2", task=request.task, backend=request.backend)
+    weights = load_file(str(root / "model.safetensors"))
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        packed = sorted(name for name, value in weights.items() if value.dtype.itemsize == 1)
+        if packed:
+            raise ValueError(
+                "higgs_audio_v2 checkpoint is already quantized; self-quantization needs the "
+                f"original BF16 checkpoint (found {packed[0]})"
+            )
+        quant = decoder_quantization(c, weights["model.norm.weight"], quantization)
     writer.add_bytes(
         "decoder.plan",
         compile_engine(
-            load_file(str(root / "model.safetensors")),
+            weights,
             c,
             verbose=request.verbose,
             dtype=DECODER_DTYPES[request.precision],
+            quant=quant,
         ),
     )
+    del weights, quant
     writer.add_bytes(
         "codec.plan",
         compile_codec(load_file(str(codec_root / "model.safetensors")), cc, request.verbose),

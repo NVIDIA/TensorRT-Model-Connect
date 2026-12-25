@@ -35,7 +35,8 @@ def test_text_profile_is_rejected(tmp_path):
     ("precision", "quantization", "error", "match"),
     [
         ("bf16", None, ValueError, "fp16 or fp32"),
-        ("fp16", "fp8", NotImplementedError, "quantization"),
+        ("fp32", "fp8", ValueError, "requires fp16"),
+        ("fp16", "nvfp4", ValueError, "none or fp8"),
     ],
 )
 def test_unsupported_precision_and_quantization_are_rejected(
