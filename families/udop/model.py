@@ -40,8 +40,8 @@ class _Weights:
 
 
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != (_TASK, "trt", "fp32"):
-        raise ValueError("UDOP builds FP32 TensorRT engines for images_text_to_text")
+    if (request.task, request.backend) != (_TASK, "trt") or request.precision not in g.WORK_TYPES:
+        raise ValueError("UDOP builds bf16 or FP32 TensorRT engines for images_text_to_text")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -81,8 +81,8 @@ def build(request, writer):
     weight_file = directory / "model.safetensors"
     check_weight_header(weight_file)
     weights = _Weights(weight_file)
-    encoder = g.build_encoder(weights, request.verbose)
-    decoder = g.build_decoder(weights, capacity, request.verbose)
+    encoder = g.build_encoder(weights, request.verbose, request.precision)
+    decoder = g.build_decoder(weights, capacity, request.verbose, request.precision)
     weights.check_used()
 
     writer.set_header(family="udop", task=request.task, backend=request.backend)

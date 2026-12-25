@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Float32 TensorRT graphs for the UDOP encoder and cached decoder."""
+"""TensorRT graphs for the UDOP encoder and cached decoder.
+
+The graphs run in bf16 (default) or FP32 work tensors. The norm statistics and every engine
+input and output stay FP32."""
 
 import numpy as np
 import tensorrt as trt
@@ -19,11 +22,35 @@ TEXT_CAPACITY = 512
 SOURCE_CAPACITY = TEXT_CAPACITY + PATCHES
 MAX_DECODE_CAPACITY = 512
 EPSILON = 1e-6
+# Graph precision -> TensorRT type of the work tensors.
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+# TensorRT borrows the constant buffers until the network is serialized.
+_BUFFERS = []
+
+
+def _weights(value, dtype):
+    """TensorRT weights of ``value`` in ``dtype`` (a NumPy type or a TensorRT type)."""
+    if isinstance(dtype, trt.DataType):
+        if dtype == trt.bfloat16:
+            import ml_dtypes
+
+            data = np.ascontiguousarray(np.asarray(value, dtype=np.float32), ml_dtypes.bfloat16)
+            _BUFFERS.append(data)
+            return data.shape, trt.Weights(trt.bfloat16, data.ctypes.data, data.size)
+        dtype = trt.nptype(dtype)
+    data = np.ascontiguousarray(value, dtype=dtype)
+    _BUFFERS.append(data)
+    return data.shape, trt.Weights(data)
 
 
 def _constant(net, value, dtype=np.float32):
-    data = np.ascontiguousarray(value, dtype=dtype)
-    return net.add_constant(data.shape, data).get_output(0)
+    return net.add_constant(*_weights(value, dtype)).get_output(0)
+
+
+def _cast(net, value, dtype):
+    if value.dtype == dtype:
+        return value
+    return net.add_cast(value, dtype).get_output(0)
 
 
 def _shape(net, value, shape, *, first=None, second=None):
@@ -50,18 +77,21 @@ def _matmul(net, lhs, rhs, *, transpose=False):
 
 
 def _linear(net, value, weights):
-    return _matmul(net, value, _constant(net, weights), transpose=True)
+    return _matmul(net, value, _constant(net, weights, value.dtype), transpose=True)
 
 
 def _norm(net, value, weight):
-    # Every intermediate stays FP32, including the square and mean.
+    # Every intermediate stays FP32, including the square and mean; the result has the
+    # input's type.
+    work = value.dtype
+    value = _cast(net, value, trt.float32)
     square = _mul(net, value, value)
     mean = net.add_reduce(square, trt.ReduceOperation.AVG, 2, True).get_output(0)
     root = net.add_unary(
         _sum(net, mean, _constant(net, [[EPSILON]])), trt.UnaryOperation.SQRT
     ).get_output(0)
     normalized = net.add_elementwise(value, root, trt.ElementWiseOperation.DIV).get_output(0)
-    return _mul(net, normalized, _constant(net, weight.reshape(1, WIDTH)))
+    return _cast(net, _mul(net, normalized, _constant(net, weight.reshape(1, WIDTH))), work)
 
 
 def _gather(net, table, indices):
@@ -88,8 +118,11 @@ def _project(net, value, weights, prefix):
 
 
 def _attend(net, q, k, v, bias):
-    scores = _sum(net, _matmul(net, q, k, transpose=True), bias)
-    softmax = net.add_softmax(scores)
+    # The scores, bias and Softmax use the work type. TensorRT 11.5 fails to build the bf16
+    # encoder attention with an FP32 bias and Softmax ("too much shared data" in the fused
+    # attention kernel).
+    scores = _matmul(net, q, k, transpose=True)
+    softmax = net.add_softmax(_sum(net, scores, _cast(net, bias, q.dtype)))
     softmax.axes = 8
     return _matmul(net, softmax.get_output(0), v)
 
@@ -131,6 +164,7 @@ def _relative_bias(net, table, indices, q_len, k_len):
 
 
 def _builder(verbose):
+    _BUFFERS.clear()
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -146,23 +180,26 @@ def _serialize(builder, net, config, label, outputs):
         tensor.name = name
         net.mark_output(tensor)
     serialized = builder.build_serialized_network(net, config)
+    _BUFFERS.clear()
     if serialized is None:
         raise RuntimeError(f"UDOP {label} engine build failed")
     return bytes(serialized)
 
 
-def _encoder_embedding(net, weights, pixels, token_ids, patch_ids, cells):
+def _encoder_embedding(net, weights, pixels, token_ids, patch_ids, cells, work):
     proj = net.add_convolution_nd(
-        pixels,
+        _cast(net, pixels, work),
         WIDTH,
         (PATCH_SIZE, PATCH_SIZE),
-        trt.Weights(weights("patch_embed.proj.weight", (WIDTH, 3, PATCH_SIZE, PATCH_SIZE))),
-        trt.Weights(weights("patch_embed.proj.bias", (WIDTH,))),
+        _weights(weights("patch_embed.proj.weight", (WIDTH, 3, PATCH_SIZE, PATCH_SIZE)), work)[1],
+        _weights(weights("patch_embed.proj.bias", (WIDTH,)), work)[1],
     )
     proj.stride_nd = (PATCH_SIZE, PATCH_SIZE)
     patch_rows = _shape(net, proj.get_output(0), (WIDTH, PATCHES), second=(1, 0))
-    zero = _constant(net, np.zeros((1, WIDTH), dtype=np.float32))
-    text_table = _join(net, [_constant(net, weights("shared.weight", (VOCAB, WIDTH))), zero], 0)
+    zero = _constant(net, np.zeros((1, WIDTH), dtype=np.float32), work)
+    text_table = _join(
+        net, [_constant(net, weights("shared.weight", (VOCAB, WIDTH)), work), zero], 0
+    )
     patch_table = _join(net, [patch_rows, zero], 0)
     hidden = _sum(net, _gather(net, text_table, token_ids), _gather(net, patch_table, patch_ids))
     position = []
@@ -171,13 +208,16 @@ def _encoder_embedding(net, weights, pixels, token_ids, patch_ids, cells):
         table = weights(
             f"encoder.cell_2d_embedding.{axis}_position_embeddings.weight", (1024, WIDTH)
         )
-        embedded = _gather(net, _constant(net, table), _shape(net, indices, (SOURCE_CAPACITY,)))
+        embedded = _gather(
+            net, _constant(net, table, work), _shape(net, indices, (SOURCE_CAPACITY,))
+        )
         position.append(embedded)
     cells = _sum(net, _sum(net, _sum(net, position[0], position[1]), position[2]), position[3])
     return _sum(net, hidden, cells)
 
 
-def build_encoder(weights, verbose):
+def build_encoder(weights, verbose, precision="fp32"):
+    work = WORK_TYPES[precision]
     builder, net, config = _builder(verbose)
     length = SOURCE_CAPACITY
     pixels = net.add_input("pixel_values", trt.float32, (1, 3, IMAGE_SIZE, IMAGE_SIZE))
@@ -187,7 +227,7 @@ def build_encoder(weights, verbose):
     h_bias = net.add_input("horizontal", trt.int32, (length, length))
     v_bias = net.add_input("vertical", trt.int32, (length, length))
     source_mask = net.add_input("source_mask", trt.float32, (length,))
-    hidden = _encoder_embedding(net, weights, pixels, token_ids, patch_ids, cells)
+    hidden = _encoder_embedding(net, weights, pixels, token_ids, patch_ids, cells, work)
     positions = np.arange(length, dtype=np.int32)
     buckets = _bucket_indices(
         positions[None, :] - positions[:, None], bidirectional=True, max_distance=128
@@ -227,7 +267,7 @@ def build_encoder(weights, verbose):
             _project(net, hidden, weights, f"decoder.block.{index}.layer.1.EncDecAttention.{kind}")
             for index in range(LAYERS)
         ]
-        outputs[binding] = _join(net, projections, 0)
+        outputs[binding] = _cast(net, _join(net, projections, 0), trt.float32)
     return _serialize(builder, net, config, "encoder", outputs)
 
 
@@ -258,20 +298,25 @@ def _decoder_bias(net, position, capacity, weights):
     return _sum(net, bias, _join(net, [mask, zero], 3))
 
 
-def build_decoder(weights, capacity, verbose):
+def build_decoder(weights, capacity, verbose, precision="fp32"):
+    work = WORK_TYPES[precision]
     builder, net, config = _builder(verbose)
     token = net.add_input("token_id", trt.int32, (1,))
     position = net.add_input("position", trt.int32, (1,))
     source_mask = net.add_input("source_mask", trt.float32, (SOURCE_CAPACITY,))
     cross_bias = _mask(net, source_mask, SOURCE_CAPACITY)
     cross_shape = (LAYERS, HEADS, SOURCE_CAPACITY, HEAD_DIM)
-    cross_key = net.add_input("cross_key", trt.float32, cross_shape)
-    cross_value = net.add_input("cross_value", trt.float32, cross_shape)
-    self_shape = (LAYERS, HEADS, capacity, HEAD_DIM)
-    cache_key = net.add_input("cache_key", trt.float32, self_shape)
-    cache_value = net.add_input("cache_value", trt.float32, self_shape)
+    cross_key, cross_value, cache_key, cache_value = (
+        _cast(net, net.add_input(name, trt.float32, shape), work)
+        for name, shape in (
+            ("cross_key", cross_shape),
+            ("cross_value", cross_shape),
+            ("cache_key", (LAYERS, HEADS, capacity, HEAD_DIM)),
+            ("cache_value", (LAYERS, HEADS, capacity, HEAD_DIM)),
+        )
+    )
     self_bias = _decoder_bias(net, position, capacity, weights)
-    embedding = _constant(net, weights("shared.weight", (VOCAB, WIDTH)))
+    embedding = _constant(net, weights("shared.weight", (VOCAB, WIDTH)), work)
     hidden = _gather(net, embedding, token)
     keys, values = [], []
     for layer in range(LAYERS):
@@ -306,7 +351,7 @@ def build_decoder(weights, capacity, verbose):
             net, hidden, _output_heads(net, cross, weights(cross_name + "o.weight", (WIDTH, WIDTH)))
         )
         hidden = _feed_forward(net, hidden, weights, prefix + "2.")
-    scales = _constant(net, [[WIDTH**-0.5]])
+    scales = _constant(net, [[WIDTH**-0.5]], work)
     hidden = _mul(
         net, _norm(net, hidden, weights("decoder.final_layer_norm.weight", (WIDTH,))), scales
     )
@@ -316,8 +361,8 @@ def build_decoder(weights, capacity, verbose):
         config,
         "decoder",
         {
-            "logits": _matmul(net, hidden, embedding, transpose=True),
-            "new_key": _join(net, keys, 0),
-            "new_value": _join(net, values, 0),
+            "logits": _cast(net, _matmul(net, hidden, embedding, transpose=True), trt.float32),
+            "new_key": _cast(net, _join(net, keys, 0), trt.float32),
+            "new_value": _cast(net, _join(net, values, 0), trt.float32),
         },
     )
