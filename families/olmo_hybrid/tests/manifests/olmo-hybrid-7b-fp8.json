@@ -1,0 +1,33 @@
+{
+  "name": "olmo-hybrid-7b-fp8",
+  "hf_id": "allenai/Olmo-Hybrid-7B",
+  "hf_revision": "4f1cc566f9fdf3ce68da2ab6a788a83d89896dcf",
+  "bundle": "olmo-hybrid-7b-fp8.bundle",
+  "family": "olmo_hybrid",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "reference_environment": "isolated",
+  "testcases": [
+    {
+      "name": "olmo-hybrid-7b-fp8-months",
+      "premerge": true,
+      "prompt_file": "months.txt",
+      "max_new_tokens": 1,
+      "expected": "March",
+      "teacher_forced_tokens": 96,
+      "teacher_forced_prompt": "The history of astronomy begins with"
+    },
+    {
+      "name": "olmo-hybrid-7b-fp8-counting",
+      "premerge": true,
+      "prompt_file": "counting.txt",
+      "max_new_tokens": 6,
+      "expected": "4, 5,",
+      "teacher_forced_tokens": 96,
+      "teacher_forced_prompt": "A refrigerator keeps food cold by"
+    }
+  ]
+}
