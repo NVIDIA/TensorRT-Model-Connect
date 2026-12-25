@@ -41,3 +41,58 @@ def test_both_build_task_names_select_the_same_image_profile(tmp_path, task):
 def test_missing_weights_are_not_initialized():
     with pytest.raises(ValueError, match="missing model.text_model"):
         Graph(None, {}).weight("model.text_model.embed_tokens.weight")
+
+
+def test_bf16_is_the_default_precision():
+    from tensorrt_model_connect.model_support import ModelMetadata
+    from families.granite4_vision.support import describe
+
+    support = describe(ModelMetadata(config={"model_type": "granite4_vision"}, model_index={}))
+    assert support.default_precision == "bf16"
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_bf16_projection_runs_a_bf16_gemm_between_fp32_activations():
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    trt = pytest.importorskip("tensorrt")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    rng = np.random.default_rng(0)
+    weights = {
+        "proj.weight": (rng.standard_normal((96, 64)) / 8).astype(np.float32),
+        "proj.bias": rng.standard_normal(96).astype(np.float32),
+    }
+    rows = rng.standard_normal((1, 5, 64)).astype(np.float32)
+    logger = trt.Logger(trt.Logger.WARNING)
+    outputs = {}
+    for dtype in (trt.float32, trt.bfloat16):
+        builder = trt.Builder(logger)
+        network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+        graph = Graph(network, weights, dtype)
+        value = network.add_input("value", trt.float32, rows.shape)
+        result = graph.linear(value, "proj")
+        assert result.dtype == trt.float32
+        result.name = "projection"
+        network.mark_output(result)
+        config = builder.create_builder_config()
+        config.clear_flag(trt.BuilderFlag.TF32)
+        engine = trt.Runtime(logger).deserialize_cuda_engine(
+            builder.build_serialized_network(network, config)
+        )
+        context = engine.create_execution_context()
+        tensors = {
+            "value": torch.tensor(rows, device="cuda"),
+            "projection": torch.empty((1, 5, 96), device="cuda"),
+        }
+        for key, tensor in tensors.items():
+            assert context.set_tensor_address(key, tensor.data_ptr())
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        outputs[dtype] = tensors["projection"].cpu().numpy()
+    expected = rows @ weights["proj.weight"].T + weights["proj.bias"]
+    np.testing.assert_allclose(outputs[trt.float32], expected, atol=1e-4, rtol=1e-4)
+    assert not np.array_equal(outputs[trt.bfloat16], outputs[trt.float32])
+    np.testing.assert_allclose(outputs[trt.bfloat16], expected, atol=0.05, rtol=0.02)

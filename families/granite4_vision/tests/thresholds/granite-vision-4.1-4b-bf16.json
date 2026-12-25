@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "teacher_forced_kl_mean": 0.005,
+    "top1_agreement": 0.9
+  }
+}

@@ -190,14 +190,17 @@ def text(g, config, capacity, debug=False):
     g.output(g.div(logits, c["logits_scaling"]), "logits")
 
 
-def compile_engine(weights, config, mode, capacity=512, verbose=False, debug=False):
+def compile_engine(
+    weights, config, mode, capacity=512, verbose=False, debug=False, precision="fp32"
+):
+    """One engine; with ``precision`` bf16 its projections run as BF16 GEMMs."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights)
+    g = Graph(network, weights, {"fp32": trt.float32, "bf16": trt.bfloat16}[precision])
     if mode == "vision":
         vision(g, config, debug)
     elif mode == "text":
@@ -226,10 +229,11 @@ def load_weights(root):
         for name, value in tensors.items():
             normalized = name.replace("model.vision_tower.vision_model.", "model.vision_tower.")
             if normalized in weights:
-                raise ValueError(f"granite4_vision duplicate normalized checkpoint tensor {normalized}")
+                raise ValueError(
+                    f"granite4_vision duplicate normalized checkpoint tensor {normalized}"
+                )
             weights[normalized] = value
     return weights
-
 
 
 def validate_tokenizer(description, vocab_size, image_token_id):
@@ -282,11 +286,11 @@ def build(request, writer):
         raise NotImplementedError("granite4_vision does not support max_prefill_tokens")
     if (
         request.task not in {"images_text_to_text", "vision_language_generation"}
-        or request.precision != "fp32"
+        or request.precision not in ("bf16", "fp32")
         or request.backend != "trt"
     ):
         raise ValueError(
-            "granite4_vision requires an image-conditioned text Task, FP32 and backend=trt"
+            "granite4_vision requires an image-conditioned text Task, BF16 or FP32 and backend=trt"
         )
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
@@ -360,7 +364,9 @@ def build(request, writer):
     ):
         raise ValueError("granite4_vision unsupported image preprocessing")
     tokenizer = processor.tokenizer.backend_tokenizer.to_str().encode()
-    validate_tokenizer(json.loads(tokenizer), c["text_config"]["vocab_size"], c["image_token_index"])
+    validate_tokenizer(
+        json.loads(tokenizer), c["text_config"]["vocab_size"], c["image_token_index"]
+    )
     prepared_image = processor(
         text=processor.image_token, images=Image.new("RGB", (384, 384)), return_tensors="np"
     )
@@ -371,7 +377,10 @@ def build(request, writer):
     writer.set_header(family="granite4_vision", task=request.task, backend=request.backend)
     weights = load_weights(root)
     for mode in ("vision", "text"):
-        writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
+        writer.add_bytes(
+            mode + ".plan",
+            compile_engine(weights, c, mode, verbose=request.verbose, precision=request.precision),
+        )
     writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json(
         "runtime.json",
