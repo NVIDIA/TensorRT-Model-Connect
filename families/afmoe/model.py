@@ -172,8 +172,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     """Serialize the AFMoE engine and its runtime-owned assets."""
     if request.task != "text_continuation" or request.backend != "trt":
         raise ValueError("AFMoE requires task=text_continuation and backend=trt")
-    if request.precision != "bf16" or request.quantization not in (None, "none"):
-        raise ValueError("AFMoE requires unquantized bf16")
+    quantization = request.quantization or "none"
+    if request.precision != "bf16" or quantization not in ("none", "fp8"):
+        raise ValueError("AFMoE requires bf16 precision and quantization none or fp8")
     if request.dynamic_kv_cache:
         raise NotImplementedError("afmoe does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -191,6 +192,13 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("AFMoE supports one text request with a static cache on one GPU")
 
     root = Path(request.model_dir)
+    if (root / "hf_quant_config.json").is_file() or "quantization_config" in read_json(
+        root / "config.json"
+    ):
+        raise ValueError(
+            "AFMoE checkpoint is already quantized; the builder needs the original BF16 "
+            "checkpoint (FP8 quantizes it while the engine is built)"
+        )
     model = load_config(root)
     context = request.max_sequence_length
     if context is None:
@@ -207,6 +215,11 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     from .graph import add_profiles, define_network
 
     weights = load_weights(root, model)
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(model, weights["model.norm.weight"], quantization)
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -214,10 +227,12 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     config.builder_optimization_level = 1
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
     config.clear_flag(trt.BuilderFlag.TF32)
-    graph = define_network(network, model, weights, context)
+    if quant is not None:
+        quant.configure(config)
+    graph = define_network(network, model, weights, context, quant)
     chunk = add_profiles(builder, config, context)
     plan = builder.build_serialized_network(network, config)
-    del graph, network, weights
+    del graph, network, weights, quant
     if plan is None:
         raise RuntimeError("TensorRT failed to serialize the AFMoE engine")
     writer.set_header(family="afmoe", task=request.task, backend=request.backend)
