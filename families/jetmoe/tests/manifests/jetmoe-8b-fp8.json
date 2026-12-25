@@ -1,0 +1,23 @@
+{
+  "name": "jetmoe-8b-fp8",
+  "hf_id": "jetmoe/jetmoe-8b",
+  "hf_revision": "d8fd02ccf7911aa8148a63c7984ffd2e465b0352",
+  "trust_remote_code": false,
+  "family": "jetmoe",
+  "task": "text_continuation",
+  "bundle": "jetmoe-8b-fp8.bundle",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "jetmoe-8b-fp8",
+      "premerge": true,
+      "input_fixture": "capital.txt",
+      "max_new_tokens": 32,
+      "logit_margin": 1.0,
+      "min_equal_tokens": 24
+    }
+  ]
+}
