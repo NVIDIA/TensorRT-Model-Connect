@@ -28,7 +28,7 @@ def test_scheduler_defaults_accept_omission_but_reject_wrong_explicit_type():
         _require_profile("DDIM", {"thresholding": 0}, required, defaults)
 
 
-@pytest.mark.parametrize("change", [{"precision": "bf16"}, {"quantization": "fp8"}])
+@pytest.mark.parametrize("change", [{"precision": "bf16"}, {"quantization": "nvfp4"}])
 def test_unsupported_precision_is_rejected_before_loading_weights(tmp_path, change):
     request = BuildRequest(
         model_dir=tmp_path,
