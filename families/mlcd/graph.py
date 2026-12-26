@@ -1,16 +1,33 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned FP32 graph operations for the MLCD vision transformer."""
+"""Family-owned graph operations for the MLCD vision transformer (float32 or float16)."""
 
 from __future__ import annotations
+
+from contextlib import contextmanager
 
 import numpy as np
 import tensorrt as trt
 
+# TensorRT keeps only a pointer to constant data until the engine is built, and a float16
+# copy of a float32 checkpoint tensor has no other owner. build_engine holds them here.
+_BUFFERS: list[np.ndarray] = []
+
+
+@contextmanager
+def constant_buffers():
+    """Keep the host buffers of every constant alive while the engine is built."""
+    _BUFFERS.clear()
+    try:
+        yield
+    finally:
+        _BUFFERS.clear()
+
 
 def add_constant(network, shape, values, dtype=np.float32):
     data = np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(shape))
+    _BUFFERS.append(data)
     return network.add_constant(shape, data).get_output(0)
 
 

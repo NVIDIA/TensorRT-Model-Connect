@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""MLCD vision backbone with learned class angles and two-dimensional RoPE."""
+"""MLCD vision backbone with learned class angles and two-dimensional RoPE.
+
+fp16 (the default) runs the projections, the rotary embedding, the attention and the GELU in
+float16. The residual stream, the layer-norm statistics, the patch convolution and the class
+embedding stay float32, and the engine input and output are float32 at every precision, so
+the runtime is the same. fp32 keeps the float32 engine with TF32 off.
+"""
 
 import json
 import math
@@ -11,6 +17,8 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+
+PRECISIONS = ("fp16", "fp32")
 
 
 def resolve(root):
@@ -100,7 +108,16 @@ def rotary_angles(grid, head_dim, class_angles):
     return np.ascontiguousarray(np.concatenate((angles, angles), axis=1))
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    """Serialize the engine in ``precision`` (fp16 or fp32)."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"mlcd builds {' or '.join(PRECISIONS)}, got {precision!r}")
+    with g.constant_buffers():
+        return _build_engine(weights, cfg, verbose=verbose, precision=precision)
+
+
+def _build_engine(weights, cfg, *, verbose, precision):
+    work, work_np = (trt.float16, np.float16) if precision == "fp16" else (trt.float32, np.float32)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -123,7 +140,12 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], work_np
+        )
+
+    def cast(source, dtype):
+        return source if source.dtype == dtype else network.add_cast(source, dtype).get_output(0)
 
     def shuffle(source, shape, transpose=None):
         layer = network.add_shuffle(source)
@@ -136,8 +158,9 @@ def build_engine(weights, cfg, *, verbose=False):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     angles = rotary_angles(grid, head_dim, weights["vision_model.class_pos_emb"])
-    cosine = g.add_constant(network, (1, length, 1, head_dim), np.cos(angles))
-    sine = g.add_constant(network, (1, length, 1, head_dim), np.sin(angles))
+    cosine = g.add_constant(network, (1, length, 1, head_dim), np.cos(angles), work_np)
+    sine = g.add_constant(network, (1, length, 1, head_dim), np.sin(angles), work_np)
+    scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5), work_np)
 
     def rope(source):
         first = network.add_slice(
@@ -163,13 +186,14 @@ def build_engine(weights, cfg, *, verbose=False):
     cls = g.add_constant(network, (1, 1, width), weights["vision_model.embeddings.class_embedding"])
     combined = network.add_concatenation([cls, tokens])
     combined.axis = 1
+    # The residual stream stays float32; the branches of the blocks run in the work precision.
     hidden = norm(combined.get_output(0), "vision_model.pre_layrnorm")
     depth = {int(k.split(".")[3]) for k in weights if k.startswith("vision_model.encoder.layers.")}
     if depth != set(range(cfg["num_hidden_layers"])):
         raise ValueError("mlcd layer count disagrees with its checkpoint")
     for index in range(cfg["num_hidden_layers"]):
         prefix = f"vision_model.encoder.layers.{index}"
-        source = norm(hidden, prefix + ".layer_norm1")
+        source = cast(norm(hidden, prefix + ".layer_norm1"), work)
         projections = []
         for name in ("q", "k", "v"):
             projected = shuffle(
@@ -179,10 +203,10 @@ def build_engine(weights, cfg, *, verbose=False):
                 projected = rope(projected)
             projections.append(shuffle(projected, (1, length, heads, head_dim), (0, 2, 1, 3)))
         q, k, v = projections
+        # Scale the query before the product so large scores cannot overflow float16.
         scores = network.add_matrix_multiply(
-            q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
+            multiply(q, scale), trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = multiply(scores, g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)))
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
         context = network.add_matrix_multiply(
@@ -190,10 +214,10 @@ def build_engine(weights, cfg, *, verbose=False):
         ).get_output(0)
         context = shuffle(context, (1, heads, length, head_dim), (0, 2, 1, 3))
         attention = linear(shuffle(context, (1, length, width)), prefix + ".self_attn.out_proj")
-        hidden = g.add_sum(network, hidden, attention)
-        inner = linear(norm(hidden, prefix + ".layer_norm2"), prefix + ".mlp.fc1")
-        inner = linear(g.add_gelu(network, inner), prefix + ".mlp.fc2")
-        hidden = g.add_sum(network, hidden, inner)
+        hidden = g.add_sum(network, hidden, cast(attention, trt.float32))
+        inner = linear(cast(norm(hidden, prefix + ".layer_norm2"), work), prefix + ".mlp.fc1")
+        inner = linear(g.add_gelu(network, inner, work_np), prefix + ".mlp.fc2")
+        hidden = g.add_sum(network, hidden, cast(inner, trt.float32))
     cls = network.add_slice(hidden, (0, 0, 0), (1, 1, width), (1, 1, 1)).get_output(0)
     pooled = norm(shuffle(cls, (1, width)), "vision_model.post_layernorm")
     pooled.name = "pooled_features"
@@ -233,8 +257,8 @@ def load_weights(root):
 def build(request, writer):
     if request.task != "image_to_pooled_features" or request.backend != "trt":
         raise ValueError("mlcd supports image_to_pooled_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("mlcd supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("mlcd supports unquantized fp16 and fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -256,5 +280,6 @@ def build(request, writer):
         raise NotImplementedError("mlcd uses the checkpoint image resolution")
     weights = load_weights(request.model_dir)
     writer.set_header(family="mlcd", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)
