@@ -160,7 +160,10 @@ def test_discovery_resolves_moss_image() -> None:
     assert support.tasks == ("text_to_image",)
     assert support.default_task == "text_to_image"
     assert support.default_precision == "bf16"
-    assert support.variants == (Variant(precision="bf16"),)
+    assert support.variants == (
+        Variant(precision="bf16"),
+        Variant(precision="bf16", quantization="fp8"),
+    )
 
 
 @pytest.mark.parametrize(
@@ -205,7 +208,7 @@ def test_build_rejects_unsupported_request_options(tmp_path: Path) -> None:
         {"max_sequence_length": 256},
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
-        {"quantization": "fp8"},
+        {"quantization": "int8"},
     ):
         req = BuildRequest(
             model_dir=snapshot,
