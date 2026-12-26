@@ -1,0 +1,25 @@
+{
+  "name": "moss-image-sft-1024-fp8",
+  "hf_id": "OpenMOSS-Team/MOSS-Image-SFT",
+  "hf_revision": "f972bd4b4b9e3852133cc5da954d87bc32cd8fb9",
+  "bundle": "moss-image-sft-1024-fp8.bundle",
+  "family": "moss_image",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "image_height": 1024,
+  "image_width": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "moss-image-sft-1024-fp8",
+      "premerge": true,
+      "prompt": "A red lighthouse above white waves on a rocky coast at sunset, crisp architectural photography.",
+      "negative_prompt": "",
+      "num_inference_steps": 20,
+      "guidance_scale": 3.0,
+      "seed": 42,
+      "min_psnr_db": 24.5
+    }
+  ]
+}

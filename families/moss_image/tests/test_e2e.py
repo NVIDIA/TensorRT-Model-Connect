@@ -40,9 +40,24 @@ from tools.e2e_evidence import record_evidence
 from tools.variant_coverage import covers_variant
 
 FAMILY = "moss_image"
-CASE = "moss-image-sft-1024"
 TEST_ROOT = Path(__file__).parent
 ELSEWHERE = "moss-image-other-family"
+# BF16 diffusion floor separating faithful native trajectories from broken guidance/VAE runs;
+# a quantized case sets its own ``min_psnr_db``.
+DEFAULT_MIN_PSNR = 22.0
+
+
+def _case_index() -> dict[str, dict]:
+    result = {}
+    for path in sorted((TEST_ROOT / "manifests").glob("*.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        assert manifest["family"] == FAMILY and len(manifest["testcases"]) == 1
+        assert manifest["testcases"][0]["name"] == manifest["name"] == path.stem
+        result[manifest["name"]] = manifest
+    return result
+
+
+CASES = _case_index()
 
 
 def _names(values):
@@ -63,16 +78,21 @@ def pytest_generate_tests(metafunc):
     cases = _names(config.getoption("--e2e-testcase") or [])
     if not models and not cases:
         params = [
-            pytest.param(CASE, marks=pytest.mark.skip(reason="select the MOSS-Image E2E case"))
+            pytest.param(name, marks=pytest.mark.skip(reason="select the MOSS-Image E2E case"))
+            for name in CASES
         ]
-    elif models and not models.intersection({FAMILY, CASE}):
+    elif models and not models.intersection({FAMILY, *CASES}):
         params = []
-    elif CASE in cases or not cases:
-        params = [CASE]
-    elif models:
-        raise pytest.UsageError("MOSS-Image selectors matched no case")
     else:
-        params = [ELSEWHERE]
+        params = [
+            name
+            for name in CASES
+            if (not cases or name in cases) and (not models or FAMILY in models or name in models)
+        ]
+        if not params:
+            if models:
+                raise pytest.UsageError("MOSS-Image selectors matched no case")
+            params = [ELSEWHERE]
     metafunc.parametrize("case_name", params)
 
 
@@ -432,14 +452,13 @@ def _loaded_modules_under(root: Path) -> list[str]:
 @pytest.mark.trt
 @pytest.mark.e2e
 @covers_variant(precision="bf16")
+@covers_variant(precision="bf16", quantization="fp8")
 def test_e2e(case_name, tmp_path, request):
     _require_known_case(case_name, request)
 
     from huggingface_hub import snapshot_download
 
-    manifest = json.loads(
-        (TEST_ROOT / "manifests" / f"{case_name}.json").read_text(encoding="utf-8")
-    )
+    manifest = CASES[case_name]
     case = manifest["testcases"][0]
     model_dir = Path(
         snapshot_download(
@@ -468,6 +487,7 @@ def test_e2e(case_name, tmp_path, request):
             image_height=manifest["image_height"],
             image_width=manifest["image_width"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
 
@@ -591,8 +611,7 @@ def test_e2e(case_name, tmp_path, request):
     min_channel_std = float(np.nextafter(5.0, np.inf))
     mse = float(np.mean((a - b) ** 2))
     psnr = float(10.0 * np.log10(255.0**2 / max(mse, 1e-12)))
-    # BF16 diffusion floor separating faithful native trajectories from broken guidance/VAE runs.
-    min_psnr = 22.0
+    min_psnr = float(case.get("min_psnr_db", DEFAULT_MIN_PSNR))
     record_evidence(
         "reference_comparison",
         {

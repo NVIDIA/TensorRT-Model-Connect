@@ -11,9 +11,20 @@ from pathlib import Path
 
 from .checkpoint import IMAGE_SIZE, MAX_TEXT_LENGTH, ComponentWeights, validate_snapshot
 
+# "none" builds as stored; "fp8" quantizes the DiT blocks (quantization.py).
+QUANTIZATIONS = ("none", "fp8")
+
 
 def _write_engine(
-    root: Path, writer, component: str, define, precision: str, verbose: bool, *, dynamic: bool
+    root: Path,
+    writer,
+    component: str,
+    define,
+    precision: str,
+    verbose: bool,
+    *,
+    dynamic: bool,
+    quantization: str = "none",
 ) -> None:
     import tensorrt as trt
 
@@ -22,13 +33,20 @@ def _write_engine(
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    graph = Graph(network, precision)
     config = builder.create_builder_config()
     config.builder_optimization_level = 1
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 2**30)
     with ExitStack() as stack:
         weights = ComponentWeights(stack, root, component)
+        quantized = None
+        if quantization != "none":
+            from .quantization import quantized_projections
+
+            quantized = quantized_projections(quantization, weights)
+            # Keep layer names so the plan inspector shows the FP8 GEMM kernels.
+            config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        graph = Graph(network, precision, quantized)
         if dynamic:
             define(graph, weights, builder, config)
         else:
@@ -58,9 +76,13 @@ def build(request, writer) -> None:
         raise ValueError("MOSS-Image serves one image on one device")
     if request.dynamic_kv_cache:
         raise NotImplementedError("moss_image does not support dynamic_kv_cache")
+    quantization = request.quantization or "none"
+    if quantization not in QUANTIZATIONS:
+        raise ValueError(
+            f"MOSS-Image supports quantization {', '.join(QUANTIZATIONS)}, not {quantization!r}"
+        )
     if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
+        request.fp32_layers
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
         or request.graph_transform is not None
@@ -69,6 +91,12 @@ def build(request, writer) -> None:
 
     model_dir = Path(request.model_dir)
     tokenizer_bytes = validate_snapshot(model_dir)
+    if quantization != "none":
+        from .quantization import quantized_projections
+
+        # Refuse a quantized checkpoint or one without packaged scales before any build.
+        with ExitStack() as stack:
+            quantized_projections(quantization, ComponentWeights(stack, model_dir, "transformer"))
 
     from .text_encoder import build_text_encoder
     from .transformer import build_transformer
@@ -82,5 +110,13 @@ def build(request, writer) -> None:
         ("vae", build_vae, "fp32", False),
     ):
         _write_engine(
-            model_dir, writer, component, define, precision, request.verbose, dynamic=dynamic
+            model_dir,
+            writer,
+            component,
+            define,
+            precision,
+            request.verbose,
+            dynamic=dynamic,
+            # Only the DiT is quantized; the text encoder and the VAE build as before.
+            quantization=quantization if component == "transformer" else "none",
         )

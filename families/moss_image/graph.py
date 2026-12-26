@@ -21,12 +21,16 @@ COMPUTE_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
 class Graph:
     """One strongly typed network plus host owners for its constant weights."""
 
-    def __init__(self, network: trt.INetworkDefinition, precision: str) -> None:
+    def __init__(
+        self, network: trt.INetworkDefinition, precision: str, quantized: dict | None = None
+    ) -> None:
         if precision not in COMPUTE_TYPES:
             raise ValueError(f"unsupported compute precision {precision!r}")
         self.network = network
         self.precision = precision
         self.dtype = COMPUTE_TYPES[precision]
+        # ``{projection: (format, activation scale)}`` from ``quantization.quantized_projections``.
+        self.quantized = quantized or {}
         # TensorRT reads constant buffers during the build; keep owners alive.
         self._owners: list[np.ndarray] = []
 
@@ -357,6 +361,13 @@ class Graph:
         self, tensor: trt.ITensor, weights, name: str, width: int, bias: bool = False
     ) -> trt.ITensor:
         matrix = weights.get(name + ".weight", (width, tensor.shape[-1]))
+        spec = self.quantized.get(name)
+        if spec is not None:
+            if bias:
+                raise ValueError(f"quantized projection {name} must not have a bias")
+            from .quantization import quantized_linear
+
+            return quantized_linear(self, tensor, matrix, *spec)
         offset = weights.get(name + ".bias", (width,)) if bias else None
         return self.linear(tensor, matrix, offset)
 
