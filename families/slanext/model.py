@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the two strongly typed FP32 SLANeXt engine sections."""
+"""Build the two strongly typed SLANeXt engine sections (fp16 or FP32 encoder, FP32 decoder)."""
 
 from pathlib import Path
 
@@ -92,13 +92,12 @@ def validate_checkpoint(checkpoint):
 
 
 def build(request, writer):
-    if (request.family, request.task, request.backend, request.precision) != (
+    if (request.family, request.task, request.backend) != (
         "slanext",
         "images_text_to_text",
         "trt",
-        "fp32",
-    ):
-        raise ValueError("SLANeXt requires the images_text_to_text Task and TensorRT FP32")
+    ) or request.precision not in ("fp16", "fp32"):
+        raise ValueError("SLANeXt requires the images_text_to_text Task and TensorRT fp16 or FP32")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -140,7 +139,8 @@ def build(request, writer):
             if not np.isfinite(widened).all():
                 raise ValueError(f"Nonfinite SLANeXt checkpoint tensor: {name}")
             weights[name] = widened
-    encoder = build_encoder(weights, verbose=request.verbose)
+    # fp16 applies to the vision encoder; the recurrent structure decoder stays FP32.
+    encoder = build_encoder(weights, precision=request.precision, verbose=request.verbose)
     decoder = build_decoder(weights, verbose=request.verbose)
     writer.set_header(family="slanext", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", encoder)
