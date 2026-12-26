@@ -28,11 +28,12 @@ _ROPE_HALF = DIT_HEAD_DIM // 2
 _OPT_TEXT = 32
 
 
-def _rotate(g, x: trt.ITensor, rope: trt.ITensor) -> trt.ITensor:
+def _rotate(g, x: trt.ITensor, rope: trt.ITensor, scale: float = 1.0) -> trt.ITensor:
     """Half-split rotary embedding matching ``_rotate`` in ``pipeline_moss_image.py``.
 
     ``x`` is ``[1, L, heads, head_dim]`` and ``rope`` is ``[1, L, head_dim]``
-    holding ``[sin_half, cos_half]``.
+    holding ``[sin_half, cos_half]``. ``scale`` multiplies the FP32 result before
+    the single rounding back to ``x.dtype``.
     """
     length = g.dim_size(x, 1)
     rope_fp32 = g.cast(rope, trt.float32)
@@ -45,17 +46,34 @@ def _rotate(g, x: trt.ITensor, rope: trt.ITensor) -> trt.ITensor:
     a = g.dynamic_slice(x_fp32, (0, 0, 0, 0), (1, length, DIT_NUM_HEADS, _ROPE_HALF))
     b = g.dynamic_slice(x_fp32, (0, 0, 0, _ROPE_HALF), (1, length, DIT_NUM_HEADS, _ROPE_HALF))
     rot_half = g.concat((g.unary(b, trt.UnaryOperation.NEG), a), axis=3)
-    return g.cast(g.add(g.mul(x_fp32, cos_full), g.mul(rot_half, sin_full)), x.dtype)
+    rotated = g.add(g.mul(x_fp32, cos_full), g.mul(rot_half, sin_full))
+    if scale != 1.0:
+        rotated = g.mul(rotated, g.scalar(scale, rotated))
+    return g.cast(rotated, x.dtype)
 
 
 def _self_attention(
-    g, q: trt.ITensor, k: trt.ITensor, v: trt.ITensor, rope: trt.ITensor
+    g, q: trt.ITensor, k: trt.ITensor, v: trt.ITensor, rope: trt.ITensor, fused: bool = True
 ) -> trt.ITensor:
-    q = g.transpose(_rotate(g, q, rope), (0, 2, 1, 3))
+    """Fused BF16 softmax attention, as the reference's BF16 ``scaled_dot_product_attention``.
+
+    The softmax scale is applied to the FP32 rotated query before its rounding to BF16.
+    ``fused=False`` keeps the FP32 matmul-softmax-matmul graph: TensorRT 11.5 cannot build
+    the attention layer inside the conditional block 22.
+    """
+    if not fused:
+        q = g.transpose(_rotate(g, q, rope), (0, 2, 1, 3))
+        k = g.transpose(_rotate(g, k, rope), (0, 2, 1, 3))
+        v = g.transpose(v, (0, 2, 1, 3))
+        context = g.attention(q, k, v)
+        return g.reshape(g.transpose(g.cast(context, v.dtype), (0, 2, 1, 3)), (1, -1, DIT_DIM))
+    q = g.transpose(_rotate(g, q, rope, DIT_HEAD_DIM**-0.5), (0, 2, 1, 3))
     k = g.transpose(_rotate(g, k, rope), (0, 2, 1, 3))
     v = g.transpose(v, (0, 2, 1, 3))
-    context = g.attention(q, k, v)
-    return g.reshape(g.transpose(g.cast(context, v.dtype), (0, 2, 1, 3)), (1, -1, DIT_DIM))
+    layer = g.network.add_attention(q, k, v, trt.AttentionNormalizationOp.SOFTMAX, False)
+    layer.decomposable = True
+    context = layer.get_output(0)
+    return g.reshape(g.transpose(context, (0, 2, 1, 3)), (1, -1, DIT_DIM))
 
 
 def _text_block(g, x: trt.ITensor, rope: trt.ITensor, weights, prefix: str) -> trt.ITensor:
@@ -100,6 +118,7 @@ def _dit_block(
     modulation: tuple[trt.ITensor, ...],
     weights,
     prefix: str,
+    fused: bool = True,
 ) -> trt.ITensor:
     shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation
     one = g.scalar(1.0, scale_a)
@@ -131,7 +150,7 @@ def _dit_block(
     v = g.reshape(
         g.project(y, weights, f"{prefix}.proj.v", DIT_DIM), (1, -1, DIT_NUM_HEADS, DIT_HEAD_DIM)
     )
-    attn = g.project(_self_attention(g, q, k, v, rope), weights, f"{prefix}.proj.o", DIT_DIM)
+    attn = g.project(_self_attention(g, q, k, v, rope, fused), weights, f"{prefix}.proj.o", DIT_DIM)
     x = g.add(x, g.mul(attn, gate_a))
 
     y = g.add(
@@ -239,7 +258,9 @@ def build_transformer(g, weights, builder: trt.Builder, config: trt.IBuilderConf
             x,
             skip_cond,
             (rope_bf16, *mod),
-            lambda cur, r, *m, p=prefix: _dit_block(g, cur, r, m, weights, p),
+            lambda cur, r, *m, p=prefix, f=layer_idx != DIT_DEFAULT_SKIP_LAYER: _dit_block(
+                g, cur, r, m, weights, p, f
+            ),
         )
 
     video_out = g.slice(x, (0, 0, 0), (1, _IMAGE_TOKENS, DIT_DIM))
