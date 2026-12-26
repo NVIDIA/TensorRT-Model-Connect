@@ -106,6 +106,38 @@ std::shared_ptr<const WordPieceTokenizer> load_json(const nlohmann::json& j,
     return WordPieceTokenizer::load(text.data(), text.size(), vocab_size);
 }
 
+void test_ascii_normalizer_options() {
+    auto data = base_tokenizer_json();
+    for (int cp = 0; cp < 128; ++cp)
+        data["model"]["vocab"][std::string(1, static_cast<char>(cp))] = 1000 + cp;
+
+    for (const bool clean : {false, true}) {
+        for (const bool chinese : {false, true}) {
+            for (const bool lower : {false, true}) {
+                for (const bool strip : {false, true}) {
+                    data["normalizer"]["clean_text"] = clean;
+                    data["normalizer"]["handle_chinese_chars"] = chinese;
+                    data["normalizer"]["lowercase"] = lower;
+                    data["normalizer"]["strip_accents"] = strip;
+                    const auto tok = load_json(data);
+                    for (int cp = 0; cp < 128; ++cp) {
+                        const bool whitespace = cp == ' ' || (cp >= '\t' && cp <= '\r');
+                        const bool dropped = clean && (cp < 32 || cp == 127);
+                        std::vector<std::int32_t> expected{1};
+                        if (!whitespace && !dropped) {
+                            const int normalized = lower && cp >= 'A' && cp <= 'Z' ? cp + 32 : cp;
+                            expected.push_back(1000 + normalized);
+                        }
+                        expected.push_back(2);
+                        require(tok->encode(std::string(1, static_cast<char>(cp)), 3) == expected,
+                                "ASCII scalar must respect all normalizer options");
+                    }
+                }
+            }
+        }
+    }
+}
+
 void test_basic_cjk_subwords_and_specials() {
     auto tok = load_json(base_tokenizer_json());
     require(tok->cls_token_id() == 1 && tok->sep_token_id() == 2 && tok->unk_token_id() == 39979,
@@ -271,6 +303,7 @@ void test_validation_rejects_bad_tokenizer_json() {
 
 int main() {
     try {
+        test_ascii_normalizer_options();
         test_basic_cjk_subwords_and_specials();
         test_capacity_and_malformed_utf8();
         test_validation_rejects_bad_tokenizer_json();
