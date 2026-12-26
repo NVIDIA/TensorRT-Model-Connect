@@ -9,10 +9,14 @@ import gc
 import json
 from pathlib import Path
 
-import ml_dtypes  # noqa: F401 -- registers NumPy BF16 checkpoint storage
+import ml_dtypes
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
+
+BF16 = ml_dtypes.bfloat16
+PROJECTIONS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+               "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 
 
 def geometry(config):
@@ -65,7 +69,16 @@ def required_shapes(config):
     return shapes
 
 
-def load_weights(root, config):
+def bf16_weights(config):
+    """Tensors a bf16 build keeps as BF16: the embedding table and the decoder projections."""
+    names = {"model.embed_tokens.weight"}
+    for layer in range(config["num_hidden_layers"]):
+        names.update(f"model.layers.{layer}.{stem}.weight" for stem in PROJECTIONS)
+    return names
+
+
+def load_weights(root, config, bf16=()):
+    """Checkpoint tensors as FP32, except the names in ``bf16``, which are rounded to BF16."""
     shapes, weights = required_shapes(config), {}
     index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
     for name in shapes:
@@ -81,7 +94,7 @@ def load_weights(root, config):
                     continue
                 if name not in keys or tuple(source.get_slice(name).get_shape()) != shape:
                     raise ValueError(f"hyperclovax missing or invalid checkpoint tensor: {name}, expected {shape}")
-                weights[name] = source.get_tensor(name).astype(np.float32, copy=False)
+                weights[name] = source.get_tensor(name).astype(BF16 if name in bf16 else np.float32, copy=False)
     return weights
 
 
@@ -90,10 +103,19 @@ class Graph:
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.constants = []
 
-    def constant(self, value, dtype=np.float32):
+    def constant(self, value, dtype=None):
+        if dtype is None:
+            dtype = value.dtype if isinstance(value, np.ndarray) else np.float32
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
-        return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+        if value.dtype == BF16:
+            weights = trt.Weights(trt.DataType.BF16, value.ctypes.data, value.size)
+        else:
+            weights = trt.Weights(value)
+        return self.n.add_constant(value.shape, weights).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -106,8 +128,13 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        return self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"]), trt.MatrixOperation.TRANSPOSE).get_output(0)
+        weight = self.w[name + ".weight"]
+        if weight.dtype == BF16:
+            # BF16 operands and output with FP32 accumulation: the GEMM Transformers runs in BF16.
+            x = self.cast(x, trt.bfloat16)
+        product = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
+            self.constant(weight), trt.MatrixOperation.TRANSPOSE).get_output(0)
+        return self.cast(product, trt.float32)
 
     def norm(self, x, name):
         square = self.binary(x, x, trt.ElementWiseOperation.PROD)
@@ -134,7 +161,7 @@ class Graph:
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
         embedding = self.constant(self.w["model.embed_tokens.weight"])
-        x = self.n.add_gather(embedding, ids, 0).get_output(0)
+        x = self.cast(self.n.add_gather(embedding, ids, 0).get_output(0), trt.float32)
         x = self.binary(x, self.constant([[self.c["embedding_multiplier"]]]), trt.ElementWiseOperation.PROD)
         theta = (self.c.get("rope_parameters") or {}).get("rope_theta", self.c.get("rope_theta", 10000.0))
         tables = rotary_tables(self.capacity, dim, theta)
@@ -221,8 +248,8 @@ def build(request, writer):
         raise NotImplementedError("hyperclovax does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("hyperclovax does not support max_prefill_tokens")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("hyperclovax requires text_generation, precision=fp32, backend=trt")
+    if request.task != "text_generation" or request.precision not in ("bf16", "fp32") or request.backend != "trt":
+        raise ValueError("hyperclovax requires text_generation, precision=bf16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -249,7 +276,10 @@ def build(request, writer):
         if marker not in special:
             raise NotImplementedError("hyperclovax requires single reserved-token stop markers")
         stop_ids.append(special[marker])
-    weights = load_weights(root, config)
+    # The checkpoint stores BF16 values in FP32. A bf16 build keeps the embedding and the
+    # decoder projections as BF16 and runs the projections as BF16 GEMMs; the LM head, the
+    # norms, attention and the KV cache stay FP32.
+    weights = load_weights(root, config, bf16_weights(config) if request.precision == "bf16" else ())
     writer.set_header(family="hyperclovax", task=request.task, backend=request.backend)
     writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
     writer.add_bytes("tokenizer.json", encoded_tokenizer)

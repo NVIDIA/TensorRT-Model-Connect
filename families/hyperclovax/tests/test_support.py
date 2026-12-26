@@ -10,4 +10,5 @@ def test_hyperclovax_owner():
     family, support = resolve_family(metadata)
     assert family == "hyperclovax"
     assert support.default_task == "text_generation"
+    assert support.default_precision == "bf16"
     assert describe(ModelMetadata(config={"model_type": "llama"}, model_index={})) is None

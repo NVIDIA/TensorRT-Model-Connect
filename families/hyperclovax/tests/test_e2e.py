@@ -110,6 +110,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     from families.hyperclovax.tests.decoder_check import check_cached_decoder
     check_cached_decoder()
+    check_cached_decoder(bf16=True)
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "hyperclovax"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])

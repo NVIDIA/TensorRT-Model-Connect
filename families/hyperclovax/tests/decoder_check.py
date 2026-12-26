@@ -4,11 +4,13 @@
 """Check cached GQA logits and states with non-unit MuP scales and post norms."""
 
 
-def check_cached_decoder():
+def check_cached_decoder(bf16=False):
+    """FP32 build: match Transformers FP32 to 5e-5. bf16 build (BF16 projection GEMMs and
+    embedding): match Transformers FP32 with the same BF16-rounded weights to 2e-2."""
     import tensorrt as trt
     import torch
     from transformers import HyperCLOVAXConfig, HyperCLOVAXForCausalLM
-    from families.hyperclovax.model import compile_engine
+    from families.hyperclovax.model import BF16, bf16_weights, compile_engine
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -18,7 +20,14 @@ def check_cached_decoder():
         use_post_norm=True, bos_token_id=1, eos_token_id=2, pad_token_id=0, embedding_multiplier=3.0, attention_multiplier=0.13,
         residual_multiplier=0.7, logits_scaling=0.25, attn_implementation="eager")
     reference = HyperCLOVAXForCausalLM(config).eval()
-    weights = {name: value.numpy() for name, value in reference.state_dict().items()}
+    rounded = bf16_weights(config.to_dict()) if bf16 else set()
+    with torch.no_grad():
+        for name, value in reference.state_dict().items():
+            if name in rounded:
+                value.copy_(value.to(torch.bfloat16).float())
+    weights = {name: value.numpy().astype(BF16 if name in rounded else value.numpy().dtype)
+               for name, value in reference.state_dict().items()}
+    tolerance = 2e-2 if bf16 else 5e-5
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
     engine = runtime.deserialize_cuda_engine(compile_engine(config.to_dict(), weights, 8))
     assert engine is not None
@@ -39,10 +48,10 @@ def check_cached_decoder():
         torch.cuda.synchronize()
         with torch.inference_mode():
             expected = reference(torch.tensor([sequence[:position + 1]], device="cuda"), use_cache=True)
-        torch.testing.assert_close(outputs["logits"], expected.logits[:, -1], atol=5e-5, rtol=5e-5)
+        torch.testing.assert_close(outputs["logits"], expected.logits[:, -1], atol=tolerance, rtol=tolerance)
         for layer in range(2):
             for component, field in (("k", "keys"), ("v", "values")):
                 state = getattr(expected.past_key_values.layers[layer], field)[0].transpose(0, 1).reshape(position + 1, 16)
                 torch.testing.assert_close(outputs[f"present_{component}_{layer}"][:position + 1], state,
-                                           atol=5e-5, rtol=5e-5)
+                                           atol=tolerance, rtol=tolerance)
         cache = {name.replace("present_", "past_"): value for name, value in outputs.items() if name.startswith("present_")}
