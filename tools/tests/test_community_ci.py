@@ -1483,8 +1483,22 @@ def test_only_complete_pipeline_publishes_stable_and_dev_results(
         assert int((tmp_path / "counter").read_text()) == (2 if queued_first else 1)
 
 
-def test_publisher_keeps_waiting_through_a_failed_run_lookup(tmp_path):
-    """A transient API error while observing the run must not publish a failure."""
+@pytest.mark.parametrize("lane,branch", [("stable", "main"), ("dev", "ci/developer")])
+@pytest.mark.parametrize(
+    "responses",
+    [
+        ["HTTP 404"],
+        ["HTTP 404"] * 4,
+        ["HTTP 502"],
+        ["queued", "HTTP 403"],
+        ["HTTP 404", "HTTP 403", "HTTP 502"],
+        ["queued", "HTTP 404"],
+    ],
+)
+@pytest.mark.parametrize("completion", ["success", "failure", "wrong_identity"])
+def test_publisher_keeps_waiting_through_a_failed_run_lookup(
+    tmp_path, lane, branch, responses, completion
+):
     fake = tmp_path / "gh"
     fake.write_text(
         "#!/usr/bin/env python3\nimport json,os,sys\nfrom pathlib import Path\n"
@@ -1492,9 +1506,14 @@ def test_publisher_keeps_waiting_through_a_failed_run_lookup(tmp_path):
         " counter=Path(os.environ['COUNTER'])\n"
         " count=int(counter.read_text())+1 if counter.exists() else 1\n"
         " counter.write_text(str(count))\n"
-        " if count==1:\n"
-        "  print('gh: Server Error (HTTP 502)', file=sys.stderr); sys.exit(1)\n"
-        " print(os.environ['RUN'])\n"
+        " assert not Path(os.environ['CALLS']).exists()\n"
+        " responses=json.loads(os.environ['RESPONSES'])\n"
+        " response=responses[count-1] if count<=len(responses) else 'completed'\n"
+        " if response.startswith('HTTP '):\n"
+        "  print('gh: API error ('+response+')',file=sys.stderr);sys.exit(1)\n"
+        " data=json.loads(os.environ['RUN'])\n"
+        " if response=='queued': data.update(status='queued',conclusion=None)\n"
+        " print(json.dumps(data))\n"
         "else: Path(os.environ['CALLS']).write_text('\\n'.join(sys.argv[1:]))\n"
     )
     fake.chmod(0o755)
@@ -1502,6 +1521,7 @@ def test_publisher_keeps_waiting_through_a_failed_run_lookup(tmp_path):
     sleep.write_text("#!/bin/sh\nexit 0\n")
     sleep.chmod(0o755)
     head, merge = "a" * 40, "b" * 40
+    observed_merge = "c" * 40 if completion == "wrong_identity" else merge
     result = subprocess.run(
         [
             "bash",
@@ -1514,39 +1534,45 @@ def test_publisher_keeps_waiting_through_a_failed_run_lookup(tmp_path):
             **os.environ,
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "PIPELINE_RUN_ID": "42",
-            "CI_BRANCH": "main",
-            "LANE": "stable",
+            "CI_BRANCH": branch,
+            "LANE": lane,
             "PR_NUMBER": "17",
             "HEAD_SHA": head,
-            "STATUS_CONTEXT": "Stable Community CI",
+            "STATUS_CONTEXT": f"{lane.title()} Community CI",
             "SOURCE_SNAPSHOT": json.dumps({"merge_sha": merge}),
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "example/source",
             "GITHUB_OUTPUT": str(tmp_path / "output"),
             "CALLS": str(tmp_path / "calls"),
             "COUNTER": str(tmp_path / "counter"),
+            "RESPONSES": json.dumps(responses),
             "RUN": json.dumps(
                 {
                     "path": ".github/workflows/community-ci.yml",
                     "event": "workflow_dispatch",
-                    "head_branch": "main",
-                    "display_title": f"Stable Community CI · PR #17 · head {head} · merge {merge}",
+                    "head_branch": branch,
+                    "display_title": f"{lane.title()} Community CI · PR #17 · head {head} · merge {observed_merge}",
                     "status": "completed",
-                    "conclusion": "success",
+                    "conclusion": "failure" if completion == "failure" else "success",
                 }
             ),
         },
         capture_output=True,
         text=True,
+        timeout=10,
     )
 
-    assert result.returncode == 0, result.stderr
-    assert "observation is unavailable" in result.stdout
-    assert int((tmp_path / "counter").read_text()) == 2
-    calls = (tmp_path / "calls").read_text().splitlines()
-    assert "state=success" in calls
-    assert "context=Stable Community CI" in calls
-    assert (tmp_path / "output").read_text() == "reported=true\n"
+    assert (result.returncode == 0) is (completion == "success"), result.stderr
+    assert int((tmp_path / "counter").read_text()) == len(responses) + 1
+    if completion == "wrong_identity":
+        assert "does not match" in result.stdout
+        assert not (tmp_path / "calls").exists()
+        assert not (tmp_path / "output").exists()
+    else:
+        calls = (tmp_path / "calls").read_text().splitlines()
+        assert f"state={completion}" in calls
+        assert f"context={lane.title()} Community CI" in calls
+        assert (tmp_path / "output").read_text() == "reported=true\n"
 
 
 @pytest.mark.parametrize("ready_after", [1, 2, 7])
