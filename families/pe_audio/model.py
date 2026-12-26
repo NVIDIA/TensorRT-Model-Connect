@@ -6,7 +6,9 @@ FP32 builds run every layer in FP32. FP16 builds keep the DAC frontend and the
 convolutional patch embedder in FP32 and run the 28 transformer layers and the
 feature head in FP16; the norms take their statistics in FP32. The engine input
 and output stay FP32. TF32 stays off in both: the DAC convolutions with TF32 (or
-FP16) inputs change the features of a pure tone by about 20%.
+FP16) inputs change the features of a pure tone by about 20%. With
+``quantization="fp8"`` (FP16 only) the transformer projections run as FP8 GEMMs,
+see ``quantization.py``.
 """
 
 import json
@@ -15,13 +17,18 @@ import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
 
+from .quantization import quantize
+
 PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16}
 _NUMPY = {trt.float32: np.float32, trt.float16: np.float16}
 
 
 class Graph:
-    def __init__(self, network, config, weights, samples=96000, debug=False, dtype=trt.float32):
+    def __init__(
+        self, network, config, weights, samples=96000, debug=False, dtype=trt.float32, quant=None
+    ):
         self.n, self.c, self.w, self.samples, self.debug = network, config, weights, samples, debug
+        self.quant = quant
         self.a = config["audio_config"]
         self.storage = []
         # Transformer work type; new floating constants use ``self.work``, which stays
@@ -100,12 +107,14 @@ class Graph:
         return self.mul(x, self.n.add_activation(x, trt.ActivationType.SIGMOID).get_output(0))
 
     def linear(self, x, name):
-        w = self.weight(name + ".weight")
         rank = len(x.shape)
-        rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape), like=x.dtype)
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
-        ).get_output(0)
+        y = self.quant.matmul(self.n, x, name) if self.quant is not None else None
+        if y is None:
+            w = self.weight(name + ".weight")
+            rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape), like=x.dtype)
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
+            ).get_output(0)
         if name + ".bias" in self.w:
             y = self.add(
                 y,
@@ -271,14 +280,25 @@ class Graph:
         self.output(self.linear(x, "audio_head.proj"), "features")
 
 
-def compile_engine(config, weights, verbose=False, samples=96000, debug=False, precision="fp32"):
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
+def compile_engine(
+    config, weights, verbose=False, samples=96000, debug=False, precision="fp32", quant=None
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, samples, debug, PRECISIONS[precision])
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if _DUAL_GEMM_KNOB in getattr(options, "all_build_routes", ""):
+            # The fused gate/up dual-GEMM kernel does not take FP8 Q/DQ inputs.
+            options.build_route = f"-{_DUAL_GEMM_KNOB}=off"
+    graph = Graph(network, config, weights, samples, debug, PRECISIONS[precision], quant)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -310,8 +330,10 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"pe_audio does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("pe_audio does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("pe_audio supports quantization fp8 or none")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("pe_audio FP8 quantization needs precision fp16")
     root = Path(request.model_dir)
     from transformers import PeAudioConfig
 
@@ -355,10 +377,11 @@ def build(request, writer):
             for name in file.keys()
             if name.startswith(("audio_encoder.", "audio_head."))
         }
+    quant = quantize(weights, a) if request.quantization == "fp8" else None
     writer.set_header(family="pe_audio", task=request.task, backend=request.backend)
     writer.add_bytes(
         "features.plan",
-        compile_engine(config, weights, request.verbose, precision=request.precision),
+        compile_engine(config, weights, request.verbose, precision=request.precision, quant=quant),
     )
     writer.add_json(
         "runtime.json",
