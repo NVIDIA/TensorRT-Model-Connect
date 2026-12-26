@@ -46,3 +46,39 @@ top-1 on 2,999 ImageNet validation images (the first 60 classes) with the
 pooled features is 87.16% (B200) and 87.20% (B300), against 87.23% for the
 reference. The fp16 E2E case gates cosine >= 0.9999 and relative L2 <= 0.015
 (measured 0.3% to 0.6%); the fp32 case keeps its tighter gate.
+
+## FP8 quantization
+
+`--quantization fp8` (with `--precision fp16`) quantizes the original
+checkpoint at build time; no ModelOpt FP8 checkpoint exists for C-RADIO. The
+fused query/key/value projection (three matmuls sharing one input scale), the
+attention output projection, `mlp.fc1` and `mlp.fc2` of blocks 1 to 26 get
+per-tensor FP8 weights (amax / 448) and static per-tensor activation scales
+from `fp8_activation_scales.json` (ModelOpt `FP8_DEFAULT_CFG`, max calibration
+over 512 COCO val2017 images; `calibrate_fp8_scales.py` regenerates it). Block
+0 and blocks 27 to 31, the patch convolution, the norms, the GELU and the
+attention matmuls stay fp16 or float32 as above. Quantized alone, each of those
+six blocks moves the patch features 3.7% to 5.4%, every other block 0.7% to
+2.6%. The default build stays unquantized.
+
+TensorRT 11.5, batch 1, CUDA graph, 432 × 432; quality against the float32
+PyTorch reference on 128 COCO val2017 images that calibration did not see:
+
+| Build | B200 | B300 | Plan | Patch cosine, mean / min | Patch relative L2, mean / max |
+|---|---|---|---|---|---|
+| fp16 (default) | 2.39 ms | 2.72 ms | 1219 MiB | 0.99998 / 0.99993 | 0.4% to 0.7% / 1.2% |
+| FP8 (this recipe) | 2.31 ms (1.04x) | 2.18 ms (1.25x) | 733 MiB | 0.9977 / 0.9964 | 6.7% / 8.5% |
+| FP8, all 32 blocks (not used) | 2.32 ms (1.03x) | 2.07 ms (1.31x) | 622 MiB | 0.9914 / 0.9879 | 13.1% / 15.5% |
+
+The pooled features follow the patch features (FP8: cosine 0.9981, relative
+L2 6.1%). Leave-one-out 20-NN top-1 on 2,999 ImageNet validation images (the
+first 60 classes): pooled features 87.16% (B200) and 87.10% (B300), patch-mean
+features 67.96% and 67.86%, against 87.23% and 68.32% for the reference; 95% of
+the 10 nearest neighbours of each image stay the same. No non-finite output.
+The plan inspector shows 208 FP8 layers, and the FP8 GEMMs accumulate in
+float32. A PyTorch simulation of the same quantization gives the same error,
+so the loss comes from the 8-bit activations and weights, not from TensorRT.
+
+The FP8 E2E case gates cosine >= 0.99 and relative L2 <= 0.15 on its image
+(measured 0.996 to 0.997 and 7.6% to 9.0%); builds with every activation scale
+multiplied by 0.1 or 0.3 fail it. NVFP4 was not built.

@@ -30,17 +30,17 @@ if TYPE_CHECKING:
 PRECISIONS = ("fp16", "fp32")
 
 
-def build_engine(weights: dict, *, verbose: bool, precision: str = "fp32") -> bytes:
-    """Serialize the engine in ``precision`` (fp16 or fp32)."""
+def build_engine(weights: dict, *, verbose: bool, precision: str = "fp32", quant=None) -> bytes:
+    """Serialize the engine; ``quant`` (a ``RadioQuantContext``) makes its projections FP8."""
     from . import graph as g
 
     if precision not in PRECISIONS:
         raise ValueError(f"radio builds {' or '.join(PRECISIONS)}, got {precision!r}")
     with g.constant_buffers():
-        return _build_engine(weights, verbose=verbose, precision=precision)
+        return _build_engine(weights, verbose=verbose, precision=precision, quant=quant)
 
 
-def _build_engine(weights: dict, *, verbose: bool, precision: str) -> bytes:
+def _build_engine(weights: dict, *, verbose: bool, precision: str, quant) -> bytes:
     import tensorrt as trt
 
     from . import graph as g
@@ -53,6 +53,9 @@ def _build_engine(weights: dict, *, verbose: bool, precision: str) -> bytes:
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     width = ckpt.HIDDEN
     patch = ckpt.PATCH_SIZE
     pixels = network.add_input(
@@ -86,7 +89,8 @@ def _build_engine(weights: dict, *, verbose: bool, precision: str) -> bytes:
     hidden = g.output(concat)
 
     def linear(inp, name, weight, bias):
-        return g.add_linear(network, inp, weight, bias)
+        matmul = None if quant is None else quant.matmul(name, weight)
+        return g.add_linear(network, inp, weight, bias, matmul=matmul)
 
     for index in range(ckpt.LAYERS):
         block = f"model.blocks.{index}."
@@ -161,7 +165,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or request.mtp_seq_len is not None
         or request.graph_transform is not None
@@ -174,7 +178,18 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         ckpt.IMAGE_SIZE,
     ):
         raise ValueError("C-RADIO expects its preferred 432x432 image size")
+    precision = request.precision.lower()
+    quant = None
+    if request.quantization == "fp8":
+        if precision != "fp16":
+            # The FP8 scales and the measurements are for the fp16 graph.
+            raise ValueError(f"radio fp8 builds fp16 only; got precision {precision}")
     weights = ckpt.load_checkpoint(Path(request.model_dir))
-    plan = build_engine(weights, verbose=bool(request.verbose), precision=request.precision.lower())
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context, scale_key
+
+        key = scale_key(ckpt.HIDDEN, ckpt.LAYERS, ckpt.MLP_WIDTH, ckpt.HEADS, ckpt.IMAGE_SIZE)
+        quant = make_quant_context(weights, key, ckpt.LAYERS, "fp8")
+    plan = build_engine(weights, verbose=bool(request.verbose), precision=precision, quant=quant)
     writer.set_header(family="radio", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
