@@ -11,7 +11,7 @@ def test_vision_backbone_resolves_to_pooled_features():
     )
     assert family == "mlcd"
     assert support.default_task == "image_to_pooled_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert (
         describe(ModelMetadata({"model_type": "clip", "architectures": ["CLIPVisionModel"]}, {}))
         is None
