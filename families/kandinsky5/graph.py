@@ -79,6 +79,34 @@ class DenoisingGraph(torch.nn.Module):
         return result[:, 0].permute(0, 3, 1, 2)
 
 
+class BFloat16DenoisingGraph(torch.nn.Module):
+    """The image transformer in BF16, as the publisher's BF16 pipeline runs it.
+
+    Weights become BF16 except the publisher's FP32 modules (time embedding and
+    modulations), as ``from_pretrained(torch_dtype=torch.bfloat16)`` loads them. The
+    pipeline passes the timestep in BF16 too. Engine inputs and output stay FP32.
+    """
+
+    def __init__(self, model):
+        super().__init__()
+        keep = set(getattr(model, "_keep_in_fp32_modules", None) or ())
+        for name, parameter in model.named_parameters():
+            if parameter.is_floating_point() and not keep & set(name.split(".")):
+                parameter.data = parameter.data.to(torch.bfloat16)
+        self.graph = DenoisingGraph(model)
+
+    def forward(self, sample, conditioning, pooled, timestep, visual_positions):
+        dtype = torch.bfloat16
+        prediction = self.graph(
+            sample.to(dtype),
+            conditioning.to(dtype),
+            pooled.to(dtype),
+            timestep.to(dtype),
+            visual_positions,
+        )
+        return prediction.float()
+
+
 class DecodeGraph(torch.nn.Module):
     def __init__(self, model):
         super().__init__()
@@ -91,7 +119,9 @@ class DecodeGraph(torch.nn.Module):
         return (image / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 1)
 
 
-def export_plan(module, inputs, names, output, directory: Path, *, mode, verbose=False):
+def export_plan(
+    module, inputs, names, output, directory: Path, *, mode, precision="fp32", verbose=False
+):
     import tensorrt as trt
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -124,7 +154,9 @@ def export_plan(module, inputs, names, output, directory: Path, *, mode, verbose
             "kandinsky5 import failed: "
             + "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
         )
-    if mode == "denoiser":
+    # The BF16 image transformer keeps TensorRT's own kernels: no FP32 bindings.
+    bound = mode in ("text", "clip") or (mode == "denoiser" and precision == "fp32")
+    if mode == "denoiser" and bound:
         from .rotary import bind_rotary
 
         model_config = module.model.config
@@ -134,7 +166,7 @@ def export_plan(module, inputs, names, output, directory: Path, *, mode, verbose
     if [network.get_input(i).name for i in range(network.num_inputs)] != list(names):
         raise ValueError("kandinsky5 graph inputs disagree with its native contract")
     precision_weights = None
-    if mode in ("text", "clip", "denoiser"):
+    if bound:
         from .precision import bind_precision
 
         precision_weights = bind_precision(network, path, mode)
