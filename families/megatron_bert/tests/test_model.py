@@ -63,7 +63,8 @@ def test_reject_unsupported_checkpoint_contract(tmp_path, override, match):
     ("override", "error", "match"),
     [
         ({"task": "text_continuation"}, ValueError, "supports encoding"),
-        ({"precision": "fp16"}, ValueError, "fp32"),
+        ({"precision": "bf16"}, ValueError, "fp16 or fp32"),
+        ({"quantization": "int8"}, ValueError, "unquantized"),
         ({"tensor_parallel_size": 2}, ValueError, "parallel"),
         ({"context_parallel_size": 2}, ValueError, "parallel"),
         ({"max_batch_size": 2}, ValueError, "batch"),

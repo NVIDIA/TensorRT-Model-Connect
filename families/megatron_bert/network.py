@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed TensorRT graph for the pre-LayerNorm Megatron-BERT encoder."""
+"""Strongly typed TensorRT graph for the pre-LayerNorm Megatron-BERT encoder.
+
+In fp16 (the default) the weights, embeddings, residual stream, attention and GEMMs are
+float16; every layer norm takes its statistics in float32 and the final layer norm writes
+the float32 features, so the engine inputs and outputs are the same for both precisions.
+fp32 builds the previous engine with TF32 off.
+"""
 
 import math
 
@@ -10,25 +16,45 @@ import tensorrt as trt
 
 from .model import EncoderConfig
 
+PRECISIONS = ("fp16", "fp32")
+
 
 class EncoderGraph:
     """Construct the family graph and validate each consumed weight."""
 
-    def __init__(self, network, config: EncoderConfig, weights: dict, sequence_length: int):
+    def __init__(
+        self,
+        network,
+        config: EncoderConfig,
+        weights: dict,
+        sequence_length: int,
+        *,
+        precision: str = "fp32",
+    ):
+        if precision not in PRECISIONS:
+            raise ValueError(f"Megatron-BERT builds {PRECISIONS}, got {precision!r}")
         self.network = network
         self.config = config
         self.weights = weights
         self.sequence_length = sequence_length
+        self.np_type = np.float16 if precision == "fp16" else np.float32
+        self.trt_type = trt.float16 if precision == "fp16" else trt.float32
         # TensorRT keeps constant pointers alive until serialization completes.
         self.constants = []
 
-    def constant(self, values):
-        """Keep a contiguous FP32 backing array for a network constant."""
-        data = np.ascontiguousarray(values, dtype=np.float32)
+    def constant(self, values, dtype=None):
+        """Keep a contiguous backing array (network precision by default) for a constant."""
+        data = np.ascontiguousarray(values, dtype=self.np_type if dtype is None else dtype)
         self.constants.append(data)
         return self.network.add_constant(data.shape, data).get_output(0)
 
-    def weight(self, name, shape, *, reshape=None):
+    def cast(self, tensor, dtype):
+        """Cast a tensor unless it already has the requested type."""
+        return (
+            tensor if tensor.dtype == dtype else self.network.add_cast(tensor, dtype).get_output(0)
+        )
+
+    def weight(self, name, shape, *, reshape=None, dtype=None):
         """Read a finite checkpoint float tensor of the expected shape."""
         weight = self.weights[name]
         if tuple(weight.shape) != shape or not weight.is_floating_point():
@@ -36,14 +62,14 @@ class EncoderGraph:
         data = weight.detach().float().numpy()
         if not np.isfinite(data).all():
             raise ValueError(f"Non-finite Megatron-BERT tensor: {name}")
-        return self.constant(data if reshape is None else data.reshape(reshape))
+        return self.constant(data if reshape is None else data.reshape(reshape), dtype)
 
     def op(self, operation, a, b):
         """Return the only output of a binary elementwise operation."""
         return self.network.add_elementwise(a, b, operation).get_output(0)
 
     def add(self, a, b):
-        """Add FP32 activations, residuals or biases."""
+        """Add activations, residuals or biases of the same type."""
         return self.op(trt.ElementWiseOperation.SUM, a, b)
 
     def matmul(self, a, b, *, transpose_rhs=False):
@@ -70,14 +96,19 @@ class EncoderGraph:
         bias = self.weight(f"{name}.bias", (output_width,), reshape=(1, output_width))
         return self.add(self.matmul(tensor, weight, transpose_rhs=True), bias)
 
-    def norm(self, tensor, name):
-        """Normalize in FP32, including the variance and the checkpoint epsilon."""
+    def norm(self, tensor, name, *, output_type=None):
+        """Normalize in FP32, including the variance and the checkpoint epsilon.
+
+        The result returns to the network type unless ``output_type`` is given.
+        """
         shape = (self.config.hidden,)
-        gamma = self.weight(f"{name}.weight", shape, reshape=(1, *shape))
-        beta = self.weight(f"{name}.bias", shape, reshape=(1, *shape))
-        layer = self.network.add_normalization_v2(tensor, gamma, beta, 1 << 1)
+        gamma = self.weight(f"{name}.weight", shape, reshape=(1, *shape), dtype=np.float32)
+        beta = self.weight(f"{name}.bias", shape, reshape=(1, *shape), dtype=np.float32)
+        layer = self.network.add_normalization_v2(
+            self.cast(tensor, trt.float32), gamma, beta, 1 << 1
+        )
         layer.epsilon = self.config.epsilon
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.trt_type if output_type is None else output_type)
 
     def gelu(self, tensor):
         """Use the erf GELU in the upstream config."""
@@ -103,7 +134,7 @@ class EncoderGraph:
         return self.add(self.add(tokens, first_type), positions)
 
     def attention(self, tensor, name, mask):
-        """Calculate bidirectional masked attention with FP32 scores and accumulations."""
+        """Calculate bidirectional masked attention (FP32 scores in the fp32 build)."""
         heads = self.config.heads
         width = self.config.hidden // heads
         shape = (self.sequence_length, heads, width)
@@ -140,18 +171,25 @@ class EncoderGraph:
         """Build the static single-sequence encoder."""
         ids = self.network.add_input("input_ids", trt.int32, (self.sequence_length,))
         mask = self.network.add_input("attention_mask", trt.float32, (1, 1, self.sequence_length))
+        # The runtime marks padding with the lowest float; it becomes -inf in fp16.
+        mask = self.cast(mask, self.trt_type)
         hidden = self.embeddings(ids)
         for index in range(self.config.layers):
             hidden = self.layer(hidden, index, mask)
-        features = self.norm(hidden, "encoder.ln")
+        features = self.norm(hidden, "encoder.ln", output_type=trt.float32)
         features.name = "last_hidden_state"
         self.network.mark_output(features)
 
 
 def build_plan(
-    config: EncoderConfig, weights: dict, sequence_length: int, *, verbose: bool
+    config: EncoderConfig,
+    weights: dict,
+    sequence_length: int,
+    *,
+    verbose: bool,
+    precision: str = "fp16",
 ) -> bytes:
-    """Build the encoder plan using TensorRT's FP32 tactics."""
+    """Build the encoder plan in fp16 or in FP32 with TF32 off."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -159,7 +197,7 @@ def build_plan(
     options.builder_optimization_level = 1
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1024**3)
-    graph = EncoderGraph(network, config, weights, sequence_length)
+    graph = EncoderGraph(network, config, weights, sequence_length, precision=precision)
     graph.populate()
     plan = builder.build_serialized_network(network, options)
     if plan is None:

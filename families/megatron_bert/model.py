@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a bidirectional Megatron-BERT encoder with FP32 computation."""
+"""Build a bidirectional Megatron-BERT encoder in fp16 (default) or FP32."""
 
 from __future__ import annotations
 
@@ -158,21 +158,21 @@ def _tokenizer(model_dir: Path, config: EncoderConfig) -> tuple[bytes, int, int]
 
 def build(request: BuildRequest, writer: BundleWriter) -> None:
     """Write the family encoder, tokenizer and static shape contract into a bundle."""
-    if (request.family, request.task, request.backend, request.precision) != (
+    precision = str(request.precision).lower()
+    if (request.family, request.task, request.backend) != (
         "megatron_bert",
         "encoding",
         "trt",
-        "fp32",
-    ):
-        raise ValueError("Megatron-BERT supports encoding on the TensorRT backend at fp32")
+    ) or precision not in ("fp16", "fp32"):
+        raise ValueError("Megatron-BERT supports encoding on the TensorRT backend at fp16 or fp32")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
         1,
     ):
         raise ValueError("Megatron-BERT requires batch size and parallel sizes of one")
-    if request.quantization is not None or request.fp32_layers:
-        raise ValueError("Megatron-BERT requires unquantized fp32 for all layers")
+    if request.quantization not in (None, "none") or request.fp32_layers:
+        raise ValueError("Megatron-BERT builds unquantized, with one precision for all layers")
     if request.dynamic_kv_cache:
         raise NotImplementedError("megatron_bert does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -195,7 +195,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
 
     from .network import build_plan
 
-    plan = build_plan(config, weights, sequence_length, verbose=request.verbose)
+    plan = build_plan(
+        config, weights, sequence_length, verbose=request.verbose, precision=precision
+    )
     writer.set_header(family="megatron_bert", task=request.task, backend=request.backend)
     writer.add_json(
         "runtime.json",
