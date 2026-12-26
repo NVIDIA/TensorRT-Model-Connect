@@ -89,6 +89,8 @@ class FakeRegistry:
         return False
 
     def supports(self, model: str, capability: str) -> bool:
+        if model != "test/model":
+            raise ModelNotFoundError(model)
         return capability == "text_conversation" and getattr(self, "conversation", False)
 
     def max_tokens(self, model: str, hard_cap: int) -> int:
@@ -340,7 +342,50 @@ def test_validation_overload_and_metrics_are_explicit() -> None:
         assert busy.headers["retry-after"] == "1"
         metrics = client.get("/metrics")
         assert metrics.status_code == 200
-        assert 'route="/v1/completions",status="429"' in metrics.text
+        assert (
+            'trtmc_server_requests_total{model="test/model",route="/v1/completions",status="429"} 1'
+            in metrics.text
+        )
+        assert (
+            'trtmc_server_requests_total{model="",route="/v1/completions",status="404"} 1'
+            in metrics.text
+        )
+        assert "missing/model" not in metrics.text
+
+
+def test_unregistered_names_rejected_before_lookup_do_not_create_metric_series() -> None:
+    with make_client(FakeRegistry()) as client:
+        for index in range(3):
+            response = client.post(
+                "/v1/completions",
+                json={"model": f"unregistered-{index}", "prompt": "x", "n": 2},
+            )
+            assert response.status_code == 400
+        known = client.post(
+            "/v1/completions",
+            json={"model": "test/model", "prompt": "x", "n": 2},
+        )
+        assert known.status_code == 400
+        text = client.get("/metrics").text
+    assert "unregistered-" not in text
+    assert 'requests_total{model="",route="/v1/completions",status="400"} 3' in text
+    assert 'requests_total{model="test/model",route="/v1/completions",status="400"} 1' in text
+
+
+def test_completed_request_reports_duration_histograms_for_its_model() -> None:
+    with make_client(FakeRegistry()) as client:
+        before = client.get("/metrics").text
+        assert 'inference_duration_seconds_count{model="test/model"} 0' in before
+        response = client.post("/v1/completions", json={"model": "test/model", "prompt": "x"})
+        assert response.status_code == 200
+        text = client.get("/metrics").text
+    for name in ("queue", "inference", "task_setup", "task_prefill", "task_decode"):
+        assert f'trtmc_server_{name}_duration_seconds_count{{model="test/model"}} 1' in text
+    # The fake worker reports prefill_ms=2.0.
+    prefill = "trtmc_server_task_prefill_duration_seconds"
+    assert f'{prefill}_bucket{{model="test/model",le="0.001"}} 0' in text
+    assert f'{prefill}_bucket{{model="test/model",le="0.0025"}} 1' in text
+    assert f'{prefill}_sum{{model="test/model"}} 0.002' in text
 
 
 def test_worker_request_too_large_returns_413_and_finishes_metrics() -> None:
@@ -356,7 +401,7 @@ def test_worker_request_too_large_returns_413_and_finishes_metrics() -> None:
         assert "private serialized size" not in response.text
 
         metrics = client.get("/metrics")
-        assert 'route="/v1/completions",status="413"' in metrics.text
+        assert 'model="test/model",route="/v1/completions",status="413"' in metrics.text
         assert "trtmc_server_active_requests 0" in metrics.text
 
 
