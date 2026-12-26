@@ -365,7 +365,7 @@ def test_build_rejects_unsupported_request_options(tmp_path):
     for bad in (
         {"precision": "fp16"},
         {"tensor_parallel_size": 2},
-        {"quantization": "fp8"},
+        {"quantization": "nvfp4"},
         {"fp32_layers": (0,)},
     ):
         with pytest.raises(ValueError):
