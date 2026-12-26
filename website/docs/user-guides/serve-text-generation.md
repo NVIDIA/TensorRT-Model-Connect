@@ -247,9 +247,43 @@ finish before application lifespan cleanup closes each worker. The worker first
 receives a protocol shutdown request, followed by deterministic process
 termination if it does not exit within the grace period.
 
-Logs do not contain prompts or generated text. `/metrics` exposes readiness,
-active and busy replicas, request totals, admission duration, inference
-duration, and family-reported setup, prefill, and decode durations.
+Logs do not contain prompts or generated text.
+
+## Monitor with Prometheus
+
+`/metrics` exposes readiness, active and busy replicas, request totals, and
+histograms of admission, inference, and family-reported setup, prefill, and
+decode durations. Only successful text generation requests report the last
+three.
+
+Request totals and durations have a `model` label. It is empty on requests
+rejected without naming a registered model.
+
+Add the server to the Prometheus configuration:
+
+```yaml
+scrape_configs:
+  - job_name: trtmc-server
+    static_configs:
+      - targets: ["127.0.0.1:8000"]
+```
+
+Example queries:
+
+```promql
+# 95th percentile inference duration per model
+histogram_quantile(0.95, sum by (le, model) (rate(trtmc_server_inference_duration_seconds_bucket[5m])))
+
+# Average decode duration per model
+sum by (model) (rate(trtmc_server_task_decode_duration_seconds_sum[5m]))
+  / sum by (model) (rate(trtmc_server_task_decode_duration_seconds_count[5m]))
+
+# Requests per second refused because every replica was busy
+sum by (model) (rate(trtmc_server_requests_total{status="429"}[5m]))
+```
+
+Quantiles are estimates interpolated within histogram buckets. The largest
+finite bucket is 600 seconds.
 
 ## Qualification boundary
 
