@@ -15,20 +15,20 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
-MANIFEST = json.loads(
-    Path(__file__)
-    .with_name("manifests")
-    .joinpath("gatortron-base.json")
-    .read_text(encoding="utf-8")
-)
-CASE = MANIFEST["testcases"][0]
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted(Path(__file__).with_name("manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+FAMILY = "megatron_bert"
 UNMATCHED_CASE = "unmatched-megatron-bert-testcase"
+# FP32 bounds; an fp16 or FP8 case states its own in the manifest.
 COSINE_MIN = 0.99999
 MAX_RELATIVE_L2 = 0.001
 
 
 def pytest_generate_tests(metafunc):
-    """Select the one pinned case through the repository E2E selectors."""
+    """Select the pinned cases through the repository E2E selectors."""
     if "case_name" not in metafunc.fixturenames:
         return
     config = metafunc.config
@@ -41,18 +41,28 @@ def pytest_generate_tests(metafunc):
             for line in Path(models_file).read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         )
-    name = CASE["name"]
-    selected = (not cases or name in cases) and (
-        not models or bool({name, MANIFEST["family"]} & models)
-    )
-    if not selected and models & {name, MANIFEST["family"]}:
-        raise pytest.UsageError(f"Megatron-BERT selection must include testcase {name}")
+    selected = [
+        name
+        for name, (manifest, _) in sorted(CASES.items())
+        if (not cases or name in cases)
+        and (not models or bool({name, manifest["name"], FAMILY} & models))
+    ]
+    named = [
+        name
+        for name, (manifest, _) in sorted(CASES.items())
+        if models & {name, manifest["name"], FAMILY}
+    ]
+    if named and not selected:
+        raise pytest.UsageError(f"Megatron-BERT selection must include one of {named}")
     if not models and cases and not selected:
         params = [pytest.param(UNMATCHED_CASE, id=UNMATCHED_CASE)]
     elif not cases and not models:
-        params = [pytest.param(name, id=name, marks=pytest.mark.skip(reason="Select the E2E case"))]
+        params = [
+            pytest.param(name, id=name, marks=pytest.mark.skip(reason="Select the E2E case"))
+            for name in sorted(CASES)
+        ]
     else:
-        params = [pytest.param(name, id=name)] if selected else []
+        params = [pytest.param(name, id=name) for name in selected]
     metafunc.parametrize("case_name", params)
 
 
@@ -72,7 +82,7 @@ def _require_case_collected(request):
     pytest.skip("Megatron-BERT is outside the selected E2E testcases")
 
 
-def _reference(model_dir, request_file):
+def _reference(model_dir, request_file, manifest, case):
     import torch
     from transformers import AutoModel, AutoTokenizer
 
@@ -83,7 +93,7 @@ def _reference(model_dir, request_file):
         request_file.read_text(encoding="utf-8"),
         return_tensors="pt",
         truncation=True,
-        max_length=MANIFEST["max_sequence_length"],
+        max_length=manifest["max_sequence_length"],
         return_special_tokens_mask=True,
     )
     special = encoded.pop("special_tokens_mask")[0].tolist()
@@ -91,7 +101,7 @@ def _reference(model_dir, request_file):
         model_dir,
         local_files_only=True,
         trust_remote_code=False,
-        dtype={"fp32": torch.float32}[CASE["reference_precision"]],
+        dtype={"fp32": torch.float32}[case["reference_precision"]],
         output_loading_info=True,
         add_pooling_layer=False,
     )
@@ -124,7 +134,7 @@ def _run_sdk(bundle, request, root):
     )
 
 
-def _compare(native, reference, tmp_path):
+def _compare(native, reference, tmp_path, case):
     native_tokens, actual = native
     reference_tokens, expected = reference
     assert actual.shape == expected.shape
@@ -144,6 +154,9 @@ def _compare(native, reference, tmp_path):
         "reference", {"features": reference_file, "reference_ids": [t[0] for t in reference_tokens]}
     )
     scope = "independent_reference"
+    cosine_min = float(case.get("min_cosine", COSINE_MIN))
+    max_relative_l2 = float(case.get("max_relative_l2", MAX_RELATIVE_L2))
+    print(f"megatron_bert min cosine {cosine:.6f}, max relative L2 {relative_l2:.6f}")
     checks = [
         {
             "name": "token_map",
@@ -160,8 +173,8 @@ def _compare(native, reference, tmp_path):
             "scope": scope,
             "actual": cosine,
             "operator": ">=",
-            "expected": COSINE_MIN,
-            "passed": cosine >= COSINE_MIN,
+            "expected": cosine_min,
+            "passed": cosine >= cosine_min,
         },
         {
             "name": "max_relative_l2",
@@ -169,8 +182,8 @@ def _compare(native, reference, tmp_path):
             "scope": scope,
             "actual": relative_l2,
             "operator": "<=",
-            "expected": MAX_RELATIVE_L2,
-            "passed": relative_l2 <= MAX_RELATIVE_L2,
+            "expected": max_relative_l2,
+            "passed": relative_l2 <= max_relative_l2,
         },
     ]
     record_evidence(
@@ -185,54 +198,56 @@ def _compare(native, reference, tmp_path):
         },
     )
     assert native_tokens == reference_tokens
-    assert cosine >= COSINE_MIN
-    assert relative_l2 <= MAX_RELATIVE_L2
+    assert cosine >= cosine_min
+    assert relative_l2 <= max_relative_l2
 
 
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 def test_official_checkpoint_e2e(case_name, tmp_path, request):
     """Build and run the exact checkpoint and compare every emitted token with AutoModel."""
     from huggingface_hub import snapshot_download
 
     if case_name == UNMATCHED_CASE:
         _require_case_collected(request)
-    assert case_name == CASE["name"]
+    manifest, case = CASES[case_name]
     model_dir = Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
     text_file = tmp_path / "gatortron-base-input.txt"
-    text_file.write_text(CASE["prompt"], encoding="utf-8")
+    text_file.write_text(case["prompt"], encoding="utf-8")
     record_evidence(
         "inputs",
         {
             "prompt": text_file.read_text(encoding="utf-8"),
             "input_file": text_file,
-            "manifest": MANIFEST,
-            "case": CASE,
+            "manifest": manifest,
+            "case": case,
         },
     )
     record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+        "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
     )
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 model_dir=model_dir,
                 output_path=bundle,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                family=manifest["family"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     with evidence_stage("native"):
         actual = _run_sdk(bundle, text_file, Path(os.environ["TRTMC_RUNTIME_ROOT"]))
     with evidence_stage("reference"):
-        expected = _reference(model_dir, text_file)
+        expected = _reference(model_dir, text_file, manifest, case)
     with evidence_stage("compare"):
-        _compare(actual, expected, tmp_path)
+        _compare(actual, expected, tmp_path, case)

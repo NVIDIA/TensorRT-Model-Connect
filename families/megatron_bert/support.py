@@ -9,6 +9,9 @@ describe = family_support(
     model_types=("megatron-bert",),
     tasks=("encoding",),
     default_task="encoding",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+    ),
 )
