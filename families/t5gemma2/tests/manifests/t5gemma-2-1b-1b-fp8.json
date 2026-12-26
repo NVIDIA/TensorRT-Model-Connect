@@ -1,0 +1,29 @@
+{
+  "name": "t5gemma-2-1b-1b-fp8",
+  "family": "t5gemma2",
+  "task": "text_continuation",
+  "hf_id": "google/t5gemma-2-1b-1b",
+  "hf_revision": "dd0a2683227859151b1730ca3a63087df5b5f39b",
+  "bundle": "t5gemma-2-1b-1b-fp8.trtmc",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "decoder_start_token_id": 2,
+  "testcases": [
+    {
+      "name": "t5gemma-2-1b-1b-fp8-text",
+      "premerge": true,
+      "prompts": ["The capital of France is", "Translate English to German: The house is small."],
+      "max_new_tokens": 8,
+      "logit_margin": 1.0
+    },
+    {
+      "name": "t5gemma-2-1b-1b-fp8-story",
+      "premerge": true,
+      "prompts": ["Summarize: The city council met on Tuesday to discuss the new park. Residents asked for more trees, a playground and longer opening hours, and the council agreed to publish a plan next month."],
+      "max_new_tokens": 32,
+      "logit_margin": 1.0
+    }
+  ]
+}

@@ -3,7 +3,8 @@
 """Text-only T5Gemma 2 graphs, including joint decoder and encoder attention.
 
 The graphs run in bf16 (default) or FP32 work tensors. The RMS-norm statistics, the attention
-scores, mask and Softmax, and every engine input and output stay FP32."""
+scores, mask and Softmax, and every engine input and output stay FP32. With
+``--quantization fp8`` the MLP projections run as FP8 W8A8 (see ``quantization.py``)."""
 
 import json
 from pathlib import Path
@@ -27,7 +28,7 @@ def _rope_factor(params):
 
 
 class Graph:
-    def __init__(self, weights, config, length, verbose=False, precision="fp32"):
+    def __init__(self, weights, config, length, verbose=False, precision="fp32", fp8_scales=None):
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -36,6 +37,12 @@ class Graph:
         self.options = self.builder.create_builder_config()
         self.options.builder_optimization_level = 3
         self.options.clear_flag(trt.BuilderFlag.TF32)
+        # Projection (``model.decoder.layers.N.mlp.up_proj``, ...) -> static FP8 input scale
+        # of the projections that run as FP8 W8A8.
+        self.fp8_scales = fp8_scales or {}
+        if self.fp8_scales:
+            # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+            self.options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
         self.weights, self.cfg, self.length = weights, config, length
         self.work = WORK_TYPES[precision]
         # TensorRT borrows NumPy constant buffers until serialization returns.
@@ -77,12 +84,60 @@ class Graph:
         value = self.constant(np.full((1,) * len(x.shape), scale), dtype)
         return self.binary(x, value, trt.ElementWiseOperation.PROD)
 
-    def linear(self, x, name):
-        w = self.weights[name + ".weight"]
-        weight = self.constant(w.reshape((1,) * (len(x.shape) - 2) + w.shape))
+    def matmul(self, x, weight):
         return self.net.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+
+    def linear(self, x, name):
+        return self.linear_group(x, [name])[0]
+
+    def linear_group(self, x, names):
+        """Projections of one input ``[rows, width]``. FP8 projections run as one per-row FP8
+        MatMul followed by slices: TensorRT 11.5 fails to build sibling FP8 MatMuls that share
+        one Quantize/Dequantize input and have per-row weight scales."""
+        matrices = [self.weights[name + ".weight"] for name in names]
+        scales = {self.fp8_scales.get(name) for name in names}
+        if None in scales:
+            if len(scales) > 1:
+                raise ValueError(f"{names} share one input and must all be FP8 or all not")
+            return [self.matmul(x, self.constant(matrix)) for matrix in matrices]
+        if len(scales) != 1:
+            raise ValueError(f"{names} share one input and must share one input scale")
+        merged = self.matmul(
+            self.fp8_input(x, scales.pop()), self.fp8_weight(np.concatenate(matrices, axis=0))
+        )
+        if len(names) == 1:
+            return [merged]
+        outputs, offset = [], 0
+        for matrix in matrices:
+            outputs.append(
+                self.net.add_slice(
+                    merged, (0, offset), (merged.shape[0], matrix.shape[0]), (1, 1)
+                ).get_output(0)
+            )
+            offset += matrix.shape[0]
+        return outputs
+
+    def fp8_input(self, x, scale):
+        """Quantize -> Dequantize of a GEMM input with its static per-tensor scale."""
+        factor = self.constant(np.array([scale]), None)
+        quantized = self.net.add_quantize(x, factor, trt.DataType.FP8).get_output(0)
+        return self.net.add_dequantize(quantized, factor, self.work).get_output(0)
+
+    def fp8_weight(self, matrix):
+        """FP8 weight ``[out, in]`` with one scale per output row, dequantized to the work
+        type."""
+        from .quantization import quantize_fp8_weight
+
+        packed, row_scale = quantize_fp8_weight(matrix)
+        self.constants.append(packed)
+        stored = self.net.add_constant(
+            packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+        ).get_output(0)
+        dequantize = self.net.add_dequantize(stored, self.constant(row_scale, None), self.work)
+        dequantize.axis = 0
+        return dequantize.get_output(0)
 
     def norm(self, x, name):
         # Statistics and the (1 + weight) product in FP32, as in the reference.
@@ -195,7 +250,9 @@ class Graph:
         )
         x = self.binary(x, result)
         source = self.norm(x, prefix + ".pre_feedforward_layernorm")
-        gate = self.linear(source, prefix + ".mlp.gate_proj")
+        gate, up = self.linear_group(
+            source, [f"{prefix}.mlp.{role}_proj" for role in ("gate", "up")]
+        )
         # Exact tanh approximation used by gelu_pytorch_tanh.
         cubic = self.binary(
             self.binary(gate, gate, trt.ElementWiseOperation.PROD),
@@ -209,9 +266,7 @@ class Graph:
             self.binary(self.constant(np.ones((1, 1))), activated),
             trt.ElementWiseOperation.PROD,
         )
-        hidden = self.binary(
-            gate, self.linear(source, prefix + ".mlp.up_proj"), trt.ElementWiseOperation.PROD
-        )
+        hidden = self.binary(gate, up, trt.ElementWiseOperation.PROD)
         return self.binary(
             x,
             self.norm(
@@ -274,7 +329,8 @@ def build(request, writer):
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
+        or (request.quantization == "fp8" and request.precision != "bf16")
         or request.fp32_layers
         or request.image_height is not None
         or request.image_width is not None
@@ -282,7 +338,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "T5Gemma 2 currently supports one bf16 or fp32 text request without dynamic KV caching"
+            "T5Gemma 2 currently supports one bf16 (optionally FP8) or fp32 text request "
+            "without dynamic KV caching"
         )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("t5gemma2 does not support max_prefill_tokens")
@@ -316,6 +373,15 @@ def build(request, writer):
             raise ValueError(f"T5Gemma 2 {name} must be an integer within the vocabulary")
     from safetensors import safe_open
 
+    fp8_scales = None
+    if request.quantization == "fp8":
+        from . import quantization
+
+        with safe_open(str(directory / "model.safetensors"), framework="pt") as handle:
+            quantization.reject_quantized_checkpoint(directory, cfg, handle.keys())
+        layers = enc["num_hidden_layers"], dec["num_hidden_layers"]
+        table = quantization.load_activation_scales(enc, dec)
+        fp8_scales = quantization.gemm_input_scales(*layers, table)
     with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as handle:
         weights = {
             key: handle.get_tensor(key).float().numpy()
@@ -337,7 +403,7 @@ def build(request, writer):
         raise ValueError("T5Gemma 2 embedding table must match the declared vocabulary and width")
     writer.set_header(family="t5gemma2", task=request.task, backend=request.backend)
     for section, config, decoder in (("encoder.plan", enc, False), ("decoder.plan", dec, True)):
-        graph = Graph(weights, config, length, request.verbose, request.precision)
+        graph = Graph(weights, config, length, request.verbose, request.precision, fp8_scales)
         writer.add_bytes(section, graph.build(decoder=decoder))
     writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
     writer.add_json(
