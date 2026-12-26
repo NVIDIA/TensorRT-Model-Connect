@@ -69,3 +69,55 @@ text is about 1400. bf16 engines lose more (96% same top-1 byte), so the
 default is fp16. Kernel choice differs between fp16 builds and moves the
 random-byte KL within the range above; float32 attention scores do not narrow
 it.
+
+## FP8 quantization study (not shipped)
+
+No FP8 or NVFP4 checkpoint of `deepmind/language-perceiver` exists, so FP8 was
+self-quantized from the original weights and measured against the fp16
+default with TensorRT 11.5.0.63 on B200 and B300. Builds keep
+`quantization=none`; there is no `--quantization fp8` option.
+
+Recipe: per-tensor e4m3 weights (`amax / 448`) and static per-tensor input
+scales (max calibration over 512 windows of the wikitext-103 validation
+split, 64 and 16 bytes, 15% of the bytes masked) for the linears of the 26
+latent self-attention layers;
+`activation -> Quantize -> Dequantize(fp16) -> MatMul`, with an fp16
+Dequantize for the weights too. The plans run real FP8 GEMMs: the MLP build
+has 52 GEMMs with an FP8 input and an FP8 weight, and the LayerNorm and the
+`dense1` GEMM write FP8 directly.
+
+Engine call as the runtime makes it (enqueue to completion, no CUDA graph) and,
+for reference, with a CUDA graph; same text sets as in [Precision](#precision):
+
+| Build | B200 runtime / graph | B300 runtime / graph | Plan | Same top-1 byte, whole words / random bytes | KL, whole words / random bytes |
+|---|---|---|---|---|---|
+| fp16 (default) | 1.24 / 1.11 ms | 1.29 / 1.15 ms | 388 to 391 MiB | 99.3% / 99.0% to 99.5% | 6e-5 / 8e-4 to 3.5e-3 |
+| FP8 MLP (dense1, dense2) | 1.21 / 1.05 ms (1.02x / 1.06x) | 1.38 / 0.97 ms (0.93x / 1.19x) | 309 MiB | 92.5% to 92.9% / 93.1% to 93.7% | 7.2e-3 to 7.6e-3 / 4.0e-2 to 4.4e-2 |
+| FP8 all latent linears (+ q, k, v, output) | 1.16 / 1.03 ms (1.06x / 1.07x) | 1.44 / 0.91 ms (0.89x / 1.26x) | 213 MiB | 90.4% to 90.9% / 91.9% to 92.1% | 1.3e-2 / 6.3e-2 to 6.5e-2 |
+| FP8 MLP of the 7 least sensitive layers (16 to 20, 24, 25) | 1.23 / 1.09 ms (1.00x / 1.02x) | 1.30 / 1.15 ms (0.99x / 1.00x) | 366 to 369 MiB | 97.2% to 97.4% / 97.5% to 97.6% | 1.0e-3 / 4.5e-3 to 5.1e-3 |
+
+Speedups are against the fp16 default of the same job. No output is
+non-finite. Transformers bf16 keeps the same top-1 byte for 96.5% to 96.9%,
+so every FP8 build that is faster loses more than bf16; on the E2E inputs
+the FP8 MLP build changes the top-1 byte of 2 of 9 masked positions (largest
+logit error 1.1 against 0.04 to 0.11 for fp16).
+
+Why it is not shipped:
+
+- Quality: the loss is spread over all layers and comes from both the 8-bit
+  weights and the 8-bit activations. A PyTorch fake-quant check reproduces the
+  engine (MLP KL 0.041 against 0.038 to 0.044): weights alone give KL 0.030,
+  activations alone 0.035, and the MLP of a single layer alone adds 0.0004 to
+  0.015 (the whole fp16 engine: 0.0007 to 0.0035). Smaller activation scales
+  (x0.5) clip and lose more (KL 0.26).
+- Speed: at 256 latent rows the GEMMs are small. Without a CUDA graph FP8 is
+  slower than fp16 on B300 (0.89x to 0.93x) and 2% to 6% faster on B200. With
+  a CUDA graph FP8 gives 1.06x to 1.26x, but the runtime does not capture this
+  engine in a graph.
+- The subset with the smallest loss (the MLPs of the 7 least sensitive
+  layers) still has 17 times the fp16 KL on whole words, keeps the same top-1
+  byte for only 97.2% to 97.6%, and is not faster (0.99x to 1.02x); it saves
+  6% of the plan.
+
+NVFP4 was not built: FP8 already fails the quality bar, and 4-bit weights
+lose more.
