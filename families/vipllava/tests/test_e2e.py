@@ -4,7 +4,7 @@
 """Pinned checkpoint -> bundle -> native task -> independent CPU reference.
 
 The fp32 bundle must match the FP64 reference features within ``atol=0.001,
-rtol=0.0001``. A 16-bit bundle (``precision`` other than fp32 in
+rtol=0.0001``. A 16-bit or quantized bundle (``precision`` other than fp32 in
 its manifest) must keep every fixture within ``relative_l2_max`` (feature-map
 L2 error over reference L2 norm) and above ``cosine_min``
 (``thresholds/<case>.json``).
