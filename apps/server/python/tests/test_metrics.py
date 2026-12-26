@@ -21,7 +21,7 @@ def finish(metrics: Metrics, model: str, seconds: float, status: int = 200) -> N
 
 
 def samples(metrics: Metrics) -> dict[str, float]:
-    lines = metrics.render(ready=True, busy=0).splitlines()
+    lines = metrics.render(ready=True, busy=0, saturation_routes={}).splitlines()
     return {
         name: float(value)
         for name, value in (line.rsplit(" ", 1) for line in lines if not line.startswith("#"))
@@ -59,9 +59,20 @@ def test_every_metric_has_one_help_line_directly_before_its_type() -> None:
     metrics = Metrics()
     finish(metrics, "a", 1.0)
     finish(metrics, "b", 1.0)
-    lines = metrics.render(ready=True, busy=0).splitlines()
+    lines = metrics.render(ready=True, busy=0, saturation_routes={}).splitlines()
     types = [index for index, line in enumerate(lines) if line.startswith("# TYPE ")]
     names = [lines[index].split()[2] for index in types]
     assert len(names) == len(set(names)) == 10
     for index, name in zip(types, names, strict=True):
         assert lines[index - 1].startswith(f"# HELP {name} ")
+
+
+def test_saturation_counters_start_at_zero_and_keep_later_counts() -> None:
+    metrics = Metrics()
+    routes = {"a": ["/v1/completions", "/v1/responses"]}
+    series = 'trtmc_server_requests_total{model="a",route="/v1/completions",status="429"}'
+    assert f"{series} 0" in metrics.render(ready=True, busy=0, saturation_routes=routes)
+    metrics.reject("/v1/completions", 429, model="a")
+    text = metrics.render(ready=True, busy=0, saturation_routes=routes)
+    assert f"{series} 1" in text
+    assert text.count('status="429"') == 2

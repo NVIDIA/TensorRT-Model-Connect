@@ -249,6 +249,19 @@ def _streaming_completion_response(
     )
 
 
+# Routes that count a 429 for a saturated model, by the capability they serve.
+_SATURATION_ROUTES = {
+    "text_generation": ("/v1/completions", "/v1/chat/completions", "/v1/responses"),
+    "vision_language_generation": ("/v1/chat/completions",),
+    "embeddings": ("/v1/embeddings",),
+    "reranking": ("/v1/ranking",),
+    "object_detection": ("/v1/infer",),
+    "audio_transcription": ("/v1/audio/transcriptions",),
+    "image_generation": ("/v1/images/generations",),
+    "image_edit": ("/v1/images/edits",),
+}
+
+
 def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
     metrics = Metrics()
     records = RequestRecords(config.records)
@@ -320,8 +333,17 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             model["ready_replicas"] - model["idle_replicas"]
             for model in status["models"].values()
         )
+        saturation_routes = {
+            name: [
+                route
+                for capability, routes in _SATURATION_ROUTES.items()
+                if registry.supports(name, capability)
+                for route in routes
+            ]
+            for name in status["models"]
+        }
         return PlainTextResponse(
-            metrics.render(ready=status["ready"], busy=busy, models=status["models"]),
+            metrics.render(ready=status["ready"], busy=busy, saturation_routes=saturation_routes),
             media_type="text/plain; version=0.0.4",
         )
 

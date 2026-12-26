@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from trtmc_server.app import ServerConfig, create_app
+from trtmc_server.app import _SATURATION_ROUTES, ServerConfig, create_app
 from trtmc_server.errors import (
     ModelNotFoundError,
     WorkerRequestTooLargeError,
@@ -351,6 +351,36 @@ def test_validation_overload_and_metrics_are_explicit() -> None:
             in metrics.text
         )
         assert "missing/model" not in metrics.text
+
+
+def test_saturation_series_exist_at_zero_before_the_first_rejection() -> None:
+    class TextRegistry(FakeRegistry):
+        def supports(self, model: str, capability: str) -> bool:
+            return super().supports(model, capability) or capability == "text_generation"
+
+    registry = TextRegistry()
+    series = 'trtmc_server_requests_total{{model="test/model",route="{}",status="429"}} {}'
+    with make_client(registry) as client:
+        before = client.get("/metrics").text
+        for route in ("/v1/completions", "/v1/chat/completions", "/v1/responses"):
+            assert series.format(route, 0) in before
+        assert before.count('status="429"') == 3
+
+        registry.saturated = True
+        for route, body in (
+            ("/v1/completions", {"prompt": "x"}),
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}]}),
+            ("/v1/responses", {"input": "x"}),
+        ):
+            assert client.post(route, json={"model": "test/model", **body}).status_code == 429
+            assert series.format(route, 1) in client.get("/metrics").text
+
+
+def test_saturation_routes_are_served_by_the_app() -> None:
+    paths = make_client(FakeRegistry()).app.openapi()["paths"]  # type: ignore[attr-defined]
+    for routes in _SATURATION_ROUTES.values():
+        for route in routes:
+            assert "post" in paths[route]
 
 
 def test_unregistered_names_rejected_before_lookup_do_not_create_metric_series() -> None:
