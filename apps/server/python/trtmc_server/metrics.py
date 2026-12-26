@@ -8,7 +8,7 @@ from __future__ import annotations
 import threading
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 # One set covers sub-millisecond admission through multi-minute video requests.
 DURATION_BUCKETS = (
@@ -102,11 +102,20 @@ class Metrics:
         with self._lock:
             self._requests[(model or "", route, status)] += 1
 
-    def render(self, *, ready: bool, busy: int, models: Iterable[str] = ()) -> str:
-        """Render all metrics, with empty histograms for models that have no requests yet."""
+    def render(
+        self, *, ready: bool, busy: int, saturation_routes: Mapping[str, Iterable[str]]
+    ) -> str:
+        """Render all metrics.
+
+        saturation_routes maps each registered model to its routes that can return 429.
+        Their counters and the model's histograms start at zero, because rate() cannot
+        see the first increment of a series that did not exist at the previous scrape.
+        """
         with self._lock:
-            for model in models:
+            for model, routes in saturation_routes.items():
                 self._model_durations(model)
+                for route in routes:
+                    self._requests[(model, route, 429)] += 0
             lines: list[str] = []
             for name, help_text, value in (
                 ("ready", "Whether every configured model is ready (1) or not (0).", int(ready)),
