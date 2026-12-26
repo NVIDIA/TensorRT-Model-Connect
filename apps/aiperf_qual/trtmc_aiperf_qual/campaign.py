@@ -41,11 +41,17 @@ RUN_KEY = "run-key.txt"
 PACKAGE = Path(__file__).resolve().parent.parent  # apps/aiperf_qual: the harness code and configuration
 
 
+_HARNESS_IGNORED_DIRS = frozenset({"__pycache__", "tests", "build", "dist"})
+
+
 def harness_digest() -> str:
     """sha256 of the harness sources and configuration (the code that produced a result)."""
     digest = hashlib.sha256()
     for path in sorted(PACKAGE.rglob("*")):
-        if path.suffix in (".py", ".yaml") and "__pycache__" not in path.parts and "tests" not in path.parts:
+        rel_parts = path.relative_to(PACKAGE).parts
+        if path.suffix in (".py", ".yaml") and not any(
+            part in _HARNESS_IGNORED_DIRS or part.endswith(".egg-info") for part in rel_parts[:-1]
+        ):
             digest.update(str(path.relative_to(PACKAGE)).encode() + b"\0" + path.read_bytes())
     return digest.hexdigest()
 
