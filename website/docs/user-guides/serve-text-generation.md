@@ -282,6 +282,9 @@ sum by (model) (rate(trtmc_server_task_decode_duration_seconds_sum[5m]))
 sum by (model) (rate(trtmc_server_requests_total{status="429"}[5m]))
 ```
 
+The last query does not cover `/v1/videos`, whose `429` responses are not counted
+in `trtmc_server_requests_total`.
+
 Quantiles are estimates interpolated within histogram buckets. The largest
 finite bucket is 600 seconds.
 
