@@ -2,14 +2,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """Family-private TensorRT graph primitives."""
 
+import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
+NUMPY_TYPES = {trt.float32: np.float32, trt.float16: np.float16, trt.bfloat16: ml_dtypes.bfloat16}
+
+
+def array_weights(value):
+    """TensorRT weights of a NumPy array, including bfloat16 arrays."""
+    if value.dtype == ml_dtypes.bfloat16:
+        return trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+    return trt.Weights(value)
+
 
 class Graph:
-    def __init__(self, network, weights):
+    """Network builder whose floating tensors use ``dtype``; statistics of the normalizations
+    are taken in FP32 and the engine inputs and outputs stay FP32."""
+
+    def __init__(self, network, weights, dtype=trt.float32):
         self.n = network
         self.w = weights
+        self.dtype = dtype
         self.storage = []
 
     def weight(self, name):
@@ -21,17 +35,26 @@ class Graph:
         self.storage.append(value)
         return value
 
-    def constant(self, value, dtype=np.float32):
+    def constant(self, value, dtype=np.float32, like=None):
         value = np.asarray(value, dtype=dtype)
         if not value.ndim:
             value = value.reshape(1)
+        if value.dtype == np.float32:
+            value = value.astype(NUMPY_TYPES[self.dtype if like is None else like])
         value = np.ascontiguousarray(value)
         self.storage.append(value)
-        return self.n.add_constant(value.shape, value).get_output(0)
+        return self.n.add_constant(value.shape, array_weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
+
+    def input(self, name, shape):
+        """FP32 engine input, cast to the work type."""
+        return self.cast(self.n.add_input(name, trt.float32, shape), self.dtype)
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32), like=x.dtype)
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -93,25 +116,33 @@ class Graph:
             )
         return y
 
-    def norm(self, x, name, eps):
+    def norm(self, x, name, eps, bias=None):
+        """Layer norm with FP32 statistics; the result has the type of ``x``."""
         shape = (1,) * (len(x.shape) - 1) + (-1,)
+        dtype = x.dtype
+        if bias is None:
+            bias = self.weight(name + ".bias")
         layer = self.n.add_normalization(
-            x,
-            self.constant(self.weight(name + ".weight").reshape(shape)),
-            self.constant(self.weight(name + ".bias").reshape(shape)),
+            self.cast(x, trt.float32),
+            self.constant(self.weight(name + ".weight").reshape(shape), like=trt.float32),
+            self.constant(np.reshape(bias, shape), like=trt.float32),
             1 << (len(x.shape) - 1),
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), dtype)
 
     def rms(self, x, name, eps):
+        """RMS norm with FP32 statistics; the result has the type of ``x``."""
+        dtype = x.dtype
+        x = self.cast(x, trt.float32)
         mean = self.n.add_reduce(
             self.mul(x, x), trt.ReduceOperation.AVG, 1 << (len(x.shape) - 1), True
         ).get_output(0)
         root = self.unary(self.add(mean, eps), trt.UnaryOperation.SQRT)
         shape = (1,) * (len(x.shape) - 1) + (-1,)
         return self.mul(
-            self.div(x, root), self.constant(self.weight(name + ".weight").reshape(shape))
+            self.cast(self.div(x, root), dtype),
+            self.constant(self.weight(name + ".weight").reshape(shape), like=dtype),
         )
 
     def silu(self, x):
@@ -126,7 +157,7 @@ class Graph:
         )
 
     def output(self, x, name):
-        x = self.n.add_identity(x).get_output(0)
+        x = self.n.add_identity(self.cast(x, trt.float32)).get_output(0)
         x.name = name
         self.n.mark_output(x)
 
@@ -170,11 +201,23 @@ class Graph:
             False,
         )
 
+    def kernel(self, value, like):
+        """Convolution weights in the type of the convolution input ``like``."""
+        value = np.ascontiguousarray(np.asarray(value, np.float32).astype(NUMPY_TYPES[like.dtype]))
+        self.storage.append(value)
+        return array_weights(value)
+
     def conv(self, x, name, stride=1, padding=0, deconv=False):
         w = self.weight(name + ".weight")
-        bias = self.weight(name + ".bias") if name + ".bias" in self.w else trt.Weights()
+        bias = (
+            self.kernel(self.weight(name + ".bias"), x)
+            if name + ".bias" in self.w
+            else trt.Weights()
+        )
         create = self.n.add_deconvolution_nd if deconv else self.n.add_convolution_nd
-        layer = create(x, w.shape[1] if deconv else w.shape[0], w.shape[2:], w, bias)
+        layer = create(
+            x, w.shape[1] if deconv else w.shape[0], w.shape[2:], self.kernel(w, x), bias
+        )
         layer.stride_nd = (stride, stride)
         layer.padding_nd = (padding, padding)
         return layer.get_output(0)

@@ -16,14 +16,27 @@ from .temporal import video, fusion
 from .text import text
 
 
+PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16}
+
+
 def compile_engine(
-    weights, c, mode, samples=96000, frames=2, capacity=64, debug=False, verbose=False
+    weights,
+    c,
+    mode,
+    samples=96000,
+    frames=2,
+    capacity=64,
+    debug=False,
+    verbose=False,
+    precision="fp32",
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     n = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
+    dtype = PRECISIONS[precision]
+    # TF32 stays off: the DAC convolutions with TF32 inputs change a pure tone by about 20%.
     options.clear_flag(trt.BuilderFlag.TF32)
     av = c["audio_video_config"]
     if mode == "audio":
@@ -32,10 +45,12 @@ def compile_engine(
             for k, v in weights.items()
             if k.startswith("audio_model.audio_encoder.")
         }
-        g = AudioGraph(n, dict(audio_config=av["audio_config"]), audio_weights, samples, debug)
+        g = AudioGraph(
+            n, dict(audio_config=av["audio_config"]), audio_weights, samples, debug, dtype
+        )
         g.build()
     else:
-        g = Graph(n, weights)
+        g = Graph(n, weights, dtype)
         if mode == "vision":
             vision(g, av["video_config"]["vision_config"], frames, debug)
         elif mode == "video":
@@ -63,10 +78,12 @@ def build(request, writer):
         raise NotImplementedError("pe_audio_video does not support dynamic_kv_cache")
     if (
         request.task != "audio_video_text_embedding"
-        or request.precision != "fp32"
+        or request.precision not in PRECISIONS
         or request.backend != "trt"
     ):
-        raise ValueError("pe_audio_video requires FP32 audio_video_text_embedding on TensorRT")
+        raise ValueError(
+            "pe_audio_video requires FP16 or FP32 audio_video_text_embedding on TensorRT"
+        )
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -145,7 +162,9 @@ def build(request, writer):
         or t["pad_token_id"] != 50283
     ):
         raise ValueError("pe_audio_video unsupported ModernBERT topology")
-    processor = PeAudioVideoProcessor.from_pretrained(root, trust_remote_code=False, local_files_only=True)
+    processor = PeAudioVideoProcessor.from_pretrained(
+        root, trust_remote_code=False, local_files_only=True
+    )
     audio_processor = processor.feature_extractor.to_dict()
     video_processor = processor.video_processor.to_dict()
     if (
@@ -175,7 +194,10 @@ def build(request, writer):
     weights = load_file(str(root / "model.safetensors"))
     writer.set_header(family="pe_audio_video", task=request.task, backend=request.backend)
     for mode in ("audio", "vision", "video", "fusion", "text"):
-        writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
+        writer.add_bytes(
+            mode + ".plan",
+            compile_engine(weights, c, mode, verbose=request.verbose, precision=request.precision),
+        )
     writer.add_json("tokenizer.json", description)
     writer.add_json(
         "runtime.json",

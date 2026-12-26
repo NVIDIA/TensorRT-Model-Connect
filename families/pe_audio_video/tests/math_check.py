@@ -96,12 +96,10 @@ def tiny_config():
     return c
 
 
-def check_stages():
+def tiny_model():
+    """The tiny model config, its fp32 PyTorch model on the CPU and its weights."""
     import torch
-    import tensorrt as trt
     from transformers import PeAudioVideoModel
-    from torch.nn.attention import sdpa_kernel, SDPBackend
-    from families.pe_audio_video.model import compile_engine
 
     torch.set_num_threads(8)
     torch.manual_seed(365)
@@ -110,6 +108,16 @@ def check_stages():
     c = tiny_config()
     model = PeAudioVideoModel(c).eval()
     weights = {k: v.detach().numpy().copy() for k, v in model.state_dict().items()}
+    return c, model, weights
+
+
+def check_stages():
+    import torch
+    import tensorrt as trt
+    from torch.nn.attention import sdpa_kernel, SDPBackend
+    from families.pe_audio_video.model import compile_engine
+
+    c, model, weights = tiny_model()
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
 
     def make(mode):
