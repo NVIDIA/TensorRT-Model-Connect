@@ -6,7 +6,8 @@
 In fp16 (the default) the weights, embeddings, residual stream, attention and GEMMs are
 float16; every layer norm takes its statistics in float32 and the final layer norm writes
 the float32 features, so the engine inputs and outputs are the same for both precisions.
-fp32 builds the previous engine with TF32 off.
+fp32 builds the previous engine with TF32 off. With FP8 (``quantization.py``) the
+quantized projections read FP8 weights and a quantized fp16 input.
 """
 
 import math
@@ -30,6 +31,7 @@ class EncoderGraph:
         sequence_length: int,
         *,
         precision: str = "fp32",
+        quant=None,
     ):
         if precision not in PRECISIONS:
             raise ValueError(f"Megatron-BERT builds {PRECISIONS}, got {precision!r}")
@@ -39,6 +41,7 @@ class EncoderGraph:
         self.sequence_length = sequence_length
         self.np_type = np.float16 if precision == "fp16" else np.float32
         self.trt_type = trt.float16 if precision == "fp16" else trt.float32
+        self.quant = quant
         # TensorRT keeps constant pointers alive until serialization completes.
         self.constants = []
 
@@ -89,12 +92,28 @@ class EncoderGraph:
             layer.second_transpose = post
         return layer.get_output(0)
 
-    def affine(self, tensor, name, output_width):
-        """Apply HF Linear weights stored in output-by-input order."""
+    def quantized_input(self, tensor, names):
+        """The FP8 Quantize/Dequantize of an input shared by ``names``, or None."""
+        if self.quant is None:
+            return None
+        modules = [name.removeprefix("encoder.") for name in names]
+        return self.quant.quantize_input(self.network, tensor, modules)
+
+    def affine(self, tensor, name, output_width, *, quantized=None):
+        """Apply HF Linear weights stored in output-by-input order.
+
+        ``quantized`` is the FP8 Quantize/Dequantize of ``tensor``; a projection with FP8
+        weights uses it, the others read ``tensor``.
+        """
         input_width = tensor.shape[-1]
-        weight = self.weight(f"{name}.weight", (output_width, input_width))
         bias = self.weight(f"{name}.bias", (output_width,), reshape=(1, output_width))
-        return self.add(self.matmul(tensor, weight, transpose_rhs=True), bias)
+        module = name.removeprefix("encoder.")
+        if quantized is not None and module in self.quant.scales:
+            product = self.quant.matmul(self.network, quantized, module)
+        else:
+            weight = self.weight(f"{name}.weight", (output_width, input_width))
+            product = self.matmul(tensor, weight, transpose_rhs=True)
+        return self.add(product, bias)
 
     def norm(self, tensor, name, *, output_type=None):
         """Normalize in FP32, including the variance and the checkpoint epsilon.
@@ -138,13 +157,15 @@ class EncoderGraph:
         heads = self.config.heads
         width = self.config.hidden // heads
         shape = (self.sequence_length, heads, width)
+        names = [f"{name}.self.{kind}" for kind in ("query", "key", "value")]
+        quantized = self.quantized_input(tensor, names)
         query, key, value = (
             self.reshape(
-                self.affine(tensor, f"{name}.self.{kind}", self.config.hidden),
+                self.affine(tensor, projection, self.config.hidden, quantized=quantized),
                 shape,
                 post=(1, 0, 2),
             )
-            for kind in ("query", "key", "value")
+            for projection in names
         )
         scores = self.matmul(query, key, transpose_rhs=True)
         scores = self.op(
@@ -154,7 +175,10 @@ class EncoderGraph:
         softmax.axes = 1 << 2
         context = self.matmul(softmax.get_output(0), value)
         rows = self.reshape(context, (self.sequence_length, self.config.hidden), pre=(1, 0, 2))
-        return self.affine(rows, f"{name}.output.dense", self.config.hidden)
+        output = f"{name}.output.dense"
+        return self.affine(
+            rows, output, self.config.hidden, quantized=self.quantized_input(rows, [output])
+        )
 
     def layer(self, hidden, index, mask):
         """Apply one attention and feed-forward block with pre-normalization."""
@@ -162,10 +186,19 @@ class EncoderGraph:
         normalized = self.norm(hidden, f"{name}.attention.ln")
         hidden = self.add(hidden, self.attention(normalized, f"{name}.attention", mask))
         normalized = self.norm(hidden, f"{name}.ln")
+        fc1, fc2 = f"{name}.intermediate.dense", f"{name}.output.dense"
         activation = self.gelu(
-            self.affine(normalized, f"{name}.intermediate.dense", self.config.intermediate)
+            self.affine(
+                normalized,
+                fc1,
+                self.config.intermediate,
+                quantized=self.quantized_input(normalized, [fc1]),
+            )
         )
-        return self.add(hidden, self.affine(activation, f"{name}.output.dense", self.config.hidden))
+        output = self.affine(
+            activation, fc2, self.config.hidden, quantized=self.quantized_input(activation, [fc2])
+        )
+        return self.add(hidden, output)
 
     def populate(self):
         """Build the static single-sequence encoder."""
@@ -188,8 +221,9 @@ def build_plan(
     *,
     verbose: bool,
     precision: str = "fp16",
+    quant=None,
 ) -> bytes:
-    """Build the encoder plan in fp16 or in FP32 with TF32 off."""
+    """Build the encoder plan in fp16 (optionally FP8) or in FP32 with TF32 off."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -197,7 +231,15 @@ def build_plan(
     options.builder_optimization_level = 1
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1024**3)
-    graph = EncoderGraph(network, config, weights, sequence_length, precision=precision)
+    if quant is not None:
+        # Level 3 makes the FP8 engine 10% to 13% faster than level 1 on B200 and B300;
+        # the fp16 engine keeps level 1, which is faster on B300 (see README).
+        options.builder_optimization_level = 3
+        # Keep per-layer tactic names so the FP8 lowering can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = EncoderGraph(
+        network, config, weights, sequence_length, precision=precision, quant=quant
+    )
     graph.populate()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
