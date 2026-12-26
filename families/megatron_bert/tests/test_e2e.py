@@ -205,6 +205,7 @@ def _compare(native, reference, tmp_path, case):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 def test_official_checkpoint_e2e(case_name, tmp_path, request):
     """Build and run the exact checkpoint and compare every emitted token with AutoModel."""
     from huggingface_hub import snapshot_download
