@@ -69,32 +69,135 @@ std::vector<float> torch_cpu_randn_f32(std::size_t n, std::uint64_t seed) {
     return out;
 }
 
-void fft_radix2(std::vector<std::complex<double>>& buf) {
-    const std::size_t n = buf.size();
-    for (std::size_t i = 1, j = 0; i < n; ++i) {
-        std::size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1)
-            j ^= bit;
-        j ^= bit;
-        if (i < j)
-            std::swap(buf[i], buf[j]);
-    }
-    for (std::size_t len = 2; len <= n; len <<= 1) {
-        const double angle = -2.0 * kPi / static_cast<double>(len);
-        const std::complex<double> wlen(std::cos(angle), std::sin(angle));
-        for (std::size_t i = 0; i < n; i += len) {
-            std::complex<double> w(1.0, 0.0);
-            const std::size_t half = len >> 1;
+// Precomputed real-input radix-2 FFT power plan. For power-of-two n >= 4, packs
+// n real samples into an n/2-point complex FFT in bit-reversed order and unpacks
+// the n/2 + 1 conjugate-symmetric bins via precomputed twiddle tables.
+class RealFftPowerPlan {
+  public:
+    explicit RealFftPowerPlan(std::size_t n_fft) : n_fft_(n_fft), half_n_(n_fft / 2) {
+        if (n_fft_ < 2 || (n_fft_ & (n_fft_ - 1)) != 0)
+            throw std::invalid_argument("cohere_asr_v2: n_fft must be a power of two >= 2");
+        if (n_fft_ == 2)
+            return;
+
+        bit_rev_.resize(half_n_);
+        const unsigned log2_m = [&] {
+            unsigned bits = 0;
+            for (std::size_t v = half_n_; v > 1; v >>= 1U)
+                ++bits;
+            return bits;
+        }();
+        for (std::size_t i = 0; i < half_n_; ++i) {
+            std::size_t rev = 0;
+            std::size_t x = i;
+            for (unsigned b = 0; b < log2_m; ++b) {
+                rev = (rev << 1U) | (x & 1U);
+                x >>= 1U;
+            }
+            bit_rev_[i] = rev;
+        }
+
+        stage_twiddles_.reserve(half_n_ - 1);
+        for (std::size_t len = 2; len <= half_n_; len <<= 1U) {
+            const std::size_t half = len >> 1U;
+            const double base_angle = -2.0 * kPi / static_cast<double>(len);
             for (std::size_t j = 0; j < half; ++j) {
-                const auto u = buf[i + j];
-                const auto v = buf[i + j + half] * w;
-                buf[i + j] = u + v;
-                buf[i + j + half] = u - v;
-                w *= wlen;
+                const double angle = base_angle * static_cast<double>(j);
+                stage_twiddles_.emplace_back(std::cos(angle), std::sin(angle));
             }
         }
+
+        const std::size_t quarter = half_n_ / 2;
+        unpack_twiddles_.resize(quarter);
+        const double unpack_base = -2.0 * kPi / static_cast<double>(n_fft_);
+        for (std::size_t k = 1; k < quarter; ++k) {
+            const double angle = unpack_base * static_cast<double>(k);
+            unpack_twiddles_[k] = std::complex<double>(std::cos(angle), std::sin(angle));
+        }
+
+        buf_.resize(half_n_);
     }
-}
+
+    void compute_power(const float* samples, const double* window, double* power_out) {
+        if (n_fft_ == 2) {
+            const double x0 = static_cast<double>(samples[0]) * window[0];
+            const double x1 = static_cast<double>(samples[1]) * window[1];
+            const double dc = x0 + x1;
+            const double nyq = x0 - x1;
+            const double p0 = dc * dc;
+            const double p1 = nyq * nyq;
+            if (!std::isfinite(p0) || !std::isfinite(p1))
+                throw std::invalid_argument("cohere_asr_v2: STFT power spectrum overflowed");
+            power_out[0] = p0;
+            power_out[1] = p1;
+            return;
+        }
+
+        for (std::size_t k = 0; k < half_n_; ++k) {
+            const double re = static_cast<double>(samples[2 * k]) * window[2 * k];
+            const double im = static_cast<double>(samples[2 * k + 1]) * window[2 * k + 1];
+            buf_[bit_rev_[k]] = std::complex<double>(re, im);
+        }
+
+        std::size_t tw_offset = 0;
+        for (std::size_t len = 2; len <= half_n_; len <<= 1U) {
+            const std::size_t half = len >> 1U;
+            const std::complex<double>* const tw = stage_twiddles_.data() + tw_offset;
+            for (std::size_t i = 0; i < half_n_; i += len) {
+                for (std::size_t j = 0; j < half; ++j) {
+                    const auto u = buf_[i + j];
+                    const auto v = buf_[i + j + half] * tw[j];
+                    buf_[i + j] = u + v;
+                    buf_[i + j + half] = u - v;
+                }
+            }
+            tw_offset += half;
+        }
+
+        const double z0_re = buf_[0].real();
+        const double z0_im = buf_[0].imag();
+        const double dc = z0_re + z0_im;
+        const double nyq = z0_re - z0_im;
+        power_out[0] = dc * dc;
+        power_out[half_n_] = nyq * nyq;
+
+        const std::size_t quarter = half_n_ / 2;
+        const double zm_re = buf_[quarter].real();
+        const double zm_im = buf_[quarter].imag();
+        power_out[quarter] = zm_re * zm_re + zm_im * zm_im;
+
+        for (std::size_t k = 1; k < quarter; ++k) {
+            const auto zk = buf_[k];
+            const auto zmk = buf_[half_n_ - k];
+            const double er = 0.5 * (zk.real() + zmk.real());
+            const double ei = 0.5 * (zk.imag() - zmk.imag());
+            const double or_ = 0.5 * (zk.imag() + zmk.imag());
+            const double oi = 0.5 * (zmk.real() - zk.real());
+            const auto w = unpack_twiddles_[k];
+            const double tr = w.real() * or_ - w.imag() * oi;
+            const double ti = w.real() * oi + w.imag() * or_;
+            const double xk_re = er + tr;
+            const double xk_im = ei + ti;
+            const double xmk_re = er - tr;
+            const double xmk_im = ei - ti;
+            power_out[k] = xk_re * xk_re + xk_im * xk_im;
+            power_out[half_n_ - k] = xmk_re * xmk_re + xmk_im * xmk_im;
+        }
+
+        for (std::size_t bin = 0; bin <= half_n_; ++bin) {
+            if (!std::isfinite(power_out[bin]))
+                throw std::invalid_argument("cohere_asr_v2: STFT power spectrum overflowed");
+        }
+    }
+
+  private:
+    std::size_t n_fft_{0};
+    std::size_t half_n_{0};
+    std::vector<std::size_t> bit_rev_;
+    std::vector<std::complex<double>> stage_twiddles_;
+    std::vector<std::complex<double>> unpack_twiddles_;
+    std::vector<std::complex<double>> buf_;
+};
 
 std::size_t find_split_point_energy(const float* samples, std::size_t start_idx,
                                     std::size_t end_idx, std::size_t min_win) {
@@ -241,33 +344,35 @@ MelFeatures extract_mel_features(const float* samples, std::size_t num_samples,
     for (std::size_t i = 0; i < win_length; ++i)
         window[win_offset + i] = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / denom));
 
+    RealFftPowerPlan fft_plan(n_fft);
+    std::vector<std::pair<std::size_t, std::size_t>> mel_spans(n_mels);
+    for (std::size_t mel = 0; mel < n_mels; ++mel) {
+        const float* filt = mel_filters.data() + mel * n_freq;
+        std::size_t first = 0;
+        while (first < n_freq && filt[first] == 0.0F)
+            ++first;
+        std::size_t last = n_freq;
+        while (last > first && filt[last - 1] == 0.0F)
+            --last;
+        mel_spans[mel] = {first, last};
+    }
+
     MelFeatures out;
     out.num_frames = static_cast<std::int32_t>(num_frames);
     out.valid_frames = static_cast<std::int32_t>(valid_frames);
     out.data.assign(num_frames * n_mels, 0.0F);
 
-    std::vector<std::complex<double>> fft_buf(n_fft);
     std::vector<double> power(n_freq);
+    std::vector<double> mel_sums(n_mels, 0.0);
 
     for (std::size_t frame = 0; frame < valid_frames; ++frame) {
-        const std::size_t base = frame * hop;
-        for (std::size_t i = 0; i < n_fft; ++i)
-            fft_buf[i] =
-                std::complex<double>(static_cast<double>(padded[base + i]) * window[i], 0.0);
-        fft_radix2(fft_buf);
-        for (std::size_t bin = 0; bin < n_freq; ++bin) {
-            const double re = fft_buf[bin].real();
-            const double im = fft_buf[bin].imag();
-            const double p = re * re + im * im;
-            if (!std::isfinite(p))
-                throw std::invalid_argument("cohere_asr_v2: STFT power spectrum overflowed");
-            power[bin] = p;
-        }
-        float* row = out.data.data() + frame * n_mels;
+        fft_plan.compute_power(padded.data() + frame * hop, window.data(), power.data());
+        float* const row = out.data.data() + frame * n_mels;
         for (std::size_t mel = 0; mel < n_mels; ++mel) {
-            const float* filt = mel_filters.data() + mel * n_freq;
+            const float* const filt = mel_filters.data() + mel * n_freq;
+            const auto [first, last] = mel_spans[mel];
             double acc = 0.0;
-            for (std::size_t bin = 0; bin < n_freq; ++bin)
+            for (std::size_t bin = first; bin < last; ++bin)
                 acc += static_cast<double>(filt[bin]) * power[bin];
             if (!std::isfinite(acc))
                 throw std::invalid_argument("cohere_asr_v2: mel energy accumulation overflowed");
@@ -276,33 +381,45 @@ MelFeatures extract_mel_features(const float* samples, std::size_t num_samples,
             if (!std::isfinite(log_val))
                 throw std::invalid_argument("cohere_asr_v2: log-mel feature is non-finite");
             row[mel] = log_val;
+            mel_sums[mel] += static_cast<double>(log_val);
         }
     }
 
     // Per-feature normalization over valid_frames using Bessel's correction (valid_frames - 1).
+    // Frame-major traversal keeps out.data accesses contiguous while preserving exact per-mel
+    // frame summation order.
     const double inv_n = 1.0 / static_cast<double>(valid_frames);
     const double inv_nm1 = 1.0 / static_cast<double>(valid_frames - 1);
-    for (std::size_t mel = 0; mel < n_mels; ++mel) {
-        double sum = 0.0;
-        for (std::size_t frame = 0; frame < valid_frames; ++frame)
-            sum += static_cast<double>(out.data[frame * n_mels + mel]);
-        const double mean = sum * inv_n;
+    std::vector<double> means(n_mels);
+    std::vector<double> var_sums(n_mels, 0.0);
+    for (std::size_t mel = 0; mel < n_mels; ++mel)
+        means[mel] = mel_sums[mel] * inv_n;
 
-        double var_sum = 0.0;
-        for (std::size_t frame = 0; frame < valid_frames; ++frame) {
-            const double diff = static_cast<double>(out.data[frame * n_mels + mel]) - mean;
-            var_sum += diff * diff;
+    for (std::size_t frame = 0; frame < valid_frames; ++frame) {
+        const float* const row = out.data.data() + frame * n_mels;
+        for (std::size_t mel = 0; mel < n_mels; ++mel) {
+            const double diff = static_cast<double>(row[mel]) - means[mel];
+            var_sums[mel] += diff * diff;
         }
-        const float std_val = static_cast<float>(std::sqrt(var_sum * inv_nm1));
-        const float mean_f = static_cast<float>(mean);
-        const float denom_f = std_val + kNormEpsilon;
-        if (!std::isfinite(mean_f) || !std::isfinite(denom_f) || denom_f <= 0.0F)
+    }
+
+    std::vector<float> mean_f(n_mels);
+    std::vector<float> denom_f(n_mels);
+    for (std::size_t mel = 0; mel < n_mels; ++mel) {
+        const float std_val = static_cast<float>(std::sqrt(var_sums[mel] * inv_nm1));
+        mean_f[mel] = static_cast<float>(means[mel]);
+        denom_f[mel] = std_val + kNormEpsilon;
+        if (!std::isfinite(mean_f[mel]) || !std::isfinite(denom_f[mel]) || denom_f[mel] <= 0.0F)
             throw std::invalid_argument("cohere_asr_v2: mel normalization statistics non-finite");
-        for (std::size_t frame = 0; frame < valid_frames; ++frame) {
-            const float norm = (out.data[frame * n_mels + mel] - mean_f) / denom_f;
+    }
+
+    for (std::size_t frame = 0; frame < valid_frames; ++frame) {
+        float* const row = out.data.data() + frame * n_mels;
+        for (std::size_t mel = 0; mel < n_mels; ++mel) {
+            const float norm = (row[mel] - mean_f[mel]) / denom_f[mel];
             if (!std::isfinite(norm))
                 throw std::invalid_argument("cohere_asr_v2: normalized mel feature is non-finite");
-            out.data[frame * n_mels + mel] = norm;
+            row[mel] = norm;
         }
     }
 
