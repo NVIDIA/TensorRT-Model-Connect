@@ -7,9 +7,13 @@ MOSS-Image provides the `text_to_image` Task for the OpenMOSS-Team
 
 The bundle runs the Qwen3.5-9B language backbone (24 Gated DeltaNet layers and
 8 gated full-attention layers) and the 42-layer MOSSImageTransformer in BF16,
-with FP32 DeltaNet recurrence, normalization statistics, attention softmax,
-SiTU activations, sinusoidal embeddings, RoPE construction, CFG, FlowMatch
-Euler updates, and an FP32 FLUX.2 VAE decoder.
+with FP32 DeltaNet recurrence, normalization statistics, text-encoder attention
+softmax, SiTU activations, sinusoidal embeddings, RoPE construction, CFG,
+FlowMatch Euler updates, and an FP32 FLUX.2 VAE decoder. The DiT self-attention
+is one fused BF16 TensorRT attention layer, like the reference's BF16
+`scaled_dot_product_attention`; block 22, which sits inside the guidance skip
+switch, keeps an FP32 matmul-softmax-matmul graph because TensorRT 11.5 cannot
+build the fused attention layer inside a conditional.
 
 Build a local snapshot and generate an image:
 

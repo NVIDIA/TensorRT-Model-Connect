@@ -338,3 +338,47 @@ def test_conditional_skip_switch_bypasses_residual_branch() -> None:
     ran = _run_trt(define, {"x": x, "skip": np.array([0], dtype=np.int32)}, precision="fp32")["out"]
     np.testing.assert_allclose(kept, x + delta_21, atol=1e-6, rtol=1e-6)
     np.testing.assert_allclose(ran, x + delta_21 + delta_22, atol=1e-6, rtol=1e-6)
+
+
+def _attention_reference(q, k, v, rope):
+    half = rope.shape[-1] // 2
+    sin = np.concatenate((rope[..., :half], rope[..., :half]), -1)[:, :, None]
+    cos = np.concatenate((rope[..., half:], rope[..., half:]), -1)[:, :, None]
+
+    def rotate(x):
+        a, b = np.split(x, 2, axis=-1)
+        return x * cos + np.concatenate((-b, a), -1) * sin
+
+    q, k = rotate(q).transpose(0, 2, 1, 3), rotate(k).transpose(0, 2, 1, 3)
+    scores = q @ k.transpose(0, 1, 3, 2) / np.sqrt(q.shape[-1])
+    scores = np.exp(scores - scores.max(-1, keepdims=True))
+    context = (scores / scores.sum(-1, keepdims=True)) @ v.transpose(0, 2, 1, 3)
+    return context.transpose(0, 2, 1, 3).reshape(1, q.shape[2], -1)
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_dit_self_attention_matches_reference(fused: bool) -> None:
+    """The fused BF16 attention and the FP32 graph kept for block 22 both match FP32 math."""
+    import tensorrt as trt
+
+    from families.moss_image.checkpoint import DIT_HEAD_DIM, DIT_NUM_HEADS
+    from families.moss_image.transformer import _self_attention
+
+    rng = np.random.default_rng(23)
+    length = 40
+    shape = (1, length, DIT_NUM_HEADS, DIT_HEAD_DIM)
+    q, k, v = (rng.standard_normal(shape, dtype=np.float32) for _ in range(3))
+    angles = rng.uniform(0, 2 * np.pi, (1, length, DIT_HEAD_DIM // 2)).astype(np.float32)
+    rope = np.concatenate((np.sin(angles), np.cos(angles)), -1)
+
+    def define(g, builder, config):
+        inputs = [g.network.add_input(name, trt.float32, shape) for name in ("q", "k", "v")]
+        rope_in = g.network.add_input("rope", trt.float32, rope.shape)
+        q_in, k_in, v_in = (g.cast(item, trt.bfloat16) for item in inputs)
+        out = _self_attention(g, q_in, k_in, v_in, g.cast(rope_in, trt.bfloat16), fused)
+        g.output(out, "out")
+
+    actual = _run_trt(define, {"q": q, "k": k, "v": v, "rope": rope}, precision="bf16")["out"]
+    expected = _attention_reference(q, k, v, rope)
+    error = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
+    assert error < 2e-2, error
