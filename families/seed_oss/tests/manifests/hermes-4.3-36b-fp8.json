@@ -1,0 +1,23 @@
+{
+  "name": "hermes-4.3-36b-fp8",
+  "hf_id": "NousResearch/Hermes-4.3-36B",
+  "hf_revision": "3899db2b6c4b35f16bde3b570bb7dd2775d56161",
+  "trust_remote_code": false,
+  "family": "seed_oss",
+  "task": "text_continuation",
+  "bundle": "hermes-4.3-36b-fp8.bundle",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1024,
+  "testcases": [
+    {
+      "name": "hermes-4.3-36b-fp8",
+      "premerge": true,
+      "input_fixture": "hermes-4.3-36b.json",
+      "max_new_tokens": 8,
+      "teacher_forced_tokens": 96,
+      "teacher_forced_prompt": "The history of astronomy is one of the oldest of the natural sciences. Early civilizations"
+    }
+  ]
+}
