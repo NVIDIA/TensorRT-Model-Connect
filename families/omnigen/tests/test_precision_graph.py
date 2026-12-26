@@ -6,6 +6,8 @@
 import numpy as np
 import pytest
 
+from tools.variant_coverage import covers_variant
+
 
 @pytest.mark.trt
 def test_normalization_preserves_finite_high_magnitude_inputs():
@@ -45,6 +47,7 @@ def test_normalization_preserves_finite_high_magnitude_inputs():
         assert np.allclose(actual.cpu().numpy(), expected, atol=3e-6, rtol=0.0)
 
 
+@covers_variant(precision="bf16")
 @pytest.mark.trt
 def test_biased_linear_rounds_after_adding_bias():
     import ml_dtypes

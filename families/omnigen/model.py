@@ -114,7 +114,7 @@ def _validate_checkpoint(root):
     return factors
 
 
-def _build_component(writer, name, filename, define, verbose, *, bf16):
+def _build_component(writer, name, filename, define, verbose, *, bf16, quantization=None):
     import tensorrt as trt
 
     from .graph import Graph
@@ -127,8 +127,14 @@ def _build_component(writer, name, filename, define, verbose, *, bf16):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 2**30)
+    quant = None
+    if quantization is not None:
+        from . import quantization as quantization_module
+
+        quant = quantization_module.quant_context(quantization)
+        quantization_module.configure_build(config)
     with Weights(filename, bf16=bf16) as weights:
-        graph = Graph(network, weights)
+        graph = Graph(network, weights, quant)
         define(graph)
         plan = builder.build_serialized_network(network, config)
         if plan is None:
@@ -144,8 +150,10 @@ def build(request, writer):
         raise ValueError("OmniGen requires single-image, single-device builds")
     if request.dynamic_kv_cache:
         raise NotImplementedError("omnigen does not support dynamic_kv_cache")
-    if (request.quantization not in (None, "none") or request.fp32_layers
-            or request.max_sequence_length not in (None, TEXT_TOKENS)
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, "fp8") or request.fp32_layers:
+        raise ValueError("OmniGen supports quantization none or fp8 and no FP32 layer overrides")
+    if (request.max_sequence_length not in (None, TEXT_TOKENS)
             or any(value is not None for value in (request.video_num_frames, request.mtp_seq_len, request.graph_transform))):
         raise ValueError("OmniGen requires its default graph and 256 non-image conditioning tokens")
     h, w = _profile(request.image_height, request.image_width)
@@ -162,4 +170,5 @@ def build(request, writer):
     _build_component(writer, "encoder", vae_weights, lambda g: vae.build_encoder(g, h, w), request.verbose, bf16=False)
     _build_component(writer, "decoder", vae_weights, lambda g: vae.build_decoder(g, h, w), request.verbose, bf16=False)
     _build_component(writer, "denoiser", root / "transformer/diffusion_pytorch_model.safetensors",
-                     lambda g: denoiser.build_network(g, h, w), request.verbose, bf16=True)
+                     lambda g: denoiser.build_network(g, h, w), request.verbose, bf16=True,
+                     quantization=quantization)
