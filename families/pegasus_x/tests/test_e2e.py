@@ -16,8 +16,27 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/pegasus-x-large.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    path.name: json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))
+}
+# Case name -> (manifest file name, case).
+CASES = {
+    case["name"]: (source, case)
+    for source, manifest in MANIFESTS.items()
+    for case in manifest["testcases"]
+}
+# Every manifest uses one checkpoint and one source capacity.
+_SOURCES = {
+    (manifest["hf_id"], manifest["hf_revision"], manifest["max_sequence_length"])
+    for manifest in MANIFESTS.values()
+}
+assert len(_SOURCES) == 1, _SOURCES
+((HF_ID, HF_REVISION, MAX_SEQUENCE_LENGTH),) = _SOURCES
+NAMES = {manifest["name"] for manifest in MANIFESTS.values()}
+
+
+def _variant(manifest):
+    return manifest["precision"], manifest.get("quantization") or "none"
 
 
 def pytest_generate_tests(metafunc):
@@ -35,18 +54,26 @@ def pytest_generate_tests(metafunc):
     marks = []
     if not (model_filters or case_filters):
         marks = [pytest.mark.skip(reason="select PEGASUS-X E2E explicitly")]
-    parameters = []
-    for name in CASES:
-        if model_filters and not model_filters.intersection({"pegasus_x", MANIFEST["name"], name}):
+    # Each E2E test covers the cases of the manifests of its variant.
+    variant = getattr(getattr(metafunc, "function", None), "trtmc_variant", None)
+    matched = []
+    for name, (source, _) in CASES.items():
+        manifest = MANIFESTS[source]
+        if model_filters and not model_filters.intersection({"pegasus_x", manifest["name"], name}):
             continue
         if not case_filters or name in case_filters:
-            parameters.append(pytest.param(name, marks=marks))
-    explicit_family = model_filters.intersection({"pegasus_x", MANIFEST["name"], *CASES})
+            matched.append((name, _variant(manifest)))
+    explicit_family = model_filters.intersection({"pegasus_x", *NAMES, *CASES})
     unknown_local_case = any(
-        name.startswith(f"{MANIFEST['name']}-") and name not in CASES for name in case_filters
+        name.startswith("pegasus-x-large-") and name not in CASES for name in case_filters
     )
-    if (explicit_family and not parameters) or (not model_filters and unknown_local_case):
+    if (explicit_family and not matched) or (not model_filters and unknown_local_case):
         raise pytest.UsageError("No PEGASUS-X case matches the requested filters")
+    parameters = [
+        pytest.param(name, marks=marks)
+        for name, case_variant in matched
+        if variant is None or case_variant == variant
+    ]
     metafunc.parametrize("case_name", parameters)
 
 
@@ -55,8 +82,8 @@ def checkpoint():
 
     return Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
+            repo_id=HF_ID,
+            revision=HF_REVISION,
             local_files_only=True,
         )
     )
@@ -68,7 +95,7 @@ def reference_outputs(directory, prompt, limit):
     from transformers import PegasusXForConditionalGeneration
 
     tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
-    tokenizer.enable_truncation(max_length=MANIFEST["max_sequence_length"])
+    tokenizer.enable_truncation(max_length=MAX_SEQUENCE_LENGTH)
     model = (
         PegasusXForConditionalGeneration.from_pretrained(
             directory,
@@ -194,7 +221,17 @@ def record_comparison(directory, label, native, reference):
 
 @covers_variant(precision="fp32")
 def test_pegasus_x_e2e(case_name, tmp_path):
-    case = CASES[case_name]
+    check_case(case_name, tmp_path)
+
+
+@covers_variant(precision="fp16")
+def test_pegasus_x_fp16_e2e(case_name, tmp_path):
+    check_case(case_name, tmp_path)
+
+
+def check_case(case_name, tmp_path):
+    source_name, case = CASES[case_name]
+    manifest = MANIFESTS[source_name]
     assert case["reference_precision"] == "fp32"
     source = ROOT / "data" / case["input"]
     prompt = source.read_text(encoding="utf-8")
@@ -202,7 +239,8 @@ def test_pegasus_x_e2e(case_name, tmp_path):
     record_evidence("inputs", {"prompt": prompt, "input_file": source, "max_new_tokens": limit})
     directory = checkpoint()
     record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+        "checkpoint",
+        {"hf_id": HF_ID, "hf_revision": HF_REVISION, "precision": manifest["precision"]},
     )
     assert resolve_family(load_model_metadata(directory))[0] == "pegasus_x"
 
@@ -229,16 +267,16 @@ def test_pegasus_x_e2e(case_name, tmp_path):
     )
 
     with evidence_stage("build"):
-        bundle = tmp_path / MANIFEST["bundle"]
+        bundle = tmp_path / manifest["bundle"]
         build(
             BuildRequest(
                 directory,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                max_sequence_length=MAX_SEQUENCE_LENGTH,
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
 

@@ -13,7 +13,7 @@ def describe(metadata: ModelMetadata) -> FamilySupport | None:
         return FamilySupport(
             tasks=("conditional_text_generation",),
             default_task="conditional_text_generation",
-            default_precision="fp32",
-            variants=(Variant("fp32"),),
+            default_precision="fp16",
+            variants=(Variant("fp16"), Variant("fp32")),
         )
     return None

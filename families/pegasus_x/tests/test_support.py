@@ -16,8 +16,8 @@ def test_pegasus_x_conditional_generation_owner():
     assert family == "pegasus_x"
     assert support.default_task == "conditional_text_generation"
     assert support.tasks == ("conditional_text_generation",)
-    assert support.default_precision == "fp32"
-    assert support.variants == (Variant("fp32"),)
+    assert support.default_precision == "fp16"
+    assert support.variants == (Variant("fp16"), Variant("fp32"))
 
 
 def test_other_heads_do_not_resolve_to_pegasus_x():
