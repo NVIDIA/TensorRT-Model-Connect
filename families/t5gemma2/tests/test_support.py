@@ -8,4 +8,4 @@ def test_encoder_decoder_checkpoint_has_one_owner():
     assert family == "t5gemma2"
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
