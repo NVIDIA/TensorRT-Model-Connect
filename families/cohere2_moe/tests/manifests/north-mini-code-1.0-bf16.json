@@ -13,7 +13,14 @@
       "name": "north-mini-code-1.0-bf16-python-add",
       "premerge": true,
       "prompt_file": "python_add.txt",
-      "max_new_tokens": 4
+      "teacher_forced_texts": [
+        "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n    if n < 2:\n        return n\n    return fibonacci(n - 1) + fibonacci(n - 2)\n",
+        "import json\nfrom pathlib import Path\n\n\ndef load_config(path):\n    with Path(path).open() as handle:\n        return json.load(handle)\n",
+        "The quick brown fox jumps over the lazy dog. Water boils at 100 degrees Celsius at sea level, and the capital of France is Paris."
+      ],
+      "max_new_tokens": 8,
+      "teacher_forced_top1_min": 0.93,
+      "teacher_forced_kl_mean": 0.01
     }
   ]
 }

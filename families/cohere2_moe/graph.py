@@ -14,12 +14,15 @@ from .config import SLIDING
 
 EW = trt.ElementWiseOperation
 M = trt.MatrixOperation
+# GEMM operand type per build precision. Both keep BF16 weights and FP32 GEMM results.
+PRECISIONS = {"bf16": trt.bfloat16, "fp32": trt.float32}
 
 
 class Graph:
-    def __init__(self, network):
+    def __init__(self, network, precision="fp32"):
         self.net = network
         self.arrays = []
+        self.gemm = PRECISIONS[precision]
 
     def constant(self, array):
         array = np.ascontiguousarray(array)
@@ -53,9 +56,11 @@ class Graph:
         return layer.get_output(0)
 
     def matmul(self, left, right, operation=M.TRANSPOSE):
-        return self.net.add_matrix_multiply(
-            self.cast(left, trt.float32), M.NONE, self.cast(right, trt.float32), operation
+        """``left @ right`` with both operands in the GEMM type; the product is FP32."""
+        product = self.net.add_matrix_multiply(
+            self.cast(left, self.gemm), M.NONE, self.cast(right, self.gemm), operation
         ).get_output(0)
+        return self.cast(product, trt.float32)
 
     def linear(self, tensor, weight):
         return self.matmul(tensor, self.constant(weight))
@@ -183,8 +188,13 @@ def _routed(g, cfg, index, x, weights):
     return g.reduce(weighted, trt.ReduceOperation.SUM, 0, keep_dims=False)
 
 
-def define_network(network, cfg, weights, length):
-    g = Graph(network)
+def define_network(network, cfg, weights, length, precision="bf16"):
+    """Build the decoder; ``precision`` sets the GEMM operand type.
+
+    Normalization, rotary phase, softmax, routing and the residual stream stay FP32 and the KV
+    cache stays BF16 in both precisions, so the engine inputs and outputs do not change.
+    """
+    g = Graph(network, precision)
     token = network.add_input("token_id", trt.int32, (1,))
     position = network.add_input("position_id", trt.int32, (1,))
     indices = g.constant(np.arange(length, dtype=np.int32))

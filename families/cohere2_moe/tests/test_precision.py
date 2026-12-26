@@ -6,11 +6,13 @@
 import numpy as np
 import pytest
 
+from tools.variant_coverage import covers_variant
+
 
 pytestmark = pytest.mark.trt
 
 
-def _execute(source, define):
+def _execute(source, define, precision="fp32"):
     import tensorrt as trt
     import torch
 
@@ -21,7 +23,7 @@ def _execute(source, define):
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network)
+    graph = Graph(network, precision)
     input_tensor = network.add_input("input", trt.bfloat16, source.shape)
     graph.output("output", define(graph, input_tensor))
     serialized = builder.build_serialized_network(network, options)
@@ -49,6 +51,7 @@ def test_rms_does_not_square_large_values_before_scaling():
     np.testing.assert_array_equal(actual, np.sign(x))
 
 
+@covers_variant(precision="fp32")
 def test_projected_swiglu_product_keeps_fraction_through_down_projection():
     from ..checkpoint import BF16
 
@@ -80,6 +83,20 @@ def test_attention_projection_retains_cancellation_before_reduction():
     assert products.astype(BF16).astype(np.float32).sum() != expected
     actual = _execute(x, lambda graph, tensor: graph.linear(tensor, weight))
     np.testing.assert_array_equal(actual, [[expected]])
+
+
+@covers_variant(precision="bf16")
+def test_bf16_projection_rounds_the_product_to_bf16_and_returns_fp32():
+    from ..checkpoint import BF16
+
+    x = np.array([[258, 256]], dtype=np.float32)
+    weight = np.array([[258, -256]], dtype=BF16)
+    exact = (x * weight.astype(np.float32)).sum()
+    rounded = np.float32(exact).astype(BF16).astype(np.float32)
+    assert rounded != exact
+    actual = _execute(x, lambda graph, tensor: graph.linear(tensor, weight), "bf16")
+    assert actual.dtype == np.float32
+    np.testing.assert_array_equal(actual, [[rounded]])
 
 
 def _window_engine(logger, window, capacity):

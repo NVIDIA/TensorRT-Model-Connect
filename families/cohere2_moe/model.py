@@ -8,7 +8,10 @@ from pathlib import Path
 from .config import MAX_PLAN_BYTES, MAX_SEQUENCE_LENGTH, parse_config, read_object
 
 
-def _serialize(cfg, weights, length, verbose, section):
+PRECISIONS = ("bf16", "fp32")
+
+
+def _serialize(cfg, weights, length, precision, verbose, section):
     import tensorrt as trt
 
     from .graph import define_network
@@ -21,7 +24,7 @@ def _serialize(cfg, weights, length, verbose, section):
     options.builder_optimization_level = 1
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
-    graph = define_network(network, cfg, weights, length)
+    graph = define_network(network, cfg, weights, length, precision)
     if not builder.build_serialized_network_to_stream(graph.net, options, PlanWriter(section)):
         raise RuntimeError("TensorRT failed to build Cohere2 MoE")
 
@@ -29,8 +32,8 @@ def _serialize(cfg, weights, length, verbose, section):
 def build(request, writer):
     if request.family != "cohere2_moe" or request.task != "text_continuation":
         raise ValueError("Cohere2 MoE supports only text_continuation")
-    if request.backend != "trt" or request.precision != "bf16":
-        raise ValueError("Cohere2 MoE requires the TensorRT backend and BF16 weights")
+    if request.backend != "trt" or request.precision not in PRECISIONS:
+        raise ValueError("Cohere2 MoE requires the TensorRT backend and bf16 or fp32 precision")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -76,7 +79,7 @@ def build(request, writer):
 
     writer.set_header(family="cohere2_moe", task=request.task, backend=request.backend)
     with writer.open_section("engine.plan") as section:
-        _serialize(cfg, weights, length, request.verbose, section)
+        _serialize(cfg, weights, length, request.precision, request.verbose, section)
         if section.tell() > MAX_PLAN_BYTES:
             raise ValueError("TensorRT engine exceeds the native plan limit")
     writer.add_bytes("tokenizer.json", tokenizer)
