@@ -12,7 +12,11 @@ def test_wtq_architecture_selects_context_question_answering():
     assert support is not None
     assert support.tasks == ("context_question_answering",)
     assert support.default_task == "context_question_answering"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert {(item.precision, item.quantization) for item in support.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+    }
 
 
 def test_other_heads_are_outside_the_family():

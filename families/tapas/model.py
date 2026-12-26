@@ -30,8 +30,18 @@ def _open_torch_checkpoint(model_dir: Path):
     return tensors
 
 
+PRECISIONS = ("fp16", "fp32")
+
+
 class _Encoder:
-    def __init__(self, trt, network, config: TapasConfig, weights, length: int):
+    """The TAPAS graph.
+
+    In fp16 the projections, attention and GELU of the encoder run in fp16; the embedding
+    sum, every layer norm (statistics and affine term) and the three heads stay fp32, and
+    the engine inputs and outputs keep their fp32 types in both precisions.
+    """
+
+    def __init__(self, trt, network, config: TapasConfig, weights, length: int, precision="fp32"):
         import numpy as np
 
         self.trt = trt
@@ -40,15 +50,22 @@ class _Encoder:
         self.weights = weights
         self.length = length
         self.np = np
+        self.work = np.float16 if precision == "fp16" else np.float32
+        self.work_trt = trt.float16 if precision == "fp16" else trt.float32
         # TensorRT reads the weight storage through serialization.
         self.constants = []
 
-    def constant(self, values):
-        values = self.np.ascontiguousarray(values, dtype=self.np.float32)
+    def constant(self, values, dtype=None):
+        values = self.np.ascontiguousarray(values, dtype=dtype or self.np.float32)
         self.constants.append(values)
         return self.network.add_constant(values.shape, self.trt.Weights(values)).get_output(0)
 
-    def weight(self, name, shape, output_shape=None):
+    def cast(self, tensor, dtype):
+        if tensor.dtype == dtype:
+            return tensor
+        return self.network.add_cast(tensor, dtype).get_output(0)
+
+    def weight(self, name, shape, output_shape=None, dtype=None):
         value = self.weights.get(name)
         if (
             value is None
@@ -60,7 +77,7 @@ class _Encoder:
         array = value.detach().numpy()
         if not self.np.isfinite(array).all():
             raise ValueError(f"TAPAS {name} contains a non-finite weight")
-        return self.constant(array.reshape(output_shape or shape))
+        return self.constant(array.reshape(output_shape or shape), dtype)
 
     def elt(self, op, left, right):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -87,17 +104,22 @@ class _Encoder:
         ).get_output(0)
 
     def linear(self, x, prefix, width_in, width_out):
-        weight = self.weight(prefix + ".weight", (width_out, width_in))
-        bias = self.weight(prefix + ".bias", (width_out,), (1, width_out))
+        """``x @ W^T + b`` in the type of ``x``."""
+        dtype = self.np.float16 if x.dtype == self.trt.float16 else self.np.float32
+        bias = self.weight(prefix + ".bias", (width_out,), (1, width_out), dtype)
+        weight = self.weight(prefix + ".weight", (width_out, width_in), dtype=dtype)
         return self.add(self.matmul(x, weight, transpose=True), bias)
 
     def norm(self, x, prefix):
+        """Layer norm with fp32 statistics; the result keeps the type of ``x``."""
         width = self.config.hidden_size
         gamma = self.weight(prefix + ".weight", (width,), (1, width))
         beta = self.weight(prefix + ".bias", (width,), (1, width))
-        layer = self.network.add_normalization_v2(x, gamma, beta, 1 << 1)
+        layer = self.network.add_normalization_v2(
+            self.cast(x, self.trt.float32), gamma, beta, 1 << 1
+        )
         layer.epsilon = self.config.layer_norm_eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), x.dtype)
 
     def lookup(self, field, weight_name, size):
         tensor = self.network.add_input(field, self.trt.int32, (self.length,))
@@ -131,7 +153,7 @@ class _Encoder:
 
         q, k, v = (project(name) for name in ("query", "key", "value"))
         scores = self.matmul(q, k, transpose=True)
-        scores = self.multiply(scores, self.constant([[[1.0 / math.sqrt(depth)]]]))
+        scores = self.multiply(scores, self.constant([[[1.0 / math.sqrt(depth)]]], self.work))
         softmax = self.network.add_softmax(self.add(scores, mask))
         softmax.axes = 1 << 2
         values = self.matmul(softmax.get_output(0), v)
@@ -144,10 +166,12 @@ class _Encoder:
         width = self.config.hidden_size
         intermediate = self.config.intermediate_size
         hidden = self.linear(x, prefix + ".intermediate.dense", width, intermediate)
-        half = self.constant([[0.5]])
-        erf_arg = self.multiply(hidden, self.constant([[1.0 / math.sqrt(2.0)]]))
+        half = self.constant([[0.5]], self.work)
+        erf_arg = self.multiply(hidden, self.constant([[1.0 / math.sqrt(2.0)]], self.work))
         erf = self.network.add_unary(erf_arg, self.trt.UnaryOperation.ERF).get_output(0)
-        gelu = self.multiply(self.multiply(hidden, half), self.add(erf, self.constant([[1.0]])))
+        gelu = self.multiply(
+            self.multiply(hidden, half), self.add(erf, self.constant([[1.0]], self.work))
+        )
         output = self.linear(gelu, prefix + ".output.dense", intermediate, width)
         return self.norm(self.add(x, output), prefix + ".output.LayerNorm")
 
@@ -158,10 +182,13 @@ class _Encoder:
         return self.add(self.matmul(x, weight), bias)
 
     def add_graph(self):
-        hidden = self.embeddings()
+        hidden = self.cast(self.embeddings(), self.work_trt)
         mask = self.network.add_input("attention_bias", self.trt.float32, (1, 1, self.length))
+        # In fp16 the -1e9 padding bias becomes -inf, which the softmax maps to zero.
+        mask = self.cast(mask, self.work_trt)
         for index in range(self.config.num_hidden_layers):
             hidden = self.encoder_layer(hidden, f"tapas.encoder.layer.{index}", mask)
+        hidden = self.cast(hidden, self.trt.float32)
 
         cell_logits = self.score(hidden, "")
         cell_logits = self.elt(
@@ -185,7 +212,13 @@ class _Encoder:
             self.network.mark_output(value)
 
 
-def _build_engine(config: TapasConfig, weights, length: int, verbose: bool) -> bytes:
+def _build_engine(
+    config: TapasConfig,
+    weights,
+    length: int,
+    verbose: bool,
+    precision: str = "fp32",
+) -> bytes:
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -194,7 +227,7 @@ def _build_engine(config: TapasConfig, weights, length: int, verbose: bool) -> b
     options = builder.create_builder_config()
     options.builder_optimization_level = 1
     options.clear_flag(trt.BuilderFlag.TF32)
-    encoder = _Encoder(trt, network, config, weights, length)
+    encoder = _Encoder(trt, network, config, weights, length, precision)
     encoder.add_graph()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -226,8 +259,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("tapas does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("tapas does not support max_prefill_tokens")
-    if request.task != "context_question_answering" or request.precision != "fp32":
-        raise ValueError("TAPAS requires context_question_answering with fp32 precision")
+    if request.task != "context_question_answering" or request.precision not in PRECISIONS:
+        raise ValueError("TAPAS requires context_question_answering with fp16 or fp32 precision")
     if request.backend != "trt" or (
         request.max_batch_size,
         request.tensor_parallel_size,
@@ -257,7 +290,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("TAPAS max_sequence_length is outside the checkpoint capacity")
     tokenizer = _tokenizer_json(model_dir, config.vocab_size)
     weights = _open_torch_checkpoint(model_dir)
-    plan = _build_engine(config, weights, length, request.verbose)
+    plan = _build_engine(config, weights, length, request.verbose, request.precision)
     writer.set_header(family="tapas", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
     writer.add_bytes("tokenizer.json", tokenizer)
