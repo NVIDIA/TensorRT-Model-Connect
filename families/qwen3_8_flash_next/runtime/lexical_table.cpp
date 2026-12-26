@@ -5,17 +5,17 @@
 #include "lexical_table.h"
 
 #include <algorithm>
-#include <cstring>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <string>
 
 namespace trtmc::qwen3_8_flash_next {
 namespace {
 constexpr std::uint64_t row_width = 160;
 }
-LexicalTable::LexicalTable(const BundleReader& bundle) : bundle_(bundle) {
-    const auto raw = bundle_.read_section("ngram_layout.json");
+LexicalTable::LexicalTable(const BundleReader& bundle) {
+    const auto raw = bundle.read_section("ngram_layout.json");
     const auto layout = nlohmann::json::parse(raw.begin(), raw.end());
     const auto total = layout.at("table_rows").get<std::int64_t>();
     if (total <= 0 ||
@@ -24,15 +24,18 @@ LexicalTable::LexicalTable(const BundleReader& bundle) : bundle_(bundle) {
     const bool sharded = layout.contains("shard_rows");
     const auto counts = sharded ? layout.at("shard_rows").get<std::vector<std::int64_t>>()
                                 : std::vector<std::int64_t>{total};
+    shards_.reserve(counts.size());
+    ends_.reserve(counts.size());
     std::int64_t end = 0;
     for (auto count : counts) {
         if (count <= 0 || count > total - end)
             throw std::runtime_error("Invalid Flash-Next lexical shard size");
-        auto name = sharded ? "ngram." + std::to_string(names_.size()) + ".e4m3" : "ngram_e4m3.bin";
-        const auto* section = bundle_.find_section(name);
-        if (!section || section->length != static_cast<std::uint64_t>(count) * row_width)
+        const auto name =
+            sharded ? "ngram." + std::to_string(shards_.size()) + ".e4m3" : "ngram_e4m3.bin";
+        const auto* info = bundle.find_section(name);
+        if (!info || info->length != static_cast<std::uint64_t>(count) * row_width)
             throw std::runtime_error("Invalid Flash-Next lexical section: " + name);
-        names_.push_back(std::move(name));
+        shards_.push_back(bundle.open_section(name));
         ends_.push_back(end += count);
     }
     if (end != total)
@@ -49,8 +52,8 @@ std::vector<std::uint8_t> LexicalTable::rows(const std::vector<std::int64_t>& id
         const size_t shard = std::upper_bound(ends_.begin(), ends_.end(), id) - ends_.begin();
         const auto offset =
             static_cast<std::uint64_t>(id - (shard ? ends_[shard - 1] : 0)) * row_width;
-        const auto data = bundle_.read_section_range(names_[shard], offset, row_width);
-        std::memcpy(out.data() + i * row_width, data.data(), row_width);
+        shards_[shard].read_range_into(offset, reinterpret_cast<char*>(out.data() + i * row_width),
+                                       row_width);
     }
     return out;
 }

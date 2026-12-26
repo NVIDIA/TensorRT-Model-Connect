@@ -5,13 +5,16 @@
 
 #include "runtime/bundle/bundle_format.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -106,6 +109,157 @@ void test_replaced_bundle(const std::filesystem::path& directory) {
     check(std::string(current.begin(), current.end()) == "new!", "new reader sees replacement");
 }
 
+bool throws_runtime_error(const std::function<void()>& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+}
+
+void test_indexed_lookup_and_section_bounds(const std::filesystem::path& directory) {
+    const trtmc::BundleSectionHandle unopened;
+    check(!static_cast<bool>(unopened), "default section handle is unopened");
+    check(throws_runtime_error([&] { (void)unopened.read_range(0, 0); }),
+          "unopened section handle rejects read_range");
+    check(throws_runtime_error([&] { unopened.read_range_into(0, nullptr, 0); }),
+          "unopened section handle rejects read_range_into");
+
+    // Build a bundle with 512 sections to exercise indexed lookup and hash-table growth.
+    constexpr std::size_t kSections = 512;
+    std::string header =
+        R"({"format":1,"family":"fake","task":"text","backend":"fake","sections":{)";
+    std::string payload;
+    for (std::size_t i = 0; i < kSections; ++i) {
+        if (i != 0)
+            header += ',';
+        const std::string tag = "s" + std::to_string(i) + "_payload";
+        header += R"("expert.)" + std::to_string(i) + R"(.w":{"offset":)" +
+                  std::to_string(payload.size()) + R"(,"length":)" + std::to_string(tag.size()) +
+                  '}';
+        payload += tag;
+    }
+    header += "}}";
+    const auto many_path = directory / "many.bundle";
+    write_bundle(many_path, header, payload);
+
+    const trtmc::BundleReader original_reader(many_path.string());
+    const trtmc::BundleReader copied_reader(original_reader);
+    for (std::size_t i = 0; i < kSections; ++i) {
+        const std::string name = "expert." + std::to_string(i) + ".w";
+        const std::string expected = "s" + std::to_string(i) + "_payload";
+        const auto* info = copied_reader.find_section(name);
+        check(info != nullptr && info->name == name && info->length == expected.size(),
+              "copied reader resolves indexed section");
+    }
+    check(copied_reader.find_section("expert.512.w") == nullptr,
+          "indexed lookup returns null for missing section");
+    check(throws_runtime_error([&] { (void)copied_reader.open_section("expert.512.w"); }),
+          "open_section rejects missing section");
+
+    const auto middle = copied_reader.open_section("expert.255.w");
+    check(static_cast<bool>(middle) && middle.name() == "expert.255.w" &&
+              middle.length() == std::string("s255_payload").size(),
+          "open_section returns validated handle");
+    const auto slice = middle.read_range(1, 3);
+    check(std::string(slice.begin(), slice.end()) == "255",
+          "section handle read_range returns exact bytes");
+    std::string into(4, '\0');
+    middle.read_range_into(5, into.data(), into.size());
+    check(into == "payl", "section handle read_range_into populates caller storage");
+    middle.read_range_into(middle.length(), nullptr, 0);
+    check(middle.read_range(middle.length(), 0).empty(),
+          "section handle accepts empty read at endpoint");
+
+    bool rejected_null_dst = false;
+    try {
+        middle.read_range_into(0, nullptr, 1);
+    } catch (const std::invalid_argument&) {
+        rejected_null_dst = true;
+    }
+    check(rejected_null_dst, "section handle rejects null destination for nonzero read");
+
+    for (const auto& bounds :
+         std::vector<std::pair<std::uint64_t, std::uint64_t>>{{middle.length() + 1, 0},
+                                                              {middle.length() - 1, 2},
+                                                              {1, UINT64_MAX},
+                                                              {UINT64_MAX, 1}}) {
+        check(throws_runtime_error([&] { (void)middle.read_range(bounds.first, bounds.second); }),
+              "section handle rejects out-of-range or overflowing read_range");
+        std::array<char, 4> scratch{};
+        check(throws_runtime_error([&] {
+                  middle.read_range_into(bounds.first, scratch.data(),
+                                         static_cast<std::size_t>(bounds.second));
+              }),
+              "section handle rejects out-of-range or overflowing read_range_into");
+    }
+}
+
+void test_section_handle_replacement_and_truncation(const std::filesystem::path& directory) {
+    // Handle remains pinned to original open file across atomic replacement even after reader
+    // drops.
+    const auto live_path = directory / "handle_replaced.bundle";
+    const auto next_path = directory / "handle_replacement.bundle";
+    const std::string small_header =
+        R"({"format":1,"family":"fake","task":"text","backend":"fake","sections":{"data":{"offset":0,"length":6}}})";
+    write_bundle(live_path, small_header, "OLDROW");
+    trtmc::BundleSectionHandle pinned;
+    {
+        const trtmc::BundleReader temp_reader(live_path.string());
+        pinned = temp_reader.open_section("data");
+    }
+    write_bundle(next_path, small_header, "NEWROW");
+    std::filesystem::rename(next_path, live_path);
+    std::string pinned_buf(6, '\0');
+    pinned.read_range_into(0, pinned_buf.data(), pinned_buf.size());
+    check(pinned_buf == "OLDROW", "section handle keeps original file after replacement");
+    const auto replaced_bytes = trtmc::BundleReader(live_path.string()).read_section("data");
+    check(std::string(replaced_bytes.begin(), replaced_bytes.end()) == "NEWROW",
+          "new reader observes replaced file");
+
+    // Truncating an open file after open_section causes reads to fail cleanly.
+    const auto trunc_path = directory / "handle_truncated.bundle";
+    write_bundle(trunc_path, small_header, "ABCDEF");
+    const trtmc::BundleReader trunc_reader(trunc_path.string());
+    const auto trunc_section = trunc_reader.open_section("data");
+    std::filesystem::resize_file(trunc_path, 16 + small_header.size() + 3);
+    std::string trunc_buf(6, '\0');
+    check(throws_runtime_error([&] { trunc_section.read_range_into(0, trunc_buf.data(), 6); }),
+          "section handle detects post-open truncation");
+}
+
+void test_section_handle_concurrent_reads(const std::filesystem::path& directory) {
+    const auto path = directory / "concurrent.bundle";
+    const std::string header =
+        R"({"format":1,"family":"fake","task":"text","backend":"fake","sections":{"rows":{"offset":0,"length":256}}})";
+    std::string payload(256, '\0');
+    for (std::size_t i = 0; i < payload.size(); ++i)
+        payload[i] = static_cast<char>((i * 29 + 7) & 0xFF);
+    write_bundle(path, header, payload);
+
+    const trtmc::BundleReader reader(path.string());
+    const auto section = reader.open_section("rows");
+    std::array<bool, 4> thread_ok{true, true, true, true};
+    std::vector<std::thread> workers;
+    workers.reserve(thread_ok.size());
+    for (std::size_t tid = 0; tid < thread_ok.size(); ++tid) {
+        workers.emplace_back([section, &payload, &thread_ok, tid] {
+            std::string buf(32, '\0');
+            for (int iter = 0; iter < 64; ++iter) {
+                const std::size_t off = ((tid * 37 + static_cast<std::size_t>(iter) * 11) % 224);
+                section.read_range_into(off, buf.data(), buf.size());
+                if (payload.compare(off, buf.size(), buf) != 0)
+                    thread_ok[tid] = false;
+            }
+        });
+    }
+    for (auto& worker : workers)
+        worker.join();
+    check(thread_ok[0] && thread_ok[1] && thread_ok[2] && thread_ok[3],
+          "section handles support concurrent positional reads");
+}
+
 } // namespace
 
 int main() {
@@ -186,6 +340,9 @@ int main() {
 
     test_copy_section(directory);
     test_replaced_bundle(directory);
+    test_indexed_lookup_and_section_bounds(directory);
+    test_section_handle_replacement_and_truncation(directory);
+    test_section_handle_concurrent_reads(directory);
     std::filesystem::remove_all(directory);
     std::cerr << (failures == 0 ? "ALL PASSED\n" : "SOME FAILED\n");
     return failures;

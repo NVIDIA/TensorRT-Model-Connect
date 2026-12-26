@@ -27,4 +27,12 @@ if(TRTMC_BUILD_TESTS)
   add_executable(${test_name} ../tests/cpp/test_ngram.cpp ngram.cpp)
   target_include_directories(${test_name} PRIVATE ${PROJECT_SOURCE_DIR})
   add_test(NAME ${test_name} COMMAND ${test_name})
+  add_executable(test_qwen3_8_flash_next_lexical_table
+    ../tests/cpp/test_lexical_table.cpp lexical_table.cpp)
+  target_include_directories(test_qwen3_8_flash_next_lexical_table PRIVATE
+    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_link_libraries(test_qwen3_8_flash_next_lexical_table PRIVATE
+    trtmc_core nlohmann_json::nlohmann_json)
+  target_compile_options(test_qwen3_8_flash_next_lexical_table PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME test_qwen3_8_flash_next_lexical_table COMMAND test_qwen3_8_flash_next_lexical_table)
 endif()
