@@ -99,8 +99,9 @@ def load_weights(root, config, bf16=()):
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    def __init__(self, network, config, weights, capacity, quant_ctx=None):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
+        self.quant_ctx = quant_ctx
         self.constants = []
 
     def constant(self, value, dtype=None):
@@ -128,6 +129,10 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
+        quantized = None if self.quant_ctx is None else self.quant_ctx.matmul(name)
+        if quantized is not None:
+            # FP8 Q/DQ GEMM on the BF16-rounded activation; TensorRT accumulates in FP32.
+            return self.cast(quantized(self.n, self.cast(x, trt.bfloat16)), trt.float32)
         weight = self.w[name + ".weight"]
         if weight.dtype == BF16:
             # BF16 operands and output with FP32 accumulation: the GEMM Transformers runs in BF16.
@@ -215,14 +220,16 @@ class Graph:
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False):
+def compile_engine(config, weights, capacity, verbose=False, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    if quant_ctx is not None:
+        quant_ctx.configure(options)
+    graph = Graph(network, config, weights, capacity, quant_ctx)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -259,8 +266,10 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"hyperclovax does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("hyperclovax does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("hyperclovax supports quantization none or fp8")
+    if request.quantization == "fp8" and request.precision != "bf16":
+        raise ValueError("hyperclovax fp8 quantization requires precision=bf16")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     _, kv_width = geometry(config)
@@ -281,7 +290,17 @@ def build(request, writer):
     # norms, attention and the KV cache stay FP32.
     weights = load_weights(root, config, bf16_weights(config) if request.precision == "bf16" else ())
     writer.set_header(family="hyperclovax", task=request.task, backend=request.backend)
-    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context
+
+        # The projections are quantized from the BF16 weights while the graph is built, with
+        # the stored activation scales. FP8 weights are never stored.
+        quant_ctx = make_quant_context(weights, config, "fp8")
+    # quant_ctx owns the FP8 buffers the network points to: keep it until the build ends.
+    plan = compile_engine(config, weights, capacity, request.verbose, quant_ctx)
+    del quant_ctx
+    writer.add_bytes("decoder.plan", plan)
     writer.add_bytes("tokenizer.json", encoded_tokenizer)
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "num_layers": config["num_hidden_layers"], "kv_width": kv_width, "max_sequence_length": capacity,
