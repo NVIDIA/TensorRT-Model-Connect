@@ -17,7 +17,11 @@ _support = family_support(
     architectures=("RADIOModel",),
     tasks=TASKS,
     default_task=DEFAULT_TASK,
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+    ),
 )
 
 

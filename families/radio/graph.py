@@ -1,28 +1,65 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 TensorRT graph helpers for C-RADIO."""
+"""Strongly typed TensorRT graph helpers for C-RADIO.
+
+Every helper works in the type of its input tensor: float32, or float16 for the
+fp16 build. Layer-norm statistics are always taken in float32.
+"""
 
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 
 import numpy as np
 import tensorrt as trt
+
+
+WORK_TYPES = {trt.float32: np.float32, trt.float16: np.float16}
+
+# TensorRT keeps only a pointer to constant data until the engine is built, and an fp16
+# copy of a float32 checkpoint tensor has no other owner. build_engine holds them here.
+_BUFFERS: list[np.ndarray] = []
+
+
+@contextmanager
+def constant_buffers():
+    """Keep the host buffers of every constant alive while the engine is built."""
+    _BUFFERS.clear()
+    try:
+        yield
+    finally:
+        _BUFFERS.clear()
 
 
 def output(layer):
     if layer is None:
         raise RuntimeError("TensorRT rejected an C-RADIO layer")
     tensor = layer.get_output(0)
-    if tensor.dtype != trt.float32:
-        raise RuntimeError(f"C-RADIO intermediate tensors must be float32, got {tensor.dtype}")
+    if tensor.dtype not in WORK_TYPES:
+        raise RuntimeError(
+            f"C-RADIO intermediate tensors must be float32 or float16, got {tensor.dtype}"
+        )
     return tensor
 
 
-def add_constant(network, shape: tuple[int, ...], values) -> trt.ITensor:
-    data = np.ascontiguousarray(np.asarray(values, dtype=np.float32).reshape(shape))
+def numpy_type(tensor) -> type:
+    """The numpy type of constants that combine with ``tensor``."""
+    return WORK_TYPES[tensor.dtype]
+
+
+def add_constant(network, shape: tuple[int, ...], values, dtype=np.float32) -> trt.ITensor:
+    data = np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(shape))
+    _BUFFERS.append(data)
     return output(network.add_constant(shape, data))
+
+
+def add_cast(network, tensor, dtype: trt.DataType):
+    """``tensor`` in ``dtype``; no layer when it already is."""
+    if tensor.dtype == dtype:
+        return tensor
+    return output(network.add_cast(tensor, dtype))
 
 
 def add_sum(network, left, right):
@@ -31,6 +68,7 @@ def add_sum(network, left, right):
 
 def add_conv2d(network, inp, weight, *, stride: tuple[int, int]):
     kernel = np.ascontiguousarray(np.asarray(weight, dtype=np.float32))
+    _BUFFERS.append(kernel)
     out_channels, _, kernel_h, kernel_w = kernel.shape
     layer = network.add_convolution_nd(
         inp,
@@ -46,7 +84,9 @@ def add_conv2d(network, inp, weight, *, stride: tuple[int, int]):
 
 
 def add_layer_norm(network, inp, gamma, beta, eps: float):
-    """Exact FP32 LayerNorm over the last axis."""
+    """LayerNorm over the last axis, computed in float32 and returned in the input type."""
+    original = inp.dtype
+    inp = add_cast(network, inp, trt.float32)
     rank = len(inp.shape)
     axis = rank - 1
     width = int(inp.shape[-1])
@@ -64,19 +104,21 @@ def add_layer_norm(network, inp, gamma, beta, eps: float):
             normed, add_constant(network, param_shape, gamma), trt.ElementWiseOperation.PROD
         )
     )
-    return output(
+    affine = output(
         network.add_elementwise(
             scaled, add_constant(network, param_shape, beta), trt.ElementWiseOperation.SUM
         )
     )
+    return add_cast(network, affine, original)
 
 
 def add_linear(network, inp, weight, bias=None):
-    """y = x @ W^T + b in FP32, matching torch.nn.Linear."""
+    """y = x @ W^T + b in the input type, matching torch.nn.Linear."""
     rank = len(inp.shape)
-    kernel = np.ascontiguousarray(np.asarray(weight, dtype=np.float32))
+    dtype = numpy_type(inp)
+    kernel = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
     weight_shape = (1,) * (rank - 2) + tuple(kernel.shape)
-    weight_const = add_constant(network, weight_shape, kernel)
+    weight_const = add_constant(network, weight_shape, kernel, dtype)
     out = output(
         network.add_matrix_multiply(
             inp, trt.MatrixOperation.NONE, weight_const, trt.MatrixOperation.TRANSPOSE
@@ -84,17 +126,19 @@ def add_linear(network, inp, weight, bias=None):
     )
     if bias is None:
         return out
-    bias_shape = (1,) * (rank - 1) + (int(kernel.shape[0]),)
-    bias_const = add_constant(network, bias_shape, bias)
+    bias = np.asarray(bias)
+    bias_shape = (1,) * (rank - 1) + (int(bias.shape[0]),)
+    bias_const = add_constant(network, bias_shape, bias, dtype)
     return output(network.add_elementwise(out, bias_const, trt.ElementWiseOperation.SUM))
 
 
 def add_gelu(network, inp):
     """Exact error-function GELU: 0.5 * x * (1 + erf(x / sqrt(2)))."""
     ones = (1,) * len(inp.shape)
-    inv_sqrt2 = add_constant(network, ones, np.full((1,), 1.0 / math.sqrt(2.0), dtype=np.float32))
-    one = add_constant(network, ones, np.full((1,), 1.0, dtype=np.float32))
-    half = add_constant(network, ones, np.full((1,), 0.5, dtype=np.float32))
+    dtype = numpy_type(inp)
+    inv_sqrt2 = add_constant(network, ones, np.full((1,), 1.0 / math.sqrt(2.0)), dtype)
+    one = add_constant(network, ones, np.full((1,), 1.0), dtype)
+    half = add_constant(network, ones, np.full((1,), 0.5), dtype)
 
     scaled = output(network.add_elementwise(inp, inv_sqrt2, trt.ElementWiseOperation.PROD))
     erf = output(network.add_unary(scaled, trt.UnaryOperation.ERF))
@@ -104,7 +148,7 @@ def add_gelu(network, inp):
 
 
 def add_attention(network, query, key, value, *, num_heads: int, head_dim: int):
-    """Bidirectional multi-head self-attention over [seq, hidden_size] in FP32.
+    """Bidirectional multi-head self-attention over [seq, hidden_size] in the input type.
 
     Query is scaled by head_dim**-0.5 before the dot product so large-magnitude
     activations do not overflow the score accumulation before scaling.
@@ -120,7 +164,7 @@ def add_attention(network, query, key, value, *, num_heads: int, head_dim: int):
         shuffle.second_transpose = (0, 2, 1, 3)
         return output(shuffle)
 
-    scale = add_constant(network, (1, 1, 1, 1), np.full((1,), head_dim**-0.5, dtype=np.float32))
+    scale = add_constant(network, (1, 1, 1, 1), np.full((1,), head_dim**-0.5), numpy_type(query))
     q_heads = output(network.add_elementwise(to_heads(query), scale, trt.ElementWiseOperation.PROD))
     k_heads = to_heads(key)
     v_heads = to_heads(value)
