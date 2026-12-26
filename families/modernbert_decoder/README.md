@@ -64,3 +64,41 @@ Set `TRTMC_MODERNBERT_DECODER_MODEL_DIR` to the pinned checkpoint,
 `TRTMC_BINARY` to `trtmc`, and `TRTMC_RUNTIME_ROOT` to the directory containing
 the native backend and `libtrtmc_model_modernbert_decoder.so`. Without an
 explicit model directory, the pinned checkpoint must be locally cached.
+
+## FP8 study (not shipped)
+
+FP8 was measured and is not offered: every tested recipe loses far more
+accuracy than fp16 and none is clearly faster. No FP8 or NVFP4 checkpoint of
+this model exists, so the weights were self-quantized.
+
+Recipe (no official config exists; the dense decoder row of the team
+quantization guidelines): `attn.q_proj`, `attn.k_proj`, `attn.v_proj`,
+`attn.Wo`, `mlp.Wi` and `mlp.Wo` of all 22 layers, FP8 e4m3 weights with one
+scale per tensor (`amax / 448`) quantized at build time (the GELU input and gate
+halves of `mlp.Wi` as two GEMMs with their own weight scales), and a static
+per-tensor input scale `max(abs(input)) / 448` from the FP32 Transformers decoder
+over 512 WikiText-2 train passages of 8 to 192 tokens (no scale was above 20x
+the median of its kind). Query, key and value shared one Quantize, and so did
+the two `mlp.Wi` halves; fp16 Dequantize. The embedding, LayerNorms, rotary
+positions, attention math and GELU stayed fp16. The inspector showed the
+quantized GEMMs with FP8 inputs.
+
+TensorRT 11.5.0.63, engine GPU time per call (median), 16 / 64 / 192 tokens, and
+quality on the same 21230 WikiText-2 test rows as above (relative L2 per token row
+against the FP32 Transformers decoder), with the fp16 engine built in the same
+job:
+
+| Build | B200 | B300 | Plan | median row | rows above 0.1 |
+|---|---|---|---|---|---|
+| fp16 | 0.78 / 0.77 / 0.82 ms | 0.73 / 0.75 / 0.80 ms | 290 MiB | 0.013 | 5 to 16 |
+| FP8, all 132 projections | 0.82 / 0.81 / 0.86 ms | 0.72 / 0.74 / 0.77 ms | 186 MiB | 0.273 | 21230 |
+| FP8, MLP only | 0.78 / 0.75 / 0.83 ms | 0.85 / 0.85 / 0.85 ms | 234 MiB | 0.176 | 21213 |
+| FP8, attention only | 0.78 / 0.77 / 0.82 ms | 0.86 / 0.87 / 0.86 ms | 241 MiB | 0.220 | 21222 |
+| FP8 without `mlp.Wo` | 0.77 / 0.74 / 0.79 ms | 0.93 / 0.94 / 0.93 ms | 203 MiB | 0.255 | 21230 |
+
+No output was non-finite. The loss is not a TensorRT problem: the same Quantize
+and Dequantize applied to the PyTorch decoder gives the same median row error
+(0.272), with FP8 weights alone 0.203 and FP8 inputs alone 0.197. One scale per
+tensor does not fit this checkpoint's weight and activation ranges. NVFP4 was
+not tried: it is lossier than FP8, and at 192 tokens the engine is not bound by
+weight reads.
