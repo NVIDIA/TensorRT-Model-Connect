@@ -6,9 +6,9 @@ from families.pe_audio.model import Graph, build
 
 
 def test_profile_rejections(tmp_path):
-    with pytest.raises(ValueError, match="FP32"):
+    with pytest.raises(ValueError, match="FP16 or FP32"):
         build(
-            BuildRequest(tmp_path, tmp_path / "test.bundle", "pe_audio", "audio_features", "fp16"),
+            BuildRequest(tmp_path, tmp_path / "test.bundle", "pe_audio", "audio_features", "bf16"),
             None,
         )
     with pytest.raises(NotImplementedError, match="dynamic_kv_cache"):

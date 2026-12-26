@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Perception Encoder DAC frontend and frame-level audio transformer in TensorRT."""
+"""Perception Encoder DAC frontend and frame-level audio transformer in TensorRT.
+
+FP32 builds run every layer in FP32. FP16 builds keep the DAC frontend and the
+convolutional patch embedder in FP32 and run the 28 transformer layers and the
+feature head in FP16; the norms take their statistics in FP32. The engine input
+and output stay FP32. TF32 stays off in both: the DAC convolutions with TF32 (or
+FP16) inputs change the features of a pure tone by about 20%.
+"""
 
 import json
 from pathlib import Path
@@ -8,12 +15,19 @@ import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
 
+PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16}
+_NUMPY = {trt.float32: np.float32, trt.float16: np.float16}
+
 
 class Graph:
-    def __init__(self, network, config, weights, samples=96000, debug=False):
+    def __init__(self, network, config, weights, samples=96000, debug=False, dtype=trt.float32):
         self.n, self.c, self.w, self.samples, self.debug = network, config, weights, samples, debug
         self.a = config["audio_config"]
         self.storage = []
+        # Transformer work type; new floating constants use ``self.work``, which stays
+        # FP32 until the frontend is done.
+        self.dtype = dtype
+        self.work = trt.float32
 
     def weight(self, name):
         if name not in self.w:
@@ -24,10 +38,15 @@ class Graph:
         self.storage.append(value)
         return value
 
-    def constant(self, value, dtype=np.float32):
+    def constant(self, value, dtype=np.float32, like=None):
         value = np.ascontiguousarray(value, dtype=dtype)
+        if value.dtype == np.float32:
+            value = np.ascontiguousarray(value.astype(_NUMPY[self.work if like is None else like]))
         self.storage.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape, transpose=None):
         layer = self.n.add_shuffle(x)
@@ -38,7 +57,7 @@ class Graph:
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, np.float32))
+            y = self.constant(np.full((1,) * len(x.shape), y, np.float32), like=x.dtype)
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -51,7 +70,7 @@ class Graph:
         return self.binary(x, y, trt.ElementWiseOperation.SUB)
 
     def output(self, x, name):
-        x = self.n.add_identity(x).get_output(0)
+        x = self.n.add_identity(self.cast(x, trt.float32)).get_output(0)
         x.name = name
         self.n.mark_output(x)
 
@@ -83,17 +102,23 @@ class Graph:
     def linear(self, x, name):
         w = self.weight(name + ".weight")
         rank = len(x.shape)
-        rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape))
+        rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape), like=x.dtype)
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
         ).get_output(0)
         if name + ".bias" in self.w:
             y = self.add(
-                y, self.constant(self.weight(name + ".bias").reshape((1,) * (rank - 1) + (-1,)))
+                y,
+                self.constant(
+                    self.weight(name + ".bias").reshape((1,) * (rank - 1) + (-1,)), like=y.dtype
+                ),
             )
         return y
 
     def rms(self, x, name):
+        # FP32 statistics: the FP16 residual stream reaches about 1600, its square overflows.
+        dtype = x.dtype
+        x = self.cast(x, trt.float32)
         square = self.mul(x, x)
         rank = len(x.shape)
         mean = self.n.add_reduce(square, trt.ReduceOperation.AVG, 1 << (rank - 1), True).get_output(
@@ -102,9 +127,12 @@ class Graph:
         inv = self.n.add_unary(
             self.add(mean, self.a["rms_norm_eps"]), trt.UnaryOperation.SQRT
         ).get_output(0)
-        x = self.binary(x, inv, trt.ElementWiseOperation.DIV)
+        x = self.cast(self.binary(x, inv, trt.ElementWiseOperation.DIV), dtype)
         return self.mul(
-            x, self.constant(self.weight(name + ".weight").reshape((1,) * (rank - 1) + (-1,)))
+            x,
+            self.constant(
+                self.weight(name + ".weight").reshape((1,) * (rank - 1) + (-1,)), like=dtype
+            ),
         )
 
     def groupnorm(self, x, name):
@@ -153,9 +181,9 @@ class Graph:
             b = f"audio_encoder.patch_embedder.resnet_block.block{i}"
             x = self.conv(self.silu(self.groupnorm(x, b + ".groupnorm")), b + ".project", pad=1)
         x = self.add(x, residual)
-        return self.emit(
-            self.reshape(x, (1, self.a["hidden_size"], frames + 1), (0, 2, 1)), "patches"
-        )
+        x = self.emit(self.reshape(x, (1, self.a["hidden_size"], frames + 1), (0, 2, 1)), "patches")
+        self.work = self.dtype
+        return self.cast(x, self.dtype)
 
     def rotary(self, x):
         batch, heads, frames, dim = x.shape
@@ -229,23 +257,28 @@ class Graph:
         x = self.n.add_slice(x, (0, 1, 0), (1, x.shape[1] - 1, x.shape[2]), (1, 1, 1)).get_output(0)
         self.emit(x, "encoder_features")
         layer = self.n.add_normalization(
-            x,
-            self.constant(self.weight("audio_head.layer_norm.weight").reshape(1, 1, -1)),
-            self.constant(self.weight("audio_head.layer_norm.bias").reshape(1, 1, -1)),
+            self.cast(x, trt.float32),
+            self.constant(
+                self.weight("audio_head.layer_norm.weight").reshape(1, 1, -1), like=trt.float32
+            ),
+            self.constant(
+                self.weight("audio_head.layer_norm.bias").reshape(1, 1, -1), like=trt.float32
+            ),
             1 << 2,
         )
         layer.epsilon = 1e-6
-        self.output(self.linear(layer.get_output(0), "audio_head.proj"), "features")
+        x = self.cast(layer.get_output(0), self.dtype)
+        self.output(self.linear(x, "audio_head.proj"), "features")
 
 
-def compile_engine(config, weights, verbose=False, samples=96000, debug=False):
+def compile_engine(config, weights, verbose=False, samples=96000, debug=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, samples, debug)
+    graph = Graph(network, config, weights, samples, debug, PRECISIONS[precision])
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -258,8 +291,12 @@ def build(request, writer):
         raise NotImplementedError("pe_audio does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("pe_audio does not support max_prefill_tokens")
-    if request.task != "audio_features" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("pe_audio requires audio_features, FP32 and backend=trt")
+    if (
+        request.task != "audio_features"
+        or request.precision not in PRECISIONS
+        or request.backend != "trt"
+    ):
+        raise ValueError("pe_audio requires audio_features, FP16 or FP32 and backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -319,7 +356,10 @@ def build(request, writer):
             if name.startswith(("audio_encoder.", "audio_head."))
         }
     writer.set_header(family="pe_audio", task=request.task, backend=request.backend)
-    writer.add_bytes("features.plan", compile_engine(config, weights, request.verbose))
+    writer.add_bytes(
+        "features.plan",
+        compile_engine(config, weights, request.verbose, precision=request.precision),
+    )
     writer.add_json(
         "runtime.json",
         dict(
