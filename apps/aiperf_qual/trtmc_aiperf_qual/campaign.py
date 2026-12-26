@@ -41,12 +41,37 @@ RUN_KEY = "run-key.txt"
 PACKAGE = Path(__file__).resolve().parent.parent  # apps/aiperf_qual: the harness code and configuration
 
 
+_HARNESS_IGNORED_DIRS = frozenset({"__pycache__", "tests", "build", "dist"})
+
+
+def _installed_plugins_root() -> Path | None:
+    import importlib.util
+
+    spec = importlib.util.find_spec("trtmc_aiperf_plugins")
+    if spec is None:
+        return None
+    if spec.submodule_search_locations:
+        return Path(next(iter(spec.submodule_search_locations))).resolve()
+    return Path(spec.origin).resolve().parent if spec.origin else None
+
+
+def _hash_tree(digest: Any, root: Path, prefix: str = "") -> None:
+    for path in sorted(root.rglob("*")):
+        rel_parts = path.relative_to(root).parts
+        if path.suffix in (".py", ".yaml") and not any(
+            part in _HARNESS_IGNORED_DIRS or part.endswith(".egg-info") for part in rel_parts[:-1]
+        ):
+            label = f"{prefix}{path.relative_to(root)}"
+            digest.update(label.encode() + b"\0" + path.read_bytes())
+
+
 def harness_digest() -> str:
-    """sha256 of the harness sources and configuration (the code that produced a result)."""
+    """sha256 of the harness sources, configuration, and actually loaded AIPerf plugin package."""
     digest = hashlib.sha256()
-    for path in sorted(PACKAGE.rglob("*")):
-        if path.suffix in (".py", ".yaml") and "__pycache__" not in path.parts and "tests" not in path.parts:
-            digest.update(str(path.relative_to(PACKAGE)).encode() + b"\0" + path.read_bytes())
+    _hash_tree(digest, PACKAGE)
+    plugins_root = _installed_plugins_root()
+    if plugins_root is not None and plugins_root.is_dir():
+        _hash_tree(digest, plugins_root, prefix="installed:trtmc_aiperf_plugins/")
     return digest.hexdigest()
 
 
