@@ -9,4 +9,5 @@ def test_emu3_owner():
         ModelMetadata(config={"model_type": "emu3"}, model_index={}), requested_family="emu3"
     )
     assert family == "emu3" and support.default_task == "images_text_to_text"
+    assert support.default_precision == "bf16"
     assert describe(ModelMetadata(config={"model_type": "mistral"}, model_index={})) is None
