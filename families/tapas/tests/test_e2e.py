@@ -123,7 +123,12 @@ def reference_answer(model_dir, question, context):
 # Largest absolute error of the engine's cell, column and aggregation scores against the
 # Transformers fp32 scores (cell scores are divided by the checkpoint temperature, 0.035),
 # per variant (precision, or quantization when quantized). fp32 is checked by the answer.
-_MAX_SCORE_ERROR = {"fp16": {"cell": 2.0, "column": 0.5, "aggregation": 0.5}}
+_MAX_SCORE_ERROR = {
+    "fp16": {"cell": 2.0, "column": 0.5, "aggregation": 0.5},
+    # FP8 reaches 17 / 2.2 / 0.04 on the two questions; activation scales x0.1 or x0.3
+    # change the answers or exceed these bounds.
+    "fp8": {"cell": 40.0, "column": 5.0, "aggregation": 2.0},
+}
 
 
 def _variant(manifest):
@@ -246,6 +251,7 @@ def _native(binary, bundle, runtime_root, question, context, *, cli=False):
 
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 def test_official_checkpoint_e2e(case_name, built_bundles):
     manifest, case = CASES[case_name]
     question = case["prompt"]

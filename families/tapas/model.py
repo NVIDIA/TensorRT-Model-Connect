@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import TYPE_VOCAB_SIZES, TapasConfig, read_config
+from .quantization import FORMATS, quantize_tapas, reject_quantized_checkpoint
 from .tokenizer_data import SPECIAL_TOKENS, unicode_normalizer
 
 if TYPE_CHECKING:
@@ -41,7 +42,16 @@ class _Encoder:
     the engine inputs and outputs keep their fp32 types in both precisions.
     """
 
-    def __init__(self, trt, network, config: TapasConfig, weights, length: int, precision="fp32"):
+    def __init__(
+        self,
+        trt,
+        network,
+        config: TapasConfig,
+        weights,
+        length: int,
+        precision="fp32",
+        quant_ctx=None,
+    ):
         import numpy as np
 
         self.trt = trt
@@ -52,6 +62,7 @@ class _Encoder:
         self.np = np
         self.work = np.float16 if precision == "fp16" else np.float32
         self.work_trt = trt.float16 if precision == "fp16" else trt.float32
+        self.quant_ctx = quant_ctx
         # TensorRT reads the weight storage through serialization.
         self.constants = []
 
@@ -104,9 +115,11 @@ class _Encoder:
         ).get_output(0)
 
     def linear(self, x, prefix, width_in, width_out):
-        """``x @ W^T + b`` in the type of ``x``."""
+        """``x @ W^T + b`` in the type of ``x``; an FP8 projection of ``quant_ctx`` if listed."""
         dtype = self.np.float16 if x.dtype == self.trt.float16 else self.np.float32
         bias = self.weight(prefix + ".bias", (width_out,), (1, width_out), dtype)
+        if self.quant_ctx is not None and self.quant_ctx.should_quantize(prefix):
+            return self.add(self.quant_ctx.linear(self.trt, self.network, x, prefix), bias)
         weight = self.weight(prefix + ".weight", (width_out, width_in), dtype=dtype)
         return self.add(self.matmul(x, weight, transpose=True), bias)
 
@@ -218,6 +231,7 @@ def _build_engine(
     length: int,
     verbose: bool,
     precision: str = "fp32",
+    quant_ctx=None,
 ) -> bytes:
     import tensorrt as trt
 
@@ -225,9 +239,12 @@ def _build_engine(
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
-    options.builder_optimization_level = 1
+    # FP8 GEMMs gain from the deeper tactic search; the unquantized plan does not.
+    options.builder_optimization_level = 1 if quant_ctx is None else 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    encoder = _Encoder(trt, network, config, weights, length, precision)
+    if quant_ctx is not None:
+        quant_ctx.configure_build(trt, options)
+    encoder = _Encoder(trt, network, config, weights, length, precision, quant_ctx)
     encoder.add_graph()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -261,28 +278,31 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("tapas does not support max_prefill_tokens")
     if request.task != "context_question_answering" or request.precision not in PRECISIONS:
         raise ValueError("TAPAS requires context_question_answering with fp16 or fp32 precision")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise ValueError(f"TAPAS quantization must be one of {('none', *FORMATS)}")
+    if quantization is not None and request.precision != "fp16":
+        raise ValueError("TAPAS FP8 requires precision fp16")
     if request.backend != "trt" or (
         request.max_batch_size,
         request.tensor_parallel_size,
         request.context_parallel_size,
     ) != (1, 1, 1):
         raise ValueError("TAPAS requires TensorRT and one request on one device")
-    if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
-        or any(
-            x is not None
-            for x in (
-                request.mtp_seq_len,
-                request.image_height,
-                request.image_width,
-                request.video_num_frames,
-            )
+    if request.fp32_layers or any(
+        x is not None
+        for x in (
+            request.mtp_seq_len,
+            request.image_height,
+            request.image_width,
+            request.video_num_frames,
         )
     ):
         raise ValueError("TAPAS received unsupported build options")
     model_dir = Path(request.model_dir)
     config = read_config(model_dir / "config.json")
+    if quantization is not None:
+        reject_quantized_checkpoint(model_dir)
     length = request.max_sequence_length
     if length is None:
         length = min(config.max_position_embeddings, 512)
@@ -290,7 +310,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("TAPAS max_sequence_length is outside the checkpoint capacity")
     tokenizer = _tokenizer_json(model_dir, config.vocab_size)
     weights = _open_torch_checkpoint(model_dir)
-    plan = _build_engine(config, weights, length, request.verbose, request.precision)
+    quant_ctx = None
+    if quantization is not None:
+        quant_ctx = quantize_tapas(config, weights, quantization, precision=request.precision)
+    plan = _build_engine(config, weights, length, request.verbose, request.precision, quant_ctx)
     writer.set_header(family="tapas", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
     writer.add_bytes("tokenizer.json", tokenizer)
