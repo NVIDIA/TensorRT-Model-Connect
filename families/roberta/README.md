@@ -4,6 +4,11 @@ The family supports `encoding` (the first token's hidden state) and `embedding`
 (mean pooling followed by L2 normalization). The graph emits encoder hidden
 states; it does not load or execute a sequence-classification scoring head.
 
+The pinned `BAAI/bge-m3` encoding cases exercise the first-token features from
+the original `pytorch_model.bin`. Loading this format requires PyTorch 2.10 or
+newer. BGE-M3 dense vectors additionally require L2 normalization of those
+features. Sparse weights and ColBERT vectors are not produced by this task.
+
 `reranking` is therefore unsupported. Builds reject that task before checkpoint
 loading, and the native factory rejects older bundles labeled `reranking`
 before engine deserialization. A hidden-state coordinate is not a reranking
