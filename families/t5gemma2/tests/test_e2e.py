@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned T5Gemma 2 MoE parity through native incremental text continuation."""
+"""Pinned T5Gemma 2 parity through native incremental text continuation.
+
+Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 bundle, whose
+rounding can flip a near tie) passes when every generated token is within that margin of the
+FP32 model's largest logit given the same source and the bundle's own earlier tokens.
+"""
 
 from __future__ import annotations
 
@@ -235,13 +241,63 @@ def _run_json(
         return payloads[0]
 
 
+def _greedy_gaps(model, inputs, start, generated):
+    """Per generated token: the largest FP32 logit minus that token's logit, same prefix."""
+    import torch
+
+    # The last generated token is never fed back.
+    decoder = torch.tensor([[start, *generated[:-1]]], dtype=torch.long, device=model.device)
+    with torch.no_grad():
+        logits = model(**inputs, decoder_input_ids=decoder, use_cache=False).logits[0].float()
+    chosen = logits.gather(1, torch.tensor(generated, device=model.device)[:, None])[:, 0]
+    return (logits.max(dim=1).values - chosen).tolist()
+
+
+def _check_near_greedy(tmp_path, index, payload, gaps, margin, *, count, eos, decoded):
+    checks = {
+        "greedy_logit_gap": (max(gaps), "<=", margin),
+        "stops_at_cap_or_eos": (
+            int(len(payload["token_ids"]) == count or payload["token_ids"][-1] == eos),
+            "==",
+            1,
+        ),
+        "text_is_the_token_decoding": (int(payload["text"] == decoded), "==", 1),
+    }
+    _record_comparison(
+        tmp_path,
+        f"generation-{index}",
+        {key: payload[key] for key in ("token_ids", "text")},
+        {"logit_gaps": gaps},
+        [
+            dict(
+                name=name,
+                actual=actual,
+                operator=operator,
+                expected=expected,
+                passed=actual <= expected if operator == "<=" else actual == expected,
+            )
+            for name, (actual, operator, expected) in checks.items()
+        ],
+    )
+    with evidence_stage("comparison"):
+        print(f"largest greedy logit gap {max(gaps):.4g} (margin {margin})")
+        assert max(gaps) <= margin, f"greedy logit gap {max(gaps):.4g} > {margin}"
+        assert len(payload["token_ids"]) == count or payload["token_ids"][-1] == eos
+        assert payload["text"] == decoded
+        assert decoded.strip()
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch, request):
     import torch
     from transformers import AutoTokenizer, T5Gemma2ForConditionalGeneration
 
     _, manifest, case = CASES[case_name]
+    margin = case.get("logit_margin")
     record_evidence("inputs", {"manifest": manifest, "case": case})
-    record_evidence("thresholds", {"token_ids": "exact equality", "text": "exact equality"})
+    if margin is None:
+        record_evidence("thresholds", {"token_ids": "exact equality", "text": "exact equality"})
+    else:
+        record_evidence("thresholds", {"greedy_logit_gap": f"<= {margin}"})
     with evidence_stage("checkpoint"):
         directory = _model_dir(manifest)
         record_evidence("checkpoint", _checkpoint_identity(manifest, directory))
@@ -269,6 +325,37 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch, request):
         )
     for index, prompt in enumerate(case["prompts"]):
         inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
+        if margin is not None:
+            payload = _run_json(
+                binary,
+                runtime_root,
+                bundle,
+                case,
+                "run",
+                "--task",
+                manifest["task"],
+                "--prompt",
+                prompt,
+                "--max-new-tokens",
+                str(case["max_new_tokens"]),
+            )
+            record_evidence("native", payload)
+            with evidence_stage("reference"):
+                gaps = _greedy_gaps(
+                    reference, inputs, manifest["decoder_start_token_id"], payload["token_ids"]
+                )
+            record_evidence("reference", {"logit_gaps": gaps, "mode": "hf_transformers"})
+            _check_near_greedy(
+                tmp_path,
+                index,
+                payload,
+                gaps,
+                margin,
+                count=case["max_new_tokens"],
+                eos=reference.config.eos_token_id,
+                decoded=tokenizer.decode(payload["token_ids"], skip_special_tokens=True),
+            )
+            continue
         with evidence_stage("reference"), torch.no_grad():
             generated = reference.generate(
                 **inputs,

@@ -1,12 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Text-only T5Gemma 2 graphs, including joint decoder and encoder attention."""
+"""Text-only T5Gemma 2 graphs, including joint decoder and encoder attention.
+
+The graphs run in bf16 (default) or FP32 work tensors. The RMS-norm statistics, the attention
+scores, mask and Softmax, and every engine input and output stay FP32."""
 
 import json
 from pathlib import Path
 
 import numpy as np
 import tensorrt as trt
+
+# Graph precision -> TensorRT type of the work tensors.
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
 
 
 def _rope_factor(params):
@@ -21,7 +27,7 @@ def _rope_factor(params):
 
 
 class Graph:
-    def __init__(self, weights, config, length, verbose=False):
+    def __init__(self, weights, config, length, verbose=False, precision="fp32"):
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -31,10 +37,30 @@ class Graph:
         self.options.builder_optimization_level = 3
         self.options.clear_flag(trt.BuilderFlag.TF32)
         self.weights, self.cfg, self.length = weights, config, length
+        self.work = WORK_TYPES[precision]
+        # TensorRT borrows NumPy constant buffers until serialization returns.
+        self.constants = []
 
     def constant(self, value, dtype=np.float32):
+        """A constant; FP32 values become work-type constants unless ``dtype`` is ``None``
+        (always FP32)."""
+        if dtype is None:
+            dtype = np.float32
+        elif dtype is np.float32 and self.work == trt.bfloat16:
+            import ml_dtypes
+
+            array = np.ascontiguousarray(np.asarray(value, dtype=np.float32), ml_dtypes.bfloat16)
+            self.constants.append(array)
+            weights = trt.Weights(trt.bfloat16, array.ctypes.data, array.size)
+            return self.net.add_constant(array.shape, weights).get_output(0)
         value = np.ascontiguousarray(np.asarray(value, dtype=dtype))
+        self.constants.append(value)
         return self.net.add_constant(value.shape, value).get_output(0)
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.net.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape, transpose=None):
         layer = self.net.add_shuffle(x)
@@ -47,9 +73,9 @@ class Graph:
         return self.net.add_elementwise(a, b, op).get_output(0)
 
     def scale(self, x, scale):
-        return self.binary(
-            x, self.constant(np.full((1,) * len(x.shape), scale)), trt.ElementWiseOperation.PROD
-        )
+        dtype = np.float32 if x.dtype == self.work else None
+        value = self.constant(np.full((1,) * len(x.shape), scale), dtype)
+        return self.binary(x, value, trt.ElementWiseOperation.PROD)
 
     def linear(self, x, name):
         w = self.weights[name + ".weight"]
@@ -59,18 +85,20 @@ class Graph:
         ).get_output(0)
 
     def norm(self, x, name):
+        # Statistics and the (1 + weight) product in FP32, as in the reference.
+        x = self.cast(x, trt.float32)
         squared = self.binary(x, x, trt.ElementWiseOperation.PROD)
         mean = self.net.add_reduce(
             squared, trt.ReduceOperation.AVG, 1 << (len(x.shape) - 1), True
         ).get_output(0)
-        epsilon = self.constant(np.full((1,) * len(x.shape), self.cfg["rms_norm_eps"]))
+        epsilon = self.constant(np.full((1,) * len(x.shape), self.cfg["rms_norm_eps"]), None)
         deviation = self.net.add_unary(
             self.binary(mean, epsilon), trt.UnaryOperation.SQRT
         ).get_output(0)
         normalized = self.binary(x, deviation, trt.ElementWiseOperation.DIV)
         weight = self.weights[name + ".weight"] + np.float32(1)
-        weight = self.constant(weight.reshape((1,) * (len(x.shape) - 1) + (-1,)))
-        return self.binary(normalized, weight, trt.ElementWiseOperation.PROD)
+        weight = self.constant(weight.reshape((1,) * (len(x.shape) - 1) + (-1,)), None)
+        return self.cast(self.binary(normalized, weight, trt.ElementWiseOperation.PROD), self.work)
 
     def heads(self, x, count):
         return self.reshape(x, (1, self.length, count, self.cfg["head_dim"]), (0, 2, 1, 3))
@@ -102,7 +130,7 @@ class Graph:
         shape = (1, 1, 1, n)
         valid = self.reshape(self.net.add_cast(valid, trt.float32).get_output(0), shape)
         padding = self.scale(
-            self.binary(self.constant(np.ones(shape)), self.scale(valid, -1)), -1e9
+            self.binary(self.constant(np.ones(shape), None), self.scale(valid, -1)), -1e9
         )
         distance = np.arange(n)[:, None] - np.arange(n)[None, :]
         allowed = distance >= 0 if causal else np.ones((n, n), bool)
@@ -115,7 +143,8 @@ class Graph:
                     & (-distance < self.cfg["sliding_window"] // 2 + 1)
                 )
             )
-        return self.binary(self.constant(np.where(allowed, 0, -1e9).reshape(1, 1, n, n)), padding)
+        allowed = np.where(allowed, 0, -1e9).reshape(1, 1, n, n)
+        return self.binary(self.constant(allowed, None), padding)
 
     def layer(self, x, prefix, kind, mask, memory=None):
         cfg = self.cfg
@@ -147,11 +176,15 @@ class Graph:
         scores = self.net.add_matrix_multiply(
             query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+        scores = self.cast(scores, trt.float32)
         scores = self.binary(self.scale(scores, cfg["query_pre_attn_scalar"] ** -0.5), mask)
         probabilities = self.net.add_softmax(scores)
         probabilities.axes = 8
         context = self.net.add_matrix_multiply(
-            probabilities.get_output(0), trt.MatrixOperation.NONE, value, trt.MatrixOperation.NONE
+            self.cast(probabilities.get_output(0), self.work),
+            trt.MatrixOperation.NONE,
+            value,
+            trt.MatrixOperation.NONE,
         ).get_output(0)
         shuffle = self.net.add_shuffle(context)
         shuffle.first_transpose = (0, 2, 1, 3)
@@ -194,14 +227,13 @@ class Graph:
         width = cfg["hidden_size"]
         ids = net.add_input("input_ids", trt.int32, (n,))
         valid = net.add_input("attention_mask", trt.int32, (n,))
-        table = self.weights["model.encoder.embed_tokens.weight"].copy()
-        table[256000] = self.weights["model.encoder.embed_tokens.eoi_embedding"] / np.float32(
-            np.sqrt(width)
-        )
-        hidden = self.scale(
-            net.add_gather(self.constant(table), ids, 0).get_output(0), np.sqrt(width)
-        )
-        memory = net.add_input("encoder_hidden", trt.float32, (n, width)) if decoder else None
+        # The embedding scale is applied to the FP32 table before it is rounded to the work type.
+        table = self.weights["model.encoder.embed_tokens.weight"] * np.float32(np.sqrt(width))
+        table[256000] = self.weights["model.encoder.embed_tokens.eoi_embedding"]
+        hidden = net.add_gather(self.constant(table), ids, 0).get_output(0)
+        memory = None
+        if decoder:
+            memory = self.cast(net.add_input("encoder_hidden", trt.float32, (n, width)), self.work)
         source_valid = net.add_input("encoder_mask", trt.int32, (n,)) if decoder else None
         masks = {}
         for kind in set(cfg["layer_types"]):
@@ -223,6 +255,7 @@ class Graph:
                 self.constant(self.weights["model.encoder.embed_tokens.weight"]),
                 trt.MatrixOperation.TRANSPOSE,
             ).get_output(0)
+        hidden = self.cast(hidden, trt.float32)
         hidden.name = "logits" if decoder else "encoder_hidden"
         net.mark_output(hidden)
         plan = self.builder.build_serialized_network(net, self.options)
@@ -237,7 +270,7 @@ def build(request, writer):
     if request.backend != "trt" or request.task != "text_continuation":
         raise ValueError("T5Gemma 2 supports TensorRT encoder-decoder text generation")
     if (
-        request.precision != "fp32"
+        request.precision not in WORK_TYPES
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -249,7 +282,7 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "T5Gemma 2 currently supports one fp32 text request without dynamic KV caching"
+            "T5Gemma 2 currently supports one bf16 or fp32 text request without dynamic KV caching"
         )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("t5gemma2 does not support max_prefill_tokens")
@@ -303,10 +336,9 @@ def build(request, writer):
     ):
         raise ValueError("T5Gemma 2 embedding table must match the declared vocabulary and width")
     writer.set_header(family="t5gemma2", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", Graph(weights, enc, length, request.verbose).build())
-    writer.add_bytes(
-        "decoder.plan", Graph(weights, dec, length, request.verbose).build(decoder=True)
-    )
+    for section, config, decoder in (("encoder.plan", enc, False), ("decoder.plan", dec, True)):
+        graph = Graph(weights, config, length, request.verbose, request.precision)
+        writer.add_bytes(section, graph.build(decoder=decoder))
     writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
     writer.add_json(
         "runtime.json",

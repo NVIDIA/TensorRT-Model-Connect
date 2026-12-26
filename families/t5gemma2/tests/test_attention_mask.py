@@ -20,7 +20,7 @@ def test_local_mask_matches_transformers_at_both_edges(window, length, causal):
     graph.net = SimpleNamespace(
         add_cast=lambda value, _: SimpleNamespace(get_output=lambda _: value)
     )
-    graph.constant = lambda value: np.asarray(value, dtype=np.float32)
+    graph.constant = lambda value, dtype=np.float32: np.asarray(value, dtype=np.float32)
     graph.reshape = np.reshape
     graph.scale = lambda value, factor: value * factor
     graph.binary = lambda first, second: first + second
