@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# The tokenizer pins ICU's Unicode tables from Unicode 15.0 (ICU 72) on (bpe_tokenizer.cpp).
-find_package(ICU 72 REQUIRED COMPONENTS uc i18n)
+# The tokenizer pins ICU's Unicode tables from Unicode 13.0 (ICU 67) on (bpe_tokenizer.cpp).
+find_package(ICU 67 REQUIRED COMPONENTS uc i18n)
 
 add_library(trtmc_model_minicpmv4_6 SHARED
   bpe_tokenizer.cpp
