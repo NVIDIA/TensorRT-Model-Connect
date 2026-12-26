@@ -9,9 +9,7 @@ from pathlib import Path
 import subprocess
 import numpy as np
 import pytest
-import soundfile as sf
 from tensorrt_model_connect import BuildRequest, build
-from .reference import load_reference, transcribe
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = json.loads((ROOT / "manifests/cohere-transcribe-arabic-fp32.json").read_text())
@@ -43,6 +41,9 @@ def test_official_arabic_transcription(pytestconfig, tmp_path):
         selected.extend(Path(models_file).read_text().splitlines())
     if not set(selected) & {"cohere_asr", MANIFEST["name"]}:
         pytest.skip("real Cohere E2E requires an explicit model or testcase selection")
+    import soundfile as sf
+    from .reference import load_reference, transcribe
+
     if os.environ.get("TRTMC_COHERE_ASR_MODEL_DIR"):
         model_dir = _required("TRTMC_COHERE_ASR_MODEL_DIR")
     else:
@@ -134,7 +135,8 @@ def test_official_arabic_transcription(pytestconfig, tmp_path):
         )
         if language == "cpp":
             assert results[-1] == results[0], "loaded Task changed output after another request"
-            results = results[:-1]
+            assert results[-2] == results[0], "default source language must match Arabic"
+            results = results[:-2]
         assert len(results) == len(expected)
         for actual, wanted in zip(results, expected):
             assert bytes.fromhex(actual["text_hex"]).decode("utf-8") == wanted["text"]

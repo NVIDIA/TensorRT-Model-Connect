@@ -5,12 +5,12 @@
 
 from pathlib import Path
 import json
-import tensorrt as trt
-from .graph import Graph
-from .weights import Weights
 
 
 def _engine(weights, config, kind, max_tokens, verbose):
+    import tensorrt as trt
+    from .graph import Graph
+
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -66,7 +66,7 @@ def build(request, writer):
         raise ValueError("cohere_asr has no mixed-precision layer selection")
     if request.mtp_seq_len is not None:
         raise ValueError("cohere_asr has no speculative decoding")
-    max_tokens = request.max_sequence_length or 256
+    max_tokens = 256 if request.max_sequence_length is None else request.max_sequence_length
     if not 16 <= max_tokens <= 1024:
         raise ValueError("cohere_asr requires max_sequence_length between 16 and 1024")
     directory = Path(request.model_dir)
@@ -118,6 +118,8 @@ def build(request, writer):
         )
     ):
         raise ValueError("cohere_asr checkpoint preprocessing or topology is unsupported")
+    from .weights import Weights
+
     weights = Weights(directory)
     writer.set_header(family="cohere_asr", task=request.task, backend=request.backend)
     writer.add_bytes(

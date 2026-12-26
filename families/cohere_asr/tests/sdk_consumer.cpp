@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <trtmc/audio.hpp>
 #include <vector>
@@ -36,6 +37,7 @@ int main(int argc, char** argv) {
                     task.run({{{audio.data(), audio.size()}, 16000, 1}, std::string("ar")}));
             }
             auto audio = read_audio(argv[3]);
+            results.push_back(task.run({{{audio.data(), audio.size()}, 16000, 1}, std::nullopt}));
             results.push_back(
                 task.run({{{audio.data(), audio.size()}, 16000, 1}, std::string("ar")}));
         }

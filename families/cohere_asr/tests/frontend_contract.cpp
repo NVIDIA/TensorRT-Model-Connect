@@ -32,15 +32,14 @@ int main() {
         return 1;
     } catch (const std::invalid_argument&) {
     }
-    try {
-        (void)trtmc::cohere_asr::features(audio.data(), 511, window, filters);
-        return 1;
-    } catch (const std::invalid_argument&) {
-    }
-    try {
-        (void)trtmc::cohere_asr::features(audio.data(), 560001, window, filters);
-        return 1;
-    } catch (const std::invalid_argument&) {
+    for (const auto length : {511, 560001}) {
+        const std::vector<float> finite_audio(length, 0.0F);
+        try {
+            (void)trtmc::cohere_asr::features(finite_audio.data(), finite_audio.size(), window,
+                                              filters);
+            return 1;
+        } catch (const std::invalid_argument&) {
+        }
     }
     return 0;
 }

@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import replace
 import pytest
-
-pytest.importorskip("tensorrt")
 from families.cohere_asr.model import build
 from tensorrt_model_connect import BuildRequest
 
@@ -25,6 +23,7 @@ from tensorrt_model_connect import BuildRequest
         ("image_width", 32),
         ("video_num_frames", 1),
         ("mtp_seq_len", 2),
+        ("max_sequence_length", 0),
         ("max_sequence_length", 15),
         ("max_sequence_length", 1025),
     ],
