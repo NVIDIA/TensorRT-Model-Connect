@@ -10,5 +10,5 @@ def test_sam_hq_resolves_to_aligned_spatial_features():
     family, support = resolve_family(metadata)
     assert family == "sam_hq"
     assert support.default_task == "image_to_spatial_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(dict(metadata.config, model_type="llama"), {})) is None

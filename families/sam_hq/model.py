@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SAM-HQ window/global image encoder, first HQ intermediate, and convolution neck."""
+"""SAM-HQ window/global image encoder, first HQ intermediate, and convolution neck.
+
+Precision: fp16 (the default) runs the 12 vision blocks and the convolution neck in
+float16; the patch embedding, the absolute positions, the layer-norm statistics and the
+engine I/O stay float32 (an fp16 patch embedding moves the features about twice as far
+from the reference). fp32 runs every layer in float32 with TF32 off.
+"""
 
 import json
 import math
@@ -10,6 +16,8 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 from . import graph as g
+
+_WORK_TYPES = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
 
 
 def resolve(root):
@@ -79,7 +87,10 @@ def resolve(root):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    if precision not in _WORK_TYPES:
+        raise NotImplementedError(f"sam_hq builds fp16 or fp32, not {precision}")
+    work, work_np = _WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -93,8 +104,8 @@ def build_engine(weights, cfg, *, verbose=False):
     )
     grid, dim = size // patch, width // heads
 
-    def constant(values):
-        values = np.ascontiguousarray(values, dtype=np.float32)
+    def constant(values, dtype=work_np):
+        values = np.ascontiguousarray(values, dtype=dtype)
         return network.add_constant(values.shape, values).get_output(0)
 
     def shuffle(source, shape, transpose=None):
@@ -108,7 +119,9 @@ def build_engine(weights, cfg, *, verbose=False):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], work_np
+        )
 
     def norm(source, prefix, eps=None):
         return g.add_layer_norm(
@@ -132,6 +145,7 @@ def build_engine(weights, cfg, *, verbose=False):
                     source,
                     qkv[i * width : (i + 1) * width],
                     bias[i * width : (i + 1) * width],
+                    work_np,
                 ),
                 (batch, rows, heads, dim),
                 (0, 2, 1, 3),
@@ -192,7 +206,8 @@ def build_engine(weights, cfg, *, verbose=False):
     hidden = shuffle(hidden, (1, width, grid, grid), (0, 2, 3, 1))
     if weights["pos_embed"].shape != (1, grid, grid, width):
         raise ValueError("sam_hq absolute positions disagree with the image grid")
-    hidden = g.add_sum(network, hidden, constant(weights["pos_embed"]))
+    hidden = g.add_sum(network, hidden, constant(weights["pos_embed"], np.float32))
+    hidden = g.add_cast(network, hidden, work)
     layers = {int(k.split(".")[1]) for k in weights if k.startswith("layers.")}
     if layers != set(range(cfg["num_hidden_layers"])):
         raise ValueError("sam_hq checkpoint layer depth disagrees with metadata")
@@ -226,10 +241,15 @@ def build_engine(weights, cfg, *, verbose=False):
         hidden = g.add_sum(
             network,
             hidden,
-            linear(g.add_gelu(network, linear(source, prefix + ".mlp.lin1")), prefix + ".mlp.lin2"),
+            linear(
+                g.add_gelu(network, linear(source, prefix + ".mlp.lin1"), work_np),
+                prefix + ".mlp.lin2",
+            ),
         )
         if index == cfg["global_attn_indexes"][0]:
-            early = shuffle(hidden, (1, grid, grid, width), (0, 3, 1, 2))
+            early = g.add_cast(
+                network, shuffle(hidden, (1, grid, grid, width), (0, 3, 1, 2)), trt.float32
+            )
             early.name = "early_features"
             network.mark_output(early)
     hidden = shuffle(hidden, (1, grid, grid, width), (0, 3, 1, 2))
@@ -240,7 +260,7 @@ def build_engine(weights, cfg, *, verbose=False):
             hidden,
             channels,
             tuple(weight.shape[-2:]),
-            trt.Weights(np.ascontiguousarray(weight)),
+            trt.Weights(np.ascontiguousarray(weight, dtype=work_np)),
             trt.Weights(),
         )
         if index == 2:
@@ -248,6 +268,7 @@ def build_engine(weights, cfg, *, verbose=False):
         hidden = shuffle(conv.get_output(0), (1, channels, grid, grid), (0, 2, 3, 1))
         hidden = norm(hidden, f"neck.layer_norm{index}", 1e-6)
         hidden = shuffle(hidden, (1, grid, grid, channels), (0, 3, 1, 2))
+    hidden = g.add_cast(network, hidden, trt.float32)
     hidden.name = "image_embeddings"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
@@ -259,8 +280,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("sam_hq supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("sam_hq supports unquantized fp32")
+    if request.precision not in _WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("sam_hq supports unquantized fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("sam_hq does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -294,5 +315,8 @@ def build(request, writer):
     if not weights:
         raise ValueError("sam_hq checkpoint has no vision encoder weights")
     writer.set_header(family="sam_hq", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+    )
     writer.add_json("runtime.json", runtime)

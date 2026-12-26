@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from families.sam_hq.model import build, resolve
+from families.sam_hq.model import build, build_engine, resolve
 from tensorrt_model_connect import BuildRequest
 
 
@@ -91,7 +91,7 @@ def test_processor_semantics_are_preserved(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"dynamic_kv_cache": True},
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
@@ -106,3 +106,8 @@ def test_unsupported_build_requests_fail_before_loading(tmp_path, changes):
     )
     with pytest.raises((ValueError, NotImplementedError)):
         build(replace(request, **changes), None)
+
+
+def test_engine_refuses_other_precisions():
+    with pytest.raises(NotImplementedError, match="fp16 or fp32"):
+        build_engine({}, {}, precision="bf16")
