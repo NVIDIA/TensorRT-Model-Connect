@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned FP32 graph operations for the SAM-HQ vision transformer."""
+"""Family-owned graph operations for the SAM-HQ vision transformer.
+
+Every operation runs in the type of its input (float32, or float16 in an fp16 build);
+layer-norm statistics and affine terms are float32.
+"""
 
 from __future__ import annotations
 
@@ -18,13 +22,23 @@ def add_sum(network, left, right):
     return network.add_elementwise(left, right, trt.ElementWiseOperation.SUM).get_output(0)
 
 
+def add_cast(network, inp, dtype):
+    """``inp`` in ``dtype`` (a TensorRT type); no layer when it already has it."""
+    if inp.dtype == dtype:
+        return inp
+    return network.add_cast(inp, dtype).get_output(0)
+
+
 def add_layer_norm(network, inp, gamma, beta, eps):
     """Normalize each token with FP32 statistics and a learned channel affine.
 
     Keep normalization as one semantic operation. Splitting its reductions and
     affine into separate elementwise nodes changes rounding when those nodes
     fuse with the following projections across this deep vision encoder.
+    The result has the type of ``inp``.
     """
+    original = inp.dtype
+    inp = add_cast(network, inp, trt.float32)
     axis = len(inp.shape) - 1
     shape = (1,) * axis + (int(inp.shape[-1]),)
     layer = network.add_normalization_v2(
@@ -34,7 +48,7 @@ def add_layer_norm(network, inp, gamma, beta, eps):
         1 << axis,
     )
     layer.epsilon = eps
-    return layer.get_output(0)
+    return add_cast(network, layer.get_output(0), original)
 
 
 def add_linear(network, inp, weight, bias=None, dtype=np.float32, *, matmul=None):

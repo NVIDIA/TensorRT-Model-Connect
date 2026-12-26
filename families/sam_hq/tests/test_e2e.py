@@ -16,14 +16,24 @@ from tools.e2e_evidence import evidence_enabled, record_allclose_comparison, rec
 
 FAMILY = "sam_hq"
 TASKS = frozenset({"image_to_spatial_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/sam-hq-base.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# The fp32 build is compared elementwise (atol 0.001, rtol 0.0001). A case may instead bound
+# the relative L2 error and the cosine of each map (``max_relative_error``, ``min_cosine``).
+# Measured for fp16 on B200 / B300 (TensorRT 11.5, both images, both maps): relative error
+# at most 0.0022 / 0.0033, cosine at least 0.999991 / 0.999988.
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select sam_hq with an explicit E2E selector")
-    record_evidence("inputs", {"manifest": MANIFEST})
+    manifest, case = CASES[case_name]
+    assert manifest["family"] == FAMILY and manifest["task"] in TASKS
+    record_evidence("inputs", {"manifest": manifest})
     import torch
     from PIL import Image
     from transformers import SamHQModel, SamImageProcessor
@@ -33,19 +43,19 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary, runtime = Path(os.environ["TRTMC_BINARY"]), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_sam_hq.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=Path(model_dir),
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     torch.set_num_threads(4)
@@ -74,7 +84,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(path),
             ],
@@ -87,7 +97,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         if evidence_enabled():
             try:
                 maps = {
-                    item["name"]: np.asarray(item["values"], dtype=np.float32).reshape(item["shape"])
+                    item["name"]: np.asarray(item["values"], dtype=np.float32).reshape(
+                        item["shape"]
+                    )
                     for item in actual["maps"]
                 }
                 record_evidence("native", {"features": maps.pop("image_embeddings"), **maps})
@@ -116,6 +128,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             assert native["stride_y"] == native["stride_x"] == 16
             values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
             assert np.isfinite(values).all()
+            if "max_relative_error" in case:
+                _check_relative(f"{name} for image {index}", values, features, case)
+                continue
             np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
             record_allclose_comparison(
                 f"{name} for image {index}", values, features, atol=0.001, rtol=0.0001
@@ -124,6 +139,45 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert transform["scale_y"] == transform["scale_x"] == pytest.approx(1024 / side)
         assert transform["offset_y"] == transform["offset_x"] == 0.0
         assert transform["coordinates"] == "image_edges"
+
+
+def _check_relative(label, values, features, case):
+    relative = float(np.linalg.norm(values - features) / np.linalg.norm(features))
+    cosine = float(
+        np.dot(values.ravel(), features.ravel())
+        / (np.linalg.norm(values) * np.linalg.norm(features))
+    )
+    limit, floor = float(case["max_relative_error"]), float(case["min_cosine"])
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": label,
+            "scope": "independent_reference",
+            "enforced": True,
+            "checks": [
+                {
+                    "name": "relative_error",
+                    "label": "||native - reference|| / ||reference||",
+                    "scope": "independent_reference",
+                    "actual": relative,
+                    "operator": "<=",
+                    "expected": limit,
+                    "passed": relative <= limit,
+                },
+                {
+                    "name": "cosine",
+                    "label": "Cosine of native and reference",
+                    "scope": "independent_reference",
+                    "actual": cosine,
+                    "operator": ">=",
+                    "expected": floor,
+                    "passed": cosine >= floor,
+                },
+            ],
+        },
+    )
+    assert relative <= limit, f"{label}: relative error {relative} above {limit}"
+    assert cosine >= floor, f"{label}: cosine {cosine} below {floor}"
 
 
 def _selected(config, case_name):
