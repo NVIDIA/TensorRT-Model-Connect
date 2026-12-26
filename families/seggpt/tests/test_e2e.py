@@ -14,12 +14,11 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests" / "seggpt-vit-large-semantic.json").read_text(
-        encoding="utf-8"
-    )
-)
-CASE = MANIFEST["testcases"][0]["name"]
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 UNMATCHED = "__unmatched_seggpt_testcase__"
 
 
@@ -40,18 +39,23 @@ def pytest_generate_tests(metafunc):
             if line.strip() and not line.lstrip().startswith("#")
         }
     cases = _values(config.getoption("--e2e-testcase"))
-    own_names = {"seggpt", CASE}
+    own_names = {"seggpt", *CASES}
     owns_model = bool(models & own_names)
-    matches = (not models or owns_model) and (not cases or CASE in cases)
+    matches = [
+        name
+        for name in sorted(CASES)
+        if (not models or "seggpt" in models or name in models) and (not cases or name in cases)
+    ]
     if owns_model and models <= own_names and not matches:
         raise pytest.UsageError(f"SegGPT E2E selection matches no testcase: {sorted(cases)}")
     if not models and not cases:
         selected = [
-            pytest.param(CASE, marks=pytest.mark.skip(reason="select a real SegGPT E2E case"))
+            pytest.param(name, marks=pytest.mark.skip(reason="select a real SegGPT E2E case"))
+            for name in sorted(CASES)
         ]
-    elif matches:
-        selected = [CASE]
-    elif cases and (not models or owns_model or CASE in cases):
+    elif matches and (not models or owns_model):
+        selected = matches
+    elif cases and (not models or owns_model or cases & set(CASES)):
         selected = [UNMATCHED]
     else:
         selected = []
@@ -194,7 +198,7 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
 
     if case_name == UNMATCHED:
         _verify_unmatched_testcase(request)
-    assert case_name == CASE
+    manifest, _ = CASES[case_name]
     target_path, truth_path = _scene(tmp_path, "target", 224, 119, 60)
     exemplar_path, mask_path = _scene(tmp_path, "exemplar", 92, 129, 62)
     target = np.array(Image.open(target_path))
@@ -204,7 +208,7 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
     record_evidence(
         "inputs",
         {
-            "manifest": MANIFEST,
+            "manifest": manifest,
             "image": target_path,
             "exemplar": exemplar_path,
             "exemplar_mask": mask_path,
@@ -213,21 +217,21 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
 
     model_dir = Path(
         snapshot_download(
-            MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
+            manifest["hf_id"],
+            revision=manifest["hf_revision"],
             local_files_only=True,
         )
     )
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 model_dir=model_dir,
                 output_path=bundle,
                 family="seggpt",
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     with evidence_stage("native"):
@@ -241,6 +245,7 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
     record_evidence("native", {"image": native_preview})
     record_evidence("reference", {"image": reference_preview})
     foreground_iou = _intersection_over_union(native == 1, reference == 1)
+    # Measured 0.9999 to 1.0 for the fp32 and the fp16 build (B200 and B300, TensorRT 11.5).
     minimum_iou = 0.995
     record_evidence(
         "reference_comparison",
