@@ -6,9 +6,13 @@
 #include "families/whisper/runtime/distributed_runtime.h"
 #include "families/whisper/runtime/pipeline.h"
 #include "families/whisper/runtime/plugin_helpers.h"
+#include "families/whisper/runtime/whisper_cross_kv_plan.h"
+#include "families/whisper/runtime/whisper_decode_step.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
+#include <iostream>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -57,6 +61,12 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     }
     auto decoder = load_trt_module_from_plan(&context.backend, &decoder_plan,
                                              decoder_section.c_str(), decoder_options);
+    if (decoder.module->input_rank("cross_k_0") != whisper_cross_input_rank(tp_size)) {
+        throw std::runtime_error(
+            "Whisper bundle predates its runtime's cross-attention contract (single-GPU decoders "
+            "read the encoder's projected K/V, tensor-parallel decoders the raw encoder output): "
+            "rebuild the bundle");
+    }
 
     WhisperConfig model;
     model.num_mel_bins = config.at("num_mel_bins").get<std::int32_t>();
@@ -86,7 +96,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (!tokenizer)
         throw std::runtime_error("Whisper bundle does not contain its required tokenizer");
 
-    return new WhisperPipeline(
+    auto pipeline = std::make_unique<WhisperPipeline>(
         std::move(encoder.module), std::move(decoder.module), std::move(state), std::move(model),
         hidden_size, config.at("decoder_layers").get<std::int32_t>(), std::move(mel), mel_n_fft,
         config.at("mel_hop_length").get<std::int32_t>(),
@@ -95,4 +105,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         config.at("mel_win_length").get<std::int32_t>(), config.at("mel_preemph").get<float>(),
         config.at("mel_normalize_per_feature").get<bool>(),
         config.at("mel_frontend").get<std::string>(), decoder_options.stream, std::move(tokenizer));
+    std::cerr << whisper_choose_decode_step(*pipeline, tp_size, context.backend.name())
+              << std::endl;
+    return pipeline.release();
 }
