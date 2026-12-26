@@ -13,8 +13,6 @@
 
 #include "families/deepseek_ocr/runtime/sampler.h"
 
-#include "trtmc/task.h"
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -245,18 +243,6 @@ class TopKSampler final : public DeepseekOcrISampler {
 // ─────────────────────────────────────────────────────────────
 // Factory
 // ─────────────────────────────────────────────────────────────
-
-DeepseekOcrSamplingParams deepseek_ocr_sampling_params_from_config(const TextGenerationConfig& cfg,
-                                                                   int32_t default_eos) {
-    DeepseekOcrSamplingParams p;
-    p.temperature = cfg.temperature;
-    p.top_k = cfg.top_k;
-    p.top_p = cfg.top_p;
-    p.min_p = cfg.min_p;
-    p.seed = cfg.seed;
-    p.eos_token_id = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : default_eos;
-    return p;
-}
 
 std::unique_ptr<DeepseekOcrISampler>
 create_deepseek_ocr_sampler(const DeepseekOcrSamplingParams& params) {
