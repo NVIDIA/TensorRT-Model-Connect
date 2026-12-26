@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the complete pinned EasyAnimate generation profile in BF16 (default) or FP32."""
+"""Build the complete pinned EasyAnimate generation profile in BF16 (default) or FP32.
+
+``quantization="fp8"`` or ``"nvfp4"`` quantizes the video denoiser (see quantization.py).
+"""
 
 from dataclasses import replace
 import json
@@ -25,8 +28,15 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise NotImplementedError("easyanimate builds one video on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("easyanimate builds unquantized BF16 or FP32")
+    from .quantization import SUPPORTED
+
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, *SUPPORTED) or request.fp32_layers:
+        raise NotImplementedError(
+            "easyanimate supports quantization fp8, nvfp4 or none, without fp32_layers"
+        )
+    if quantization and precision != "bf16":
+        raise NotImplementedError("easyanimate quantizes BF16 builds")
     if request.video_num_frames not in (None, 9) or request.mtp_seq_len is not None:
         raise NotImplementedError("easyanimate accepts video generation requests")
     if request.max_sequence_length not in (None, 256):
@@ -86,6 +96,22 @@ def build(request, writer):
     if template.count(marker) != 1:
         raise ValueError("easyanimate prompt template is malformed")
     prefix, suffix = template.split(marker)
+    if quantization:
+        from .quantization import (
+            apply,
+            load_activation_scales,
+            nvfp4_matmuls,
+            rewrite_nvfp4,
+            scale_key,
+        )
+
+        # The BF16 projection weights are quantized here; the calibrated activation
+        # scales come from the family (see quantization.py).
+        apply(
+            pipeline.transformer, load_activation_scales(scale_key(cfg)), quantization=quantization
+        )
+        # The denoiser graph names its transformer "model".
+        nvfp4 = nvfp4_matmuls(pipeline.transformer, "/model")
     writer.record_build(
         replace(request, precision=precision, image_height=256, image_width=256, video_num_frames=9)
     )
@@ -116,6 +142,8 @@ def build(request, writer):
                 "prediction",
                 root / "denoiser",
                 verbose=bool(request.verbose),
+                quantized=bool(quantization),
+                edit=(lambda network: rewrite_nvfp4(network, nvfp4)) if quantization else None,
             ),
         )
         writer.add_bytes(

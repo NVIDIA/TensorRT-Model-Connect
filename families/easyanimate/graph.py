@@ -141,7 +141,9 @@ class DecodeGraph(torch.nn.Module):
         return (video / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 4, 1)
 
 
-def export_plan(module, inputs, names, output, directory: Path, verbose=False):
+def export_plan(
+    module, inputs, names, output, directory: Path, verbose=False, quantized=False, edit=None
+):
     import tensorrt as trt
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -169,10 +171,16 @@ def export_plan(module, inputs, names, output, directory: Path, verbose=False):
         )
     if [network.get_input(i).name for i in range(network.num_inputs)] != list(names):
         raise ValueError("easyanimate graph inputs disagree with its native contract")
+    # ``edit`` changes the parsed network and returns host buffers it must outlive.
+    keep_alive = edit(network) if edit else None
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quantized:
+        # Kernel names in the engine inspector show which projections run in FP8 or FP4.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     plan = builder.build_serialized_network(network, config)
+    del keep_alive
     if plan is None:
         raise RuntimeError("easyanimate TensorRT component build failed")
     return bytes(plan)
