@@ -1,0 +1,33 @@
+{
+  "name": "minicpm5-15b-a2.5b-fp16",
+  "hf_id": "openbmb/MiniCPM5-15B-A2.5B",
+  "hf_revision": "7fb38b9e63b56bf2bf9558a961bccca65fc2d2b6",
+  "bundle": "minicpm5-15b-a2.5b-fp16.bundle",
+  "family": "minicpm5_moe",
+  "task": "text_generation",
+  "precision": "fp16",
+  "trust_remote_code": false,
+  "testcases": [
+    {
+      "name": "minicpm5-15b-a2.5b-fp16",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompt": "Say hello in one short sentence.",
+      "max_new_tokens": 8,
+      "use_chat_template": true,
+      "enable_thinking": false,
+      "expected_continuation_token_ids": [
+        36417,
+        22,
+        1780,
+        571,
+        354,
+        1848,
+        447,
+        4619
+      ]
+    }
+  ],
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1
+}
