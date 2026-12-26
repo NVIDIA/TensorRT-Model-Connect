@@ -11,4 +11,5 @@ describe = family_support(
     architectures=("SegGptForImageSegmentation",),
     tasks=(TASK,),
     default_task=TASK,
+    default_precision="fp16",
 )
