@@ -112,24 +112,38 @@ def add_layer_norm(network, inp, gamma, beta, eps: float):
     return add_cast(network, affine, original)
 
 
-def add_linear(network, inp, weight, bias=None):
-    """y = x @ W^T + b in the input type, matching torch.nn.Linear."""
+def add_linear(network, inp, weight, bias=None, *, matmul=None):
+    """y = x @ W^T + b in the input type, matching torch.nn.Linear.
+
+    ``matmul`` (``(network, input) -> output``) replaces the matrix product; this is
+    how an FP8 projection takes its place. The bias is added the same way either way.
+    """
     rank = len(inp.shape)
     dtype = numpy_type(inp)
-    kernel = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
-    weight_shape = (1,) * (rank - 2) + tuple(kernel.shape)
-    weight_const = add_constant(network, weight_shape, kernel, dtype)
-    out = output(
-        network.add_matrix_multiply(
-            inp, trt.MatrixOperation.NONE, weight_const, trt.MatrixOperation.TRANSPOSE
+    if matmul is not None:
+        out = output_tensor(matmul(network, inp))
+    else:
+        kernel = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
+        weight_shape = (1,) * (rank - 2) + tuple(kernel.shape)
+        weight_const = add_constant(network, weight_shape, kernel, dtype)
+        out = output(
+            network.add_matrix_multiply(
+                inp, trt.MatrixOperation.NONE, weight_const, trt.MatrixOperation.TRANSPOSE
+            )
         )
-    )
     if bias is None:
         return out
     bias = np.asarray(bias)
     bias_shape = (1,) * (rank - 1) + (int(bias.shape[0]),)
     bias_const = add_constant(network, bias_shape, bias, dtype)
     return output(network.add_elementwise(out, bias_const, trt.ElementWiseOperation.SUM))
+
+
+def output_tensor(tensor):
+    """Check a tensor made outside these helpers the way ``output`` checks a layer."""
+    if tensor is None or tensor.dtype not in WORK_TYPES:
+        raise RuntimeError("TensorRT rejected an C-RADIO projection")
+    return tensor
 
 
 def add_gelu(network, inp):

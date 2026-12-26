@@ -32,7 +32,7 @@ CASES = {
     for case in manifest["testcases"]
 }
 FAMILY = "radio"
-# Gates of the fp32 engine; the fp16 case states its own in the manifest testcase.
+# Gates of the fp32 engine; an fp16 or FP8 case states its own in the manifest testcase.
 MIN_COSINE = 0.9999
 MAX_RELATIVE_L2 = 0.005
 
@@ -247,6 +247,12 @@ def test_radio_fp16_e2e(case_name, tmp_path):
     _check_case(case_name, tmp_path)
 
 
+@covers_variant(precision="fp16", quantization="fp8")
+@pytest.mark.gpu
+def test_radio_fp8_e2e(case_name, tmp_path):
+    _check_case(case_name, tmp_path)
+
+
 def _check_case(case_name, tmp_path):
     source, case = CASES[case_name]
     manifest = MANIFESTS[source]
@@ -274,6 +280,7 @@ def _check_case(case_name, tmp_path):
             family=family,
             task=manifest["task"],
             precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
             tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
