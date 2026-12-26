@@ -1,0 +1,26 @@
+{
+  "name": "ltx2-19b-dev-bf16",
+  "hf_id": "Lightricks/LTX-2",
+  "hf_revision": "64f65d09e0b76c96202b5bc09997673184cf9b5d",
+  "bundle": "ltx2-19b-dev-bf16.bundle",
+  "family": "ltx2",
+  "task": "text_to_audio_video",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "image_height": 128,
+  "image_width": 128,
+  "video_num_frames": 9,
+  "testcases": [
+    {
+      "name": "ltx2-19b-dev-bf16",
+      "premerge": true,
+      "prompt": "A red ball rolls across a wooden floor, making a soft rolling sound.",
+      "negative_prompt": "",
+      "seed": 42,
+      "num_inference_steps": 40,
+      "guidance_scale": 4.0,
+      "frame_rate": 24.0
+    }
+  ]
+}
