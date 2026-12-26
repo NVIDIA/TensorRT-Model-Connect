@@ -252,7 +252,7 @@ def load_tokenizer(path: Path, config: Config):
     return payload
 
 
-def compile_engine(config, weights, *, decoder, verbose):
+def compile_engine(config, weights, *, decoder, verbose, precision="fp32"):
     import tensorrt as trt
 
     from .graph import Graph
@@ -265,7 +265,7 @@ def compile_engine(config, weights, *, decoder, verbose):
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
-    graph = Graph(network, config, weights)
+    graph = Graph(network, config, weights, precision)
     (graph.decoder if decoder else graph.encoder)()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -277,8 +277,8 @@ def compile_engine(config, weights, *, decoder, verbose):
 def build(request, writer):
     if request.family != "pegasus_x" or request.task != "conditional_text_generation":
         raise ValueError("Expected a PEGASUS-X conditional_text_generation request")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("PEGASUS-X requires the FP32 TensorRT backend")
+    if request.backend != "trt" or request.precision not in ("fp16", "fp32"):
+        raise ValueError("PEGASUS-X requires the TensorRT backend with precision fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pegasus_x does not support dynamic_kv_cache")
     unsupported = {
@@ -311,7 +311,14 @@ def build(request, writer):
     writer.set_header(family="pegasus_x", task=request.task, backend=request.backend)
     for decoder, name in ((False, "encoder.plan"), (True, "engine.plan")):
         writer.add_bytes(
-            name, compile_engine(config, weights, decoder=decoder, verbose=request.verbose)
+            name,
+            compile_engine(
+                config,
+                weights,
+                decoder=decoder,
+                verbose=request.verbose,
+                precision=request.precision,
+            ),
         )
 
     writer.add_bytes("tokenizer.json", tokenizer)
