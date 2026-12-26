@@ -11,6 +11,10 @@ import tensorrt as trt
 
 from . import graph as g
 
+# Work dtype of the graph per build precision. fp16 keeps LayerNorm statistics in float32
+# (graph.add_layer_norm) and the engine I/O unchanged: int32 IDs in, float32 logits out.
+_WORK_DTYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
 
 def resolve(root, max_sequence_length=None):
     root = Path(root)
@@ -85,7 +89,10 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, precision="fp16", verbose=False):
+    if precision not in _WORK_DTYPES:
+        raise ValueError(f"perceiver builds fp16 or fp32, got {precision!r}")
+    work, work_trt = _WORK_DTYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -102,7 +109,9 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype=work
+        )
 
     def split_heads(source, heads, channels):
         layer = network.add_shuffle(source)
@@ -124,7 +133,9 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray((qk_width // heads) ** 0.5))
+        scale = g.add_constant(
+            network, (1, 1, 1, 1), np.asarray((qk_width // heads) ** 0.5), dtype=work
+        )
         scores = network.add_elementwise(scores, scale, trt.ElementWiseOperation.DIV).get_output(0)
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
@@ -138,7 +149,7 @@ def build_engine(weights, cfg, *, verbose=False):
         if query_residual:
             output = g.add_sum(network, output, query)
         inner = linear(norm(output, prefix + ".layernorm"), prefix + ".mlp.dense1")
-        inner = linear(g.add_gelu(network, inner), prefix + ".mlp.dense2")
+        inner = linear(g.add_gelu(network, inner, dtype=work), prefix + ".mlp.dense2")
         return g.add_sum(network, inner, output)
 
     ids = network.add_input("input_ids", trt.int32, (1, -1))
@@ -157,15 +168,17 @@ def build_engine(weights, cfg, *, verbose=False):
         or decoder_positions.shape != position_table.shape
     ):
         raise ValueError("perceiver input or decoder position tables disagree with metadata")
-    inputs = network.add_gather(g.add_constant(network, table.shape, table), ids, 0).get_output(0)
+    inputs = network.add_gather(
+        g.add_constant(network, table.shape, table, dtype=work), ids, 0
+    ).get_output(0)
     positional = network.add_gather(
-        g.add_constant(network, position_table.shape, position_table), positions, 0
+        g.add_constant(network, position_table.shape, position_table, dtype=work), positions, 0
     ).get_output(0)
     inputs = g.add_sum(network, inputs, positional)
     latent = weights["perceiver.embeddings.latents"]
     if latent.shape != (cfg["num_latents"], cfg["d_latents"]):
         raise ValueError("perceiver learned latent shape disagrees with metadata")
-    hidden = g.add_constant(network, (1, *latent.shape), latent)
+    hidden = g.add_constant(network, (1, *latent.shape), latent, dtype=work)
     hidden = layer(
         hidden, inputs, "perceiver.encoder.cross_attention", cfg["num_cross_attention_heads"], True
     )
@@ -186,12 +199,16 @@ def build_engine(weights, cfg, *, verbose=False):
                 True,
             )
     queries = network.add_gather(
-        g.add_constant(network, decoder_positions.shape, decoder_positions), decode_positions, 0
+        g.add_constant(network, decoder_positions.shape, decoder_positions, dtype=work),
+        decode_positions,
+        0,
     ).get_output(0)
     # Decoder rows interact only with latents, so selecting the requested query
     # positions preserves exactly those rows of the full decoder computation.
     decoded = layer(queries, hidden, "perceiver.decoder.decoding_cross_attention", 8, False)
-    logits = g.add_linear(network, decoded, table, weights["embedding_decoder.bias"])
+    logits = g.add_linear(network, decoded, table, weights["embedding_decoder.bias"], dtype=work)
+    if logits.dtype != trt.float32:
+        logits = network.add_cast(logits, trt.float32).get_output(0)
     logits.name = "logits"
     network.mark_output(logits)
     plan = builder.build_serialized_network(network, settings)
@@ -203,8 +220,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "masked_text_to_token_scores" or request.backend != "trt":
         raise ValueError("perceiver supports masked_text_to_token_scores on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("perceiver supports unquantized fp32")
+    if request.precision not in _WORK_DTYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("perceiver supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -230,7 +247,10 @@ def build(request, writer):
 
     weights = load_file(str(Path(request.model_dir) / "model.safetensors"))
     writer.set_header(family="perceiver", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+    )
     writer.add_json(
         "runtime.json",
         {

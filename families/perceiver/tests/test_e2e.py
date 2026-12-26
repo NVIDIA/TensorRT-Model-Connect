@@ -16,10 +16,18 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "perceiver"
 TASKS = frozenset({"masked_text_to_token_scores"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/perceiver.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Bounds against the Transformers FP32 reference; a testcase may set its own.
+ATOL = 0.001
+RTOL = 0.0001
 
 
 def _selected(config, case_name):
+    manifest, _ = CASES[case_name]
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(item.strip() for item in value.split(",") if item.strip())
@@ -35,39 +43,42 @@ def _selected(config, case_name):
         cases.update(item.strip() for item in value.split(",") if item.strip())
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, manifest["name"], case_name}))
         and (not cases or case_name in cases)
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select perceiver with an explicit E2E selector")
     import torch
     from transformers import PerceiverForMaskedLM
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    manifest, case = CASES[case_name]
+    atol, rtol = case.get("atol", ATOL), case.get("rtol", RTOL)
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_PERCEIVER_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_perceiver.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             Path(model_dir),
             bundle,
             FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            manifest["task"],
+            manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
+            quantization=manifest.get("quantization"),
         )
     )
     torch.set_num_threads(4)
@@ -81,7 +92,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
@@ -116,7 +127,17 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("native", native)
         record_evidence("reference", expected)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        print(
+            f"{case_name} length {length}: max abs {np.abs(native - expected).max():.4f}, "
+            f"top-1 agree {(native.argmax(-1) == expected.argmax(-1)).mean():.3f}"
+        )
+        np.testing.assert_allclose(native, expected, atol=atol, rtol=rtol)
+        if "atol" in case:
+            # A reduced precision must keep the top-1 byte wherever the reference's
+            # top-1 margin is wider than the allowed error on both logits.
+            ordered = np.sort(expected, axis=-1)
+            clear = ordered[:, -1] - ordered[:, -2] > 2 * atol
+            assert (native.argmax(-1) == expected.argmax(-1))[clear].all()
         assert [token["token_id"] for token in actual["positions"]] == [3] * len(selected)
         assert [token["token_index"] for token in actual["positions"]] == selected
         assert all(

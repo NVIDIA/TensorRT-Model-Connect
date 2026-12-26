@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned FP32 graph operations for the Language Perceiver."""
+"""Family-owned fp16 / fp32 graph operations for the Language Perceiver."""
 
 from __future__ import annotations
 
