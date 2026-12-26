@@ -13,7 +13,12 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/pe-a-frame-large.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "pe-a-frame-large")
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -29,8 +34,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"pe_audio", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"pe_audio", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -137,10 +142,29 @@ def reference(root, audio, case, tmp_path):
     return results
 
 
+def check_features(observed, wanted, case):
+    """FP32 cases bound every value; reduced-precision cases bound each frame's cosine
+    similarity and the relative error of the whole clip."""
+    observed = np.asarray(observed, np.float64).reshape(case["frames"], case["dim"])
+    wanted = np.asarray(wanted, np.float64).reshape(case["frames"], case["dim"])
+    assert np.isfinite(observed).all()
+    if "features_min_cosine" not in case:
+        np.testing.assert_allclose(
+            observed, wanted, atol=case["features_atol"], rtol=case["features_rtol"]
+        )
+        return
+    norms = np.linalg.norm(observed, axis=1) * np.linalg.norm(wanted, axis=1)
+    cosine = (observed * wanted).sum(1) / norms
+    relative = np.linalg.norm(observed - wanted) / np.linalg.norm(wanted)
+    record_evidence("accuracy", dict(min_cosine=float(cosine.min()), relative=float(relative)))
+    assert cosine.min() >= case["features_min_cosine"], cosine.min()
+    assert relative <= case["features_max_relative"], relative
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.pe_audio.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
     check_stages()
     root = checkpoint()
@@ -156,7 +180,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     record_evidence(
         "inputs",
         dict(
-            manifest=MANIFEST,
+            manifest=manifest,
             case=case,
             fixtures=["tones", "speech", "chirp", "silence", "repeat tones"],
         ),
@@ -169,16 +193,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         expected = reference(root, audio, case, tmp_path)
     assert expected[0] == expected[-1]
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     paths = []
@@ -197,12 +221,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     for observed, wanted in zip(actual, expected):
         for key in ("frames", "dim", "sample_rate", "hop_length"):
             assert observed[key] == wanted[key]
-        np.testing.assert_allclose(
-            observed["features"],
-            wanted["features"],
-            atol=case["features_atol"],
-            rtol=case["features_rtol"],
-        )
+        check_features(observed["features"], wanted["features"], case)
     wav = tmp_path / "input.wav"
     write_pcm16(wav, audio[0], case["sample_rate"])
     with evidence_stage("cli"):
@@ -220,10 +239,5 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", dict(argv=command))
         for key in ("frames", "dim", "sample_rate", "hop_length"):
             assert observed[key] == expected[0][key]
-        np.testing.assert_allclose(
-            observed["features"],
-            expected[0]["features"],
-            atol=case["features_atol"],
-            rtol=case["features_rtol"],
-        )
+        check_features(observed["features"], expected[0]["features"], case)
     record_evidence("native", actual)

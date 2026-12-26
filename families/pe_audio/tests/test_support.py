@@ -12,6 +12,7 @@ def test_frame_feature_owner():
         )
     )
     assert family == "pe_audio" and support.default_task == "audio_features"
+    assert support.default_precision == "fp16"
     assert (
         describe(
             ModelMetadata(

@@ -3,11 +3,10 @@
 """Nondegenerate upstream DAC, group norm, rotary encoder and feature-head checks."""
 
 
-def check_stages():
+def tiny_model():
+    """A tiny random PE-Audio frame model on the GPU, its config and its audio weights."""
     import torch
-    import tensorrt as trt
     from transformers import PeAudioConfig, PeAudioFrameLevelModel
-    from families.pe_audio.model import compile_engine
 
     torch.set_num_threads(8)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -56,6 +55,15 @@ def check_stages():
         for k, v in model.state_dict().items()
         if k.startswith(("audio_encoder.", "audio_head."))
     }
+    return config, model, weights
+
+
+def check_stages():
+    import torch
+    import tensorrt as trt
+    from families.pe_audio.model import compile_engine
+
+    config, model, weights = tiny_model()
     expected = {}
 
     def hook(name):
