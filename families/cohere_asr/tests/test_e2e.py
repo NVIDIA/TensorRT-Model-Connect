@@ -10,6 +10,7 @@ import subprocess
 import numpy as np
 import pytest
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = json.loads((ROOT / "manifests/cohere-transcribe-arabic-fp32.json").read_text())
@@ -30,7 +31,8 @@ def _json_command(command):
     return [json.loads(line) for line in completed.stdout.splitlines() if line.startswith("{")]
 
 
-def test_official_arabic_transcription(pytestconfig, tmp_path):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_arabic_transcription_e2e(case_name, pytestconfig, tmp_path):
     selected = []
     for option in ["--e2e-model", "--e2e-testcase"]:
         selected.extend(
@@ -39,8 +41,15 @@ def test_official_arabic_transcription(pytestconfig, tmp_path):
     models_file = pytestconfig.getoption("--e2e-models-file")
     if models_file:
         selected.extend(Path(models_file).read_text().splitlines())
-    if not set(selected) & {"cohere_asr", MANIFEST["name"]}:
+    if not set(selected) & {MANIFEST["family"], MANIFEST["name"], case_name}:
         pytest.skip("real Cohere E2E requires an explicit model or testcase selection")
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    record_evidence(
+        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+    )
+    record_evidence(
+        "inputs", {"source_language": case["source_language"], "audio_files": case["audio_files"]}
+    )
     import soundfile as sf
     from .reference import load_reference, transcribe
 
@@ -72,7 +81,7 @@ def test_official_arabic_transcription(pytestconfig, tmp_path):
                 tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
             )
         )
-    source_language = MANIFEST["testcases"][0]["source_language"]
+    source_language = case["source_language"]
     assert source_language == "ar", "this case declares the Arabic reference and SDK prompts"
     model, frontend, tokenizer = load_reference(model_dir)
     frontend.window.numpy().tofile(tmp_path / "window.f32")
@@ -80,7 +89,7 @@ def test_official_arabic_transcription(pytestconfig, tmp_path):
     audio_paths = []
     expected = []
     evidence = {}
-    for audio_file in MANIFEST["testcases"][0]["audio_files"]:
+    for audio_file in case["audio_files"]:
         path = model_dir / audio_file
         audio, rate = sf.read(path, dtype="float32")
         assert rate == 16000 and audio.ndim == 1
@@ -105,6 +114,7 @@ def test_official_arabic_transcription(pytestconfig, tmp_path):
         difference = features - reference["features"]
         relative = float(np.linalg.norm(difference) / np.linalg.norm(reference["features"]))
         maximum = float(np.max(np.abs(difference)))
+        record_evidence("frontend", {"sample": name, "relative_l2": relative, "max_abs": maximum})
         assert relative < 1e-4 and maximum < 1e-3, (relative, maximum)
         actual = _json_command(
             [
@@ -119,6 +129,13 @@ def test_official_arabic_transcription(pytestconfig, tmp_path):
                 source_language,
             ]
         )[0]
+        record_evidence(
+            "reference",
+            {"sample": name, "text": reference["text"], "token_ids": reference["token_ids"]},
+        )
+        record_evidence(
+            "native", {"sample": name, "text": actual["text"], "token_ids": actual["token_ids"]}
+        )
         assert actual["token_ids"] == reference["token_ids"], (actual, reference["token_ids"])
         assert actual["text"] == reference["text"], (actual, reference["text"])
         expected.append({"text": reference["text"], "token_ids": reference["token_ids"]})
