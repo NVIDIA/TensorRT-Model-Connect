@@ -106,14 +106,15 @@ def test_e2e_accepts_issue_4098_one_ulp_near_tie_replay_and_records_reference_ba
     comparison = recorder.data["reference_comparison"]
     assert comparison["native_token_ids"] == _NIGHTLY_NATIVE_IDS
     assert comparison["reference_token_ids"] == _NIGHTLY_REFERENCE_IDS
+    assert comparison["teacher_forced_gaps"] == _NIGHTLY_GAPS
     assert json.loads(
         (tmp_path / "evidence" / comparison["reference"]["artifact"]).read_text(encoding="utf-8")
-    ) == {"token_ids": _NIGHTLY_NATIVE_IDS, "text": _NIGHTLY_NATIVE_TEXT}
+    ) == {"token_ids": _NIGHTLY_REFERENCE_IDS, "text": _NIGHTLY_REFERENCE_TEXT}
     assert json.loads(
-        (tmp_path / "evidence" / comparison["free_running_reference"]["artifact"]).read_text(
+        (tmp_path / "evidence" / comparison["decoded_native"]["artifact"]).read_text(
             encoding="utf-8"
         )
-    ) == {"token_ids": _NIGHTLY_REFERENCE_IDS, "text": _NIGHTLY_REFERENCE_TEXT}
+    ) == {"token_ids": _NIGHTLY_NATIVE_IDS, "text": _NIGHTLY_NATIVE_TEXT}
     verdict = report_assessment({**recorder.data, "status": "passed"})
     assert verdict["kind"] == "reference", verdict
 
@@ -212,48 +213,213 @@ def test_e2e_rejects_defective_non_near_tie_divergence(
 
 
 @pytest.mark.parametrize(
-    ("name", "overrides", "expected_passed"),
+    ("name", "allow_near_tie", "overrides", "expected_passed"),
     [
-        ("exact_match", {"native_ids": _NIGHTLY_REFERENCE_IDS, "native_text": _NIGHTLY_REFERENCE_TEXT, "decoded_native_text": _NIGHTLY_REFERENCE_TEXT, "teacher_forced_gaps": [0.0] * 8}, True),
-        ("issue_4098_one_ulp_near_tie", {}, True),
-        ("exact_boundary_two_ulps", {"teacher_forced_gaps": [0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0]}, True),
-        ("valid_early_eos_stop", {"native_ids": [220, 101961, 151329], "native_text": " 42", "decoded_native_text": " 42", "teacher_forced_gaps": [0.0, 0.0, 0.125]}, True),
-        ("defect_2x_attn_scale_chinese_0.375", {"teacher_forced_gaps": [0.0, 0.0, 0.0, 0.0, 0.375, 0.0, 0.0, 0.0]}, False),
-        ("defect_2x_attn_scale_english_0.75", {"teacher_forced_gaps": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75, 0.0]}, False),
-        ("defect_wrong_step3_token_1.75", {"teacher_forced_gaps": [0.0, 0.0, 0.0, 1.75, 9.875, 0.0, 0.0, 5.0625]}, False),
-        ("defect_wrong_arithmetic_6.8125", {"teacher_forced_gaps": [0.0, 6.8125, 0.0, 0.375, 2.5, 0.0, 0.0, 0.0]}, False),
-        ("decoded_text_mismatch", {"native_text": " 42 is a false statement. The"}, False),
-        ("premature_stop_without_eos", {"native_ids": [220, 101961, 374], "native_text": " 42 is", "decoded_native_text": " 42 is", "teacher_forced_gaps": [0.0, 0.0, 0.0]}, False),
-        ("generated_past_eos_rejected", {"native_ids": [220, 151329, 374, 264, 830, 5114, 13, 576]}, False),
-        ("reference_premature_stop_without_eos", {"reference_ids": [220, 101961, 374]}, False),
-        ("reference_generated_past_eos_rejected", {"reference_ids": [220, 151329, 374, 458, 3110, 315, 279, 46163]}, False),
-        ("reference_out_of_vocab_rejected", {"reference_ids": [220, 101961, 374, 151343, 3110, 315, 279, 46163], "vocab_size": 151343}, False),
-        ("native_out_of_vocab_rejected", {"native_ids": [220, 101961, 374, 151343, 830, 5114, 13, 576], "vocab_size": 151343}, False),
-        ("empty_native_output", {"native_ids": [], "native_text": "", "decoded_native_text": "", "teacher_forced_gaps": []}, False),
-        ("exceeds_max_new_tokens", {"native_ids": [*_NIGHTLY_NATIVE_IDS, 13], "teacher_forced_gaps": [*_NIGHTLY_GAPS, 0.0]}, False),
-        ("mismatched_gap_count", {"teacher_forced_gaps": _NIGHTLY_GAPS[:-1]}, False),
-        ("nan_gap_rejected", {"teacher_forced_gaps": [0.0, 0.0, 0.0, math.nan, 0.0, 0.0, 0.0, 0.0]}, False),
-        ("inf_gap_rejected", {"teacher_forced_gaps": [0.0, 0.0, 0.0, math.inf, 0.0, 0.0, 0.0, 0.0]}, False),
-        ("negative_gap_rejected", {"teacher_forced_gaps": [0.0, 0.0, 0.0, -0.125, 0.0, 0.0, 0.0, 0.0]}, False),
+        (
+            "exact_parity_exact_match",
+            False,
+            {
+                "native_ids": _NIGHTLY_REFERENCE_IDS,
+                "native_text": _NIGHTLY_REFERENCE_TEXT,
+                "decoded_native_text": _NIGHTLY_REFERENCE_TEXT,
+                "reference_text": _NIGHTLY_REFERENCE_TEXT,
+                "teacher_forced_gaps": [0.0] * 8,
+            },
+            True,
+        ),
+        ("exact_parity_rejects_one_ulp_near_tie", False, {}, False),
+        (
+            "exact_parity_rejects_missing_reference_text",
+            False,
+            {
+                "native_ids": _NIGHTLY_REFERENCE_IDS,
+                "native_text": _NIGHTLY_REFERENCE_TEXT,
+                "decoded_native_text": _NIGHTLY_REFERENCE_TEXT,
+                "reference_text": None,
+                "teacher_forced_gaps": [0.0] * 8,
+            },
+            False,
+        ),
+        (
+            "exact_parity_rejects_reference_text_mismatch",
+            False,
+            {
+                "native_ids": _NIGHTLY_REFERENCE_IDS,
+                "native_text": _NIGHTLY_REFERENCE_TEXT,
+                "decoded_native_text": _NIGHTLY_REFERENCE_TEXT,
+                "reference_text": "different",
+                "teacher_forced_gaps": [0.0] * 8,
+            },
+            False,
+        ),
+        (
+            "near_tie_exact_match",
+            True,
+            {
+                "native_ids": _NIGHTLY_REFERENCE_IDS,
+                "native_text": _NIGHTLY_REFERENCE_TEXT,
+                "decoded_native_text": _NIGHTLY_REFERENCE_TEXT,
+                "teacher_forced_gaps": [0.0] * 8,
+            },
+            True,
+        ),
+        ("issue_4098_one_ulp_near_tie", True, {}, True),
+        (
+            "exact_boundary_two_ulps",
+            True,
+            {"teacher_forced_gaps": [0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0]},
+            True,
+        ),
+        (
+            "valid_early_eos_stop",
+            True,
+            {
+                "native_ids": [220, 101961, 151329],
+                "native_text": " 42",
+                "decoded_native_text": " 42",
+                "teacher_forced_gaps": [0.0, 0.0, 0.125],
+            },
+            True,
+        ),
+        (
+            "defect_2x_attn_scale_0.375",
+            True,
+            {"teacher_forced_gaps": [0.0, 0.0, 0.0, 0.0, 0.375, 0.0, 0.0, 0.0]},
+            False,
+        ),
+        (
+            "defect_2x_attn_scale_english_0.75",
+            True,
+            {"teacher_forced_gaps": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75, 0.0]},
+            False,
+        ),
+        (
+            "defect_wrong_step3_token_1.75",
+            True,
+            {"teacher_forced_gaps": [0.0, 0.0, 0.0, 1.75, 9.875, 0.0, 0.0, 5.0625]},
+            False,
+        ),
+        (
+            "defect_wrong_arithmetic_6.8125",
+            True,
+            {"teacher_forced_gaps": [0.0, 6.8125, 0.0, 0.375, 2.5, 0.0, 0.0, 0.0]},
+            False,
+        ),
+        ("decoded_text_mismatch", True, {"native_text": " 42 is a false statement. The"}, False),
+        (
+            "premature_stop_without_eos",
+            True,
+            {
+                "native_ids": [220, 101961, 374],
+                "native_text": " 42 is",
+                "decoded_native_text": " 42 is",
+                "teacher_forced_gaps": [0.0, 0.0, 0.0],
+            },
+            False,
+        ),
+        (
+            "generated_past_eos_rejected",
+            True,
+            {"native_ids": [220, 151329, 374, 264, 830, 5114, 13, 576]},
+            False,
+        ),
+        ("reference_premature_stop_without_eos", True, {"reference_ids": [220, 101961, 374]}, False),
+        (
+            "reference_generated_past_eos_rejected",
+            True,
+            {"reference_ids": [220, 151329, 374, 458, 3110, 315, 279, 46163]},
+            False,
+        ),
+        (
+            "reference_out_of_vocab_rejected",
+            True,
+            {
+                "reference_ids": [220, 101961, 374, 151343, 3110, 315, 279, 46163],
+                "vocab_size": 151343,
+            },
+            False,
+        ),
+        (
+            "native_out_of_vocab_rejected",
+            True,
+            {"native_ids": [220, 101961, 374, 151343, 830, 5114, 13, 576], "vocab_size": 151343},
+            False,
+        ),
+        (
+            "empty_native_output",
+            True,
+            {
+                "native_ids": [],
+                "native_text": "",
+                "decoded_native_text": "",
+                "teacher_forced_gaps": [],
+            },
+            False,
+        ),
+        (
+            "exceeds_max_new_tokens",
+            True,
+            {
+                "native_ids": [*_NIGHTLY_NATIVE_IDS, 13],
+                "teacher_forced_gaps": [*_NIGHTLY_GAPS, 0.0],
+            },
+            False,
+        ),
+        ("mismatched_gap_count", True, {"teacher_forced_gaps": _NIGHTLY_GAPS[:-1]}, False),
+        (
+            "nan_gap_rejected",
+            True,
+            {"teacher_forced_gaps": [0.0, 0.0, 0.0, math.nan, 0.0, 0.0, 0.0, 0.0]},
+            False,
+        ),
+        (
+            "inf_gap_rejected",
+            True,
+            {"teacher_forced_gaps": [0.0, 0.0, 0.0, math.inf, 0.0, 0.0, 0.0, 0.0]},
+            False,
+        ),
+        (
+            "negative_gap_rejected",
+            True,
+            {"teacher_forced_gaps": [0.0, 0.0, 0.0, -0.125, 0.0, 0.0, 0.0, 0.0]},
+            False,
+        ),
     ],
 )
 def test_compare_greedy_continuation_contract(
-    name: str, overrides: dict[str, object], expected_passed: bool
+    name: str, allow_near_tie: bool, overrides: dict[str, object], expected_passed: bool
 ) -> None:
     kwargs: dict[str, object] = {
         "native_ids": list(_NIGHTLY_NATIVE_IDS),
         "native_text": _NIGHTLY_NATIVE_TEXT,
         "decoded_native_text": _NIGHTLY_NATIVE_TEXT,
         "reference_ids": list(_NIGHTLY_REFERENCE_IDS),
+        "reference_text": _NIGHTLY_REFERENCE_TEXT,
         "teacher_forced_gaps": list(_NIGHTLY_GAPS),
         "max_new_tokens": 8,
         "eos_token_ids": set(_EOS_IDS),
+        "allow_near_tie": allow_near_tie,
     }
     kwargs.update(overrides)
     passed, checks, message = test_e2e._compare_greedy_continuation(**kwargs)
     assert passed is expected_passed, f"{name}: {message}"
     assert checks
     assert passed == all(bool(check["passed"]) for check in checks)
+
+
+def test_compare_greedy_continuation_defaults_to_exact_parity() -> None:
+    passed, _checks, message = test_e2e._compare_greedy_continuation(
+        native_ids=list(_NIGHTLY_NATIVE_IDS),
+        native_text=_NIGHTLY_NATIVE_TEXT,
+        decoded_native_text=_NIGHTLY_NATIVE_TEXT,
+        reference_ids=list(_NIGHTLY_REFERENCE_IDS),
+        reference_text=_NIGHTLY_REFERENCE_TEXT,
+        teacher_forced_gaps=list(_NIGHTLY_GAPS),
+        max_new_tokens=8,
+        eos_token_ids=set(_EOS_IDS),
+    )
+    assert not passed
+    assert "native token IDs" in message
 
 
 def test_teacher_forced_gaps_tracks_kv_steps_and_rejects_invalid_inputs() -> None:
@@ -449,3 +615,45 @@ def test_run_reference_in_budget_excludes_padded_logits_and_separates_eos_config
 def test_glm4_e2e_is_marked_e2e() -> None:
     marks = {mark.name for mark in getattr(test_e2e.test_glm4_e2e, "pytestmark", [])}
     assert "e2e" in marks
+
+
+def test_case_selection_accepts_foreign_e2e_and_ignores_non_e2e_units() -> None:
+    items = [
+        SimpleNamespace(
+            originalname="test_glm4_e2e",
+            path=Path("families/glm4/tests/test_e2e.py"),
+            callspec=SimpleNamespace(params={"case_name": _ENGLISH_CASE}),
+        ),
+        SimpleNamespace(
+            originalname="test_native_entity_tokenization",
+            path=Path("families/luke/tests/test_e2e.py"),
+            callspec=SimpleNamespace(params={"case_name": "luke-case"}),
+        ),
+        SimpleNamespace(
+            originalname="test_non_e2e_helper",
+            path=Path("families/glm4/tests/test_e2e_oracle.py"),
+            callspec=SimpleNamespace(params={"case_name": "unit-only-case"}),
+        ),
+    ]
+    options = {
+        "--e2e-model": [],
+        "--e2e-testcase": [f"luke-case,{_ENGLISH_CASE}"],
+        "--e2e-models-file": None,
+    }
+    request = SimpleNamespace(
+        config=SimpleNamespace(getoption=options.__getitem__),
+        session=SimpleNamespace(items=items),
+    )
+    test_e2e._require_selected(_ENGLISH_CASE, request)
+
+    unit_options = {
+        "--e2e-model": [],
+        "--e2e-testcase": ["unit-only-case"],
+        "--e2e-models-file": None,
+    }
+    unit_request = SimpleNamespace(
+        config=SimpleNamespace(getoption=unit_options.__getitem__),
+        session=SimpleNamespace(items=items),
+    )
+    with pytest.raises(pytest.fail.Exception, match="No collected E2E testcase"):
+        test_e2e._require_selected(_ENGLISH_CASE, unit_request)

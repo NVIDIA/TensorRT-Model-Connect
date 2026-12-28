@@ -39,6 +39,11 @@ def _name_set(values: list[str]) -> set[str]:
 
 
 def _is_e2e_item(item: object) -> bool:
+    path = getattr(item, "path", None)
+    if path is None:
+        path = getattr(item, "fspath", None)
+    if path is not None:
+        return Path(str(path)).name == "test_e2e.py"
     name = getattr(item, "originalname", None)
     if not isinstance(name, str):
         raw_name = getattr(item, "name", None)
@@ -201,7 +206,7 @@ def _compare_greedy_continuation(
     eos_token_ids: set[int],
     reference_eos_token_ids: set[int] | None = None,
     vocab_size: int | None = None,
-    allow_near_tie: bool = True,
+    allow_near_tie: bool = False,
     tolerance: float = _NEAR_TIE_LOGIT_TOLERANCE,
 ) -> tuple[bool, list[dict[str, object]], str]:
     ref_eos = eos_token_ids if reference_eos_token_ids is None else reference_eos_token_ids
@@ -230,7 +235,7 @@ def _compare_greedy_continuation(
     )
     text_ok = native_text == decoded_native_text
     exact_ids_ok = native_ids == reference_ids
-    exact_text_ok = True if reference_text is None else native_text == reference_text
+    exact_text_ok = isinstance(reference_text, str) and native_text == reference_text
     checks: list[dict[str, object]] = []
     if not allow_near_tie:
         checks.extend(
@@ -458,11 +463,13 @@ def test_glm4_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: Path
         )
     with evidence_stage("compare"):
         allow_near_tie = case_name in _NEAR_TIE_CASES
+        rounded_gaps = [round(float(gap), 6) for gap in teacher_forced_gaps]
         record_evidence(
             "thresholds",
             {
                 "allow_near_tie": allow_near_tie,
-                "near_tie_logit_tolerance": _NEAR_TIE_LOGIT_TOLERANCE if allow_near_tie else 0.0,
+                "exact_parity_required": not allow_near_tie,
+                "near_tie_logit_tolerance": _NEAR_TIE_LOGIT_TOLERANCE,
             },
         )
         native_file = tmp_path / "native.json"
@@ -500,10 +507,12 @@ def test_glm4_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: Path
                 "scope": "independent_reference",
                 "enforced": True,
                 "native": native_file,
-                "reference": decoded_native_file if allow_near_tie else free_running_reference_file,
+                "reference": free_running_reference_file,
+                "decoded_native": decoded_native_file,
                 "free_running_reference": free_running_reference_file,
                 "native_token_ids": native_ids,
                 "reference_token_ids": reference_ids,
+                "teacher_forced_gaps": rounded_gaps,
                 "checks": checks,
             },
         )
