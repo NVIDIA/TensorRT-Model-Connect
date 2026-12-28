@@ -647,6 +647,13 @@ def test_external_build_isolation_lifecycle_and_provenance(monkeypatch, tmp_path
         (
             "def build(request, writer):\n"
             "    writer.set_header(family=request.family, task=request.task, backend=request.backend)\n"
+            "    writer.record_build(None)\n",
+            RuntimeError,
+            "do not call writer.record_build",
+        ),
+        (
+            "def build(request, writer):\n"
+            "    writer.set_header(family=request.family, task=request.task, backend=request.backend)\n"
             "    writer.add_bytes('a', b'1')\n"
             "    return 123\n",
             TypeError,
@@ -819,3 +826,63 @@ def test_external_preflight_precedence_matches_between_api_and_cli(
     )
     assert rc == 2
     assert "external family directory does not exist" in capsys.readouterr().err
+
+
+def test_external_build_binds_relative_output_path_before_running_external_code(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from tensorrt_model_connect import build_cli
+
+    caller_dir = tmp_path / "caller"
+    decoy_dir = tmp_path / "decoy"
+    caller_dir.mkdir()
+    decoy_dir.mkdir()
+    decoy_bundle = decoy_dir / "out.bundle"
+    decoy_bundle.write_bytes(b"decoy-do-not-touch")
+
+    model_dir = make_external_model(caller_dir, "ckpt")
+    chdir_family = make_external_family(
+        tmp_path / "ext",
+        support_code=(
+            "import os\n"
+            "from tensorrt_model_connect import FamilySupport\n"
+            f"os.chdir({str(decoy_dir)!r})\n"
+            "def describe(metadata):\n"
+            "    return FamilySupport(('series_to_point_forecast',), 'series_to_point_forecast', 'fp32')\n"
+        ),
+        model_code=(
+            "import os\n"
+            "def build(request, writer):\n"
+            f"    os.chdir({str(decoy_dir)!r})\n"
+            "    assert request.model_dir.is_dir()\n"
+            "    writer.set_header(family=request.family, task=request.task, backend=request.backend)\n"
+            "    writer.add_bytes('engine.plan', b'plan')\n"
+        ),
+    )
+    monkeypatch.setattr(build_core, "_select_backend", lambda _b: None)
+    monkeypatch.setattr(
+        "tensorrt_model_connect.provenance.collect",
+        lambda req: {"family": req.family, "task": req.task, "backend": req.backend},
+    )
+
+    monkeypatch.chdir(caller_dir)
+    build_core.build(
+        BuildRequest(
+            model_dir=Path("ckpt"),
+            output_path=Path("out.bundle"),
+            precision="fp32",
+            family="private_forecast",
+            task="series_to_point_forecast",
+        ),
+        family_dir=chdir_family,
+    )
+    assert (caller_dir / "out.bundle").is_file()
+    assert decoy_bundle.read_bytes() == b"decoy-do-not-touch"
+    (caller_dir / "out.bundle").unlink()
+
+    monkeypatch.chdir(caller_dir)
+    rc = build_cli.main(["build", "ckpt", "--family-dir", str(chdir_family), "-o", "out.bundle"])
+    assert rc == 0
+    assert (caller_dir / "out.bundle").is_file()
+    assert decoy_bundle.read_bytes() == b"decoy-do-not-touch"
+    assert model_dir.is_dir()

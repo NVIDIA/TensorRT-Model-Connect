@@ -44,7 +44,7 @@ class BundleWriter:
     """Stage named sections and atomically publish one bundle."""
 
     def __init__(self, destination: str | Path) -> None:
-        self._destination = Path(destination)
+        self._destination = Path(os.path.abspath(destination))
         if not self._destination.parent.is_dir():
             raise FileNotFoundError(
                 f"bundle output directory does not exist: {self._destination.parent}"
@@ -101,6 +101,10 @@ class BundleWriter:
         """
 
         self._ensure_writable()
+        if self._expected_header is not None:
+            raise RuntimeError(
+                "bundle provenance is managed by build(); do not call writer.record_build()"
+            )
         self._build_request = request
 
     def _expect_header(self, *, family: str, task: str, backend: str) -> None:

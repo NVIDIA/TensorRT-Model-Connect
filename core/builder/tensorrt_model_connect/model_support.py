@@ -206,7 +206,7 @@ def resolve_local_model(model: str | Path) -> Path:
     """Resolve an existing local model directory without consulting Hugging Face Hub."""
     local = Path(model)
     if local.is_dir():
-        return local
+        return Path(os.path.abspath(local))
     if local.exists():
         raise ValueError(f"model path is not a directory: {local}")
     raise ValueError(f"local model directory does not exist: {local}")

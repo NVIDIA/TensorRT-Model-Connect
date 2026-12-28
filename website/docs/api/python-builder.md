@@ -93,12 +93,16 @@ build(
 
 External builds enforce these invariants:
 
-- `request.model_dir` must be an existing local directory; Hugging Face Hub is
-  never imported or contacted.
+- `request.model_dir` must be an existing local directory; the builder skips
+  Hugging Face Hub resolution (selected external modules still execute
+  in-process, so callers own code trust and network isolation).
 - The family ID is `Path(family_dir).resolve().name`, must match
   `[a-z][a-z0-9_]*`, must contain `support.py` and `model.py`, must not overlap
   `model_dir`, and must not collide with any built-in family.
-- Core owns bundle publication: the managed `BundleWriter` verifies that the
-  `(family, task, backend)` header matches `BuildRequest`, rejects premature
-  `writer.finish()` calls, requires `model.build()` to return `None`, and aborts
-  atomically on failure without overwriting an existing destination bundle.
+- Core owns bundle publication and provenance: relative `output_path` values are
+  bound to the caller's working directory before external code runs, and the
+  managed `BundleWriter` verifies that the `(family, task, backend)` header
+  matches `BuildRequest`, rejects premature `writer.finish()` or
+  `writer.record_build()` calls, requires `model.build()` to return `None`, and
+  aborts atomically on failure without overwriting an existing destination
+  bundle.

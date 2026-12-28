@@ -17,6 +17,7 @@ from tensorrt_model_connect.model_support import (
     FamilySupport,
     ModelMetadata,
     Variant,
+    _family_directories,
     family_support,
     load_model_metadata,
     resolve_external_family_request,
@@ -475,9 +476,10 @@ def test_resolve_external_family_request_symlink_builtin_conflict_and_errors(
 ) -> None:
     model_dir = make_external_model(tmp_path)
     sentinel = tmp_path / "ran.txt"
+    builtin_family = _family_directories()[0].name
     conflict = make_external_family(
         tmp_path,
-        family_name="gpt2",
+        family_name=builtin_family,
         support_code=f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('ran')\n",
     )
     with pytest.raises(FamilyResolutionError, match="conflicts with a built-in family"):

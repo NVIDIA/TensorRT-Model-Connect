@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -166,6 +167,7 @@ def _invoke_build(
 
 
 def _run_external_build(args: argparse.Namespace, family_dir: Path) -> int:
+    args.output = Path(os.path.abspath(args.output))
     try:
         if args.family is not None:
             raise ValueError("--family-dir cannot be combined with --family")

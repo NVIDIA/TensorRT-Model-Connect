@@ -42,13 +42,15 @@ is required.
   claim it (or uses `--family NAME`), then imports only the selected family's
   `model.py` and calls `build(request, writer)` once. Family resolution errors
   print `trtmc: error: ...` to stderr and exit with status `2`.
-- **External BYOM dispatch (`--family-dir PATH`)**: Strictly local — `MODEL`
-  must be an existing local directory and `huggingface_hub` is never imported
-  or contacted. `--family-dir` is mutually exclusive with `--family` and
-  `--revision`. Preflight errors (invalid paths, built-in name collisions,
-  overlapping directories, malformed metadata, or unsupported model/task
-  including `--task ""`) print `trtmc: error: ...` to stderr and exit with
-  status `2`. Failures inside external `model.py` abort without overwriting
+- **External BYOM dispatch (`--family-dir PATH`)**: Local checkpoint resolution
+  only — `MODEL` must be an existing local directory and the builder itself
+  never imports or contacts `huggingface_hub`. Selected external Python modules
+  execute in-process, so callers remain responsible for trusting that code and
+  enforcing process or network isolation. `--family-dir` is mutually exclusive
+  with `--family` and `--revision`. Preflight errors (invalid paths, built-in
+  name collisions, overlapping directories, malformed metadata, or unsupported
+  model/task including `--task ""`) print `trtmc: error: ...` to stderr and exit
+  with status `2`. Failures inside external `model.py` abort without overwriting
   `--output`.
 
 ### Build options

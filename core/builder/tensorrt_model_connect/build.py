@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Iterator
@@ -312,8 +312,13 @@ def build(request: BuildRequest, *, family_dir: str | Path | None = None) -> Non
     """Run one family builder and publish its bundle on success."""
 
     if family_dir is not None:
-        _, resolved = resolve_external_family_request(family_dir, request.model_dir)
-        _build_resolved_external(request, resolved)
+        bound_request = replace(
+            request,
+            model_dir=Path(os.path.abspath(request.model_dir)),
+            output_path=Path(os.path.abspath(request.output_path)),
+        )
+        _, resolved = resolve_external_family_request(family_dir, bound_request.model_dir)
+        _build_resolved_external(bound_request, resolved)
         return
 
     family = _resolve_family(request)
