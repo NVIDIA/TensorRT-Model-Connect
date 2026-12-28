@@ -155,11 +155,8 @@ trtmc_status TRTMC_CALL byok_load(const trtmc_byok_options_v1* options,
     return guarded(error, [&] {
         require(options != nullptr && options->struct_size >= sizeof(*options),
                 "BYOK options are null or smaller than v1");
-        auto root = path_string(options->runtime_root);
-        if (root.empty())
-            root = default_runtime_root();
-        preload_byok_kernel(root, path_string(options->library), path_string(options->function),
-                            path_string(options->kernel_name));
+        preload_byok_kernel(path_string(options->runtime_root), path_string(options->library),
+                            path_string(options->function), path_string(options->kernel_name));
     });
 }
 
