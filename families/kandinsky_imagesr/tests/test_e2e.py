@@ -33,9 +33,6 @@ _BUILD_ENV_KEYS = (
     "CUDA_VISIBLE_DEVICES",
     "LIBNVVM_DISABLE_CONCURRENT_API",
     "PYTHONNOUSERSITE",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
     "HF_HOME",
     "HF_HUB_CACHE",
     "HUGGINGFACE_HUB_CACHE",
@@ -247,7 +244,10 @@ def _isolated_cache_env(base_env: dict[str, str], tmp_path: Path) -> dict[str, s
     env["TORCHINDUCTOR_CACHE_DIR"] = str(cache_root / "inductor")
     env["TRITON_CACHE_DIR"] = str(cache_root / "triton")
     env["CUDA_CACHE_PATH"] = str(cache_root / "cuda")
-    env["TMPDIR"] = str(cache_root / "tmp")
+    tmp_dir = str(cache_root / "tmp")
+    env["TMPDIR"] = tmp_dir
+    env["TEMP"] = tmp_dir
+    env["TMP"] = tmp_dir
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 

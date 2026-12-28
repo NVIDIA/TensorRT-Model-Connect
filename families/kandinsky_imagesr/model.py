@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import gc
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -181,12 +182,21 @@ def build(request: Any, writer: Any) -> None:
 
     def emit_plan(section_name: str, store: SafetensorsStore, populate_fn, quantized=None) -> None:
         nonlocal total_bytes
+        t0 = time.monotonic()
         graph = Graph(store, logger, workspace_bytes=4 << 30, opt_level=3, quantized=quantized)
         populate_fn(graph)
+        t_pop = time.monotonic()
         with writer.open_section(section_name) as stream:
             bounded = _BoundedSectionStream(stream, section_name, total_bytes)
             plan_bytes = graph.save(bounded)
+        t_save = time.monotonic()
         total_bytes = _account_section_bytes(section_name, plan_bytes, total_bytes)
+        print(
+            f"[kandinsky_imagesr] built {section_name}: "
+            f"populate={t_pop - t0:.1f}s build+write={t_save - t_pop:.1f}s "
+            f"size={plan_bytes / (1 << 20):.1f}MiB",
+            flush=True,
+        )
         del graph
         gc.collect()
 
