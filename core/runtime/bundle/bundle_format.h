@@ -78,23 +78,34 @@ struct SectionNameIndex {
         noexcept(noexcept(hash(name))) {
         if (sections.empty())
             return nullptr;
-        if (use_binary_search) {
-            if (sorted_order.empty()) {
-                const auto it = std::lower_bound(
-                    sections.begin(), sections.end(), name,
-                    [](const BundleSectionInfo& section, std::string_view key) noexcept {
-                        return std::string_view(section.name) < key;
-                    });
-                return (it != sections.end() && it->name == name) ? &(*it) : nullptr;
-            }
-            const auto it =
-                std::lower_bound(sorted_order.begin(), sorted_order.end(), name,
-                                 [&sections](std::size_t idx, std::string_view key) noexcept {
-                                     return std::string_view(sections[idx].name) < key;
-                                 });
-            return (it != sorted_order.end() && sections[*it].name == name) ? &sections[*it]
-                                                                            : nullptr;
+        if (use_binary_search)
+            return find_binary_search(sections, name);
+        return find_hash(sections, name, hash);
+    }
+
+  private:
+    const BundleSectionInfo* find_binary_search(const std::vector<BundleSectionInfo>& sections,
+                                                std::string_view name) const noexcept {
+        if (sorted_order.empty()) {
+            const auto it = std::lower_bound(
+                sections.begin(), sections.end(), name,
+                [](const BundleSectionInfo& section, std::string_view key) noexcept {
+                    return std::string_view(section.name) < key;
+                });
+            return (it != sections.end() && it->name == name) ? &(*it) : nullptr;
         }
+        const auto it =
+            std::lower_bound(sorted_order.begin(), sorted_order.end(), name,
+                             [&sections](std::size_t idx, std::string_view key) noexcept {
+                                 return std::string_view(sections[idx].name) < key;
+                             });
+        return (it != sorted_order.end() && sections[*it].name == name) ? &sections[*it] : nullptr;
+    }
+
+    template <typename Hash>
+    const BundleSectionInfo* find_hash(const std::vector<BundleSectionInfo>& sections,
+                                       std::string_view name, Hash hash) const
+        noexcept(noexcept(hash(name))) {
         if (slots.empty() || max_probe_len == 0)
             return nullptr;
         const std::size_t mask = slots.size() - 1;
@@ -110,66 +121,77 @@ struct SectionNameIndex {
     }
 };
 
+inline void enable_section_index_binary_search(SectionNameIndex& index,
+                                               const std::vector<BundleSectionInfo>& sections) {
+    index.slots.clear();
+    index.max_probe_len = 0;
+    index.use_binary_search = true;
+    const bool sorted =
+        std::is_sorted(sections.begin(), sections.end(),
+                       [](const BundleSectionInfo& a, const BundleSectionInfo& b) noexcept {
+                           return a.name < b.name;
+                       });
+    if (sorted)
+        return;
+    index.sorted_order.resize(sections.size());
+    for (std::size_t i = 0; i < sections.size(); ++i)
+        index.sorted_order[i] = i;
+    std::sort(index.sorted_order.begin(), index.sorted_order.end(),
+              [&sections](std::size_t lhs, std::size_t rhs) noexcept {
+                  return sections[lhs].name < sections[rhs].name;
+              });
+}
+
+inline std::size_t section_index_capacity(std::size_t section_count) noexcept {
+    constexpr std::size_t kMaxPowerOfTwo = std::size_t{1}
+                                           << (std::numeric_limits<std::size_t>::digits - 1);
+    if (section_count > kMaxPowerOfTwo / 2)
+        return 0;
+    std::size_t capacity = 16;
+    const std::size_t target_capacity = section_count * 2;
+    while (capacity < target_capacity)
+        capacity <<= 1U;
+    return capacity;
+}
+
+inline bool insert_section_index_slot(SectionNameIndex& index, std::size_t section_idx,
+                                      std::size_t start_pos, std::size_t mask,
+                                      std::size_t probe_budget) noexcept {
+    std::size_t pos = start_pos;
+    for (std::size_t probe_len = 1; probe_len <= kMaxSectionIndexProbeLength; ++probe_len) {
+        if (index.build_probes == probe_budget)
+            return false;
+        ++index.build_probes;
+        if (index.slots[pos] == kEmptySectionSlot) {
+            index.slots[pos] = section_idx;
+            if (probe_len > index.max_probe_len)
+                index.max_probe_len = probe_len;
+            return true;
+        }
+        pos = (pos + 1) & mask;
+    }
+    return false;
+}
+
 template <typename Hash = SectionNameHash>
 SectionNameIndex build_section_name_index(const std::vector<BundleSectionInfo>& sections,
                                           Hash hash = Hash{}) {
     SectionNameIndex index;
     if (sections.empty())
         return index;
-
-    auto enable_binary_search = [&] {
-        index.slots.clear();
-        index.max_probe_len = 0;
-        index.use_binary_search = true;
-        const bool sorted =
-            std::is_sorted(sections.begin(), sections.end(),
-                           [](const BundleSectionInfo& a, const BundleSectionInfo& b) noexcept {
-                               return a.name < b.name;
-                           });
-        if (!sorted) {
-            index.sorted_order.resize(sections.size());
-            for (std::size_t i = 0; i < sections.size(); ++i)
-                index.sorted_order[i] = i;
-            std::sort(index.sorted_order.begin(), index.sorted_order.end(),
-                      [&sections](std::size_t lhs, std::size_t rhs) noexcept {
-                          return sections[lhs].name < sections[rhs].name;
-                      });
-        }
-    };
-
-    constexpr std::size_t kMaxPowerOfTwo = std::size_t{1}
-                                           << (std::numeric_limits<std::size_t>::digits - 1);
-    if (sections.size() > kMaxPowerOfTwo / 2) {
-        enable_binary_search();
+    const std::size_t capacity = section_index_capacity(sections.size());
+    if (capacity == 0) {
+        enable_section_index_binary_search(index, sections);
         return index;
     }
-
-    std::size_t capacity = 16;
-    const std::size_t target_capacity = sections.size() * 2;
-    while (capacity < target_capacity)
-        capacity <<= 1U;
-
     index.slots.assign(capacity, kEmptySectionSlot);
     const std::size_t mask = capacity - 1;
     const std::size_t probe_budget = max_section_index_build_probes(sections.size());
-
     for (std::size_t i = 0; i < sections.size(); ++i) {
-        std::size_t pos = hash(sections[i].name) & mask;
-        std::size_t probe_len = 0;
-        while (true) {
-            if (probe_len == kMaxSectionIndexProbeLength || index.build_probes == probe_budget) {
-                enable_binary_search();
-                return index;
-            }
-            ++probe_len;
-            ++index.build_probes;
-            if (index.slots[pos] == kEmptySectionSlot) {
-                index.slots[pos] = i;
-                if (probe_len > index.max_probe_len)
-                    index.max_probe_len = probe_len;
-                break;
-            }
-            pos = (pos + 1) & mask;
+        if (!insert_section_index_slot(index, i, hash(sections[i].name) & mask, mask,
+                                       probe_budget)) {
+            enable_section_index_binary_search(index, sections);
+            return index;
         }
     }
     return index;

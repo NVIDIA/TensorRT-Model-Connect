@@ -261,9 +261,9 @@ void test_section_handle_concurrent_reads(const std::filesystem::path& directory
           "section handles support concurrent positional reads");
 }
 
-void test_section_index_collision_cluster(const std::filesystem::path& directory) {
-    // 1. All 512 section names collide in bucket 0: build work must stay within the
-    //    checkable probe budget (far below N*(N-1)/2) and fall back to O(log N) lookup.
+void test_section_index_full_collision_fallback() {
+    // All 512 section names collide in bucket 0: build work must stay within the
+    // checkable probe budget (far below N*(N-1)/2) and fall back to O(log N) lookup.
     constexpr std::size_t kCluster = 512;
     std::vector<trtmc::BundleSectionInfo> sorted_sections;
     sorted_sections.reserve(kCluster);
@@ -302,9 +302,11 @@ void test_section_index_collision_cluster(const std::filesystem::path& directory
     }
     check(unsorted_idx.find(unsorted_sections, "missing", constant_hash) == nullptr,
           "unsorted fallback returns null for missing section");
+}
 
-    // 2. Moderate collision cluster (11 colliding keys out of 64) stays in hash table
-    //    within the probe bound and resolves both hits and misses accurately.
+void test_section_index_moderate_collisions() {
+    // Moderate collision cluster (11 colliding keys out of 64) stays in hash table
+    // within the probe bound and resolves both hits and misses accurately.
     std::vector<trtmc::BundleSectionInfo> moderate_sections;
     moderate_sections.reserve(64);
     for (std::size_t i = 0; i < 64; ++i)
@@ -327,9 +329,11 @@ void test_section_index_collision_cluster(const std::filesystem::path& directory
     }
     check(moderate_idx.find(moderate_sections, "m_1999", partial_collision_hash) == nullptr,
           "moderate collision hash returns null for colliding missing key");
+}
 
-    // 3. End-to-end BundleReader test with 128 real section names that collide in
-    //    bucket 0 under the production section_name_hash (capacity=256, mask=0xFF).
+void test_bundle_reader_real_hash_collision_cluster(const std::filesystem::path& directory) {
+    // End-to-end BundleReader test with 128 real section names that collide in
+    // bucket 0 under the production section_name_hash (capacity=256, mask=0xFF).
     constexpr std::size_t kRealCollisions = 128;
     constexpr std::size_t kRealMask = 255;
     std::vector<std::string> colliding_names;
@@ -457,7 +461,9 @@ int main() {
     test_indexed_lookup_and_section_bounds(directory);
     test_section_handle_replacement_and_truncation(directory);
     test_section_handle_concurrent_reads(directory);
-    test_section_index_collision_cluster(directory);
+    test_section_index_full_collision_fallback();
+    test_section_index_moderate_collisions();
+    test_bundle_reader_real_hash_collision_cluster(directory);
     std::filesystem::remove_all(directory);
     std::cerr << (failures == 0 ? "ALL PASSED\n" : "SOME FAILED\n");
     return failures;
