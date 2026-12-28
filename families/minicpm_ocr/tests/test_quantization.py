@@ -372,7 +372,30 @@ def test_tiny_fp8_decoder_has_fp8_weights_and_tracks_fp16(monkeypatch):
             .lower()
         )
         assert ("fp8" in info or "e4m3" in info) == (label == "fp8"), label
-        logits[label] = buffers["logits"].reshape(-1).float()
-    assert torch.isfinite(logits["fp8"]).all()
-    cosine = torch.nn.functional.cosine_similarity(logits["fp8"], logits["fp16"], dim=0)
-    assert cosine > 0.98, float(cosine)
+        step1_logits = buffers["logits"].reshape(-1).float().clone()
+        for state_name in ("present_conv_0", "present_ssm_0", "present_k_0", "present_v_0"):
+            assert torch.isfinite(buffers[state_name]).all(), (label, state_name)
+
+        # Feed step-1 recurrent and KV outputs into a second decode step to verify
+        # finite state propagation across consecutive tokens.
+        buffers["conv_state_0"].copy_(buffers["present_conv_0"])
+        buffers["ssm_state_0"].copy_(buffers["present_ssm_0"])
+        buffers["cache_k_0"][0].copy_(buffers["present_k_0"][0])
+        buffers["cache_v_0"][0].copy_(buffers["present_v_0"][0])
+        buffers["token_id"].fill_(11)
+        buffers["position_id"].fill_(1)
+        buffers["attention_mask"].fill_(-1.0e4)
+        buffers["attention_mask"][:, 0] = 0.0
+        buffers["attention_mask"][:, -1] = 0.0
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        step2_logits = buffers["logits"].reshape(-1).float().clone()
+        for state_name in ("present_conv_0", "present_ssm_0", "present_k_0", "present_v_0"):
+            assert torch.isfinite(buffers[state_name]).all(), (label, "step2", state_name)
+        logits[label] = (step1_logits, step2_logits)
+    for step_idx in (0, 1):
+        assert torch.isfinite(logits["fp8"][step_idx]).all(), step_idx
+        cosine = torch.nn.functional.cosine_similarity(
+            logits["fp8"][step_idx], logits["fp16"][step_idx], dim=0
+        )
+        assert cosine > 0.98, (step_idx, float(cosine))
