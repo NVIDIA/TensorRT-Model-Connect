@@ -12,11 +12,12 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .build import BuildRequest, _load_family, build
+from .build import BuildRequest, _build_resolved_external, _load_family, build
 from .model_support import (
     AmbiguousFamilyError,
     FamilyResolutionError,
     load_model_metadata,
+    resolve_external_family_request,
     resolve_family,
     resolve_model,
 )
@@ -30,6 +31,11 @@ def _parser(prepare_family: object | None = None) -> argparse.ArgumentParser:
     build_parser.add_argument("-o", "--output", type=Path, required=True)
     build_parser.add_argument(
         "--family", help="Select one compatible family instead of automatic resolution"
+    )
+    build_parser.add_argument(
+        "--family-dir",
+        type=Path,
+        help="Load one explicit out-of-tree family directory (strictly local, mutually exclusive with --family and --revision)",
     )
     build_parser.add_argument("--task", help="Override the family-owned default task")
     build_parser.add_argument("--revision", help="Hugging Face model revision")
@@ -79,6 +85,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         preliminary = base_parser.parse_args(arguments)
     else:
         preliminary, _ = base_parser.parse_known_args(arguments)
+    family_dir = getattr(preliminary, "family_dir", None)
+    if family_dir is not None:
+        return _run_external_build(preliminary, family_dir)
     model_dir = _resolve_model(preliminary.model, preliminary.revision)
     metadata = load_model_metadata(model_dir)
     try:
@@ -115,31 +124,72 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"family {family!r} does not support task {task!r}; "
             f"choose one of: {', '.join(support.tasks)}"
         )
+    return _invoke_build(args, model_dir=model_dir, family=family, support=support, task=task)
+
+
+def _invoke_build(
+    args: argparse.Namespace,
+    *,
+    model_dir: Path,
+    family: str,
+    support: object,
+    task: str,
+    resolved: object | None = None,
+) -> int:
     from .device_memory import use_full_size_memory_pool
 
     use_full_size_memory_pool()
-    build(
-        BuildRequest(
-            model_dir=model_dir,
-            output_path=args.output,
-            precision=args.precision or support.default_precision,
-            backend=args.backend,
-            family=family,
-            task=task,
-            max_sequence_length=args.max_sequence_length,
-            image_height=args.image_height,
-            image_width=args.image_width,
-            video_num_frames=args.video_num_frames,
-            max_batch_size=args.max_batch_size,
-            tensor_parallel_size=args.tensor_parallel_size,
-            context_parallel_size=args.context_parallel_size,
-            quantization=args.quantization,
-            fp32_layers=tuple(args.fp32_layer),
-            dynamic_kv_cache=args.dynamic_kv_cache,
-            verbose=args.verbose,
-        )
+    request = BuildRequest(
+        model_dir=model_dir,
+        output_path=args.output,
+        precision=args.precision or support.default_precision,
+        backend=args.backend,
+        family=family,
+        task=task,
+        max_sequence_length=args.max_sequence_length,
+        image_height=args.image_height,
+        image_width=args.image_width,
+        video_num_frames=args.video_num_frames,
+        max_batch_size=args.max_batch_size,
+        tensor_parallel_size=args.tensor_parallel_size,
+        context_parallel_size=args.context_parallel_size,
+        quantization=args.quantization,
+        fp32_layers=tuple(args.fp32_layer),
+        dynamic_kv_cache=args.dynamic_kv_cache,
+        verbose=args.verbose,
     )
+    if resolved is not None:
+        _build_resolved_external(request, resolved)
+    else:
+        build(request)
     return 0
+
+
+def _run_external_build(args: argparse.Namespace, family_dir: Path) -> int:
+    try:
+        if args.family is not None:
+            raise ValueError("--family-dir cannot be combined with --family")
+        if args.revision is not None:
+            raise ValueError("--family-dir cannot be combined with --revision")
+        model_dir, resolved = resolve_external_family_request(family_dir, args.model)
+        task = resolved.support.default_task if args.task is None else args.task
+        if task not in resolved.support.tasks:
+            raise ValueError(
+                f"external family {resolved.family_id!r} does not support task {task!r}; "
+                f"choose one of: {', '.join(resolved.support.tasks)}"
+            )
+    except ValueError as error:
+        print(f"trtmc: error: {error}", file=sys.stderr)
+        return 2
+
+    return _invoke_build(
+        args,
+        model_dir=model_dir,
+        family=resolved.family_id,
+        support=resolved.support,
+        task=task,
+        resolved=resolved,
+    )
 
 
 def _resolve_model(model: str, revision: str | None) -> Path:

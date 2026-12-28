@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -16,6 +17,8 @@ from tensorrt_model_connect.model_support import (
     FamilyResolutionError,
     FamilySupport,
 )
+
+from . import block_huggingface_hub, make_external_family, make_external_model
 
 
 def test_build_command_forwards_only_direct_inputs(monkeypatch, tmp_path: Path) -> None:
@@ -625,3 +628,186 @@ def test_prepare_structure_requires_a_callable_family_hook(
             "-o", str(output),
         ])
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("extra_flag", "expected_error"),
+    [
+        (["--family", "private_forecast"], "cannot be combined with --family"),
+        (["--revision", "main"], "cannot be combined with --revision"),
+    ],
+)
+def test_build_cli_family_dir_mutex_exits_2_before_importing_external_code(
+    monkeypatch, tmp_path: Path, capsys, extra_flag: list[str], expected_error: str
+) -> None:
+    model_dir = make_external_model(tmp_path)
+    sentinel = tmp_path / "external_ran.txt"
+    sentinel_code = f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('ran')\n"
+    family_dir = make_external_family(
+        tmp_path / "ext", support_code=sentinel_code, model_code=sentinel_code
+    )
+    monkeypatch.setattr(
+        build_cli,
+        "_resolve_model",
+        lambda *_a, **_k: pytest.fail("_resolve_model must not be called for --family-dir mutex"),
+    )
+
+    rc = build_cli.main(
+        ["build", str(model_dir), "--family-dir", str(family_dir), *extra_flag, "-o", str(tmp_path / "out.bundle")]
+    )
+    assert rc == 2
+    assert expected_error in capsys.readouterr().err
+    assert not sentinel.exists()
+
+
+@pytest.mark.parametrize(
+    ("config_text", "extra_args", "expected_error"),
+    [
+        (None, [], "empty"),
+        ('{"model_type":"other"}', [], "does not support model"),
+        ('{"model_type":"my_private"}', ["--task", "text_generation"], "does not support task"),
+        ('{"model_type":"my_private"}', ["--task", ""], "does not support task ''"),
+        ("{bad json", [], "config.json"),
+        ("[1, 2, 3]", [], "JSON object"),
+    ],
+)
+def test_build_cli_family_dir_preflight_errors_return_exit_2(
+    tmp_path: Path,
+    capsys,
+    config_text: str | None,
+    extra_args: list[str],
+    expected_error: str,
+) -> None:
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    if config_text is not None:
+        (model_dir / "config.json").write_text(config_text, encoding="utf-8")
+    family_dir = make_external_family(tmp_path / "ext")
+    rc = build_cli.main(
+        ["build", str(model_dir), "--family-dir", str(family_dir), *extra_args, "-o", str(tmp_path / "out.bundle")]
+    )
+    assert rc == 2
+    assert expected_error in capsys.readouterr().err
+
+
+def test_build_cli_family_dir_offline_and_oserror_preflight_exit_2(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    sentinel = tmp_path / "external_ran.txt"
+    sentinel_code = f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('ran')\n"
+    family_dir = make_external_family(
+        tmp_path / "ext", support_code=sentinel_code, model_code=sentinel_code
+    )
+    model_dir = make_external_model(tmp_path)
+    with block_huggingface_hub():
+        rc = build_cli.main(
+            ["build", "org/nonexistent-private-model", "--family-dir", str(family_dir), "-o", str(tmp_path / "out.bundle")]
+        )
+        assert rc == 2
+        assert "does not exist" in capsys.readouterr().err
+        assert not sentinel.exists()
+
+        # Oversized path component triggers ENAMETOOLONG (OSError) -> normalized to CLI exit 2.
+        rc = build_cli.main(
+            ["build", str(tmp_path / ("a" * 512)), "--family-dir", str(family_dir), "-o", str(tmp_path / "out.bundle")]
+        )
+        assert rc == 2
+        assert capsys.readouterr().err
+        assert not sentinel.exists()
+
+        # Unreadable model.py triggers PermissionError during preflight -> exit 2 before support runs.
+        orig_open = Path.open
+
+        def deny_model_py(self: Path, *args, **kwargs):
+            if self.name == "model.py":
+                raise PermissionError(f"permission denied: {self}")
+            return orig_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", deny_model_py)
+        rc = build_cli.main(
+            ["build", str(model_dir), "--family-dir", str(family_dir), "-o", str(tmp_path / "out.bundle")]
+        )
+        assert rc == 2
+        assert "permission denied" in capsys.readouterr().err
+        assert not sentinel.exists()
+
+
+def test_build_cli_default_rejects_unknown_external_family(tmp_path: Path, capsys) -> None:
+    ckpt = make_external_model(tmp_path, "synthetic_ckpt", model_type="synthetic_private_model")
+    rc = build_cli.main(["build", str(ckpt), "-o", str(tmp_path / "out.bundle")])
+    assert rc == 2
+    assert "no family supports model" in capsys.readouterr().err
+
+
+def test_build_cli_family_dir_builds_once_without_reexecuting_support(
+    monkeypatch, tmp_path: Path
+) -> None:
+    model_dir = make_external_model(tmp_path)
+    counter = tmp_path / "support_calls.txt"
+    top_level_counter = tmp_path / "support_toplevel.txt"
+    family_dir = make_external_family(
+        tmp_path / "ext",
+        support_code=(
+            f"with open({str(top_level_counter)!r}, 'a', encoding='utf-8') as f: f.write('1\\n')\n"
+            "from tensorrt_model_connect import FamilySupport\n"
+            "TAG = b'external-plan'\n"
+            "def describe(metadata):\n"
+            f"    with open({str(counter)!r}, 'a', encoding='utf-8') as f: f.write('1\\n')\n"
+            "    if metadata.model_type == 'my_private':\n"
+            "        return FamilySupport(('series_to_point_forecast',), 'series_to_point_forecast', 'fp32')\n"
+            "    return None\n"
+        ),
+        model_code=(
+            "from .support import TAG\n"
+            "def build(request, writer):\n"
+            "    writer.set_header(family=request.family, task=request.task, backend=request.backend)\n"
+            "    writer.add_bytes('engine.plan', TAG)\n"
+        ),
+    )
+    output = tmp_path / "private.bundle"
+    monkeypatch.setattr(
+        importlib.import_module("tensorrt_model_connect.build"), "_select_backend", lambda _b: None
+    )
+    monkeypatch.setattr(
+        importlib.import_module("tensorrt_model_connect.device_memory"),
+        "use_full_size_memory_pool",
+        lambda: None,
+    )
+
+    with block_huggingface_hub():
+        rc = build_cli.main(
+            ["build", str(model_dir), "--family-dir", str(family_dir), "-o", str(output)]
+        )
+        assert rc == 0
+        assert output.is_file()
+        assert b"external-plan" in output.read_bytes()
+        assert counter.read_text(encoding="utf-8").splitlines() == ["1"]
+        assert top_level_counter.read_text(encoding="utf-8").splitlines() == ["1"]
+
+
+def test_prepare_structure_rejects_family_dir(monkeypatch, tmp_path: Path, capsys) -> None:
+    model_dir = make_external_model(tmp_path, model_type="example_model")
+    support = FamilySupport(
+        ("molecular_document_to_structure",), "molecular_document_to_structure"
+    )
+    monkeypatch.setattr(build_cli, "resolve_family", lambda _m: ("example_owner", support))
+    monkeypatch.setattr(
+        build_cli,
+        "_load_family",
+        lambda _f: SimpleNamespace(prepare_structure_request=lambda *a, **k: {}),
+    )
+    with pytest.raises(SystemExit) as error:
+        build_cli.main(
+            [
+                "prepare-structure",
+                str(model_dir),
+                "--family-dir",
+                str(tmp_path),
+                "--input",
+                str(tmp_path / "in.yaml"),
+                "-o",
+                str(tmp_path / "out.req"),
+            ]
+        )
+    assert error.value.code == 2
+    assert "unrecognized arguments: --family-dir" in capsys.readouterr().err

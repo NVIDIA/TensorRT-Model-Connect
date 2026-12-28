@@ -13,6 +13,8 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest
 
+from . import block_huggingface_hub, make_external_family, make_external_model
+
 
 build_core = importlib.import_module("tensorrt_model_connect.build")
 
@@ -461,3 +463,359 @@ def test_cuda_toolkit_malformed_compiler_command_preserves_cause(monkeypatch):
     with pytest.raises(RuntimeError, match="Invalid CUDACXX command") as caught:
         build_core._cuda_toolkit_version()
     assert isinstance(caught.value.__cause__, ValueError)
+
+
+def _read_bundle_section_bytes(bundle_path: Path, section_name: str) -> bytes:
+    import json
+    import struct
+
+    data = bundle_path.read_bytes()
+    assert data[:8] == b"BUNDLE\x01\x00"
+    (hdr_len,) = struct.unpack_from("<Q", data, 8)
+    header = json.loads(data[16 : 16 + hdr_len].decode("utf-8"))
+    entry = header["sections"][section_name]
+    base = 16 + hdr_len
+    return data[base + entry["offset"] : base + entry["offset"] + entry["length"]]
+
+
+def test_external_build_isolation_lifecycle_and_provenance(monkeypatch, tmp_path: Path) -> None:
+    import json
+
+    import families
+    from tensorrt_model_connect.bundle_writer import BundleWriter
+
+    events_file = tmp_path / "events.txt"
+    support_runs = tmp_path / "support_top_level.txt"
+    model_dir = make_external_model(tmp_path, "secret_customer_ckpt")
+    family_dir = make_external_family(
+        tmp_path / "secret_customer_root",
+        support_code=(
+            f"with open({str(support_runs)!r}, 'a', encoding='utf-8') as f: f.write('1\\n')\n"
+            "import os\n"
+            "from tensorrt_model_connect import FamilySupport\n"
+            "SHARED = 'hello-'\n"
+            "def describe(metadata):\n"
+            "    with open(os.environ['TEST_EVENTS_FILE'], 'a', encoding='utf-8') as f:\n"
+            "        f.write('support\\n')\n"
+            "    return FamilySupport(('series_to_point_forecast',), 'series_to_point_forecast', 'fp32')\n"
+        ),
+        model_code=(
+            "import os\n"
+            "from .support import SHARED\n"
+            "from .helper import MID\n"
+            "def build(request, writer):\n"
+            "    from .lazy_helper import TAIL\n"
+            "    with open(os.environ['TEST_EVENTS_FILE'], 'a', encoding='utf-8') as f:\n"
+            "        f.write('model\\n')\n"
+            "    writer.set_header(family=request.family, task=request.task, backend=request.backend)\n"
+            "    writer.add_bytes('payload.bin', (SHARED + MID + TAIL).encode('utf-8'))\n"
+        ),
+        extra_files={
+            "__init__.py": "raise AssertionError('__init__.py must not run')\n",
+            "model/__init__.py": "raise AssertionError('model/ must not shadow model.py')\n",
+            "helper.py": "MID = 'middle-'\n",
+            "lazy_helper.py": "TAIL = 'world'\n",
+        },
+    )
+    monkeypatch.setenv("TEST_EVENTS_FILE", str(events_file))
+    monkeypatch.setattr(
+        build_core,
+        "_select_backend",
+        lambda backend: events_file.open("a", encoding="utf-8").write(f"backend:{backend}\n"),
+    )
+
+    ext_modules_during_finish: list[list[str]] = []
+    orig_finish = BundleWriter.finish
+
+    def spy_finish(self) -> None:
+        ext_modules_during_finish.append([k for k in sys.modules if k.startswith("_trtmc_ext_")])
+        orig_finish(self)
+
+    monkeypatch.setattr(BundleWriter, "finish", spy_finish)
+    before_sys_path = list(sys.path)
+    before_families_path = list(families.__path__)
+    output_path = tmp_path / "out.bundle"
+
+    with block_huggingface_hub():
+        build_core.build(
+            BuildRequest(
+                model_dir=model_dir,
+                output_path=output_path,
+                precision="fp32",
+                backend="trt_rtx",
+                family="private_forecast",
+                task="series_to_point_forecast",
+            ),
+            family_dir=family_dir,
+        )
+
+    assert events_file.read_text(encoding="utf-8").splitlines() == [
+        "support",
+        "backend:trt_rtx",
+        "model",
+    ]
+    assert support_runs.read_text(encoding="utf-8").splitlines() == ["1"]
+    assert ext_modules_during_finish == [[]]
+    assert _read_bundle_section_bytes(output_path, "payload.bin") == b"hello-middle-world"
+    assert list(sys.path) == before_sys_path
+    assert list(families.__path__) == before_families_path
+    assert not [k for k in sys.modules if k.startswith("_trtmc_ext_")]
+
+    prov = json.loads(_read_bundle_section_bytes(output_path, "trtmc.provenance.json").decode())
+    assert set(prov) == {"version", "producer", "checkpoint", "build", "toolchain"}
+    assert prov["version"] == 1 and prov["checkpoint"] is None
+    prov_text = json.dumps(prov)
+    for forbidden in (str(tmp_path), "secret_customer_ckpt", "secret_customer_root", "family_dir"):
+        assert forbidden not in prov_text
+
+    # Same-named external directories stay isolated and ImportError leaves no module residue.
+    other_dir = make_external_family(
+        tmp_path / "other_root",
+        model_code=(
+            "from .const import TAG\n"
+            "def build(request, writer):\n"
+            "    writer.set_header(family=request.family, task=request.task, backend=request.backend)\n"
+            "    writer.add_bytes('tag.bin', TAG)\n"
+        ),
+        extra_files={"const.py": "TAG = b'SECOND_TAG'\n"},
+    )
+    second_out = tmp_path / "second.bundle"
+    build_core.build(
+        BuildRequest(
+            model_dir=model_dir,
+            output_path=second_out,
+            precision="fp32",
+            family="private_forecast",
+            task="series_to_point_forecast",
+        ),
+        family_dir=other_dir,
+    )
+    assert _read_bundle_section_bytes(second_out, "tag.bin") == b"SECOND_TAG"
+
+    broken_dir = make_external_family(
+        tmp_path / "broken_root",
+        model_code="import definitely_missing_external_dep_xyz\ndef build(r, w): pass\n",
+    )
+    with pytest.raises(ImportError, match="definitely_missing_external_dep_xyz"):
+        build_core.build(
+            BuildRequest(
+                model_dir=model_dir,
+                output_path=tmp_path / "never.bundle",
+                precision="fp32",
+                family="private_forecast",
+                task="series_to_point_forecast",
+            ),
+            family_dir=broken_dir,
+        )
+    assert not [k for k in sys.modules if k.startswith("_trtmc_ext_")]
+    assert list(sys.path) == before_sys_path
+    assert list(families.__path__) == before_families_path
+
+
+@pytest.mark.parametrize(
+    ("model_code", "exc_type", "pattern"),
+    [
+        (
+            "def build(request, writer):\n"
+            "    writer.set_header(family='spoofed', task=request.task, backend=request.backend)\n"
+            "    writer.add_bytes('a', b'1')\n",
+            ValueError,
+            "family",
+        ),
+        (
+            "def build(request, writer):\n"
+            "    writer.set_header(family=request.family, task='text_generation', backend=request.backend)\n"
+            "    writer.add_bytes('a', b'1')\n",
+            ValueError,
+            "task",
+        ),
+        (
+            "def build(request, writer):\n"
+            "    writer.set_header(family=request.family, task=request.task, backend='trt_rtx')\n"
+            "    writer.add_bytes('a', b'1')\n",
+            ValueError,
+            "backend",
+        ),
+        (
+            "def build(request, writer):\n"
+            "    writer.set_header(family=request.family, task=request.task, backend=request.backend)\n"
+            "    writer.add_bytes('a', b'1')\n"
+            "    writer.finish()\n",
+            RuntimeError,
+            "do not call writer.finish",
+        ),
+        (
+            "def build(request, writer):\n"
+            "    writer.set_header(family=request.family, task=request.task, backend=request.backend)\n"
+            "    writer.add_bytes('a', b'1')\n"
+            "    return 123\n",
+            TypeError,
+            "must return None",
+        ),
+        (
+            "X = 1\n",
+            RuntimeError,
+            "does not define model.build",
+        ),
+    ],
+)
+def test_external_build_enforces_contracts_without_calling_os_replace(
+    monkeypatch,
+    tmp_path: Path,
+    model_code: str,
+    exc_type: type[Exception],
+    pattern: str,
+) -> None:
+    import os
+
+    model_dir = make_external_model(tmp_path)
+    family_dir = make_external_family(tmp_path / "ext", model_code=model_code)
+    monkeypatch.setattr(build_core, "_select_backend", lambda _b: None)
+
+    replace_calls = 0
+    orig_replace = os.replace
+
+    def spy_replace(src, dst):
+        nonlocal replace_calls
+        replace_calls += 1
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    destination = tmp_path / "existing.bundle"
+    destination.write_bytes(b"preexisting-bundle-bytes")
+    request = BuildRequest(
+        model_dir=model_dir,
+        output_path=destination,
+        precision="fp32",
+        family="private_forecast",
+        task="series_to_point_forecast",
+    )
+
+    with pytest.raises(exc_type, match=pattern):
+        build_core.build(request, family_dir=family_dir)
+
+    assert replace_calls == 0
+    assert destination.read_bytes() == b"preexisting-bundle-bytes"
+
+
+def test_external_build_rejects_mismatched_request_and_preserves_bundle_on_publish_error(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import os
+
+    model_dir = make_external_model(tmp_path)
+    family_dir = make_external_family(
+        tmp_path / "ext_mismatch",
+        model_code="raise AssertionError('model.py must not load on request mismatch')\n",
+    )
+    monkeypatch.setattr(build_core, "_select_backend", lambda _b: None)
+
+    with pytest.raises(ValueError, match="does not match external family"):
+        build_core.build(
+            BuildRequest(
+                model_dir=model_dir,
+                output_path=tmp_path / "out.bundle",
+                precision="fp32",
+                family="wrong_name",
+                task="series_to_point_forecast",
+            ),
+            family_dir=family_dir,
+        )
+
+    with pytest.raises(ValueError, match="does not support task"):
+        build_core.build(
+            BuildRequest(
+                model_dir=model_dir,
+                output_path=tmp_path / "out.bundle",
+                precision="fp32",
+                family="private_forecast",
+                task="text_generation",
+            ),
+            family_dir=family_dir,
+        )
+
+    good_family = make_external_family(tmp_path / "ext_publish")
+    destination = tmp_path / "existing.bundle"
+    destination.write_bytes(b"original-valid-bundle")
+    monkeypatch.setattr(
+        os, "replace", lambda _s, _d: (_ for _ in ()).throw(OSError("simulated replace failure"))
+    )
+    with pytest.raises(OSError, match="simulated replace failure"):
+        build_core.build(
+            BuildRequest(
+                model_dir=model_dir,
+                output_path=destination,
+                precision="fp32",
+                family="private_forecast",
+                task="series_to_point_forecast",
+            ),
+            family_dir=good_family,
+        )
+    assert destination.read_bytes() == b"original-valid-bundle"
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".existing.bundle")] == []
+
+
+def test_builtin_build_still_permits_normalized_task_headers(
+    monkeypatch, tmp_path: Path
+) -> None:
+    destination = tmp_path / "normalized.bundle"
+    monkeypatch.setattr(build_core, "_select_backend", lambda _b: None)
+    monkeypatch.setattr(
+        "tensorrt_model_connect.provenance.collect",
+        lambda req: {"family": req.family, "task": req.task, "backend": req.backend},
+    )
+
+    def builtin_family_build(request: BuildRequest, writer) -> None:
+        writer.set_header(
+            family="qwen3_8", task="images_text_to_text", backend=request.backend
+        )
+        writer.add_bytes("engine.plan", b"plan")
+
+    monkeypatch.setattr(
+        build_core, "_load_family", lambda _family: SimpleNamespace(build=builtin_family_build)
+    )
+
+    build_core.build(
+        BuildRequest(
+            model_dir=tmp_path / "model",
+            output_path=destination,
+            precision="bf16",
+            family="qwen3_8",
+            task="vision_language_generation",
+        )
+    )
+    assert destination.is_file()
+
+
+def test_external_preflight_precedence_matches_between_api_and_cli(
+    tmp_path: Path, capsys
+) -> None:
+    from tensorrt_model_connect import build_cli
+
+    empty_model = tmp_path / "empty_ckpt"
+    empty_model.mkdir()
+    missing_family = tmp_path / "does_not_exist"
+
+    with pytest.raises(ValueError, match="external family directory does not exist"):
+        build_core.build(
+            BuildRequest(
+                model_dir=empty_model,
+                output_path=tmp_path / "out.bundle",
+                precision="fp32",
+                family="does_not_exist",
+                task="series_to_point_forecast",
+            ),
+            family_dir=missing_family,
+        )
+    rc = build_cli.main(
+        [
+            "build",
+            str(empty_model),
+            "--family-dir",
+            str(missing_family),
+            "-o",
+            str(tmp_path / "out.bundle"),
+        ]
+    )
+    assert rc == 2
+    assert "external family directory does not exist" in capsys.readouterr().err

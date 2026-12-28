@@ -34,19 +34,33 @@ python -m tensorrt_model_connect build MODEL -o OUTPUT.bundle [OPTIONS]
 ```
 
 `MODEL` is a Hugging Face model ID or a local snapshot directory. `--output`
-is required. A remote model is downloaded at `--revision` when supplied. The
-resolver reads root model metadata and requires exactly one dependency-free
-`families/*/support.py` to claim it. It then imports only the selected
-family's `model.py` and calls `build(request, writer)` once.
+is required.
+
+- **Built-in discovery (default, without `--family-dir`)**: A remote model is
+  downloaded at `--revision` when supplied. The resolver reads root model
+  metadata and requires exactly one dependency-free `families/*/support.py` to
+  claim it (or uses `--family NAME`), then imports only the selected family's
+  `model.py` and calls `build(request, writer)` once. Family resolution errors
+  print `trtmc: error: ...` to stderr and exit with status `2`.
+- **External BYOM dispatch (`--family-dir PATH`)**: Strictly local — `MODEL`
+  must be an existing local directory and `huggingface_hub` is never imported
+  or contacted. `--family-dir` is mutually exclusive with `--family` and
+  `--revision`. Preflight errors (invalid paths, built-in name collisions,
+  overlapping directories, malformed metadata, or unsupported model/task
+  including `--task ""`) print `trtmc: error: ...` to stderr and exit with
+  status `2`. Failures inside external `model.py` abort without overwriting
+  `--output`.
 
 ### Build options
 
 | Option | Contract |
 | --- | --- |
 | `-o`, `--output PATH` | Required output bundle path. |
+| `--family NAME` | Select one compatible built-in family instead of automatic resolution. |
+| `--family-dir PATH` | Load one explicit out-of-tree family directory (`support.py` + `model.py`). Strictly local (never contacts Hugging Face Hub), mutually exclusive with `--family` and `--revision`. |
 | `--task TASK` | Override the family-owned default with another task declared by that family. |
 | `--revision REVISION` | Hugging Face revision used for snapshot download. |
-| `--precision fp16\|bf16\|fp32` | Requested build precision; default is `fp32`. The family must support or reject it. |
+| `--precision fp16\|bf16\|fp32` | Requested build precision; defaults to the selected family's `default_precision` (typically `fp32`). The family must support or reject it. |
 | `--backend trt\|trt_rtx` | Bundle backend identity; default is `trt`. |
 | `--max-sequence-length N` | Optional family-consumed sequence bound. |
 | `--image-height N`, `--image-width N` | Optional image build dimensions. |

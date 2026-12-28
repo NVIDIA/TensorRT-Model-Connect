@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import importlib
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import tensorrt_model_connect as trtmc
 from tensorrt_model_connect.model_support import (
     AmbiguousFamilyError,
     FamilyResolutionError,
@@ -17,8 +19,12 @@ from tensorrt_model_connect.model_support import (
     Variant,
     family_support,
     load_model_metadata,
+    resolve_external_family_request,
     resolve_family,
+    resolve_local_model,
+    validate_external_family_dir,
 )
+from . import block_huggingface_hub, make_external_family, make_external_model
 
 
 def test_family_support_matches_exact_model_architecture_or_pipeline() -> None:
@@ -392,3 +398,132 @@ def test_family_support_rejects_duplicate_variants() -> None:
 def test_ambiguous_family_error_carries_support_resolution_phase() -> None:
     err = AmbiguousFamilyError((("fam_a", object()), ("fam_b", object())))
     assert "[support_resolution]" in str(err)
+
+
+def test_top_level_package_reexports_external_family_types() -> None:
+    assert trtmc.FamilySupport is FamilySupport
+    assert trtmc.ModelMetadata is ModelMetadata
+    assert "FamilySupport" in trtmc.__all__
+    assert "ModelMetadata" in trtmc.__all__
+
+
+def test_resolve_local_model_requires_existing_directory_without_hub(
+    tmp_path: Path,
+) -> None:
+    with block_huggingface_hub():
+        model_dir = tmp_path / "checkpoint"
+        model_dir.mkdir()
+        assert resolve_local_model(model_dir) == model_dir
+
+        not_a_dir = tmp_path / "weights.safetensors"
+        not_a_dir.write_bytes(b"data")
+        with pytest.raises(ValueError, match="not a directory"):
+            resolve_local_model(not_a_dir)
+
+        with pytest.raises(ValueError, match="does not exist"):
+            resolve_local_model("org/private-model")
+
+
+@pytest.mark.parametrize("bad_name", ["PrivateFamily", "private-family", "1private"])
+def test_validate_external_family_dir_rejects_invalid_identifiers(
+    tmp_path: Path, bad_name: str
+) -> None:
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    bad_dir = make_external_family(tmp_path, family_name=bad_name)
+    with pytest.raises(ValueError, match="lowercase identifier"):
+        validate_external_family_dir(bad_dir, model_dir)
+
+
+def test_validate_external_family_dir_rejects_bad_paths_and_overlaps(tmp_path: Path) -> None:
+    model_dir = tmp_path / "checkpoint"
+    model_dir.mkdir()
+
+    with pytest.raises(ValueError, match="does not exist"):
+        validate_external_family_dir(tmp_path / "missing_family", model_dir)
+
+    regular_file = tmp_path / "plain_file"
+    regular_file.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        validate_external_family_dir(regular_file, model_dir)
+
+    no_model = tmp_path / "no_model_family"
+    no_model.mkdir()
+    (no_model / "support.py").write_text("def describe(m): return None\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required file model.py"):
+        validate_external_family_dir(no_model, model_dir)
+
+    nested = make_external_family(model_dir)
+    symlink_family = tmp_path / "alias_family"
+    symlink_family.symlink_to(nested)
+    parent_family = make_external_family(tmp_path, family_name="outer_family")
+    inner_model = parent_family / "ckpt"
+    inner_model.mkdir()
+    same_dir = make_external_family(tmp_path, family_name="same_dir")
+    for family_path, ckpt_path in (
+        (nested, model_dir),
+        (symlink_family, model_dir),
+        (parent_family, inner_model),
+        (same_dir, same_dir),
+    ):
+        with pytest.raises(ValueError, match="must not overlap"):
+            validate_external_family_dir(family_path, ckpt_path)
+
+
+def test_resolve_external_family_request_symlink_builtin_conflict_and_errors(
+    tmp_path: Path,
+) -> None:
+    model_dir = make_external_model(tmp_path)
+    sentinel = tmp_path / "ran.txt"
+    conflict = make_external_family(
+        tmp_path,
+        family_name="gpt2",
+        support_code=f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('ran')\n",
+    )
+    with pytest.raises(FamilyResolutionError, match="conflicts with a built-in family"):
+        resolve_external_family_request(conflict, model_dir)
+    assert not sentinel.exists()
+
+    real_dir = make_external_family(
+        tmp_path / "real",
+        extra_files={"__init__.py": "raise AssertionError('__init__.py must not run')\n"},
+    )
+    link_dir = tmp_path / "Not-A-Valid-Link-Name"
+    link_dir.symlink_to(real_dir)
+    before_path = list(sys.path)
+    before_modules = set(sys.modules)
+    resolved_model, resolved = resolve_external_family_request(link_dir, model_dir)
+    assert resolved_model == model_dir
+    assert resolved.family_id == "private_forecast"
+    assert resolved.family_dir == real_dir.resolve()
+    assert resolved.support.default_task == "series_to_point_forecast"
+    assert list(sys.path) == before_path
+    assert not [name for name in set(sys.modules) - before_modules if "_trtmc_ext_support_" in name]
+
+    other_model = make_external_model(tmp_path, "other_ckpt", model_type="other")
+    for family_name, support_code, exc_type, pattern in (
+        ("unmatched_family", None, ValueError, "does not support model"),
+        ("missing_describe", "X = 1\n", RuntimeError, "support.describe"),
+        ("bad_return", "def describe(metadata): return 'invalid'\n", TypeError, "invalid value"),
+        (
+            "bad_import",
+            "import nonexistent_private_dep_xyz\ndef describe(m): return None\n",
+            ImportError,
+            "nonexistent_private_dep_xyz",
+        ),
+    ):
+        family_dir = make_external_family(
+            tmp_path / "errs", family_name=family_name, support_code=support_code
+        )
+        with pytest.raises(exc_type, match=pattern):
+            resolve_external_family_request(family_dir, other_model)
+
+    for bad_name, content, pattern in (
+        ("malformed_ckpt", "{not valid json", "config.json"),
+        ("non_object_ckpt", "[1, 2, 3]", "JSON object"),
+    ):
+        bad_ckpt = tmp_path / bad_name
+        bad_ckpt.mkdir()
+        (bad_ckpt / "config.json").write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            resolve_external_family_request(real_dir, bad_ckpt)

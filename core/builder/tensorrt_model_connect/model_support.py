@@ -6,11 +6,15 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import os
 import re
+import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable
 
 
@@ -198,6 +202,16 @@ def load_model_metadata(model_dir: str | Path) -> ModelMetadata:
     return ModelMetadata(config=config, model_index=model_index, files=files)
 
 
+def resolve_local_model(model: str | Path) -> Path:
+    """Resolve an existing local model directory without consulting Hugging Face Hub."""
+    local = Path(model)
+    if local.is_dir():
+        return local
+    if local.exists():
+        raise ValueError(f"model path is not a directory: {local}")
+    raise ValueError(f"local model directory does not exist: {local}")
+
+
 def resolve_model(model: str, revision: str | None = None) -> Path:
     """Resolve a local directory or download one explicit checkpoint revision."""
     local = Path(model)
@@ -236,15 +250,31 @@ def _family_directories() -> list[Path]:
     )
 
 
-def _describe_family(family: Path, metadata: ModelMetadata) -> FamilySupport | None:
-    module = importlib.import_module(f"families.{family.name}.support")
+def _exec_module_from_path(module_name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load module from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _invoke_describe(
+    module: ModuleType, label: str, metadata: ModelMetadata
+) -> FamilySupport | None:
     describe = getattr(module, "describe", None)
     if not callable(describe):
-        raise RuntimeError(f"family {family.name!r} does not define support.describe()")
+        raise RuntimeError(f"{label} does not define support.describe()")
     support = describe(metadata)
     if support is not None and not isinstance(support, FamilySupport):
-        raise TypeError(f"family {family.name!r} support.describe() returned an invalid value")
+        raise TypeError(f"{label} support.describe() returned an invalid value")
     return support
+
+
+def _describe_family(family: Path, metadata: ModelMetadata) -> FamilySupport | None:
+    module = importlib.import_module(f"families.{family.name}.support")
+    return _invoke_describe(module, f"family {family.name!r}", metadata)
 
 
 def resolve_family(
@@ -286,3 +316,85 @@ def resolve_family(
     if len(matches) > 1:
         raise AmbiguousFamilyError(tuple(matches))
     return matches[0]
+
+
+@dataclass(frozen=True)
+class _ResolvedExternalFamily:
+    family_id: str
+    family_dir: Path
+    support: FamilySupport
+    support_module: ModuleType
+
+
+def validate_external_family_dir(
+    family_dir: str | Path, model_dir: str | Path
+) -> tuple[str, Path]:
+    """Validate an explicit external family directory before importing any external code."""
+
+    candidate = Path(family_dir)
+    if not candidate.exists():
+        raise ValueError(f"external family directory does not exist: {candidate}")
+    if not candidate.is_dir():
+        raise ValueError(f"external family path is not a directory: {candidate}")
+    resolved_family = candidate.resolve()
+    family_id = resolved_family.name
+    if _ID.fullmatch(family_id) is None:
+        raise ValueError(
+            f"external family directory name {family_id!r} must be a lowercase identifier "
+            "matching [a-z][a-z0-9_]*"
+        )
+    resolved_model = Path(model_dir).resolve()
+    if resolved_family.is_relative_to(resolved_model) or resolved_model.is_relative_to(
+        resolved_family
+    ):
+        raise ValueError(
+            f"external family directory {resolved_family} must not overlap "
+            f"model directory {resolved_model}"
+        )
+    for required in ("support.py", "model.py"):
+        required_path = resolved_family / required
+        if not required_path.is_file():
+            raise ValueError(
+                f"external family directory {resolved_family} is missing required file {required}"
+            )
+        with required_path.open("rb"):
+            pass
+    builtin_ids = {path.name for path in _family_directories()}
+    if family_id in builtin_ids:
+        raise FamilyResolutionError(
+            f"external family {family_id!r} conflicts with a built-in family"
+        )
+    return family_id, resolved_family
+
+
+def _describe_external_family(
+    family_id: str, family_dir: Path, metadata: ModelMetadata
+) -> tuple[FamilySupport | None, ModuleType]:
+    module_name = f"_trtmc_ext_support_{family_id}_{uuid.uuid4().hex}"
+    try:
+        module = _exec_module_from_path(module_name, family_dir / "support.py")
+        return _invoke_describe(module, f"external family {family_id!r}", metadata), module
+    finally:
+        sys.modules.pop(module_name, None)
+
+
+def resolve_external_family_request(
+    family_dir: str | Path, model: str | Path
+) -> tuple[Path, _ResolvedExternalFamily]:
+    """Run canonical external-family preflight: local model -> dir validation -> metadata -> support."""
+
+    try:
+        model_dir = resolve_local_model(model)
+        family_id, resolved_family = validate_external_family_dir(family_dir, model_dir)
+        metadata = load_model_metadata(model_dir)
+    except OSError as error:
+        raise ValueError(str(error)) from error
+    support, support_module = _describe_external_family(family_id, resolved_family, metadata)
+    if support is None:
+        raise ValueError(f"external family {family_id!r} does not support model at {model_dir}")
+    return model_dir, _ResolvedExternalFamily(
+        family_id=family_id,
+        family_dir=resolved_family,
+        support=support,
+        support_module=support_module,
+    )
