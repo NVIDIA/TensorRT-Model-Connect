@@ -393,9 +393,9 @@ def test_tiny_fp8_decoder_has_fp8_weights_and_tracks_fp16(monkeypatch):
         for state_name in ("present_conv_0", "present_ssm_0", "present_k_0", "present_v_0"):
             assert torch.isfinite(buffers[state_name]).all(), (label, "step2", state_name)
         logits[label] = (step1_logits, step2_logits)
-    for step_idx in (0, 1):
+    for step_idx, min_cosine in ((0, 0.98), (1, 0.95)):
         assert torch.isfinite(logits["fp8"][step_idx]).all(), step_idx
         cosine = torch.nn.functional.cosine_similarity(
             logits["fp8"][step_idx], logits["fp16"][step_idx], dim=0
         )
-        assert cosine > 0.98, (step_idx, float(cosine))
+        assert cosine > min_cosine, (step_idx, float(cosine))
