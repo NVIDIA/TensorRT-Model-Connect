@@ -31,6 +31,7 @@ _BUILD_ENV_KEYS = (
     "LOGNAME",
     "LD_LIBRARY_PATH",
     "CUDA_VISIBLE_DEVICES",
+    "LIBNVVM_DISABLE_CONCURRENT_API",
     "PYTHONNOUSERSITE",
     "HF_HOME",
     "HF_HUB_CACHE",
@@ -190,6 +191,7 @@ def _run_checked(
     label: str,
     env: dict[str, str],
     pass_fds: tuple[int, ...] = (),
+    timeout: int = 600,
 ) -> None:
     proc = subprocess.run(
         cmd,
@@ -197,7 +199,7 @@ def _run_checked(
         text=True,
         env=env,
         pass_fds=pass_fds,
-        timeout=600,
+        timeout=timeout,
         check=False,
     )
     if proc.returncode != 0:
@@ -242,7 +244,10 @@ def _isolated_cache_env(base_env: dict[str, str], tmp_path: Path) -> dict[str, s
     env["TORCHINDUCTOR_CACHE_DIR"] = str(cache_root / "inductor")
     env["TRITON_CACHE_DIR"] = str(cache_root / "triton")
     env["CUDA_CACHE_PATH"] = str(cache_root / "cuda")
-    env["TMPDIR"] = str(cache_root / "tmp")
+    tmp_dir = str(cache_root / "tmp")
+    env["TMPDIR"] = tmp_dir
+    env["TEMP"] = tmp_dir
+    env["TMP"] = tmp_dir
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -426,6 +431,7 @@ def built_bundles(tmp_path_factory):
                     ],
                     label="bundle build",
                     env=build_env,
+                    timeout=1800,
                 )
             cache[name] = (snapshot, bundle, local_override)
         return cache[name]
