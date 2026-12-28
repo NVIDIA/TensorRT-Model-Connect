@@ -9,7 +9,6 @@
 #include <array>
 #include <cstring>
 #include <filesystem>
-#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -59,7 +58,7 @@ struct BundleReader::File {
     std::ifstream stream;
     std::mutex mutex;
     std::uint64_t size{0};
-    std::vector<std::size_t> section_index;
+    SectionNameIndex section_index;
 };
 #else
 struct BundleReader::File {
@@ -104,13 +103,11 @@ struct BundleReader::File {
 
     int fd{-1};
     std::uint64_t size{0};
-    std::vector<std::size_t> section_index;
+    SectionNameIndex section_index;
 };
 #endif
 
 namespace {
-
-constexpr std::size_t kEmptySectionSlot = std::numeric_limits<std::size_t>::max();
 
 using BundleSectionLocation = std::pair<std::uint64_t, std::uint64_t>;
 using BundleSectionEntry = std::pair<std::string, BundleSectionLocation>;
@@ -122,24 +119,6 @@ std::uint64_t max_file_offset() noexcept {
     limit = std::min(limit, static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()));
 #endif
     return limit;
-}
-
-std::vector<std::size_t> build_section_index(const std::vector<BundleSectionInfo>& sections) {
-    if (sections.empty())
-        return {};
-    std::size_t capacity = 16;
-    while (capacity < sections.size() * 2)
-        capacity <<= 1U;
-    std::vector<std::size_t> slots(capacity, kEmptySectionSlot);
-    const std::size_t mask = capacity - 1;
-    const std::hash<std::string_view> hasher;
-    for (std::size_t i = 0; i < sections.size(); ++i) {
-        std::size_t pos = hasher(sections[i].name) & mask;
-        while (slots[pos] != kEmptySectionSlot)
-            pos = (pos + 1) & mask;
-        slots[pos] = i;
-    }
-    return slots;
 }
 
 uint64_t decode_u64_le(const unsigned char bytes[8]) {
@@ -315,28 +294,19 @@ BundleReader::BundleReader(std::string bundle_path) {
 
     BundleSectionTable section_table;
     info_ = BundleInfoFromJson(header_json, section_table);
-    file_->section_index = build_section_index(info_.sections);
 
     file_size_ = file_->size;
     data_offset_ = kBundleHeaderOffset + header_length;
     for (const auto& section : info_.sections)
         (void)checked_section_file_offset(section, data_offset_, file_size_, path_);
+
+    file_->section_index = build_section_name_index(info_.sections);
 }
 
 const BundleSectionInfo* BundleReader::find_section(std::string_view name) const noexcept {
-    if (!file_ || file_->section_index.empty())
+    if (!file_)
         return nullptr;
-    const auto& index = file_->section_index;
-    const std::size_t mask = index.size() - 1;
-    std::size_t pos = std::hash<std::string_view>{}(name)&mask;
-    while (true) {
-        const std::size_t slot = index[pos];
-        if (slot == kEmptySectionSlot)
-            return nullptr;
-        if (info_.sections[slot].name == name)
-            return &info_.sections[slot];
-        pos = (pos + 1) & mask;
-    }
+    return file_->section_index.find(info_.sections, name);
 }
 
 BundleSectionHandle BundleReader::open_section(std::string_view name) const {

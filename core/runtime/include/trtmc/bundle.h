@@ -45,6 +45,10 @@ class BundleReader {
 
     const std::string& path() const noexcept { return path_; }
     const BundleInfo& info() const noexcept { return info_; }
+
+    // Average O(1) lookup via a bounded open-addressed index (falling back to
+    // O(log N) binary search on pathological hash collisions). Assumes local
+    // trusted bundles.
     const BundleSectionInfo* find_section(std::string_view name) const noexcept;
     BundleSectionHandle open_section(std::string_view name) const;
     std::vector<char> read_section(std::string_view name) const;

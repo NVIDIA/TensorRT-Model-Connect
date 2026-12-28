@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -260,6 +261,119 @@ void test_section_handle_concurrent_reads(const std::filesystem::path& directory
           "section handles support concurrent positional reads");
 }
 
+void test_section_index_collision_cluster(const std::filesystem::path& directory) {
+    // 1. All 512 section names collide in bucket 0: build work must stay within the
+    //    checkable probe budget (far below N*(N-1)/2) and fall back to O(log N) lookup.
+    constexpr std::size_t kCluster = 512;
+    std::vector<trtmc::BundleSectionInfo> sorted_sections;
+    sorted_sections.reserve(kCluster);
+    for (std::size_t i = 0; i < kCluster; ++i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "sec_%04zu", i);
+        sorted_sections.emplace_back(buf, i * 4, 4);
+    }
+    const auto constant_hash = [](std::string_view) noexcept { return std::size_t{0}; };
+    const auto fallback_idx = trtmc::build_section_name_index(sorted_sections, constant_hash);
+    const std::size_t budget = trtmc::max_section_index_build_probes(kCluster);
+    check(fallback_idx.use_binary_search, "full collision cluster triggers binary-search fallback");
+    check(fallback_idx.slots.empty(), "fallback releases hash-table slots");
+    check(fallback_idx.sorted_order.empty(), "sorted sections reuse vector directly on fallback");
+    check(fallback_idx.build_probes <= budget,
+          "collision cluster build stays within checkable probe budget");
+    check(fallback_idx.build_probes < (kCluster * (kCluster - 1)) / 2,
+          "collision cluster avoids quadratic probe work");
+    for (const auto& sec : sorted_sections) {
+        const auto* hit = fallback_idx.find(sorted_sections, sec.name, constant_hash);
+        check(hit == &sec, "sorted fallback resolves colliding section");
+    }
+    check(fallback_idx.find(sorted_sections, "sec_9999", constant_hash) == nullptr,
+          "sorted fallback returns null for missing section");
+
+    // Unsorted sections also resolve accurately when fallback builds sorted_order.
+    std::vector<trtmc::BundleSectionInfo> unsorted_sections(sorted_sections.rbegin(),
+                                                            sorted_sections.rend());
+    const auto unsorted_idx = trtmc::build_section_name_index(unsorted_sections, constant_hash);
+    check(unsorted_idx.use_binary_search && unsorted_idx.sorted_order.size() == kCluster,
+          "unsorted fallback indexes section order");
+    check(unsorted_idx.build_probes <= budget, "unsorted fallback stays within probe budget");
+    for (const auto& sec : unsorted_sections) {
+        const auto* hit = unsorted_idx.find(unsorted_sections, sec.name, constant_hash);
+        check(hit == &sec, "unsorted fallback resolves colliding section");
+    }
+    check(unsorted_idx.find(unsorted_sections, "missing", constant_hash) == nullptr,
+          "unsorted fallback returns null for missing section");
+
+    // 2. Moderate collision cluster (11 colliding keys out of 64) stays in hash table
+    //    within the probe bound and resolves both hits and misses accurately.
+    std::vector<trtmc::BundleSectionInfo> moderate_sections;
+    moderate_sections.reserve(64);
+    for (std::size_t i = 0; i < 64; ++i)
+        moderate_sections.emplace_back("m_" + std::to_string(i), i, 1);
+    const auto partial_collision_hash = [](std::string_view name) noexcept -> std::size_t {
+        if (name.size() >= 3 && name[2] == '1')
+            return 7;
+        return trtmc::section_name_hash(name);
+    };
+    const auto moderate_idx =
+        trtmc::build_section_name_index(moderate_sections, partial_collision_hash);
+    check(!moderate_idx.use_binary_search, "moderate collision cluster keeps hash index");
+    check(moderate_idx.max_probe_len <= trtmc::kMaxSectionIndexProbeLength,
+          "moderate collision cluster stays within per-key probe cap");
+    check(moderate_idx.build_probes <= trtmc::max_section_index_build_probes(64),
+          "moderate collision cluster stays within total probe budget");
+    for (const auto& sec : moderate_sections) {
+        const auto* hit = moderate_idx.find(moderate_sections, sec.name, partial_collision_hash);
+        check(hit == &sec, "moderate collision hash resolves section");
+    }
+    check(moderate_idx.find(moderate_sections, "m_1999", partial_collision_hash) == nullptr,
+          "moderate collision hash returns null for colliding missing key");
+
+    // 3. End-to-end BundleReader test with 128 real section names that collide in
+    //    bucket 0 under the production section_name_hash (capacity=256, mask=0xFF).
+    constexpr std::size_t kRealCollisions = 128;
+    constexpr std::size_t kRealMask = 255;
+    std::vector<std::string> colliding_names;
+    colliding_names.reserve(kRealCollisions + 1);
+    for (std::size_t candidate = 0; colliding_names.size() < kRealCollisions + 1; ++candidate) {
+        std::string name = "col." + std::to_string(candidate);
+        if ((trtmc::section_name_hash(name) & kRealMask) == 0)
+            colliding_names.push_back(std::move(name));
+    }
+    const std::string missing_colliding = colliding_names.back();
+    colliding_names.pop_back();
+
+    std::string header =
+        R"({"format":1,"family":"fake","task":"text","backend":"fake","sections":{)";
+    std::string payload;
+    for (std::size_t i = 0; i < colliding_names.size(); ++i) {
+        if (i != 0)
+            header += ',';
+        const std::string tag = "v" + std::to_string(i);
+        header += '"' + colliding_names[i] + R"(":{"offset":)" + std::to_string(payload.size()) +
+                  R"(,"length":)" + std::to_string(tag.size()) + '}';
+        payload += tag;
+    }
+    header += "}}";
+    const auto collision_path = directory / "collision_cluster.bundle";
+    write_bundle(collision_path, header, payload);
+
+    const trtmc::BundleReader reader(collision_path.string());
+    for (std::size_t i = 0; i < colliding_names.size(); ++i) {
+        const std::string expected = "v" + std::to_string(i);
+        const auto bytes = reader.read_section(colliding_names[i]);
+        check(std::string(bytes.begin(), bytes.end()) == expected,
+              "BundleReader resolves real production-hash collision cluster");
+    }
+    check(reader.find_section(missing_colliding) == nullptr,
+          "BundleReader returns null for missing key hashing to colliding bucket");
+
+    // Out-of-bounds section in a colliding bundle is rejected during range validation.
+    const auto bad_collision_path = directory / "collision_oob.bundle";
+    write_bundle(bad_collision_path, header, payload.substr(0, payload.size() - 1));
+    check(read_throws(bad_collision_path),
+          "out-of-bounds colliding bundle rejected before index use");
+}
+
 } // namespace
 
 int main() {
@@ -343,6 +457,7 @@ int main() {
     test_indexed_lookup_and_section_bounds(directory);
     test_section_handle_replacement_and_truncation(directory);
     test_section_handle_concurrent_reads(directory);
+    test_section_index_collision_cluster(directory);
     std::filesystem::remove_all(directory);
     std::cerr << (failures == 0 ? "ALL PASSED\n" : "SOME FAILED\n");
     return failures;
