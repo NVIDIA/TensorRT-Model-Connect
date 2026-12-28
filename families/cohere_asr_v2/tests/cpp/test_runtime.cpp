@@ -562,63 +562,88 @@ void test_frontend_and_chunking() {
                     static_cast<float>(std::log(acc + static_cast<double>(kLogGuard)));
             }
         }
+        const double inv_n = 1.0 / static_cast<double>(valid_frames);
+        const double inv_nm1 = 1.0 / static_cast<double>(valid_frames - 1);
         for (std::size_t m = 0; m < n_mels; ++m) {
             double sum = 0.0;
             for (std::size_t f = 0; f < valid_frames; ++f)
                 sum += static_cast<double>(out[f * n_mels + m]);
-            const double mean = sum / static_cast<double>(valid_frames);
+            const double mean = sum * inv_n;
             double var = 0.0;
             for (std::size_t f = 0; f < valid_frames; ++f) {
                 const double d = static_cast<double>(out[f * n_mels + m]) - mean;
                 var += d * d;
             }
             const float mean_f = static_cast<float>(mean);
-            const float denom =
-                static_cast<float>(std::sqrt(var / static_cast<double>(valid_frames - 1))) + kEps;
+            const float denom = static_cast<float>(std::sqrt(var * inv_nm1)) + kEps;
             for (std::size_t f = 0; f < valid_frames; ++f)
                 out[f * n_mels + m] = (out[f * n_mels + m] - mean_f) / denom;
         }
         return out;
     };
 
-    for (const std::int32_t test_nfft : {2, 4, 8, 64, 512}) {
-        FrontendConfig small_cfg = undithered;
-        small_cfg.n_fft = test_nfft;
-        small_cfg.win_length = test_nfft;
-        small_cfg.hop_length = std::max(1, test_nfft / 2);
-        small_cfg.feature_size = 6;
-        small_cfg.max_mel_frames = 256;
-        const std::size_t n_freq = static_cast<std::size_t>(test_nfft / 2 + 1);
-        std::vector<float> edge_fb(6 * n_freq, 0.0F);
-        // Row 0: all-zero filter; Row 1: DC only; Row 2: Nyquist only;
-        // Row 3: gapped non-triangular; Row 4: full dense weights;
-        // Row 5: sparse triangular band on a narrow interior window.
-        edge_fb[1 * n_freq + 0] = 1.25F;
-        edge_fb[2 * n_freq + (n_freq - 1)] = 0.75F;
-        edge_fb[3 * n_freq + 0] = 0.4F;
-        edge_fb[3 * n_freq + (n_freq - 1)] = 0.6F;
-        for (std::size_t k = 0; k < n_freq; ++k)
-            edge_fb[4 * n_freq + k] = 0.1F * static_cast<float>(k + 1);
-        const std::size_t mid = n_freq / 2;
-        edge_fb[5 * n_freq + mid] = 1.0F;
-        if (mid > 0)
-            edge_fb[5 * n_freq + (mid - 1)] = 0.5F;
-        if (mid + 1 < n_freq)
-            edge_fb[5 * n_freq + (mid + 1)] = 0.5F;
+    for (const double preemphasis : {0.0, 0.97}) {
+        // Without preemphasis, the float32 preemphasis FMA contraction difference on ARM64
+        // vanishes and RealFftPowerPlan + mel spans + normalization match within 1e-5. With
+        // preemphasis=0.97, match the 1e-4 tolerance used by the Transformers reference checks.
+        const float max_tol = (preemphasis == 0.0) ? 1e-5F : 1e-4F;
+        for (const std::int32_t test_nfft : {2, 4, 8, 64, 512}) {
+            FrontendConfig small_cfg = undithered;
+            small_cfg.preemphasis = preemphasis;
+            small_cfg.n_fft = test_nfft;
+            small_cfg.win_length = test_nfft;
+            small_cfg.hop_length = std::max(1, test_nfft / 2);
+            small_cfg.feature_size = 6;
+            small_cfg.max_mel_frames = 256;
+            const std::size_t n_freq = static_cast<std::size_t>(test_nfft / 2 + 1);
+            std::vector<float> edge_fb(6 * n_freq, 0.0F);
+            // Row 0: all-zero filter; Row 1: DC only; Row 2: Nyquist only;
+            // Row 3: gapped non-triangular; Row 4: full dense weights;
+            // Row 5: sparse triangular band on a narrow interior window.
+            edge_fb[1 * n_freq + 0] = 1.25F;
+            edge_fb[2 * n_freq + (n_freq - 1)] = 0.75F;
+            edge_fb[3 * n_freq + 0] = 0.4F;
+            edge_fb[3 * n_freq + (n_freq - 1)] = 0.6F;
+            for (std::size_t k = 0; k < n_freq; ++k)
+                edge_fb[4 * n_freq + k] = 0.1F * static_cast<float>(k + 1);
+            const std::size_t mid = n_freq / 2;
+            edge_fb[5 * n_freq + mid] = 1.0F;
+            if (mid > 0)
+                edge_fb[5 * n_freq + (mid - 1)] = 0.5F;
+            if (mid + 1 < n_freq)
+                edge_fb[5 * n_freq + (mid + 1)] = 0.5F;
 
-        const std::size_t frame_count = test_nfft >= 512 ? 4 : 9;
-        std::vector<float> wave(static_cast<std::size_t>(small_cfg.hop_length) * frame_count + 3);
-        for (std::size_t i = 0; i < wave.size(); ++i)
-            wave[i] = 0.3F * std::sin(0.27F * static_cast<float>(i)) -
-                      0.15F * std::cos(0.61F * static_cast<float>(i));
+            const std::size_t frame_count = test_nfft >= 512 ? 4 : 9;
+            std::vector<float> wave(static_cast<std::size_t>(small_cfg.hop_length) * frame_count +
+                                    3);
+            for (std::size_t i = 0; i < wave.size(); ++i)
+                wave[i] = 0.3F * std::sin(0.27F * static_cast<float>(i)) -
+                          0.15F * std::cos(0.61F * static_cast<float>(i));
 
-        const auto actual = extract_mel_features(wave.data(), wave.size(), small_cfg, edge_fb);
-        const auto expected = direct_mel_oracle(wave, small_cfg, edge_fb);
-        expect(actual.data.size() == expected.size(), "oracle output size matches");
-        float max_diff = 0.0F;
-        for (std::size_t i = 0; i < expected.size(); ++i)
-            max_diff = std::max(max_diff, std::abs(actual.data[i] - expected[i]));
-        expect(max_diff < 1e-5F, "real FFT and narrowed mel spans match direct DFT oracle");
+            const auto actual = extract_mel_features(wave.data(), wave.size(), small_cfg, edge_fb);
+            const auto expected = direct_mel_oracle(wave, small_cfg, edge_fb);
+            expect(actual.data.size() == expected.size(), "oracle output size matches");
+            float max_diff = 0.0F;
+            std::size_t worst_idx = 0;
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const float diff = std::abs(actual.data[i] - expected[i]);
+                if (diff > max_diff) {
+                    max_diff = diff;
+                    worst_idx = i;
+                }
+            }
+            if (!(max_diff < max_tol)) {
+                const std::size_t worst_frame = worst_idx / 6;
+                const std::size_t worst_mel = worst_idx % 6;
+                std::cerr << "FAILED: real FFT and narrowed mel spans match direct DFT oracle"
+                          << " (test_nfft=" << test_nfft << ", preemphasis=" << preemphasis
+                          << ", frame=" << worst_frame << ", mel=" << worst_mel
+                          << ", actual=" << actual.data[worst_idx]
+                          << ", expected=" << expected[worst_idx] << ", max_diff=" << max_diff
+                          << ", tol=" << max_tol << ")\n";
+                std::exit(1);
+            }
+        }
     }
 
     // Non-power-of-two n_fft must be rejected cleanly.
