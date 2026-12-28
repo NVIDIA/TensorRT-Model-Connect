@@ -47,7 +47,7 @@ def _reference_gdn_sequential(
 
     state = ssm_state_in.astype(np.float32).copy()
     out_raw = np.empty((seq_len, num_heads, head_dim), dtype=np.float32)
-    scale = head_dim ** -0.5
+    scale = head_dim**-0.5
 
     for t in range(seq_len):
         row = qkv_act[t]
@@ -169,7 +169,9 @@ def _run_trt_gdn(
         t = feed["qkv"].shape[0]
         dev = {}
         for name, arr in feed.items():
-            dt = torch.float32 if name in {"A", "dt_bias", "norm_w", "ssm_state_in"} else torch_dtype
+            dt = (
+                torch.float32 if name in {"A", "dt_bias", "norm_w", "ssm_state_in"} else torch_dtype
+            )
             dev[name] = torch.as_tensor(arr, device="cuda").to(dt).contiguous()
             context.set_input_shape(name, tuple(dev[name].shape))
             context.set_tensor_address(name, dev[name].data_ptr())
@@ -181,11 +183,13 @@ def _run_trt_gdn(
         context.set_tensor_address("present_ssm", ps_t.data_ptr())
         assert context.execute_async_v3(stream.cuda_stream)
         stream.synchronize()
-        results.append((
-            out_t.cpu().numpy().astype(np_dtype),
-            pc_t.cpu().numpy().astype(np_dtype),
-            ps_t.cpu().numpy().astype(np.float32),
-        ))
+        results.append(
+            (
+                out_t.cpu().numpy().astype(np_dtype),
+                pc_t.cpu().numpy().astype(np_dtype),
+                ps_t.cpu().numpy().astype(np.float32),
+            )
+        )
     return results
 
 
@@ -220,7 +224,9 @@ def test_gdn_byok_parity(act_dtype: str, seq_len: int) -> None:
         "A": (-np.exp(rng.uniform(-1.5, 0.2, size=(num_heads,)))).astype(np.float32),
         "dt_bias": rng.uniform(-0.5, 0.5, size=(num_heads,)).astype(np.float32),
         "norm_w": rng.uniform(0.5, 1.5, size=(head_dim,)).astype(np.float32),
-        "ssm_state_in": (rng.standard_normal((num_heads, head_dim, head_dim)) * 0.1).astype(np.float32),
+        "ssm_state_in": (rng.standard_normal((num_heads, head_dim, head_dim)) * 0.1).astype(
+            np.float32
+        ),
     }
 
     (out, p_conv, p_ssm) = _run_trt_gdn(
@@ -245,7 +251,9 @@ def test_gdn_byok_parity(act_dtype: str, seq_len: int) -> None:
 
     out_tol = 2e-4 if act_dtype == "fp32" else 2e-2
     ssm_tol = 2e-4 if act_dtype == "fp32" else 2e-2
-    np.testing.assert_allclose(p_conv.astype(np.float32), ref_conv, atol=1e-5 if act_dtype == "fp32" else 1e-3)
+    np.testing.assert_allclose(
+        p_conv.astype(np.float32), ref_conv, atol=1e-5 if act_dtype == "fp32" else 1e-3
+    )
     np.testing.assert_allclose(out.astype(np.float32), ref_out, atol=out_tol, rtol=out_tol)
     np.testing.assert_allclose(p_ssm, ref_ssm, atol=ssm_tol, rtol=ssm_tol)
 
@@ -299,7 +307,9 @@ def test_gdn_byok_multichunk_continuity_and_extremes() -> None:
         chunk["b_raw"] = base["b_raw"][pos : pos + sz]
         chunk["conv_state_in"] = cs
         chunk["ssm_state_in"] = ss
-        o, cs, ss = _run_trt_gdn("fp32", 128, num_heads, num_kv_heads, head_dim, d_conv, 1e-6, [chunk])[0]
+        o, cs, ss = _run_trt_gdn(
+            "fp32", 128, num_heads, num_kv_heads, head_dim, d_conv, 1e-6, [chunk]
+        )[0]
         outs.append(o)
         pos += sz
     chained_out = np.concatenate(outs, axis=0)
@@ -311,18 +321,28 @@ def test_gdn_byok_multichunk_continuity_and_extremes() -> None:
     extreme = dict(base)
     extreme["qkv"] = np.zeros((3, conv_dim), dtype=np.float32)
     extreme["z"] = np.full((3, d_inner), 50.0, dtype=np.float32)
-    extreme["a_raw"] = np.array([[-50.0] * num_heads, [50.0] * num_heads, [0.0] * num_heads], dtype=np.float32)
-    extreme["b_raw"] = np.array([[-50.0] * num_heads, [50.0] * num_heads, [0.0] * num_heads], dtype=np.float32)
-    eo, ec, es = _run_trt_gdn("fp32", 128, num_heads, num_kv_heads, head_dim, d_conv, 1e-6, [extreme])[0]
+    extreme["a_raw"] = np.array(
+        [[-50.0] * num_heads, [50.0] * num_heads, [0.0] * num_heads], dtype=np.float32
+    )
+    extreme["b_raw"] = np.array(
+        [[-50.0] * num_heads, [50.0] * num_heads, [0.0] * num_heads], dtype=np.float32
+    )
+    eo, ec, es = _run_trt_gdn(
+        "fp32", 128, num_heads, num_kv_heads, head_dim, d_conv, 1e-6, [extreme]
+    )[0]
     assert np.all(np.isfinite(eo)) and np.all(np.isfinite(ec)) and np.all(np.isfinite(es))
 
 
-@pytest.mark.parametrize("precision", ["fp32", "fp16"])
-def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) -> None:
+@pytest.mark.parametrize("precision", ["fp32", "fp16", "fp8"])
+def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(
+    precision: str, monkeypatch
+) -> None:
     torch = pytest.importorskip("torch")
     trt = pytest.importorskip("tensorrt")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for TensorRT dual-profile test")
+    if precision == "fp8" and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 dual-profile test requires Ada/Hopper/Blackwell GPU")
     from families.minicpm_ocr.checkpoint import ModelConfig, TextConfig, VisionConfig
     from families.minicpm_ocr.decoder import build_decoder_engine
     from families.minicpm_ocr.native_kernels import gdn_kernels_available
@@ -367,35 +387,73 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
     cfg = ModelConfig(text, vision, 1, (2, 2), (2,), {})
 
     weights: dict[str, np.ndarray] = {
-        "model.language_model.embed_tokens.weight": (rng.standard_normal((vocab, hidden)) * 0.05).astype(np.float32),
-        "model.language_model.norm.weight": (rng.standard_normal((hidden,)) * 0.05).astype(np.float32),
+        "model.language_model.embed_tokens.weight": (
+            rng.standard_normal((vocab, hidden)) * 0.05
+        ).astype(np.float32),
+        "model.language_model.norm.weight": (rng.standard_normal((hidden,)) * 0.05).astype(
+            np.float32
+        ),
     }
     for layer, kind in enumerate(text.layer_types):
         p = f"model.language_model.layers.{layer}"
-        weights[f"{p}.input_layernorm.weight"] = (rng.standard_normal((hidden,)) * 0.05).astype(np.float32)
-        weights[f"{p}.post_attention_layernorm.weight"] = (rng.standard_normal((hidden,)) * 0.05).astype(np.float32)
-        weights[f"{p}.mlp.gate_proj.weight"] = (rng.standard_normal((inter, hidden)) * 0.05).astype(np.float32)
-        weights[f"{p}.mlp.up_proj.weight"] = (rng.standard_normal((inter, hidden)) * 0.05).astype(np.float32)
-        weights[f"{p}.mlp.down_proj.weight"] = (rng.standard_normal((hidden, inter)) * 0.05).astype(np.float32)
+        weights[f"{p}.input_layernorm.weight"] = (rng.standard_normal((hidden,)) * 0.05).astype(
+            np.float32
+        )
+        weights[f"{p}.post_attention_layernorm.weight"] = (
+            rng.standard_normal((hidden,)) * 0.05
+        ).astype(np.float32)
+        weights[f"{p}.mlp.gate_proj.weight"] = (rng.standard_normal((inter, hidden)) * 0.05).astype(
+            np.float32
+        )
+        weights[f"{p}.mlp.up_proj.weight"] = (rng.standard_normal((inter, hidden)) * 0.05).astype(
+            np.float32
+        )
+        weights[f"{p}.mlp.down_proj.weight"] = (rng.standard_normal((hidden, inter)) * 0.05).astype(
+            np.float32
+        )
         if kind == "linear_attention":
             lp = f"{p}.linear_attn"
-            weights[f"{lp}.in_proj_qkv.weight"] = (rng.standard_normal((conv_dim, hidden)) * 0.05).astype(np.float32)
-            weights[f"{lp}.in_proj_z.weight"] = (rng.standard_normal((lin_heads * lin_dim, hidden)) * 0.05).astype(np.float32)
-            weights[f"{lp}.in_proj_b.weight"] = (rng.standard_normal((lin_heads, hidden)) * 0.05).astype(np.float32)
-            weights[f"{lp}.in_proj_a.weight"] = (rng.standard_normal((lin_heads, hidden)) * 0.05).astype(np.float32)
-            weights[f"{lp}.conv1d.weight"] = (rng.standard_normal((conv_dim, 1, d_conv)) * 0.05).astype(np.float32)
+            weights[f"{lp}.in_proj_qkv.weight"] = (
+                rng.standard_normal((conv_dim, hidden)) * 0.05
+            ).astype(np.float32)
+            weights[f"{lp}.in_proj_z.weight"] = (
+                rng.standard_normal((lin_heads * lin_dim, hidden)) * 0.05
+            ).astype(np.float32)
+            weights[f"{lp}.in_proj_b.weight"] = (
+                rng.standard_normal((lin_heads, hidden)) * 0.05
+            ).astype(np.float32)
+            weights[f"{lp}.in_proj_a.weight"] = (
+                rng.standard_normal((lin_heads, hidden)) * 0.05
+            ).astype(np.float32)
+            weights[f"{lp}.conv1d.weight"] = (
+                rng.standard_normal((conv_dim, 1, d_conv)) * 0.05
+            ).astype(np.float32)
             weights[f"{lp}.A_log"] = rng.uniform(-1.0, 0.0, size=(lin_heads,)).astype(np.float32)
             weights[f"{lp}.dt_bias"] = rng.uniform(-0.2, 0.2, size=(lin_heads,)).astype(np.float32)
             weights[f"{lp}.norm.weight"] = rng.uniform(0.8, 1.2, size=(lin_dim,)).astype(np.float32)
-            weights[f"{lp}.out_proj.weight"] = (rng.standard_normal((hidden, lin_heads * lin_dim)) * 0.05).astype(np.float32)
+            weights[f"{lp}.out_proj.weight"] = (
+                rng.standard_normal((hidden, lin_heads * lin_dim)) * 0.05
+            ).astype(np.float32)
         else:
             ap = f"{p}.self_attn"
-            weights[f"{ap}.q_proj.weight"] = (rng.standard_normal((2 * num_heads * head_dim, hidden)) * 0.05).astype(np.float32)
-            weights[f"{ap}.k_proj.weight"] = (rng.standard_normal((num_kv_heads * head_dim, hidden)) * 0.05).astype(np.float32)
-            weights[f"{ap}.v_proj.weight"] = (rng.standard_normal((num_kv_heads * head_dim, hidden)) * 0.05).astype(np.float32)
-            weights[f"{ap}.q_norm.weight"] = (rng.standard_normal((head_dim,)) * 0.05).astype(np.float32)
-            weights[f"{ap}.k_norm.weight"] = (rng.standard_normal((head_dim,)) * 0.05).astype(np.float32)
-            weights[f"{ap}.o_proj.weight"] = (rng.standard_normal((hidden, num_heads * head_dim)) * 0.05).astype(np.float32)
+            weights[f"{ap}.q_proj.weight"] = (
+                rng.standard_normal((2 * num_heads * head_dim, hidden)) * 0.05
+            ).astype(np.float32)
+            weights[f"{ap}.k_proj.weight"] = (
+                rng.standard_normal((num_kv_heads * head_dim, hidden)) * 0.05
+            ).astype(np.float32)
+            weights[f"{ap}.v_proj.weight"] = (
+                rng.standard_normal((num_kv_heads * head_dim, hidden)) * 0.05
+            ).astype(np.float32)
+            weights[f"{ap}.q_norm.weight"] = (rng.standard_normal((head_dim,)) * 0.05).astype(
+                np.float32
+            )
+            weights[f"{ap}.k_norm.weight"] = (rng.standard_normal((head_dim,)) * 0.05).astype(
+                np.float32
+            )
+            weights[f"{ap}.o_proj.weight"] = (
+                rng.standard_normal((hidden, num_heads * head_dim)) * 0.05
+            ).astype(np.float32)
 
     class _FakeCheckpoint:
         def has(self, name: str) -> bool:
@@ -407,7 +465,24 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
                 assert tuple(arr.shape) == tuple(shape), (name, arr.shape, shape)
             return arr
 
-    plan = build_decoder_engine(_FakeCheckpoint(), cfg, precision, capacity, verbose=False)
+    quant = None
+    build_precision = precision
+    if precision == "fp8":
+        from families.minicpm_ocr import quantization
+
+        build_precision = "fp16"
+        q_names = quantization.projection_names(text.layer_types)
+        q_scales = {name: 4.0 / 448 for name in q_names}
+        q_scales[q_names[-1]] = None
+        monkeypatch.setattr(
+            quantization, "load_activation_scales", lambda text_, norm_, path=None: q_scales
+        )
+        quant = quantization.decoder_quantization(
+            text, weights["model.language_model.norm.weight"], "fp8"
+        )
+    plan = build_decoder_engine(
+        _FakeCheckpoint(), cfg, build_precision, capacity, verbose=False, quant=quant
+    )
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
     engine = runtime.deserialize_cuda_engine(plan)
     assert engine is not None
@@ -415,7 +490,7 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
     assert tuple(engine.get_tensor_profile_shape("token_id", 0)[2]) == (capacity,)
     assert tuple(engine.get_tensor_profile_shape("token_id", 1)[2]) == (1,)
 
-    torch_work = torch.float16 if precision == "fp16" else torch.float32
+    torch_work = torch.float16 if build_precision == "fp16" else torch.float32
     stream = torch.cuda.current_stream()
 
     def run_sequence(chunks: list[int]) -> tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]:
@@ -431,8 +506,12 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
         conv_p = torch.empty_like(conv_s)
         ssm_s = torch.zeros((lin_heads, lin_dim, lin_dim), device="cuda", dtype=torch.float32)
         ssm_p = torch.empty_like(ssm_s)
-        ck = torch.full((1, num_kv_heads, capacity, head_dim), float("nan"), device="cuda", dtype=torch_work)
-        cv = torch.full((1, num_kv_heads, capacity, head_dim), float("nan"), device="cuda", dtype=torch_work)
+        ck = torch.full(
+            (1, num_kv_heads, capacity, head_dim), float("nan"), device="cuda", dtype=torch_work
+        )
+        cv = torch.full(
+            (1, num_kv_heads, capacity, head_dim), float("nan"), device="cuda", dtype=torch_work
+        )
         logits = torch.empty((1, vocab), device="cuda", dtype=torch.float32)
 
         tokens_all = np.array([5, 11, 23, 7, 19, 31], dtype=np.int32)
@@ -444,7 +523,9 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
             ctx = ctx_d if sz == 1 else ctx_p
             tok = torch.as_tensor(tokens_all[pos : pos + sz], device="cuda", dtype=torch.int32)
             pid = torch.arange(pos, pos + sz, device="cuda", dtype=torch.int32)
-            vis = torch.as_tensor(vis_all[pos : pos + sz], device="cuda").to(torch_work).contiguous()
+            vis = (
+                torch.as_tensor(vis_all[pos : pos + sz], device="cuda").to(torch_work).contiguous()
+            )
             uvis = torch.as_tensor(use_vis_all[pos : pos + sz], device="cuda", dtype=torch.int32)
             widx = torch.tensor([pos], device="cuda", dtype=torch.int32)
             kvl = torch.tensor([pos + sz], device="cuda", dtype=torch.int32)
@@ -473,6 +554,8 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
             ssm_s.copy_(ssm_p)
             stream.synchronize()
             pos += sz
+            assert torch.isfinite(ck[:, :, :pos, :]).all()
+            assert torch.isfinite(cv[:, :, :pos, :]).all()
             logits_by_pos[pos] = logits.cpu().numpy().copy()
         return logits_by_pos, conv_s.cpu().numpy().astype(np.float32), ssm_s.cpu().numpy()
 
@@ -484,7 +567,7 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
     rng = np.random.default_rng(999)
     logits_step, conv_step, ssm_step = run_sequence([1, 1, 1, 1, 1, 1])
 
-    tol = 2e-4 if precision == "fp32" else 2e-2
+    tol = 2e-4 if precision == "fp32" else (5e-2 if precision == "fp8" else 2e-2)
     for boundary, got_logits in logits_batched.items():
         assert np.isfinite(got_logits).all()
         assert np.isfinite(logits_step[boundary]).all()
