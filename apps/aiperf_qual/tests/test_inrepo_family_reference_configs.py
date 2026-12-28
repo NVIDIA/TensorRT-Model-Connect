@@ -32,7 +32,6 @@ def test_inrepo_family_reference_configs_resolve_cleanly(tmp_path):
     for prof, adp in (
         ("north-mini-code-1.0-bf16", "families/cohere2_moe/reference/adapter.py"),
         ("zaya1-8b-bf16", "families/zaya/reference/adapter.py"),
-        ("minimax-m3.1-flash-bf16", "families/minimax_m3/reference/adapter.py"),
     ):
         m = resolve_model(prof, env)
         assert m["reference"]["adapter"] == adp

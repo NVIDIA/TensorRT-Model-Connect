@@ -16,7 +16,6 @@ PLATFORMS_DIR = REPO / "apps/aiperf_qual/config/platforms"
 
 EXPECTED_NEW_EXCLUSIONS = (
     "idefics-80b-instruct",
-    "minimax-m3.1-flash-bf16",
     "glm-4.5-air",
     "pika-h3-flex",
     "llama-4-scout-17b-16e-instruct-bf16",
@@ -57,6 +56,8 @@ MUST_REMAIN_SELECTED = (
 def test_128gb_unified_memory_platform_exclusions_are_valid_and_precise() -> None:
     profiles = selection.catalog(REPO)
     all_names = {p.name for p in profiles}
+    minimax_m3 = next(p for p in profiles if p.name == "minimax-m3.1-flash-bf16")
+    assert minimax_m3.excluded is not None and minimax_m3.source == "config/exclusions.yaml"
 
     gb300 = yaml.safe_load((PLATFORMS_DIR / "gb300.yaml").read_text(encoding="utf-8"))
     assert gb300["models"]["exclude"] == []
