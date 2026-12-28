@@ -69,3 +69,41 @@ must stay within 0.1 of every feature and keep a cosine of at least 0.999 on
 every token row, except that up to two rows per request may take another expert
 after fp16 rounding (one routing choice of these requests is a near tie) and then
 need a cosine of at least 0.8.
+
+## FP8 study (not shipped)
+
+FP8 was measured and is not offered: every tested recipe loses far more
+accuracy than fp16, and the full recipe is slower than fp16 on both GPUs. No FP8
+or NVFP4 checkpoint of this model exists, so the weights were self-quantized.
+
+Recipe (no official config exists; the encoder and MoE rows of the team
+quantization guidelines): `q`, `k`, `v` and `o` of every attention and `wi` and
+`wo` of every dense feed-forward and of every expert (156 projections), FP8 e4m3
+weights with one scale per tensor (`amax / 448`) quantized at build time, and a
+static per-tensor input scale `max(abs(input)) / 448` from the FP32 Transformers
+encoder over 512 WikiText-2 train passages of 8 to 64 tokens (every expert was
+reached; no scale was above 20x the median of its kind). `q`/`k`/`v` and the
+`wi` of all experts of a layer shared one Quantize; fp16 Dequantize. The
+embedding, RMS norms, attention math, the float32 router and the routing stayed
+unquantized. The inspector showed the quantized GEMMs with FP8 inputs.
+
+TensorRT 11.5.0.63, engine GPU time per call (median), 16 / 64 tokens, and
+quality on the same 7281 WikiText-2 test rows as above (relative L2 per token row
+against the FP32 Transformers encoder). The fp16 engine of this table is the same
+graph with an fp16 residual stream, built in the same job:
+
+| Build | B200 | B300 | Plan | median row | rows above 0.1 |
+|---|---|---|---|---|---|
+| fp16 | 0.54 / 0.58 ms | 0.67 / 0.67 ms | 589 MiB | 0.003 | 31 to 45 |
+| FP8, all 156 projections | 0.66 / 0.66 ms | 0.96 / 0.96 ms | 323 MiB | 0.152 | 7139 |
+| FP8, feed-forward only | 0.62 / 0.62 ms | 0.66 / 0.65 ms | 349 MiB | 0.083 | 2051 |
+| FP8, attention only | 0.53 / 0.57 ms | - | 562 MiB | 0.129 | 6689 |
+| FP8 without `wo` | 0.51 / 0.55 ms | 0.47 / 0.47 ms | 442 MiB | 0.145 | 7081 |
+| FP8 without the experts | 0.51 / 0.55 ms | - | 536 MiB | 0.148 | 7119 |
+
+No output was non-finite. The loss is not a TensorRT problem: the same Quantize
+and Dequantize applied to the PyTorch encoder gives the same median row error
+(0.153), with FP8 weights alone 0.120 and FP8 inputs alone 0.103. One scale per
+tensor does not fit this checkpoint's weight and activation ranges. NVFP4 was
+not tried: it is lossier than FP8, and at 64 tokens the engine is not bound by
+weight reads.
