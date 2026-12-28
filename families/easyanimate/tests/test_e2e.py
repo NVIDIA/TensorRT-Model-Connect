@@ -178,9 +178,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         actual = np.fromfile(str(destination) + ".f32", dtype=np.float32).reshape(9, 256, 256, 3)
         record_evidence("native", actual)
         metadata = json.loads(destination.read_text())
+        evidence_metadata = dict(metadata)
         if native_proc.stderr.strip():
-            metadata["sdk_stderr"] = native_proc.stderr.strip()
-        record_evidence("native_metadata", metadata)
+            evidence_metadata["sdk_stderr"] = native_proc.stderr.strip()
+        record_evidence("native_metadata", evidence_metadata)
     import torch
 
     # Load the FP32 PyTorch reference only after the native subprocess releases its
