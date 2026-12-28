@@ -44,11 +44,16 @@ class BundleWriter:
     """Stage named sections and atomically publish one bundle."""
 
     def __init__(self, destination: str | Path) -> None:
-        self._destination = Path(os.path.abspath(destination))
-        if not self._destination.parent.is_dir():
+        raw = Path(destination).absolute()
+        if not raw.parent.is_dir():
             raise FileNotFoundError(
-                f"bundle output directory does not exist: {self._destination.parent}"
+                f"bundle output directory does not exist: {raw.parent}"
             )
+        self._destination = (
+            raw.parent.resolve(strict=True) / raw.name
+            if raw.name not in ("", ".", "..")
+            else raw.resolve(strict=True)
+        )
         self._header: dict[str, Any] | None = None
         self._sections: list[tuple[str, Path]] = []
         self._section_names: set[str] = set()

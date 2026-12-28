@@ -314,8 +314,8 @@ def build(request: BuildRequest, *, family_dir: str | Path | None = None) -> Non
     if family_dir is not None:
         bound_request = replace(
             request,
-            model_dir=Path(os.path.abspath(request.model_dir)),
-            output_path=Path(os.path.abspath(request.output_path)),
+            model_dir=Path(request.model_dir).absolute(),
+            output_path=Path(request.output_path).absolute(),
         )
         _, resolved = resolve_external_family_request(family_dir, bound_request.model_dir)
         _build_resolved_external(bound_request, resolved)

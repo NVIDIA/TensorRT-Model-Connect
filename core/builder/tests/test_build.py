@@ -886,3 +886,67 @@ def test_external_build_binds_relative_output_path_before_running_external_code(
     assert (caller_dir / "out.bundle").is_file()
     assert decoy_bundle.read_bytes() == b"decoy-do-not-touch"
     assert model_dir.is_dir()
+
+    real_parent = tmp_path / "real_target"
+    real_sub = real_parent / "sub"
+    real_sub.mkdir(parents=True)
+    real_model = make_external_model(real_parent, "real_ckpt")
+    (real_model / "marker.txt").write_text("real", encoding="utf-8")
+    decoy_model = make_external_model(caller_dir, "real_ckpt")
+    (decoy_model / "marker.txt").write_text("decoy", encoding="utf-8")
+    (caller_dir / "link").symlink_to(real_sub)
+    caller_sentinel = caller_dir / "real_out.bundle"
+    caller_sentinel.write_bytes(b"caller-must-not-be-overwritten")
+
+    marker_family = make_external_family(
+        tmp_path / "ext_marker",
+        support_code=(
+            "import os\n"
+            "from tensorrt_model_connect import FamilySupport\n"
+            f"os.chdir({str(decoy_dir)!r})\n"
+            "def describe(metadata):\n"
+            "    return FamilySupport(('series_to_point_forecast',), 'series_to_point_forecast', 'fp32')\n"
+        ),
+        model_code=(
+            "import os\n"
+            "def build(request, writer):\n"
+            f"    os.chdir({str(decoy_dir)!r})\n"
+            "    marker = (request.model_dir / 'marker.txt').read_text(encoding='utf-8')\n"
+            "    writer.set_header(family=request.family, task=request.task, backend=request.backend)\n"
+            "    writer.add_bytes('marker', marker.encode('utf-8'))\n"
+        ),
+    )
+
+    monkeypatch.chdir(caller_dir)
+    build_core.build(
+        BuildRequest(
+            model_dir=Path("link/../real_ckpt"),
+            output_path=Path("link/../real_out.bundle"),
+            precision="fp32",
+            family="private_forecast",
+            task="series_to_point_forecast",
+        ),
+        family_dir=marker_family,
+    )
+    assert (real_parent / "real_out.bundle").is_file()
+    assert b"real" in (real_parent / "real_out.bundle").read_bytes()
+    assert b"decoy" not in (real_parent / "real_out.bundle").read_bytes()
+    assert caller_sentinel.read_bytes() == b"caller-must-not-be-overwritten"
+    (real_parent / "real_out.bundle").unlink()
+
+    monkeypatch.chdir(caller_dir)
+    rc = build_cli.main(
+        [
+            "build",
+            "link/../real_ckpt",
+            "--family-dir",
+            str(marker_family),
+            "-o",
+            "link/../real_out.bundle",
+        ]
+    )
+    assert rc == 0
+    assert (real_parent / "real_out.bundle").is_file()
+    assert b"real" in (real_parent / "real_out.bundle").read_bytes()
+    assert b"decoy" not in (real_parent / "real_out.bundle").read_bytes()
+    assert caller_sentinel.read_bytes() == b"caller-must-not-be-overwritten"
