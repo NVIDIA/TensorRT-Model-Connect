@@ -102,10 +102,9 @@ trtmc COMMAND MODEL.bundle [--runtime-root DIR] [OPTIONS]
 
 Without `--runtime-root`, the CLI loads the backend and family DSOs named by
 the bundle from the directory containing the active `libtrtmc_runtime.so`. An
-explicit root must contain the matching `libtrtmc_core.so`,
-`libtrtmc_runtime.so`, backend DSO, and selected family DSO. The CLI never
-searches the current directory, environment variables, or a fallback runtime.
-Common load options are:
+explicit root must contain both the backend DSO and the selected family DSO.
+The CLI never searches the current directory, environment variables, or a
+fallback runtime. Common load options are:
 
 | Option | Contract |
 | --- | --- |

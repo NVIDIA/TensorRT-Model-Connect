@@ -76,9 +76,9 @@ int main() {
 
 Use `find_package(trtmc CONFIG REQUIRED)` and link `trtmc::c`. The SDK-only
 consumer does not need CUDA or TensorRT development headers. An omitted runtime
-root uses the installed C library directory; an explicit `LoadOptions` root
-selects another installation. The installation must still contain the selected
-family and backend DSOs.
+root uses the directory containing the active `libtrtmc_runtime.so`; an explicit
+`LoadOptions` root selects another directory. That directory must contain the
+selected family and backend DSOs.
 
 Request data and synchronous Config views are borrowed only until the call
 returns. Results own their storage; views borrow their result owner. A stream

@@ -108,6 +108,10 @@ target_link_libraries(trtmc_core
   PRIVATE
     nlohmann_json::nlohmann_json
 )
+target_compile_definitions(trtmc_core
+  PUBLIC
+    TRTMC_RUNTIME_VERSION_STRING="${PROJECT_VERSION}"
+)
 target_compile_options(trtmc_core PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(trtmc_core PROPERTIES
   BUILD_RPATH "\$ORIGIN"
@@ -715,12 +719,55 @@ if(TRTMC_BUILD_TESTS)
     BUILD_RPATH "\$ORIGIN;\$ORIGIN/../.."
   )
 
+  function(_trtmc_add_fake_family_variant target_name family_id out_dir)
+    cmake_parse_arguments(ARG "HIDDEN" "" "DEFINES" ${ARGN})
+    add_library(${target_name} SHARED core/runtime/tests/fake_family.cpp)
+    target_include_directories(${target_name} PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+    target_link_libraries(${target_name} PRIVATE trtmc_core)
+    target_compile_definitions(${target_name} PRIVATE
+      TRTMC_TEST_FAKE_FAMILY_ID="${family_id}"
+      ${ARG_DEFINES}
+    )
+    if(ARG_HIDDEN)
+      set_target_properties(${target_name} PROPERTIES CXX_VISIBILITY_PRESET hidden)
+    endif()
+    set_target_properties(${target_name} PROPERTIES
+      OUTPUT_NAME "trtmc_model_${family_id}"
+      LIBRARY_OUTPUT_DIRECTORY "${out_dir}"
+      BUILD_RPATH "\$ORIGIN;\$ORIGIN/../..;\$ORIGIN/../../.."
+    )
+  endfunction()
+
+  _trtmc_add_fake_family_variant(trtmc_test_family_declared_ok declared_ok
+    "${_trtmc_test_runtime_root}" HIDDEN
+    DEFINES TRTMC_TEST_USE_MACRO_FAMILY_ID="declared_ok"
+  )
+  _trtmc_add_fake_family_variant(trtmc_test_family_bad_version bad_version
+    "${_trtmc_test_runtime_root}"
+    DEFINES TRTMC_TEST_DECLARED_VERSION="99.99.99" TRTMC_TEST_DECLARED_FAMILY_ID="bad_version"
+  )
+  _trtmc_add_fake_family_variant(trtmc_test_family_bad_id bad_id
+    "${_trtmc_test_runtime_root}"
+    DEFINES TRTMC_TEST_DECLARED_VERSION=TRTMC_RUNTIME_VERSION_STRING TRTMC_TEST_DECLARED_FAMILY_ID="other_family"
+  )
+  _trtmc_add_fake_family_variant(trtmc_test_family_only_version only_version
+    "${_trtmc_test_runtime_root}"
+    DEFINES TRTMC_TEST_DECLARED_VERSION=TRTMC_RUNTIME_VERSION_STRING
+  )
+  set(_trtmc_test_family_extra_targets
+    trtmc_test_family_declared_ok
+    trtmc_test_family_bad_version
+    trtmc_test_family_bad_id
+    trtmc_test_family_only_version
+  )
+
   add_executable(test_family_loader core/runtime/tests/test_family_loader.cpp)
   target_include_directories(test_family_loader PRIVATE
     ${PROJECT_SOURCE_DIR}/core/runtime/include
     ${PROJECT_SOURCE_DIR}/core
   )
   target_link_libraries(test_family_loader PRIVATE trtmc_runtime)
+  target_link_libraries(test_family_loader PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
   target_compile_options(test_family_loader PRIVATE -Wall -Wextra -Wpedantic)
   add_custom_target(trtmc_test_default_runtime_root
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -739,10 +786,12 @@ if(TRTMC_BUILD_TESTS)
     trtmc_test_backend_fake
     trtmc_test_backend_fake_rtx
     trtmc_test_family_fake
+    ${_trtmc_test_family_extra_targets}
     trtmc_test_default_runtime_root
   )
   add_dependencies(test_cli trtmc_test_default_runtime_root)
   add_test(NAME family_loader COMMAND test_family_loader "${_trtmc_test_runtime_root}")
+  set_tests_properties(family_loader PROPERTIES LABELS "cpu")
 
   add_executable(test_trt_backend_without_cuda core/runtime/tests/test_trt_backend_without_cuda.cpp)
   target_include_directories(test_trt_backend_without_cuda PRIVATE
@@ -814,8 +863,16 @@ if(TRTMC_BUILD_TESTS)
   add_executable(test_cpp_api core/api/tests/test_cpp_api.cpp)
   target_link_libraries(test_cpp_api PRIVATE trtmc_c)
   target_compile_options(test_cpp_api PRIVATE -Wall -Wextra -Wpedantic -Werror)
-  add_dependencies(test_cpp_api trtmc_api_test_backend trtmc_api_test_family)
-  add_test(NAME cpp_api_e2e COMMAND test_cpp_api "${_trtmc_api_test_runtime_root}")
+  add_dependencies(test_cpp_api
+    trtmc_api_test_backend
+    trtmc_api_test_family
+    trtmc_test_backend_fake
+    ${_trtmc_test_family_extra_targets}
+  )
+  add_test(NAME cpp_api_e2e COMMAND test_cpp_api
+    "${_trtmc_api_test_runtime_root}"
+    "${_trtmc_test_runtime_root}"
+  )
   set_tests_properties(cpp_api_e2e PROPERTIES LABELS "cpu;e2e")
 
   add_executable(test_sdk_cli apps/cli/tests/test_sdk_cli.cpp)
@@ -1324,24 +1381,8 @@ if(TRTMC_BUILD_EXAMPLES)
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   )
 endif()
-install(FILES
-  core/runtime/include/trtmc/byok.h
-  core/runtime/include/trtmc/bundle.h
-  core/runtime/include/trtmc/task.h
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/trtmc COMPONENT runtime
-)
-install(FILES
-  core/runtime/include/trtmc/runtime/device_tensor.h
-  core/runtime/include/trtmc/runtime/family_factory.h
-  core/runtime/include/trtmc/runtime/family_loader.h
-  core/runtime/include/trtmc/runtime/tensor.h
-  core/runtime/include/trtmc/runtime/trt_backend.h
-  core/runtime/include/trtmc/runtime/trt_module.h
-  core/runtime/include/trtmc/runtime/span.h
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/trtmc/runtime COMPONENT runtime
-)
-install(DIRECTORY core/runtime/include/trtmc/internal/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/trtmc/internal COMPONENT runtime
+install(DIRECTORY core/runtime/include/
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT runtime
 )
 
 configure_package_config_file(

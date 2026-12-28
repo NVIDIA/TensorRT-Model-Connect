@@ -62,8 +62,9 @@ target_link_libraries(my_app PRIVATE trtmc::c)
 
 User compilation does not require CUDA or TensorRT development headers. The
 deployed runtime still needs its native dependencies and selected family/backend
-DSOs. With no explicit runtime root, the SDK uses its own library directory;
-`LoadOptions::runtime_root` selects another installation.
+DSOs. With no explicit runtime root, the loader searches the directory
+containing the active `libtrtmc_runtime.so`; `LoadOptions::runtime_root` selects
+another directory.
 
 `model.tasks()` lists the loaded model's supported contracts. Use
 `model.supports<Task>()` before selecting an optional Task. A family can implement

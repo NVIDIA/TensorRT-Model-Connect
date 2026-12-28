@@ -23,11 +23,12 @@ void check(bool condition, const char* label) {
 
 // A protocol fixture, not a TensorRT engine or a model accuracy claim. The
 // consumer includes only public SDK headers and loads the real family DSO.
-void write_bundle(const std::filesystem::path& path, const std::string& mode) {
+void write_bundle_for_family(const std::filesystem::path& path, const std::string& family,
+                             const std::string& mode, const std::string& backend = "fake") {
     const unsigned char magic[] = {'B', 'U', 'N', 'D', 'L', 'E', 1, 0};
-    const std::string header =
-        "{\"format\":1,\"family\":\"api_fixture\",\"task\":\"" + mode +
-        "\",\"backend\":\"fake\",\"sections\":{\"engine.plan\":{\"offset\":0,\"length\":4}}}";
+    const std::string header = "{\"format\":1,\"family\":\"" + family + "\",\"task\":\"" + mode +
+                               "\",\"backend\":\"" + backend +
+                               "\",\"sections\":{\"engine.plan\":{\"offset\":0,\"length\":4}}}";
     std::ofstream output(path, std::ios::binary);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.write(reinterpret_cast<const char*>(magic), sizeof(magic));
@@ -35,6 +36,10 @@ void write_bundle(const std::filesystem::path& path, const std::string& mode) {
         output.put(static_cast<char>((static_cast<std::uint64_t>(header.size()) >> shift) & 255U));
     output.write(header.data(), static_cast<std::streamsize>(header.size()));
     output.write("PLAN", 4);
+}
+
+void write_bundle(const std::filesystem::path& path, const std::string& mode) {
+    write_bundle_for_family(path, "api_fixture", mode);
 }
 
 void test_model_and_tasks(const std::string& bundle, const std::string& disabled,
@@ -140,23 +145,34 @@ void test_instance_bindings(const std::string& bundle, trtmc::LoadOptions option
 }
 
 void test_invalid_bindings(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
-    const std::pair<const char*, trtmc_status> cases[] = {
-        {"unknown_binding", TRTMC_UNSUPPORTED},  {"wrong_version", TRTMC_VERSION_MISMATCH},
-        {"null_binding", TRTMC_INTERNAL_ERROR},  {"duplicate_binding", TRTMC_INTERNAL_ERROR},
-        {"empty_field", TRTMC_INTERNAL_ERROR},   {"duplicate_field", TRTMC_INTERNAL_ERROR},
-        {"wrong_default", TRTMC_INTERNAL_ERROR},
+    struct InvalidBindingCase {
+        const char* mode;
+        trtmc_status status;
+        const char* expected_substring;
+    };
+    const InvalidBindingCase cases[] = {
+        {"unknown_binding", TRTMC_UNSUPPORTED, "'unknown_fixture_task' v1.0"},
+        {"wrong_version", TRTMC_VERSION_MISMATCH, "'text_continuation' v1.999"},
+        {"null_binding", TRTMC_INTERNAL_ERROR, nullptr},
+        {"duplicate_binding", TRTMC_INTERNAL_ERROR, nullptr},
+        {"empty_field", TRTMC_INTERNAL_ERROR, nullptr},
+        {"duplicate_field", TRTMC_INTERNAL_ERROR, nullptr},
+        {"wrong_default", TRTMC_INTERNAL_ERROR, nullptr},
     };
     for (const auto& item : cases) {
-        const auto path = root / (std::string("invalid-") + item.first + ".bundle");
-        write_bundle(path, item.first);
+        const auto path = root / (std::string("invalid-") + item.mode + ".bundle");
+        write_bundle(path, item.mode);
         bool rejected = false;
         try {
             (void)trtmc::Model::load(path.string(), options);
         } catch (const trtmc::Error& error) {
-            rejected = error.code() == item.second;
+            rejected = error.code() == item.status &&
+                       (item.expected_substring == nullptr ||
+                        std::string_view(error.what()).find(item.expected_substring) !=
+                            std::string_view::npos);
         }
         std::filesystem::remove(path);
-        check(rejected, item.first);
+        check(rejected, item.mode);
     }
 }
 
@@ -188,14 +204,48 @@ void test_config_precedes_execution(const std::filesystem::path& root,
     std::filesystem::remove(path);
 }
 
+void test_external_plugin_declaration_errors(const std::filesystem::path& bundle_root,
+                                             const std::filesystem::path& loader_root) {
+    struct Case {
+        const char* family;
+        trtmc_status expected_status;
+        const char* expected_substring;
+        const char* label;
+    };
+    const Case cases[] = {
+        {"bad_version", TRTMC_VERSION_MISMATCH, "runtime version mismatch",
+         "mismatched plugin runtime version maps to TRTMC_VERSION_MISMATCH"},
+        {"bad_id", TRTMC_INVALID_ARGUMENT, "identity mismatch",
+         "mismatched plugin family id maps to TRTMC_INVALID_ARGUMENT"},
+        {"only_version", TRTMC_INVALID_ARGUMENT, "must declare both",
+         "incomplete plugin declaration maps to TRTMC_INVALID_ARGUMENT"},
+    };
+    trtmc::LoadOptions options;
+    options.runtime_root = loader_root.string();
+    for (const auto& item : cases) {
+        const auto path = bundle_root / (std::string("api-decl-") + item.family + ".bundle");
+        write_bundle_for_family(path, item.family, "time_series_forecast");
+        bool matched = false;
+        try {
+            (void)trtmc::Model::load(path.string(), options);
+        } catch (const trtmc::Error& error) {
+            matched = error.code() == item.expected_status &&
+                      std::string(error.what()).find(item.expected_substring) != std::string::npos;
+        }
+        std::filesystem::remove(path);
+        check(matched, item.label);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::cerr << "usage: test_cpp_api RUNTIME_ROOT\n";
+    if (argc != 3) {
+        std::cerr << "usage: test_cpp_api API_RUNTIME_ROOT LOADER_RUNTIME_ROOT\n";
         return 2;
     }
     const auto root = std::filesystem::path(argv[1]);
+    const auto loader_root = std::filesystem::path(argv[2]);
     const auto bundle = root / "cpp-api-text.bundle";
     const auto disabled = root / "cpp-api-disabled.bundle";
     try {
@@ -210,6 +260,7 @@ int main(int argc, char** argv) {
         test_instance_bindings(bundle.string(), options);
         test_invalid_bindings(root, options);
         test_config_precedes_execution(root, options);
+        test_external_plugin_declaration_errors(root, loader_root);
     } catch (const std::exception& error) {
         std::cerr << "Unexpected exception: " << error.what() << '\n';
         ++failures;

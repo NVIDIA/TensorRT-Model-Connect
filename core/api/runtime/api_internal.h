@@ -55,7 +55,6 @@ Span<const T> checked_span(const T* data, std::uint64_t count) {
 std::string_view string_view(trtmc_string_view value);
 trtmc_string_view borrowed_string(std::string_view value) noexcept;
 std::string path_string(trtmc_string_view value);
-std::string default_runtime_root();
 trtmc_status store_error(trtmc_error**, trtmc_status, std::string_view) noexcept;
 internal::ImageView image_input(const trtmc_image_input_v1&);
 internal::VideoView video_input(const trtmc_video_view_v1&, std::vector<internal::ImageView>&);
@@ -80,6 +79,8 @@ trtmc_status guarded(trtmc_error** error, Function&& function) noexcept {
         return store_error(error, TRTMC_INVALID_CONFIG, failure.what());
     } catch (const internal::UnsupportedTask& failure) {
         return store_error(error, TRTMC_UNSUPPORTED, failure.what());
+    } catch (const internal::VersionMismatch& failure) {
+        return store_error(error, TRTMC_VERSION_MISMATCH, failure.what());
     } catch (const std::invalid_argument& failure) {
         return store_error(error, TRTMC_INVALID_ARGUMENT, failure.what());
     } catch (const std::exception& failure) {

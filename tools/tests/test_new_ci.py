@@ -35,6 +35,7 @@ from tools.ci.package import (
     WheelArchiveValidator,
     WheelPackageManager,
     load_native_libraries,
+    validate_installed_runtime,
     validate_installed_sdk,
 )
 from tools.ci.pipeline import CiPipeline
@@ -778,6 +779,8 @@ def test_package_build_uses_the_preinstalled_offline_toolchain(tmp_path, monkeyp
     # The SDK library must share the wheel's bin directory with its runtime.
     assert 'self.cpp.package.libdirs = ["bin"]' in conanfile
     assert 'cache_variables["CMAKE_INSTALL_LIBDIR"]' not in conanfile
+    assert 'for component in ("sdk", "runtime"):' in conanfile
+    assert '"trtmcRuntimeTargets.cmake"' in conanfile
     dockerfile = (repository / "Dockerfile").read_text()
     assert "openmpi-bin" in dockerfile
     assert "nvidia/nccl/lib" in dockerfile
@@ -1502,8 +1505,14 @@ def test_wheel_validation_requires_exact_new_payload(tmp_path: Path, executor: s
         )
         for name in ("trtmc.h", "trtmc.hpp"):
             archive.writestr(f"tensorrt_model_connect/include/trtmc/{name}", "")
-        archive.writestr("tensorrt_model_connect/include/trtmc/runtime/span.h", "")
-        for name in ("trtmcConfig.cmake", "trtmcConfigVersion.cmake", "trtmcTargets.cmake"):
+        for name in ("span.h", "family_factory.h"):
+            archive.writestr(f"tensorrt_model_connect/include/trtmc/runtime/{name}", "")
+        for name in (
+            "trtmcConfig.cmake",
+            "trtmcConfigVersion.cmake",
+            "trtmcTargets.cmake",
+            "trtmcRuntimeTargets.cmake",
+        ):
             archive.writestr(f"tensorrt_model_connect/share/cmake/trtmc/{name}", "")
         for family in family_names:
             archive.writestr(
@@ -1518,6 +1527,14 @@ def test_wheel_validation_requires_exact_new_payload(tmp_path: Path, executor: s
         ("tensorrt_model_connect/bin/libtrtmc_c.so.1", "native package is missing"),
         ("tensorrt_model_connect/include/trtmc/trtmc.hpp", "public SDK is missing"),
         ("tensorrt_model_connect/share/cmake/trtmc/trtmcTargets.cmake", "public SDK is missing"),
+        (
+            "tensorrt_model_connect/include/trtmc/runtime/family_factory.h",
+            "runtime plugin SDK is missing",
+        ),
+        (
+            "tensorrt_model_connect/share/cmake/trtmc/trtmcRuntimeTargets.cmake",
+            "runtime plugin SDK is missing",
+        ),
         ("tensorrt_model_connect/__main__.py", "console launcher is missing"),
         ("package-0.1.dist-info/entry_points.txt", "console entrypoints are missing"),
     ):
@@ -1556,6 +1573,16 @@ def test_wheel_validation_requires_exact_new_payload(tmp_path: Path, executor: s
     with zipfile.ZipFile(wheel, "a") as archive:
         archive.writestr(
             "tensorrt_model_connect/include/trtmc/tasks/image.h", typed_header.read_bytes()
+        )
+
+    runtime_header = tmp_path / "core/runtime/include/trtmc/internal/extra.h"
+    runtime_header.parent.mkdir(parents=True)
+    runtime_header.write_text("/* internal plugin header */\n")
+    with pytest.raises(CiError, match="runtime plugin SDK is missing"):
+        WheelArchiveValidator(CiContext(tmp_path, {})).validate([wheel])
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr(
+            "tensorrt_model_connect/include/trtmc/internal/extra.h", runtime_header.read_bytes()
         )
 
     corrupt = tmp_path / "corrupt.whl"
@@ -1681,27 +1708,69 @@ def test_sdk_package_component_configuration(tmp_path: Path) -> None:
         ["cmake", "-S", str(producer), "-B", str(tmp_path / "producer-build")],
         check=True, capture_output=True, text=True,
     )
-    for component in ("", "sdk", "unknown"):
-        consumer = tmp_path / (component or "default")
+    def configure(name: str, body: str) -> subprocess.CompletedProcess[str]:
+        consumer = tmp_path / name
         consumer.mkdir()
-        requested = " COMPONENTS " + component if component else ""
         (consumer / "CMakeLists.txt").write_text(
-            "cmake_minimum_required(VERSION 3.20)\n"
-            "project(package_consumer LANGUAGES NONE)\n"
-            f"find_package(trtmc CONFIG REQUIRED{requested})\n"
-            "if(NOT TARGET trtmc::c)\n"
-            '  message(FATAL_ERROR "public SDK target missing")\n'
-            "endif()\n"
+            f"cmake_minimum_required(VERSION 3.20)\nproject({name} LANGUAGES NONE)\n{body}"
         )
-        completed = subprocess.run(
+        return subprocess.run(
             ["cmake", "-S", str(consumer), "-B", str(consumer / "build"),
              f"-DCMAKE_PREFIX_PATH={prefix}", "-DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=TRUE"],
             check=False, capture_output=True, text=True,
         )
-        if component == "unknown":
-            assert completed.returncode != 0
-        else:
-            assert completed.returncode == 0, completed.stdout + completed.stderr
+
+    for component in ("", "sdk", "unknown"):
+        requested = f" COMPONENTS {component}" if component else ""
+        completed = configure(
+            component or "default",
+            f"find_package(trtmc CONFIG REQUIRED{requested})\n"
+            'if(NOT TARGET trtmc::c)\n  message(FATAL_ERROR "public SDK target missing")\nendif()\n',
+        )
+        assert (completed.returncode != 0) if component == "unknown" else (completed.returncode == 0)
+
+    # SDK-only install requesting required runtime fails before CUDAToolkit lookup.
+    missing_runtime = configure(
+        "runtime_missing", "find_package(trtmc CONFIG REQUIRED COMPONENTS runtime)\n"
+    )
+    assert missing_runtime.returncode != 0
+    combined = missing_runtime.stdout + missing_runtime.stderr
+    assert "not installed in this trtmc prefix" in combined
+    assert "CUDAToolkit" not in combined
+
+    # OPTIONAL_COMPONENTS runtime on SDK-only install succeeds without CUDA.
+    optional_result = configure(
+        "runtime_optional",
+        "find_package(trtmc CONFIG REQUIRED COMPONENTS sdk OPTIONAL_COMPONENTS runtime)\n"
+        'if(trtmc_runtime_FOUND)\n  message(FATAL_ERROR "trtmc_runtime_FOUND must be FALSE")\nendif()\n',
+    )
+    assert optional_result.returncode == 0, optional_result.stdout + optional_result.stderr
+
+    # With trtmcRuntimeTargets.cmake installed (wheel / full prefix), sdk and optional-runtime
+    # consumers stay CUDA-free.
+    (config / "trtmcRuntimeTargets.cmake").write_text(
+        "add_library(trtmc::trtmc_core INTERFACE IMPORTED)\n"
+        "add_library(trtmc::trtmc_runtime INTERFACE IMPORTED)\n"
+    )
+    for name, body in (
+        (
+            "sdk_with_rt_default",
+            "find_package(trtmc CONFIG REQUIRED)\n"
+            'if(NOT TARGET trtmc::c)\n  message(FATAL_ERROR "public SDK target missing")\nendif()\n',
+        ),
+        (
+            "sdk_with_rt_sdk",
+            "find_package(trtmc CONFIG REQUIRED COMPONENTS sdk)\n"
+            'if(NOT TARGET trtmc::c)\n  message(FATAL_ERROR "public SDK target missing")\nendif()\n',
+        ),
+        (
+            "sdk_with_rt_optional",
+            "find_package(trtmc CONFIG REQUIRED COMPONENTS sdk OPTIONAL_COMPONENTS runtime)\n"
+            'if(trtmc_runtime_FOUND)\n  message(FATAL_ERROR "trtmc_runtime_FOUND must be FALSE")\nendif()\n',
+        ),
+    ):
+        sdk_res = configure(name, body)
+        assert sdk_res.returncode == 0, sdk_res.stdout + sdk_res.stderr
 
 
 @pytest.mark.parametrize(
@@ -1766,6 +1835,71 @@ def test_installed_sdk_builds_plain_c_and_cpp_without_cuda(
             validate_installed_sdk(prefix)
     else:
         validate_installed_sdk(prefix)
+
+
+@pytest.mark.parametrize(
+    "broken", (None, "header", "library", "version_macro", "runtime_target", "missing_runtime")
+)
+def test_installed_runtime_builds_out_of_tree_plugin(
+    tmp_path: Path, broken: str | None
+) -> None:
+    prefix = tmp_path / "installed"
+    include = prefix / "include/trtmc"
+    config = prefix / "share/cmake/trtmc"
+    include.mkdir(parents=True)
+    config.mkdir(parents=True)
+    (prefix / "bin").mkdir()
+    repository = Path(__file__).resolve().parents[2]
+    shutil.copytree(repository / "core/runtime/include", prefix / "include", dirs_exist_ok=True)
+    if broken == "header":
+        (include / "runtime/family_factory.h").unlink()
+    core_source = tmp_path / "core.c"
+    core_source.write_text("void trtmc_core_fixture(void) {}\n")
+    if broken != "library":
+        subprocess.run(
+            [
+                "cc",
+                "-shared",
+                "-fPIC",
+                core_source,
+                "-o",
+                prefix / "bin/libtrtmc_core.so",
+            ],
+            check=True,
+        )
+    version_def = "" if broken == "version_macro" else '  INTERFACE_COMPILE_DEFINITIONS "TRTMC_RUNTIME_VERSION_STRING=\\"0.1.0\\""\n'
+    runtime_target = (
+        ""
+        if broken == "runtime_target"
+        else "add_library(trtmc::trtmc_runtime INTERFACE IMPORTED)\n"
+    )
+    if broken != "missing_runtime":
+        (config / "trtmcRuntimeTargets.cmake").write_text(
+            "add_library(trtmc::trtmc_core SHARED IMPORTED)\n"
+            "set_target_properties(trtmc::trtmc_core PROPERTIES\n"
+            '  IMPORTED_LOCATION "${_prefix}/bin/libtrtmc_core.so"\n'
+            '  INTERFACE_INCLUDE_DIRECTORIES "${_prefix}/include"\n'
+            + version_def
+            + ")\n"
+            + runtime_target
+        )
+    (config / "trtmcConfig.cmake").write_text(
+        'get_filename_component(_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)\n'
+        'if("runtime" IN_LIST trtmc_FIND_COMPONENTS)\n'
+        '  if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/trtmcRuntimeTargets.cmake")\n'
+        "    set(trtmc_runtime_FOUND FALSE)\n"
+        "    set(trtmc_FOUND FALSE)\n"
+        "    return()\n"
+        "  endif()\n"
+        '  include("${CMAKE_CURRENT_LIST_DIR}/trtmcRuntimeTargets.cmake")\n'
+        "  set(trtmc_runtime_FOUND TRUE)\n"
+        "endif()\n"
+    )
+    if broken:
+        with pytest.raises(CiError, match="installed runtime plugin consumer failed"):
+            validate_installed_runtime(prefix)
+    else:
+        validate_installed_runtime(prefix)
 
 
 def test_family_staging_preserves_product_files_and_excludes_references(tmp_path: Path, monkeypatch) -> None:

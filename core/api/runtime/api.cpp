@@ -9,8 +9,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <dlfcn.h>
-#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -250,14 +248,6 @@ ConvertedConfig::ConvertedConfig(const trtmc_config_view_v1* config) {
         entries_.push_back({string_view(entry.name), convert(entry.value)});
 }
 
-std::string default_runtime_root() {
-    static const unsigned char library_location = 0;
-    Dl_info info{};
-    if (dladdr(&library_location, &info) == 0 || info.dli_fname == nullptr)
-        throw ApiFailure{TRTMC_INTERNAL_ERROR, "cannot locate the runtime library directory"};
-    return std::filesystem::absolute(info.dli_fname).parent_path().string();
-}
-
 struct TaskSnapshot {
     const TaskBinding* binding;
     void* implementation;
@@ -429,9 +419,16 @@ void snapshot_tasks(ModelState& state, internal::IModel& metadata) {
                     contract = &binding;
             }
         }
-        if (contract == nullptr)
-            throw ApiFailure{known_id ? TRTMC_VERSION_MISMATCH : TRTMC_UNSUPPORTED,
-                             "family declared an unavailable Task contract"};
+        if (contract == nullptr) {
+            const std::string task_ref = "'" + std::string(key.id) + "' v" +
+                                         std::to_string(key.major) + "." +
+                                         std::to_string(key.minor);
+            throw OwnedApiFailure{known_id ? TRTMC_VERSION_MISMATCH : TRTMC_UNSUPPORTED,
+                                  (known_id
+                                       ? "family declared unsupported version of Task contract "
+                                       : "family declared unknown Task contract ") +
+                                      task_ref};
+        }
         if (declaration.implementation == nullptr)
             throw ApiFailure{TRTMC_INTERNAL_ERROR, "family declared a null Task implementation"};
         TaskSnapshot snapshot{contract, declaration.implementation, {}, {}};
@@ -504,8 +501,6 @@ trtmc_status TRTMC_CALL model_load(trtmc_string_view bundle_path,
             kv_bytes = options->kv_cache_size_bytes;
             cuda_graphs = options->cuda_graphs != 0;
         }
-        if (runtime_root.empty())
-            runtime_root = default_runtime_root();
         auto state = std::make_shared<ModelState>();
         const trtmc::BundleReader reader(path);
         state->info = reader.info();

@@ -39,7 +39,7 @@ typedef struct {
 
 typedef struct {
     uint64_t struct_size;
-    trtmc_string_view runtime_root; /* Empty selects the C ABI library's directory. */
+    trtmc_string_view runtime_root; /* Empty selects the active runtime library's directory. */
     trtmc_string_view library;
     trtmc_string_view function;
     trtmc_string_view kernel_name;
