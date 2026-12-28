@@ -138,7 +138,6 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
     target = request.getfixturevalue("bundles")(manifest_name)
-    pipeline = request.getfixturevalue("reference")
     record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
@@ -160,7 +159,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     with evidence_stage("native"):
-        subprocess.run(
+        native_proc = subprocess.run(
             [
                 str(
                     Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
@@ -174,14 +173,20 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             check=True,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=900,
         )
         actual = np.fromfile(str(destination) + ".f32", dtype=np.float32).reshape(9, 256, 256, 3)
         record_evidence("native", actual)
         metadata = json.loads(destination.read_text())
-        record_evidence("native_metadata", metadata)
+        evidence_metadata = dict(metadata)
+        if native_proc.stderr.strip():
+            evidence_metadata["sdk_stderr"] = native_proc.stderr.strip()
+        record_evidence("native_metadata", evidence_metadata)
     import torch
 
+    # Load the FP32 PyTorch reference only after the native subprocess releases its
+    # 3 TensorRT plans so host RAM does not overlap during cold plan loading.
+    pipeline = request.getfixturevalue("reference")
     with evidence_stage("reference"), torch.inference_mode():
         pipeline.to("cuda")
         try:
