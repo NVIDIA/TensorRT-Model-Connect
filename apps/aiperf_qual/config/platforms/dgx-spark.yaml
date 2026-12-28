@@ -35,8 +35,6 @@ models:
       reason: "35B bf16: about 70 GiB of weights alone, does not fit the 128 GB unified memory alongside build buffers"
     - profile: idefics-80b-instruct
       reason: "80B bf16 checkpoint (~298 GiB): exceeds the 128 GB unified memory"
-    - profile: minimax-m3.1-flash-bf16
-      reason: "230B MoE bf16 checkpoint (~239 GiB): exceeds the 128 GB unified memory"
     - profile: glm-4.5-air
       reason: "106B MoE bf16 checkpoint (~212 GiB): exceeds the 128 GB unified memory"
     - profile: pika-h3-flex
