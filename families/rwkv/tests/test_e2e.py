@@ -9,6 +9,7 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 import gc
 import json
+import math
 import os
 import re
 import shutil
@@ -30,7 +31,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] == "text_continuation", path
         assert isinstance(manifest["precision"], str), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert isinstance(manifest["tensor_parallel_size"], int), path
@@ -142,7 +143,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
             model_dir=model_dir,
             output_path=bundle,
             family=_FAMILY,
-            task="text_generation",
+            task="text_continuation",
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
@@ -165,7 +166,7 @@ def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
     record_evidence("native", {"stdout": getattr(inspected, "stdout", None), "stderr": getattr(inspected, "stderr", None)})
     payload = json.loads(inspected.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "text_generation"
+    assert payload["task"] == "text_continuation"
     if tp_size > 1:
         rank_sections = {
             name
@@ -245,6 +246,40 @@ def _run_native(
             rank_zero_payloads.append(match.group(1))
     assert len(rank_zero_payloads) == 1, completed.stdout
     return json.loads(rank_zero_payloads[0])
+
+
+def _check_sdk_consumers(bundle, runtime_root, model_dir, prompt, case, native):
+    """Compare the two single-rank greedy cases through both public input forms."""
+    from transformers import AutoTokenizer
+
+    build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    prefix = _render_prompt(tokenizer, prompt, case)["input_ids"][0].tolist()
+    for language in ("c", "cpp"):
+        executable = build / f"test_rwkv_sdk_{language}"
+        assert executable.is_file(), executable
+        for limit in (case["max_new_tokens"], 0):
+            completed = subprocess.run(
+                [str(executable), str(bundle), str(runtime_root), prompt, str(limit), *map(str, prefix)],
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            record_evidence("commands", {"argv": completed.args})
+            assert completed.returncode == 0, completed.stderr
+            text, tokens = [json.loads(line) for line in completed.stdout.splitlines()]
+            label = f"sdk_{language}" + ("" if limit else "_zero")
+            record_evidence(label, text)
+            record_evidence(label + "_tokens", tokens)
+            for result in (text, tokens):
+                assert result["text"] == (native["text"] if limit else "")
+                assert result["token_ids"] == (native["token_ids"] if limit else [])
+                for field in ("setup_ms", "prefill_ms", "decode_ms"):
+                    assert math.isfinite(result[field]) and result[field] >= 0
+                if limit:
+                    assert result["prefill_ms"] > 0 and result["decode_ms"] > 0
+                else:
+                    assert result["prefill_ms"] == result["decode_ms"] == 0
 
 
 def _render_prompt(tokenizer, prompt: str, case: dict):
@@ -538,3 +573,6 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         _record_text_diagnostics(payload["token_ids"], reference[0])
     with evidence_stage("compare"):
         _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference)
+    if tp_size == 1:
+        with evidence_stage("sdk"):
+            _check_sdk_consumers(bundle, runtime_root, model_dir, prompt, case, payload)

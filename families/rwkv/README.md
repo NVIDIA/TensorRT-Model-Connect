@@ -1,10 +1,34 @@
 # RWKV
 
-This family builds RWKV-4 recurrent language models for `text_generation`
-(`RWKV/rwkv-4-169m-pile` in the manifests: fp32 with tensor parallel size 1 and
-4, and an FP8 case). A bundle holds one decode-step engine (one token plus five
-fp32 state tensors per layer, batch 1); prefill runs the same step once per
-prompt token. fp16 builds are also supported.
+RWKV-4 exposes the `text_continuation` task. Rebuild bundles that declare
+`text_generation`. The model accepts one UTF-8 prefix or a sequence of token
+IDs per request. It resets the recurrent state for each request and returns
+only the generated text and IDs, including the EOS ID if generated.
+
+Single-GPU fp32 and fp16 bundles prefill in chunks and then decode one token
+at a time. FP8 and tensor-parallel bundles use the one-token engine throughout.
+Every layer keeps five fp32 state tensors. The premerge cases cover fp32 and
+FP8 on one GPU with `RWKV/rwkv-4-169m-pile`. The fp32 TP4 case runs separately.
+
+## Continuation
+
+```sh
+trtmc run rwkv-169m.bundle --prompt "The capital of France is" --max-new-tokens 10
+trtmc run rwkv-169m.bundle --token-ids '[510,5347,273,6181,310]' --max-new-tokens 10
+```
+
+Omitting `max_new_tokens` uses 128. Setting it to zero returns empty text and
+IDs. Sampling defaults to greedy decoding (`top_k=1`, `temperature=1`, `top_p=1`,
+`min_p=0`). Negative `seed` and `eos_token_id` select the sampler default and
+the bundle EOS. For text, `use_chat_template` defaults to false and
+`enable_thinking` defaults to true where supported. Pass token IDs already
+formatted and leave `use_chat_template` off.
+
+The [C](tests/sdk_consumer.c) and [C++](tests/sdk_consumer.cpp) tests show
+how to request a continuation and read its owned result after model release.
+The result includes host timings in milliseconds for request setup (including
+tokenization and state reset), prefill and decode. An empty continuation at
+zero budget reports zero timings.
 
 ## Quantization
 

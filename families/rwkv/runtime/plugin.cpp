@@ -129,6 +129,9 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::rwkv
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument(
+            "RWKV requires a text_continuation bundle. Rebuild the bundle.");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("rwkv does not support --kv-cache-size");
     return trtmc::rwkv::create(context);

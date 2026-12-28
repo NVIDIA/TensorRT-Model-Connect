@@ -8,13 +8,12 @@
 // RecurrentPipeline: RWKV-owned recurrent text pipeline.
 // Uses RwkvInferenceState for recurrent state ownership.
 
+#include "families/rwkv/runtime/continuation.h"
 #include "families/rwkv/runtime/inference_state.h"
 #include "families/rwkv/runtime/sampler.h"
-#include "families/rwkv/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
-#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -22,31 +21,19 @@
 
 namespace trtmc {
 
-struct RecurrentGenConfig {
-    int32_t vocab_size{0};
-    int32_t id_bos{0};
-    int32_t id_eos{0};
-    bool has_position_input{false};
-    std::string chat_template_format{};
-};
-
-class RecurrentPipeline final : public ITextGeneration {
+class RecurrentPipeline final : public internal::IModel, public internal::ITextContinuation {
   public:
     RecurrentPipeline(std::unique_ptr<ITrtModule> decoder,
                       std::unique_ptr<RwkvInferenceState> state, RecurrentGenConfig config,
-                      cudaStream_t stream, const char* name,
-                      std::shared_ptr<ITokenizer> tokenizer = nullptr,
+                      cudaStream_t stream, const char* name, std::shared_ptr<ITokenizer> tokenizer,
                       std::string model_id_str = "", std::unique_ptr<ITrtModule> prefill = nullptr);
 
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
-    int32_t default_max_new_tokens() const override { return 128; }
-
-    // Token-ID-based generation (for unit tests and internal callers).
-    struct GenerationResult {
-        std::vector<int32_t> token_ids;
-    };
-    GenerationResult generate_ids(const std::vector<int32_t>& input_ids,
-                                  const TextGenerationConfig& cfg);
+    const char* task() const noexcept override { return ITextContinuation::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::ITextContinuation>(*this, rwkv::continuation_fields())};
+    }
+    TextResult run(const internal::TextContinuationRequest& request,
+                   internal::ConfigView config) override;
 
   private:
     std::unique_ptr<ITrtModule> decoder_;
@@ -60,20 +47,13 @@ class RecurrentPipeline final : public ITextGeneration {
     std::shared_ptr<ITokenizer> tokenizer_;
     std::string model_id_;
 
-    std::vector<int32_t> generate_from_ids(const std::vector<int32_t>& input_ids,
-                                           int32_t max_new_tokens,
-                                           const RwkvSamplingParams& params);
-
     void run_step(int32_t token_id, std::vector<float>& logits);
     // Feed the prompt to prefill_ in chunks of up to prefill_rows_ tokens and
     // return the logits of the last token.
     void run_prefill_chunks(const std::vector<int32_t>& input_ids, std::vector<float>& logits);
 
-    using SteadyClock = std::chrono::steady_clock;
-    void report_timing(SteadyClock::time_point t_prefill_start,
-                       SteadyClock::time_point t_prefill_end,
-                       SteadyClock::time_point t_decode_start, SteadyClock::time_point t_decode_end,
-                       int prefill_tokens, int decode_steps);
+    void report_timing(double prefill_ms, double decode_ms, double total_ms, int prefill_tokens,
+                       int decode_steps);
 
     // Cached logits output metadata (resolved once, reused every step)
     void* logits_device_ptr_{nullptr};

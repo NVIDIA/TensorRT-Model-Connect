@@ -4,7 +4,7 @@
   "hf_revision": "46bdc280eb97b6141d5d51a935e0c4870ecaefcc",
   "bundle": "rwkv-169m-tp4.bundle",
   "family": "rwkv",
-  "task": "text_generation",
+  "task": "text_continuation",
   "trust_remote_code": false,
   "testcases": [
     {

@@ -40,6 +40,30 @@ install(TARGETS trtmc_model_rwkv
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_rwkv_continuation
+    ${PROJECT_SOURCE_DIR}/families/rwkv/tests/cpp/test_rwkv_continuation.cpp
+    chat_templates.cpp
+    sampler.cpp
+  )
+  target_include_directories(test_rwkv_continuation PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/core/runtime/include
+  )
+  add_test(NAME test_rwkv_continuation COMMAND test_rwkv_continuation)
+  set_tests_properties(test_rwkv_continuation PROPERTIES LABELS cpu)
+
+  foreach(language IN ITEMS c cpp)
+    add_executable(test_rwkv_sdk_${language}
+      ${PROJECT_SOURCE_DIR}/families/rwkv/tests/sdk_consumer.${language}
+    )
+    target_link_libraries(test_rwkv_sdk_${language} PRIVATE trtmc_c)
+    target_compile_options(test_rwkv_sdk_${language} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    set_target_properties(test_rwkv_sdk_${language} PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+  endforeach()
+  target_link_libraries(test_rwkv_sdk_cpp PRIVATE nlohmann_json::nlohmann_json)
+
   set(test_name test_rwkv_recurrent_output_initializers)
   add_executable(${test_name}
     ${PROJECT_SOURCE_DIR}/families/rwkv/tests/cpp/${test_name}.cpp
