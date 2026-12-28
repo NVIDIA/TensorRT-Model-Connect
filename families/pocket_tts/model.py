@@ -13,6 +13,8 @@ from .support import TOKENIZER_ID, TOKENIZER_REVISION, validate_config
 _MIN_SEQUENCE = 164
 _MAX_SEQUENCE = 1024
 _MAX_AUDIO_FRAMES = 256
+# FlowLM and Mimi plans run in this work type; flow sampling and engine I/O stay float32.
+_PRECISIONS = ("fp16", "fp32")
 
 
 def _unique_object(pairs):
@@ -112,8 +114,11 @@ def _engine(module, inputs, input_names, outputs, axes, bounds, verbose):
 
 
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != ("text_to_speech", "trt", "fp32"):
-        raise ValueError("Pocket TTS requires text_to_speech, the trt backend and FP32")
+    if (
+        request.task,
+        request.backend,
+    ) != ("text_to_speech", "trt") or request.precision not in _PRECISIONS:
+        raise ValueError("Pocket TTS requires text_to_speech, the trt backend and fp16 or FP32")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -150,6 +155,7 @@ def build(request, writer):
     from .graphs import Backbone, Codec, Flow
     from .weights import load_weights
 
+    work_dtype = torch.float16 if request.precision == "fp16" else torch.float32
     tokenizer = _tokenizer_bytes(root)
     weights, voice = load_weights(root)
     assets = weights.pop("assets")
@@ -175,7 +181,7 @@ def build(request, writer):
     writer.add_bytes(
         "backbone.plan",
         _engine(
-            Backbone(weights.pop("backbone")),
+            Backbone(weights.pop("backbone"), work_dtype),
             (torch.zeros(1, 128, 1024),),
             ["embeddings"],
             ["condition", "eos"],
@@ -199,7 +205,7 @@ def build(request, writer):
     writer.add_bytes(
         "codec.plan",
         _engine(
-            Codec(weights.pop("codec")),
+            Codec(weights.pop("codec"), work_dtype),
             (torch.zeros(1, min(8, max_audio_frames), 32),),
             ["latents"],
             ["pcm"],

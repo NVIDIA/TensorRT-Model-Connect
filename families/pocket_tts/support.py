@@ -13,7 +13,7 @@ _identity = family_support(
     model_types=("pocket_tts",),
     tasks=("text_to_speech",),
     default_task="text_to_speech",
-    default_precision="fp32",
+    default_precision="fp16",
 )
 
 _FLOW = {

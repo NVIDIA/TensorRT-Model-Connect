@@ -18,7 +18,7 @@ from .test_e2e import RELATIVE_L2_MAX, waveform_error
 @pytest.mark.parametrize(
     "option,exception,reason",
     [
-        ({"precision": "bf16"}, ValueError, "requires text_to_speech, the trt backend and FP32"),
+        ({"precision": "bf16"}, ValueError, "the trt backend and fp16 or FP32"),
         ({"max_batch_size": 2}, ValueError, "requires batch-one"),
         ({"max_sequence_length": 128}, ValueError, r"sequence length.*\[164, 1024\]"),
         ({"max_sequence_length": 163}, ValueError, r"sequence length.*\[164, 1024\]"),
