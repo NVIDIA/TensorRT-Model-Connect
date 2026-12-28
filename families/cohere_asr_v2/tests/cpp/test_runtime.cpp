@@ -625,14 +625,22 @@ void test_frontend_and_chunking() {
             expect(actual.data.size() == expected.size(), "oracle output size matches");
             float max_diff = 0.0F;
             std::size_t worst_idx = 0;
+            bool has_non_finite = false;
             for (std::size_t i = 0; i < expected.size(); ++i) {
                 const float diff = std::abs(actual.data[i] - expected[i]);
+                if (!std::isfinite(actual.data[i]) || !std::isfinite(expected[i]) ||
+                    !std::isfinite(diff)) {
+                    max_diff = diff;
+                    worst_idx = i;
+                    has_non_finite = true;
+                    break;
+                }
                 if (diff > max_diff) {
                     max_diff = diff;
                     worst_idx = i;
                 }
             }
-            if (!(max_diff < max_tol)) {
+            if (has_non_finite || !(max_diff < max_tol)) {
                 const std::size_t worst_frame = worst_idx / 6;
                 const std::size_t worst_mel = worst_idx % 6;
                 std::cerr << "FAILED: real FFT and narrowed mel spans match direct DFT oracle"
