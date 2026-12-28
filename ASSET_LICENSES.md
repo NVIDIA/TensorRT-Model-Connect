@@ -171,6 +171,10 @@ public domain in the United States.
 The following images were created for TensorRT Model Connect testing and are
 distributed under the Apache License 2.0 with the rest of the project:
 
+- `apps/cli/tests/data/jpeg/*.jpg` and `apps/cli/tests/data/jpeg/*.png` —
+  synthetic RGB and grayscale JPEG/PNG golden pairs written by the checked-in
+  `apps/cli/tests/data/jpeg/generate.py` with Pillow for CLI JPEG decoder parity
+  testing
 - `families/beit/tests/data/invoice.png` — fictional invoice drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/beit/tests/data/letter.png` — fictional letter drawn with Pillow's

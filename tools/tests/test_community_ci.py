@@ -811,12 +811,21 @@ def test_cpu_image_matches_the_gating_image_toolchain() -> None:
     opencv = set(re.findall(r"\blibopencv-[\w-]+-dev\b", gating))
     assert opencv
     assert opencv <= set(re.findall(r"\blibopencv-[\w-]+-dev\b", cpu))
+    assert "libjpeg-turbo8-dev" in gating
+    assert "libjpeg-turbo8-dev" in cpu
+    quality_py = (REPO_ROOT / "tools" / "ci" / "quality.py").read_text(encoding="utf-8")
+    assert "-DTRTMC_REQUIRE_LIBJPEG=ON" in quality_py
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"apps/cli/NOTICE"' in pyproject
+    cli_notice = (REPO_ROOT / "apps/cli/NOTICE").read_text(encoding="utf-8")
+    assert "Independent JPEG Group" in cli_notice
 
 
 def test_gpu_image_verifies_the_native_byok_dependency() -> None:
     """The GPU image fails during construction if the native TVM-FFI input is absent."""
     dockerfile = (REPO_ROOT / "Dockerfile.dev.x86-gpu").read_text(encoding="utf-8")
 
+    assert "libjpeg-turbo8-dev" in dockerfile
     assert "import onnx, tensorrt, torch, tvm_ffi" in dockerfile
     assert "metadata.version('apache-tvm-ffi') == '0.1.12'" in dockerfile
 
