@@ -16,8 +16,8 @@ Weight scale ``max(amax(W) / 448, 2**-24)``; the activation scale is static, cal
 ``FP8_DEFAULT_CFG`` (max) by ``calibrate_fp8_scales.py`` and read from ``fp8_activation_scales.json``. Users do not
 run calibration; a checkpoint without scales raises. Each quantized projection becomes::
 
-    activation -> Quantize -> Dequantize(fp16) -> MatMul (fp16 output, FP32 accumulation)
-    FP8 weight -> Dequantize(fp16) -------------^
+    activation -> Quantize -> Dequantize(fp32) -> MatMul (FP32 accumulation, cast to FP16)
+    FP8 weight -> Dequantize(fp32) -------------^
 """
 
 from __future__ import annotations
@@ -103,7 +103,7 @@ class QuantContext:
         return name is not None and name in self.input_scales
 
     def linear(self, g, x, weight_in_out: np.ndarray, name: str):
-        """``x [.., in] @ W [in, out]`` as an FP8 GEMM with FP16 operands' dequantize; result in FP16."""
+        """``x [.., in] @ W [in, out]`` as an FP8 GEMM with FP32 dequantize outputs."""
         network = g.network
         rank = len(tuple(x.shape))
         width_in, width_out = weight_in_out.shape
@@ -115,13 +115,13 @@ class QuantContext:
             trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size),
         ).get_output(0)
         weight = network.add_dequantize(
-            constant, g.constant(np.array([weight_scale], np.float32)), trt.float16
+            constant, g.constant(np.array([weight_scale], np.float32)), trt.float32
         )
         a_scale = g.constant(np.array([self.input_scales[name]], np.float32))
         quantized = network.add_quantize(
             g.cast(x, trt.float16), a_scale, trt.DataType.FP8
         ).get_output(0)
-        activation = network.add_dequantize(quantized, a_scale, trt.float16).get_output(0)
+        activation = network.add_dequantize(quantized, a_scale, trt.float32).get_output(0)
         return network.add_matrix_multiply(
             activation, trt.MatrixOperation.NONE, weight.get_output(0), trt.MatrixOperation.NONE
         ).get_output(0)
