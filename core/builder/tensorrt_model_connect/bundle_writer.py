@@ -44,11 +44,16 @@ class BundleWriter:
     """Stage named sections and atomically publish one bundle."""
 
     def __init__(self, destination: str | Path) -> None:
-        self._destination = Path(destination)
-        if not self._destination.parent.is_dir():
+        raw = Path(destination).absolute()
+        if not raw.parent.is_dir():
             raise FileNotFoundError(
-                f"bundle output directory does not exist: {self._destination.parent}"
+                f"bundle output directory does not exist: {raw.parent}"
             )
+        self._destination = (
+            raw.parent.resolve(strict=True) / raw.name
+            if raw.name not in ("", ".", "..")
+            else raw.resolve(strict=True)
+        )
         self._header: dict[str, Any] | None = None
         self._sections: list[tuple[str, Path]] = []
         self._section_names: set[str] = set()
@@ -58,6 +63,7 @@ class BundleWriter:
         self._finished = False
         self._aborted = False
         self._build_request: Any = None
+        self._expected_header: dict[str, str] | None = None
 
     def _ensure_writable(self) -> None:
         if self._finished:
@@ -100,7 +106,30 @@ class BundleWriter:
         """
 
         self._ensure_writable()
+        if self._expected_header is not None:
+            raise RuntimeError(
+                "bundle provenance is managed by build(); do not call writer.record_build()"
+            )
         self._build_request = request
+
+    def _expect_header(self, *, family: str, task: str, backend: str) -> None:
+        self._ensure_writable()
+        self._expected_header = {"family": family, "task": task, "backend": backend}
+
+    def _validate_external_header(self) -> None:
+        expected = self._expected_header
+        if expected is None:
+            return
+        if self._header is None:
+            raise RuntimeError("bundle header is not set")
+        for field, expected_value in expected.items():
+            actual_value = self._header[field]
+            if actual_value != expected_value:
+                raise ValueError(
+                    f"bundle header mismatch for {field}: expected {expected_value!r}, "
+                    f"got {actual_value!r}"
+                )
+        self._expected_header = None
 
     @contextmanager
     def open_section(self, name: str) -> Iterator[BinaryIO]:
@@ -166,6 +195,8 @@ class BundleWriter:
             raise RuntimeError("cannot finish while a section is open")
         if self._failed_section:
             raise RuntimeError("cannot finish after a section write failed")
+        if self._expected_header is not None:
+            raise RuntimeError("bundle publication is managed by build(); do not call writer.finish()")
         if self._build_request is not None:
             record = provenance.collect(self._build_request)
             with self._stage_section(provenance.PROVENANCE_SECTION) as section:

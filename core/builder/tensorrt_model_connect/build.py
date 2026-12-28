@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.machinery
+import importlib.util
 import os
 import platform
 import re
@@ -14,12 +16,20 @@ import shlex
 import sys
 import shutil
 import subprocess
-from dataclasses import dataclass
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
+from typing import Iterator
 
 from .bundle_writer import BundleWriter
 from .graph_transform import GraphTransform, graph_transform
+from .model_support import (
+    _ResolvedExternalFamily,
+    _exec_module_from_path,
+    resolve_external_family_request,
+)
 
 
 _ID = re.compile(r"[a-z][a-z0-9_]*\Z")
@@ -235,18 +245,85 @@ def select_backend(backend: str) -> None:
 _select_backend = select_backend  # Compatibility for existing Python callers.
 
 
-def build(request: BuildRequest) -> None:
-    """Run one family builder and publish its bundle on success."""
+@contextmanager
+def _load_external_family(resolved: _ResolvedExternalFamily) -> Iterator[ModuleType]:
+    """Load an external family's ``model.py`` inside an ephemeral namespace package."""
 
-    family = _resolve_family(request)
-    _select_backend(request.backend)
-    family_module = _load_family(family)
+    package_name = f"_trtmc_ext_family_{resolved.family_id}_{uuid.uuid4().hex}"
+    spec = importlib.machinery.ModuleSpec(package_name, loader=None, is_package=True)
+    spec.submodule_search_locations = [str(resolved.family_dir)]
+    sys.modules[package_name] = importlib.util.module_from_spec(spec)
+    # Pre-bind the already-executed support module so `from .support import ...`
+    # inside model.py does not execute support.py a second time.
+    sys.modules[f"{package_name}.support"] = resolved.support_module
+    try:
+        yield _exec_module_from_path(f"{package_name}.model", resolved.family_dir / "model.py")
+    finally:
+        prefix = f"{package_name}."
+        for name in list(sys.modules):
+            if name == package_name or name.startswith(prefix):
+                sys.modules.pop(name, None)
+
+
+@contextmanager
+def _managed_writer(request: BuildRequest, *, external: bool = False) -> Iterator[BundleWriter]:
     writer = BundleWriter(request.output_path)
     writer.record_build(request)
+    if external:
+        writer._expect_header(family=request.family, task=request.task, backend=request.backend)
     try:
-        with graph_transform(request.graph_transform):
-            family_module.build(request, writer)
+        yield writer
+        if external:
+            writer._validate_external_header()
         writer.finish()
     except BaseException:
         writer.abort()
         raise
+
+
+def _build_resolved_external(request: BuildRequest, resolved: _ResolvedExternalFamily) -> None:
+    if request.family != resolved.family_id:
+        raise ValueError(
+            f"request family {request.family!r} does not match external family "
+            f"directory {resolved.family_id!r}"
+        )
+    if request.task not in resolved.support.tasks:
+        raise ValueError(
+            f"external family {resolved.family_id!r} does not support task {request.task!r}; "
+            f"choose one of: {', '.join(resolved.support.tasks)}"
+        )
+    _select_backend(request.backend)
+    with _managed_writer(request, external=True) as writer:
+        with _load_external_family(resolved) as family_module:
+            build_fn = getattr(family_module, "build", None)
+            if not callable(build_fn):
+                raise RuntimeError(
+                    f"external family {resolved.family_id!r} does not define model.build()"
+                )
+            with graph_transform(request.graph_transform):
+                result = build_fn(request, writer)
+        if result is not None:
+            raise TypeError(
+                f"external family {resolved.family_id!r} model.build() must return None"
+            )
+
+
+def build(request: BuildRequest, *, family_dir: str | Path | None = None) -> None:
+    """Run one family builder and publish its bundle on success."""
+
+    if family_dir is not None:
+        bound_request = replace(
+            request,
+            model_dir=Path(request.model_dir).absolute(),
+            output_path=Path(request.output_path).absolute(),
+        )
+        _, resolved = resolve_external_family_request(family_dir, bound_request.model_dir)
+        _build_resolved_external(bound_request, resolved)
+        return
+
+    family = _resolve_family(request)
+    _select_backend(request.backend)
+    family_module = _load_family(family)
+    with _managed_writer(request) as writer:
+        with graph_transform(request.graph_transform):
+            family_module.build(request, writer)
