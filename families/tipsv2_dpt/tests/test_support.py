@@ -10,5 +10,9 @@ def test_tipsv2_dpt_resolves_to_aligned_spatial_features():
     family, support = resolve_family(metadata)
     assert family == "tipsv2_dpt"
     assert support.default_task == "image_to_spatial_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert {(v.precision, v.quantization) for v in support.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+    }
     assert describe(ModelMetadata(dict(metadata.config, model_type="llama"), {})) is None

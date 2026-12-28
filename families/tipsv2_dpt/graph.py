@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned FP32 graph operations for the TIPSv2 DPT vision transformer."""
+"""Family-owned graph operations for the TIPSv2 DPT vision transformer."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def add_sum(network, left, right):
 
 
 def add_layer_norm(network, inp, gamma, beta, eps):
-    """Normalize each token with FP32 statistics and a learned channel affine.
+    """Normalize each token with a learned channel affine, in the input's dtype.
 
     Keep normalization as one semantic operation. Splitting its reductions and
     affine into separate elementwise nodes changes rounding when those nodes
@@ -27,10 +27,11 @@ def add_layer_norm(network, inp, gamma, beta, eps):
     """
     axis = len(inp.shape) - 1
     shape = (1,) * axis + (int(inp.shape[-1]),)
+    dtype = trt.nptype(inp.dtype)
     layer = network.add_normalization_v2(
         inp,
-        add_constant(network, shape, gamma),
-        add_constant(network, shape, beta),
+        add_constant(network, shape, gamma, dtype=dtype),
+        add_constant(network, shape, beta, dtype=dtype),
         1 << axis,
     )
     layer.epsilon = eps
