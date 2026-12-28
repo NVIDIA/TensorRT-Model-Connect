@@ -1381,24 +1381,8 @@ if(TRTMC_BUILD_EXAMPLES)
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   )
 endif()
-install(FILES
-  core/runtime/include/trtmc/byok.h
-  core/runtime/include/trtmc/bundle.h
-  core/runtime/include/trtmc/task.h
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/trtmc COMPONENT runtime
-)
-install(FILES
-  core/runtime/include/trtmc/runtime/device_tensor.h
-  core/runtime/include/trtmc/runtime/family_factory.h
-  core/runtime/include/trtmc/runtime/family_loader.h
-  core/runtime/include/trtmc/runtime/tensor.h
-  core/runtime/include/trtmc/runtime/trt_backend.h
-  core/runtime/include/trtmc/runtime/trt_module.h
-  core/runtime/include/trtmc/runtime/span.h
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/trtmc/runtime COMPONENT runtime
-)
-install(DIRECTORY core/runtime/include/trtmc/internal/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/trtmc/internal COMPONENT runtime
+install(DIRECTORY core/runtime/include/
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT runtime
 )
 
 configure_package_config_file(
