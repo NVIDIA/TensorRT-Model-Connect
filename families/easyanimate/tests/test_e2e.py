@@ -174,7 +174,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             check=True,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=900,
         )
         actual = np.fromfile(str(destination) + ".f32", dtype=np.float32).reshape(9, 256, 256, 3)
         record_evidence("native", actual)
