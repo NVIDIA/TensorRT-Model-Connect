@@ -267,23 +267,58 @@ void pre_tokenization() {
               std::vector<std::string>{"e\xE1\xB7\xB6\xCC\x81"},
           "a mark unknown to Unicode 9.0 blocks composition");
     check(pre_tokenize("e\xCC\x81") == std::vector<std::string>{"\xC3\xA9"}, "NFC composes");
-    // Its pattern classes are Unicode 16.0's: GARAY DIGIT ONE (U+10D41) is a number and CYRILLIC
-    // CAPITAL LETTER TJE (U+1C89) a letter, while U+10940 (assigned in Unicode 17.0) is neither.
+    // Its pattern classes are Unicode 16.0's: GARAY DIGIT ONE (U+10D41) and OUTLINED DIGIT ZERO
+    // (U+1CCF0) are numbers, CYRILLIC CAPITAL LETTER TJE (U+1C89) is a letter, and ARABIC
+    // COMBINING ALEF OVERLAY (U+10EFC) is a mark, while U+10940 (Unicode 17.0) is unassigned.
     check(pre_tokenize("a\xF0\x90\xB5\x81"
                        "b") == std::vector<std::string>{"a", "\xF0\x90\xB5\x81", "b"},
           "a Unicode 16.0 digit splits alone");
+    check(pre_tokenize("a\xF0\x9C\xB3\xB0"
+                       "b") == std::vector<std::string>{"a", "\xF0\x9C\xB3\xB0", "b"},
+          "a Unicode 16.0 outlined digit splits alone");
     check(pre_tokenize("a\xE1\xB2\x89"
                        "b") == std::vector<std::string>{"a\xE1\xB2\x89"
                                                         "b"},
           "a Unicode 16.0 letter joins the word");
-    // Unicode 15.0 (ICU 72 and newer): KAWI LETTER A (U+11F04) and KAWI DIGIT ONE (U+11F51).
+    check(pre_tokenize("a\xF0\x90\xBB\xBC"
+                       "b") == std::vector<std::string>{"a\xF0\x90\xBB\xBC"
+                                                        "b"},
+          "a Unicode 16.0 combining mark joins the word");
+    // Unicode 14.0 (ICU 70+): VITHKUQI CAPITAL LETTER A (U+10570), ARABIC SMALL HIGH WORD
+    // AL-JUZ (U+0898) combining mark, and TANGSA DIGIT ONE (U+16AC1).
+    check(pre_tokenize("a\xF0\x90\x95\xB0"
+                       "b") == std::vector<std::string>{"a\xF0\x90\x95\xB0"
+                                                        "b"},
+          "a Unicode 14.0 letter joins the word");
+    check(pre_tokenize("a\xE0\xA2\x98"
+                       "b") == std::vector<std::string>{"a\xE0\xA2\x98"
+                                                        "b"},
+          "a Unicode 14.0 combining mark joins the word");
+    check(pre_tokenize("a\xF0\x96\xAB\x81"
+                       "b") == std::vector<std::string>{"a", "\xF0\x96\xAB\x81", "b"},
+          "a Unicode 14.0 digit splits alone");
+    // Unicode 15.0 (ICU 72+): KAWI LETTER A (U+11F04), KAWI SIGN CANDRABINDU (U+11F00) mark,
+    // KAWI DIGIT ONE (U+11F51), and CJK UNIFIED IDEOGRAPH-31350 (U+31350, Ext H).
     check(pre_tokenize("a\xF0\x91\xBC\x84"
                        "b") == std::vector<std::string>{"a\xF0\x91\xBC\x84"
                                                         "b"},
           "a Unicode 15.0 letter joins the word");
+    check(pre_tokenize("a\xF0\x91\xBC\x80"
+                       "b") == std::vector<std::string>{"a\xF0\x91\xBC\x80"
+                                                        "b"},
+          "a Unicode 15.0 combining mark joins the word");
     check(pre_tokenize("a\xF0\x91\xBD\x91"
                        "b") == std::vector<std::string>{"a", "\xF0\x91\xBD\x91", "b"},
           "a Unicode 15.0 digit splits alone");
+    check(pre_tokenize("a\xF0\xB1\x8D\x90"
+                       "b") == std::vector<std::string>{"a\xF0\xB1\x8D\x90"
+                                                        "b"},
+          "a Unicode 15.0 CJK Ext H ideograph joins the word");
+    // Unicode 15.1 (ICU 74+): CJK UNIFIED IDEOGRAPH-2EBF0 (U+2EBF0, Ext I).
+    check(pre_tokenize("a\xF0\xAE\xAF\xB0"
+                       "b") == std::vector<std::string>{"a\xF0\xAE\xAF\xB0"
+                                                        "b"},
+          "a Unicode 15.1 CJK Ext I ideograph joins the word");
     check(pre_tokenize("a\xF0\x90\xA5\x80"
                        "b") == std::vector<std::string>{"a", "\xF0\x90\xA5\x80"
                                                              "b"},

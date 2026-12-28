@@ -201,26 +201,43 @@ std::string lossy_utf8(std::string_view bytes) {
 }
 
 // tokenizers normalizes with the Unicode 9.0 tables of its NFC crate and matches the Split pattern
-// with Oniguruma's Unicode 16.0 tables; ICU's own tables (Unicode 15.1 in ICU 74) are pinned to
-// both. NFC only touches code points that Unicode 9.0 assigns: a later code point is a starter
-// without a decomposition in those tables, so it stays and normalization does not cross it. The
-// letter, mark and number classes are ICU's up to Unicode 16.0 plus the code points that
-// Unicode 16.0 assigns to them after Unicode 15.0; \s is White_Space in both.
-static_assert(U_ICU_VERSION_MAJOR_NUM >= 72,
-              "the Unicode 16.0 additions below start from ICU 72's Unicode 15.0 tables");
+// with Oniguruma's Unicode 16.0 tables; ICU's own tables (Unicode 13.0 in ICU 67 through 17.0+ in
+// newer ICU) are pinned to both. NFC only touches code points that Unicode 9.0 assigns: a later
+// code point is a starter without a decomposition in those tables, so it stays and normalization
+// does not cross it. The letter, mark and number classes are ICU's up to Unicode 16.0 plus every
+// code point added to them between Unicode 13.0 and Unicode 16.0 (no code point leaves L, M or N
+// across those releases); \s is White_Space in both.
+static_assert(U_ICU_VERSION_MAJOR_NUM >= 67,
+              "the Unicode 16.0 additions below start from ICU 67's Unicode 13.0 tables");
 constexpr std::string_view kLetters16 =
-    R"(\x{1C89}-\x{1C8A}\x{A7CB}-\x{A7CD}\x{A7DA}-\x{A7DC}\x{105C0}-\x{105F3}\x{10D4A}-\x{10D65})"
-    R"(\x{10D6F}-\x{10D85}\x{10EC2}-\x{10EC4}\x{11380}-\x{11389}\x{1138B}\x{1138E})"
-    R"(\x{11390}-\x{113B5}\x{113B7}\x{113D1}\x{113D3}\x{11BC0}-\x{11BE0}\x{13460}-\x{143FA})"
-    R"(\x{16100}-\x{1611D}\x{16D40}-\x{16D6C}\x{18CFF}\x{1E5D0}-\x{1E5ED}\x{1E5F0})"
-    R"(\x{2EBF0}-\x{2EE5D})";
+    R"(\x{870}-\x{887}\x{889}-\x{88E}\x{8B5}\x{8C8}-\x{8C9}\x{C5D}\x{CDD}\x{170D}\x{171F}\x{1B4C})"
+    R"(\x{1C89}-\x{1C8A}\x{2C2F}\x{2C5F}\x{9FFD}-\x{9FFF}\x{A7C0}-\x{A7C1}\x{A7CB}-\x{A7CD})"
+    R"(\x{A7D0}-\x{A7D1}\x{A7D3}\x{A7D5}-\x{A7DC}\x{A7F2}-\x{A7F4}\x{10570}-\x{1057A})"
+    R"(\x{1057C}-\x{1058A}\x{1058C}-\x{10592}\x{10594}-\x{10595}\x{10597}-\x{105A1})"
+    R"(\x{105A3}-\x{105B1}\x{105B3}-\x{105B9}\x{105BB}-\x{105BC}\x{105C0}-\x{105F3})"
+    R"(\x{10780}-\x{10785}\x{10787}-\x{107B0}\x{107B2}-\x{107BA}\x{10D4A}-\x{10D65})"
+    R"(\x{10D6F}-\x{10D85}\x{10EC2}-\x{10EC4}\x{10F70}-\x{10F81}\x{11071}-\x{11072}\x{11075})"
+    R"(\x{1123F}-\x{11240}\x{11380}-\x{11389}\x{1138B}\x{1138E}\x{11390}-\x{113B5}\x{113B7})"
+    R"(\x{113D1}\x{113D3}\x{11740}-\x{11746}\x{11AB0}-\x{11ABF}\x{11BC0}-\x{11BE0}\x{11F02})"
+    R"(\x{11F04}-\x{11F10}\x{11F12}-\x{11F33}\x{12F90}-\x{12FF0}\x{1342F}\x{13441}-\x{13446})"
+    R"(\x{13460}-\x{143FA}\x{16100}-\x{1611D}\x{16A70}-\x{16ABE}\x{16D40}-\x{16D6C}\x{18CFF})"
+    R"(\x{1AFF0}-\x{1AFF3}\x{1AFF5}-\x{1AFFB}\x{1AFFD}-\x{1AFFE}\x{1B11F}-\x{1B122}\x{1B132})"
+    R"(\x{1B155}\x{1DF00}-\x{1DF1E}\x{1DF25}-\x{1DF2A}\x{1E030}-\x{1E06D}\x{1E290}-\x{1E2AD})"
+    R"(\x{1E4D0}-\x{1E4EB}\x{1E5D0}-\x{1E5ED}\x{1E5F0}\x{1E7E0}-\x{1E7E6}\x{1E7E8}-\x{1E7EB})"
+    R"(\x{1E7ED}-\x{1E7EE}\x{1E7F0}-\x{1E7FE}\x{2A6DE}-\x{2A6DF}\x{2B735}-\x{2B739})"
+    R"(\x{2EBF0}-\x{2EE5D}\x{31350}-\x{323AF})";
 constexpr std::string_view kMarks16 =
-    R"(\x{897}\x{10D69}-\x{10D6D}\x{10EFC}\x{113B8}-\x{113C0}\x{113C2}\x{113C5}\x{113C7}-\x{113CA})"
-    R"(\x{113CC}-\x{113D0}\x{113D2}\x{113E1}-\x{113E2}\x{11F5A}\x{1611E}-\x{1612F})"
-    R"(\x{1E5EE}-\x{1E5EF})";
+    R"(\x{897}-\x{89F}\x{8CA}-\x{8D2}\x{C3C}\x{CF3}\x{ECE}\x{1715}\x{180F}\x{1AC1}-\x{1ACE})"
+    R"(\x{1DFA}\x{10D69}-\x{10D6D}\x{10EFC}-\x{10EFF}\x{10F82}-\x{10F85}\x{11070})"
+    R"(\x{11073}-\x{11074}\x{110C2}\x{11241}\x{113B8}-\x{113C0}\x{113C2}\x{113C5})"
+    R"(\x{113C7}-\x{113CA}\x{113CC}-\x{113D0}\x{113D2}\x{113E1}-\x{113E2}\x{11F00}-\x{11F01})"
+    R"(\x{11F03}\x{11F34}-\x{11F3A}\x{11F3E}-\x{11F42}\x{11F5A}\x{13440}\x{13447}-\x{13455})"
+    R"(\x{1611E}-\x{1612F}\x{1CF00}-\x{1CF2D}\x{1CF30}-\x{1CF46}\x{1E08F}\x{1E2AE})"
+    R"(\x{1E4EC}-\x{1E4EF}\x{1E5EE}-\x{1E5EF})";
 constexpr std::string_view kNumbers16 =
-    R"(\x{10D40}-\x{10D49}\x{116D0}-\x{116E3}\x{11BF0}-\x{11BF9}\x{16130}-\x{16139})"
-    R"(\x{16D70}-\x{16D79}\x{1CCF0}-\x{1CCF9}\x{1E5F1}-\x{1E5FA})";
+    R"(\x{10D40}-\x{10D49}\x{116D0}-\x{116E3}\x{11BF0}-\x{11BF9}\x{11F50}-\x{11F59})"
+    R"(\x{16130}-\x{16139}\x{16AC0}-\x{16AC9}\x{16D70}-\x{16D79}\x{1CCF0}-\x{1CCF9})"
+    R"(\x{1D2C0}-\x{1D2D3}\x{1E4F0}-\x{1E4F9}\x{1E5F1}-\x{1E5FA})";
 
 struct Unicode9Nfc {
     icu::UnicodeSet assigned;
