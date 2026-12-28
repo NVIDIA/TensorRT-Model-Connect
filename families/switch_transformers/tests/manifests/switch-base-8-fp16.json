@@ -1,0 +1,21 @@
+{
+  "name": "switch-base-8-fp16",
+  "hf_id": "google/switch-base-8",
+  "hf_revision": "92fe2d22b024d9937146fe097ba3d3a7ba146e1b",
+  "family": "switch_transformers",
+  "task": "text_to_token_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "switch-base-8-fp16.bundle",
+  "testcases": [
+    {
+      "name": "switch-base-8-fp16",
+      "premerge": true,
+      "max_abs": 0.1,
+      "min_cosine": 0.999,
+      "max_routing_outliers": 2,
+      "outlier_min_cosine": 0.8
+    }
+  ]
+}

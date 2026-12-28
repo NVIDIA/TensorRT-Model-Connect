@@ -76,7 +76,25 @@ def relative_buckets(relative, num_buckets, max_distance):
     return np.asarray((relative > 0) * half + selected, dtype=np.int32)
 
 
-def build_engine(weights, cfg, *, verbose=False):
+PRECISIONS = ("fp16", "fp32")
+# The ReLU feed-forward output reaches about 3.9e4 on WikiText-2 text, close to the fp16
+# limit of 65504. An fp16 build divides its input by this power of two before the output
+# GEMM and multiplies the float32 result back, which is exact and leaves 8x headroom.
+_FEED_FORWARD_HEADROOM = 8.0
+
+
+def build_engine(weights, cfg, *, precision="fp16", verbose=False):
+    """Build the encoder as a strongly typed fp16 or FP32 network.
+
+    In fp16 the embedding, projections, attention and experts run in fp16; the residual
+    stream and every RMS norm stay float32, the router reads the float32 norm output and
+    runs in float32 as the checkpoint declares (``router_dtype``), the feed-forward output
+    GEMM keeps headroom below the fp16 limit, and the features leave the engine as float32.
+    """
+    if precision not in PRECISIONS:
+        raise ValueError(f"switch_transformers builds {PRECISIONS}, got {precision!r}")
+    np_type = np.float16 if precision == "fp16" else np.float32
+    net_type = trt.float16 if precision == "fp16" else trt.float32
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -87,12 +105,20 @@ def build_engine(weights, cfg, *, verbose=False):
         cfg[k] for k in ("d_model", "num_heads", "d_kv", "max_sequence_length")
     )
 
-    def constant(values, dtype=np.float32):
-        values = np.ascontiguousarray(values, dtype=dtype)
-        return network.add_constant(values.shape, values).get_output(0)
+    # trt.Weights points at the array memory; keep every array alive until the build ends.
+    keep_alive = []
+
+    def constant(values, dtype=None):
+        """A constant of the network type (``dtype=None``) or of an explicit numpy type."""
+        values = np.ascontiguousarray(values, dtype=np_type if dtype is None else dtype)
+        keep_alive.append(values)
+        return network.add_constant(values.shape, trt.Weights(values)).get_output(0)
+
+    def cast(value, dtype):
+        return value if value.dtype == dtype else network.add_cast(value, dtype).get_output(0)
 
     def scalar(value, rank):
-        return constant(np.full((1,) * rank, value, dtype=np.float32))
+        return constant(np.full((1,) * rank, value, dtype=np.float32), np.float32)
 
     def operation(a, b, op):
         return network.add_elementwise(a, b, op).get_output(0)
@@ -103,25 +129,32 @@ def build_engine(weights, cfg, *, verbose=False):
     def multiply(a, b):
         return operation(a, b, trt.ElementWiseOperation.PROD)
 
-    def linear(source, prefix):
+    def linear(source, prefix, dtype=None):
         weight = weights[prefix + ".weight"]
         shape = (1,) * (len(source.shape) - 2) + weight.shape
         return network.add_matrix_multiply(
             source,
             trt.MatrixOperation.NONE,
-            constant(weight.reshape(shape)),
+            constant(weight.reshape(shape), dtype),
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
 
-    def rms(source, prefix):
+    def rms(source, prefix, dtype=None):
+        # Statistics in float32 for every precision; the result returns to the network type
+        # unless ``dtype`` asks for another one.
+        source = cast(source, trt.float32)
         squared = multiply(source, source)
         mean = network.add_reduce(squared, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
         magnitude = network.add_unary(
             add(mean, scalar(cfg["layer_norm_epsilon"], 3)), trt.UnaryOperation.SQRT
         ).get_output(0)
         inverse = network.add_unary(magnitude, trt.UnaryOperation.RECIP).get_output(0)
-        return multiply(
-            multiply(source, inverse), constant(weights[prefix + ".weight"][None, None])
+        return cast(
+            multiply(
+                multiply(source, inverse),
+                constant(weights[prefix + ".weight"][None, None], np.float32),
+            ),
+            net_type if dtype is None else dtype,
         )
 
     def split_heads(source):
@@ -131,11 +164,16 @@ def build_engine(weights, cfg, *, verbose=False):
         return layer.get_output(0)
 
     def dense(source, prefix):
+        """ReLU feed-forward; the float32 result is ready for the residual sum."""
         inner = linear(source, prefix + ".wi")
         activated = network.add_activation(inner, trt.ActivationType.RELU).get_output(0)
-        return linear(activated, prefix + ".wo")
+        if net_type == trt.float32:
+            return linear(activated, prefix + ".wo")
+        scaled = multiply(activated, constant(np.full((1, 1, 1), 1 / _FEED_FORWARD_HEADROOM)))
+        output = cast(linear(scaled, prefix + ".wo"), trt.float32)
+        return multiply(output, scalar(_FEED_FORWARD_HEADROOM, 3))
 
-    def sparse(source, prefix):
+    def sparse(source, prefix, router_source):
         experts = cfg["num_experts"]
         present = {
             k[len(prefix + ".experts.") :].split(".")[0]
@@ -144,7 +182,8 @@ def build_engine(weights, cfg, *, verbose=False):
         }
         if present != {f"expert_{index}" for index in range(experts)}:
             raise ValueError("switch_transformers expert names disagree with checkpoint metadata")
-        logits = linear(source, prefix + ".router.classifier")
+        # The checkpoint declares a float32 router: logits, softmax and choice stay float32.
+        logits = linear(router_source, prefix + ".router.classifier", np.float32)
         probability = network.add_softmax(logits)
         probability.axes = 1 << 2
         probability = probability.get_output(0)
@@ -177,7 +216,7 @@ def build_engine(weights, cfg, *, verbose=False):
     table = weights["shared.weight"]
     if table.shape != (cfg["vocab_size"], width):
         raise ValueError("switch_transformers shared embedding table disagrees with metadata")
-    hidden = network.add_gather(constant(table), ids, 0).get_output(0)
+    hidden = cast(network.add_gather(constant(table), ids, 0).get_output(0), trt.float32)
     sequence = np.arange(maximum)
     buckets = relative_buckets(
         sequence[None] - sequence[:, None],
@@ -211,17 +250,23 @@ def build_engine(weights, cfg, *, verbose=False):
         merged = network.add_shuffle(context)
         merged.first_transpose = (0, 2, 1, 3)
         merged.reshape_dims = (0, 0, heads * head_dim)
-        hidden = add(hidden, linear(merged.get_output(0), attention + ".o"))
-        source = rms(hidden, prefix + ".layer.1.layer_norm")
+        hidden = add(hidden, cast(linear(merged.get_output(0), attention + ".o"), trt.float32))
+        normalized = rms(hidden, prefix + ".layer.1.layer_norm", trt.float32)
+        source = cast(normalized, net_type)
         feed_forward = prefix + ".layer.1.mlp"
         step = cfg["encoder_sparse_step"]
         routed = index % step == 1 or step == 1
-        output = sparse(source, feed_forward) if routed else dense(source, feed_forward)
+        if routed:
+            # The router reads the float32 norm output, before any 16-bit rounding.
+            output = sparse(source, feed_forward, normalized)
+        else:
+            output = dense(source, feed_forward)
         hidden = add(hidden, output)
-    hidden = rms(hidden, "encoder.final_layer_norm")
+    hidden = rms(hidden, "encoder.final_layer_norm", trt.float32)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
+    keep_alive.clear()
     if plan is None:
         raise RuntimeError("switch_transformers encoder build failed")
     return bytes(plan)
@@ -230,8 +275,9 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("switch_transformers supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("switch_transformers supports unquantized fp32")
+    precision = str(request.precision).lower()
+    if precision not in ("fp16", "fp32") or request.quantization not in (None, "none"):
+        raise NotImplementedError("switch_transformers supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -260,7 +306,9 @@ def build(request, writer):
     )
     weights = {key: value.float().numpy() for key, value in tensors.items()}
     writer.set_header(family="switch_transformers", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan", build_engine(weights, cfg, precision=precision, verbose=request.verbose)
+    )
     writer.add_json(
         "runtime.json", {k: cfg[k] for k in ("hidden_size", "vocab_size", "max_sequence_length")}
     )
