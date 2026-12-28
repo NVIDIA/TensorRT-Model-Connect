@@ -51,6 +51,8 @@ std::unique_ptr<ITrtModule> load_engine(IBackend& backend, const std::vector<cha
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("yolos does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::IImageToBoxes::kTask)
+        throw std::invalid_argument("yolos requires image_to_boxes, rebuild the bundle");
     const auto config_data = trtmc::yolos::require_section(context.reader, "runtime.json");
     const auto plan = trtmc::yolos::require_section(context.reader, "engine.plan");
     auto config = trtmc::yolos::parse_config(config_data);

@@ -38,6 +38,16 @@ install(TARGETS trtmc_model_yolos
 )
 
 if(TRTMC_BUILD_TESTS)
+  # The real-checkpoint E2E runs both standalone consumers through the public SDK.
+  foreach(language IN ITEMS c cpp)
+    add_executable(test_yolos_sdk_${language} ../tests/sdk_consumer.${language})
+    target_link_libraries(test_yolos_sdk_${language} PRIVATE trtmc_c)
+    target_compile_options(test_yolos_sdk_${language} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    set_target_properties(test_yolos_sdk_${language} PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    add_dependencies(trtmc_model_yolos test_yolos_sdk_${language})
+  endforeach()
+
   add_executable(test_yolos_image_preprocess
     ${PROJECT_SOURCE_DIR}/families/yolos/tests/cpp/test_image_preprocess_seam.cpp
   )

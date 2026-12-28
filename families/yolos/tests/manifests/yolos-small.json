@@ -4,7 +4,7 @@
   "hf_revision": "3d8f7130d3ce4907cb206fe1c8485dc8fe8703de",
   "bundle": "yolos-small.bundle",
   "family": "yolos",
-  "task": "object_detection",
+  "task": "image_to_boxes",
   "precision": "fp16",
   "trust_remote_code": false,
   "testcases": [
