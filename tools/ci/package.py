@@ -162,6 +162,19 @@ class WheelArchiveValidator:
             missing_sdk = sorted(sdk_required - set(names))
             if missing_sdk:
                 raise CiError(f"{wheel}: public SDK is missing: {missing_sdk}")
+            runtime_include = self.context.repository / "core/runtime/include"
+            runtime_headers = {
+                "tensorrt_model_connect/include/" + path.relative_to(runtime_include).as_posix()
+                for path in runtime_include.rglob("*")
+                if path.is_file()
+            }
+            runtime_required = runtime_headers | {
+                "tensorrt_model_connect/include/trtmc/runtime/family_factory.h",
+                "tensorrt_model_connect/share/cmake/trtmc/trtmcRuntimeTargets.cmake",
+            }
+            missing_runtime = sorted(runtime_required - set(names))
+            if missing_runtime:
+                raise CiError(f"{wheel}: runtime plugin SDK is missing: {missing_runtime}")
             source_suffixes = {
                 ".c",
                 ".cc",
@@ -382,6 +395,41 @@ class WheelArchiveValidator:
         print(f"validated wheel={wheel} families={len(expected_families)}")
 
 
+def _run_installed_consumer(
+    source: Path,
+    prefix: Path,
+    cmake_args: tuple[str, ...],
+    post_build_commands: tuple[list[str], ...],
+    failure_label: str,
+) -> None:
+    build = source / "build"
+    commands = (
+        [
+            "cmake",
+            "-S",
+            str(source),
+            "-B",
+            str(build),
+            f"-DCMAKE_PREFIX_PATH={prefix}",
+            "-DCMAKE_CXX_STANDARD=17",
+            "-DCMAKE_CXX_STANDARD_REQUIRED=ON",
+            "-DCMAKE_CXX_EXTENSIONS=OFF",
+            *cmake_args,
+        ],
+        ["cmake", "--build", str(build), "--parallel", "2"],
+        *post_build_commands,
+    )
+    environment = os.environ.copy()
+    environment.pop("PYTHONPATH", None)
+    for command in commands:
+        completed = subprocess.run(
+            command, cwd=source, env=environment, check=False, capture_output=True, text=True
+        )
+        if completed.returncode:
+            detail = (completed.stderr + completed.stdout).strip()
+            raise CiError(f"{failure_label}: {detail}")
+
+
 def validate_installed_sdk(prefix: Path) -> None:
     """Compile and run C/C++ callers using only the installed public SDK."""
 
@@ -416,35 +464,67 @@ def validate_installed_sdk(prefix: Path) -> None:
             encoding="utf-8",
         )
         build = source / "build"
-        commands = (
-            [
-                "cmake",
-                "-S",
-                str(source),
-                "-B",
-                str(build),
-                f"-DCMAKE_PREFIX_PATH={prefix}",
+        _run_installed_consumer(
+            source,
+            prefix,
+            (
                 "-DCMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit=TRUE",
                 "-DCMAKE_C_STANDARD=11",
                 "-DCMAKE_C_STANDARD_REQUIRED=ON",
                 "-DCMAKE_C_EXTENSIONS=OFF",
-                "-DCMAKE_CXX_STANDARD=17",
-                "-DCMAKE_CXX_STANDARD_REQUIRED=ON",
-                "-DCMAKE_CXX_EXTENSIONS=OFF",
-            ],
-            ["cmake", "--build", str(build), "--parallel", "2"],
-            [str(build / "c_consumer")],
-            [str(build / "cpp_consumer")],
+            ),
+            ([str(build / "c_consumer")], [str(build / "cpp_consumer")]),
+            "installed public SDK consumer failed",
         )
-        environment = os.environ.copy()
-        environment.pop("PYTHONPATH", None)
-        for command in commands:
-            completed = subprocess.run(
-                command, cwd=source, env=environment, check=False, capture_output=True, text=True
-            )
-            if completed.returncode:
-                detail = (completed.stderr + completed.stdout).strip()
-                raise CiError(f"installed public SDK consumer failed: {detail}")
+
+
+def validate_installed_runtime(prefix: Path) -> None:
+    """Compile and load a minimal out-of-tree plugin using the installed runtime component."""
+
+    with tempfile.TemporaryDirectory(prefix="trtmc-installed-runtime-") as directory:
+        source = Path(directory)
+        (source / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\n"
+            "project(installed_runtime LANGUAGES CXX)\n"
+            "find_package(trtmc CONFIG REQUIRED COMPONENTS runtime)\n"
+            "if(NOT TARGET trtmc::trtmc_runtime)\n"
+            '  message(FATAL_ERROR "trtmc::trtmc_runtime target missing")\n'
+            "endif()\n"
+            "add_library(probe_plugin SHARED plugin.cpp)\n"
+            "target_compile_features(probe_plugin PRIVATE cxx_std_17)\n"
+            "target_compile_options(probe_plugin PRIVATE -Wall -Wextra -Wpedantic)\n"
+            "target_link_libraries(probe_plugin PRIVATE trtmc::trtmc_core)\n",
+            encoding="utf-8",
+        )
+        (source / "plugin.cpp").write_text(
+            "#include <trtmc/internal/model.h>\n"
+            "#include <trtmc/runtime/family_factory.h>\n"
+            "#include <trtmc/task.h>\n"
+            "\n"
+            'TRTMC_DECLARE_EXTERNAL_FAMILY("installed_runtime_probe")\n'
+            "\n"
+            'extern "C" TRTMC_FAMILY_EXPORT trtmc::ITask*\n'
+            "trtmc_create_family(const trtmc::FamilyContext&) {\n"
+            "    return nullptr;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        probe_script = (
+            "import ctypes, sys\n"
+            "lib = ctypes.CDLL(sys.argv[1])\n"
+            "lib.trtmc_family_runtime_version.restype = ctypes.c_char_p\n"
+            "lib.trtmc_family_id.restype = ctypes.c_char_p\n"
+            "assert lib.trtmc_family_runtime_version()\n"
+            "assert lib.trtmc_family_id() == b'installed_runtime_probe'\n"
+            "assert getattr(lib, 'trtmc_create_family', None) is not None\n"
+        )
+        _run_installed_consumer(
+            source,
+            prefix,
+            (),
+            ([sys.executable, "-c", probe_script, str(source / "build/libprobe_plugin.so")],),
+            "installed runtime plugin consumer failed",
+        )
 
 
 class InstalledWheelValidator:
@@ -515,6 +595,7 @@ print(json.dumps({
             raise CiError(f"installed wheel is incomplete: {wheel}")
         load_native_libraries(bin_dir, tuple(sorted(expected)))
         validate_installed_sdk(bin_dir.parent)
+        validate_installed_runtime(bin_dir.parent)
         executable = Path(payload["scripts"]) / "trtmc"
         if not executable.is_file() or not os.access(executable, os.X_OK):
             raise CiError(f"installed trtmc CLI is missing: {executable}")

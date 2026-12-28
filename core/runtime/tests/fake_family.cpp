@@ -6,7 +6,13 @@
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
+#include <cstdlib>
+#include <fstream>
 #include <stdexcept>
+
+#ifndef TRTMC_TEST_FAKE_FAMILY_ID
+#define TRTMC_TEST_FAKE_FAMILY_ID "fake"
+#endif
 
 namespace {
 
@@ -185,8 +191,27 @@ trtmc::ITask* create_fake_task(const trtmc::FamilyContext& context) {
 
 } // namespace
 
+#ifdef TRTMC_TEST_USE_MACRO_FAMILY_ID
+TRTMC_DECLARE_EXTERNAL_FAMILY(TRTMC_TEST_USE_MACRO_FAMILY_ID)
+#else
+#ifdef TRTMC_TEST_DECLARED_VERSION
+extern "C" TRTMC_FAMILY_EXPORT const char* trtmc_family_runtime_version() noexcept {
+    return TRTMC_TEST_DECLARED_VERSION;
+}
+#endif
+#ifdef TRTMC_TEST_DECLARED_FAMILY_ID
+extern "C" TRTMC_FAMILY_EXPORT const char* trtmc_family_id() noexcept {
+    return TRTMC_TEST_DECLARED_FAMILY_ID;
+}
+#endif
+#endif
+
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    if (context.reader.info().family != "fake")
+    if (const char* log_path = std::getenv("TRTMC_TEST_FACTORY_CALL_LOG")) {
+        std::ofstream out(log_path, std::ios::app);
+        out << "1\n";
+    }
+    if (context.reader.info().family != TRTMC_TEST_FAKE_FAMILY_ID)
         throw std::runtime_error("unexpected family");
     const char* backend_name = context.backend.name();
     if (backend_name == nullptr ||

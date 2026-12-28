@@ -80,6 +80,8 @@ trtmc_status guarded(trtmc_error** error, Function&& function) noexcept {
         return store_error(error, TRTMC_INVALID_CONFIG, failure.what());
     } catch (const internal::UnsupportedTask& failure) {
         return store_error(error, TRTMC_UNSUPPORTED, failure.what());
+    } catch (const internal::VersionMismatch& failure) {
+        return store_error(error, TRTMC_VERSION_MISMATCH, failure.what());
     } catch (const std::invalid_argument& failure) {
         return store_error(error, TRTMC_INVALID_ARGUMENT, failure.what());
     } catch (const std::exception& failure) {

@@ -6,6 +6,7 @@
 #include "trtmc/runtime/family_loader.h"
 
 #include "runtime/bundle/bundle_format.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
@@ -16,8 +17,13 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
+
+#ifndef TRTMC_RUNTIME_VERSION_STRING
+#error "TRTMC_RUNTIME_VERSION_STRING must be defined when building trtmc_runtime"
+#endif
 
 namespace trtmc {
 
@@ -77,13 +83,17 @@ fs::path resolve_runtime_root(const std::string& runtime_root) {
 
 class SharedLibrary {
   public:
-    explicit SharedLibrary(const fs::path& path) : path_(path.string()) {
+    explicit SharedLibrary(const fs::path& path, const std::string& failure_hint = {})
+        : path_(path.string()) {
         dlerror();
         handle_ = dlopen(path_.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (handle_ == nullptr) {
             const char* error = dlerror();
-            throw std::runtime_error("Unable to load '" + path_ +
-                                     "': " + (error != nullptr ? error : "unknown dlopen error"));
+            std::string message = "Unable to load '" + path_ +
+                                  "': " + (error != nullptr ? error : "unknown dlopen error");
+            if (!failure_hint.empty())
+                message += ". " + failure_hint;
+            throw std::runtime_error(std::move(message));
         }
     }
 
@@ -95,11 +105,19 @@ class SharedLibrary {
             dlclose(handle_);
     }
 
-    void* require_symbol(const char* name) const {
+    const std::string& path() const noexcept { return path_; }
+
+    void* optional_symbol(const char* name) const {
         dlerror();
         void* symbol = dlsym(handle_, name);
-        const char* error = dlerror();
-        if (error != nullptr || symbol == nullptr) {
+        if (dlerror() != nullptr)
+            return nullptr;
+        return symbol;
+    }
+
+    void* require_symbol(const char* name) const {
+        void* symbol = optional_symbol(name);
+        if (symbol == nullptr) {
             throw std::runtime_error("Library '" + path_ + "' is missing required symbol '" + name +
                                      "'");
         }
@@ -111,10 +129,17 @@ class SharedLibrary {
     void* handle_{nullptr};
 };
 
+std::string missing_runtime_root_hint(const std::string& backend_id, const std::string& family_id) {
+    return "The runtime root must contain both libtrtmc_backend_" + backend_id +
+           ".so and libtrtmc_model_" + family_id + ".so. No fallback directory is searched.";
+}
+
 class BackendLibrary {
   public:
-    BackendLibrary(const fs::path& runtime_root, const std::string& backend_id)
-        : library_(runtime_root / ("libtrtmc_backend_" + backend_id + ".so")) {
+    BackendLibrary(const fs::path& runtime_root, const std::string& backend_id,
+                   const std::string& family_id)
+        : library_(runtime_root / ("libtrtmc_backend_" + backend_id + ".so"),
+                   missing_runtime_root_hint(backend_id, family_id)) {
         const auto create =
             reinterpret_cast<CreateBackendFn>(library_.require_symbol("trtmc_create_backend"));
         destroy_ =
@@ -149,11 +174,53 @@ class BackendLibrary {
     DestroyBackendFn destroy_{nullptr};
 };
 
+std::string format_reported_value(const char* value) {
+    return (value != nullptr && value[0] != '\0') ? std::string(value) : std::string("<empty>");
+}
+
+void verify_family_version(const std::string& path, FamilyStringFn version_fn) {
+    const char* actual = version_fn();
+    const std::string_view expected(TRTMC_RUNTIME_VERSION_STRING);
+    if (actual == nullptr || actual[0] == '\0' || expected != actual) {
+        throw internal::VersionMismatch(
+            "Family plugin '" + path + "' runtime version mismatch: expected '" +
+            std::string(expected) + "', got '" + format_reported_value(actual) + "'");
+    }
+}
+
+void verify_family_id(const std::string& path, const std::string& expected_id,
+                      FamilyStringFn id_fn) {
+    const char* actual = id_fn();
+    if (actual == nullptr || actual[0] == '\0' || expected_id != actual) {
+        throw std::invalid_argument("Family plugin '" + path +
+                                    "' identity mismatch: bundle requested '" + expected_id +
+                                    "', plugin declared '" + format_reported_value(actual) + "'");
+    }
+}
+
+void verify_family_declarations(const SharedLibrary& library, const std::string& family_id) {
+    const auto version_fn =
+        reinterpret_cast<FamilyStringFn>(library.optional_symbol(kFamilyRuntimeVersionSymbol));
+    const auto id_fn = reinterpret_cast<FamilyStringFn>(library.optional_symbol(kFamilyIdSymbol));
+    if (version_fn == nullptr && id_fn == nullptr)
+        return;
+    if (version_fn == nullptr || id_fn == nullptr) {
+        throw std::invalid_argument("Family plugin '" + library.path() + "' must declare both " +
+                                    kFamilyRuntimeVersionSymbol + " and " + kFamilyIdSymbol);
+    }
+    verify_family_version(library.path(), version_fn);
+    verify_family_id(library.path(), family_id, id_fn);
+}
+
 class FamilyLibrary {
   public:
-    FamilyLibrary(const fs::path& runtime_root, const std::string& family_id)
-        : library_(runtime_root / ("libtrtmc_model_" + family_id + ".so")),
-          create_(reinterpret_cast<CreateFamilyFn>(library_.require_symbol(kCreateFamilySymbol))) {}
+    FamilyLibrary(const fs::path& runtime_root, const std::string& backend_id,
+                  const std::string& family_id)
+        : library_(runtime_root / ("libtrtmc_model_" + family_id + ".so"),
+                   missing_runtime_root_hint(backend_id, family_id)),
+          create_(reinterpret_cast<CreateFamilyFn>(library_.require_symbol(kCreateFamilySymbol))) {
+        verify_family_declarations(library_, family_id);
+    }
 
     FamilyLibrary(const FamilyLibrary&) = delete;
     FamilyLibrary& operator=(const FamilyLibrary&) = delete;
@@ -244,7 +311,8 @@ RuntimeLibraryCache& runtime_library_cache() {
     return *cache;
 }
 
-IBackend& cached_backend(const fs::path& runtime_root, const std::string& backend_id) {
+IBackend& cached_backend(const fs::path& runtime_root, const std::string& backend_id,
+                         const std::string& family_id) {
     const std::string path = (runtime_root / ("libtrtmc_backend_" + backend_id + ".so")).string();
     auto& cache = runtime_library_cache();
     std::lock_guard<std::mutex> lock(cache.mutex);
@@ -252,7 +320,7 @@ IBackend& cached_backend(const fs::path& runtime_root, const std::string& backen
     if (found != cache.backends.end())
         return found->second->get();
 
-    auto library = std::make_unique<BackendLibrary>(runtime_root, backend_id);
+    auto library = std::make_unique<BackendLibrary>(runtime_root, backend_id, family_id);
     IBackend& backend = library->get();
     cache.backends.emplace(path, std::move(library));
     return backend;
@@ -274,7 +342,8 @@ IBackend& cached_configured_backend(IBackend& backend, const std::string& runtim
     return result;
 }
 
-FamilyLibrary& cached_family(const fs::path& runtime_root, const std::string& family_id) {
+FamilyLibrary& cached_family(const fs::path& runtime_root, const std::string& backend_id,
+                             const std::string& family_id) {
     const std::string path = (runtime_root / ("libtrtmc_model_" + family_id + ".so")).string();
     auto& cache = runtime_library_cache();
     std::lock_guard<std::mutex> lock(cache.mutex);
@@ -282,7 +351,7 @@ FamilyLibrary& cached_family(const fs::path& runtime_root, const std::string& fa
     if (found != cache.families.end())
         return *found->second;
 
-    auto library = std::make_unique<FamilyLibrary>(runtime_root, family_id);
+    auto library = std::make_unique<FamilyLibrary>(runtime_root, backend_id, family_id);
     FamilyLibrary& family = *library;
     cache.families.emplace(path, std::move(library));
     return family;
@@ -347,8 +416,8 @@ std::unique_ptr<ITask> load_task(const BundleReader& reader, const std::string& 
     }
 
     const fs::path root = resolve_runtime_root(runtime_root);
-    IBackend& backend = cached_backend(root, info.backend);
-    FamilyLibrary& family = cached_family(root, info.family);
+    IBackend& backend = cached_backend(root, info.backend, info.family);
+    FamilyLibrary& family = cached_family(root, info.backend, info.family);
     IBackend& configured_backend =
         cached_configured_backend(backend, runtime_cache_path, cuda_graphs);
     FamilyContext context{reader, configured_backend, kv_cache_size_bytes};

@@ -64,4 +64,9 @@ class UnsupportedTask : public std::runtime_error {
     explicit UnsupportedTask(const std::string& message) : std::runtime_error(message) {}
 };
 
+class VersionMismatch : public std::runtime_error {
+  public:
+    explicit VersionMismatch(const std::string& message) : std::runtime_error(message) {}
+};
+
 } // namespace trtmc::internal

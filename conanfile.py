@@ -100,36 +100,21 @@ class TensorRTModelConnectConan(ConanFile):
         module_bin = package / "tensorrt_model_connect" / "bin"
         _package_families(source, package)
 
-        subprocess.run(
-            [
-                "cmake",
-                "--install",
-                str(build),
-                "--prefix",
-                str(module_bin.parent),
-                "--component",
-                "sdk",
-            ],
-            check=True,
-        )
+        for component in ("sdk", "runtime"):
+            subprocess.run(
+                [
+                    "cmake",
+                    "--install",
+                    str(build),
+                    "--prefix",
+                    str(module_bin.parent),
+                    "--component",
+                    component,
+                ],
+                check=True,
+            )
         copy(self, "trtmc", src=str(build), dst=str(module_bin), keep_path=False)
         copy(self, "trtmc-server", src=str(build), dst=str(module_bin), keep_path=False)
-        for library in ("libtrtmc_core.so", "libtrtmc_runtime.so"):
-            copy(self, library, src=str(build), dst=str(module_bin), keep_path=False)
-        copy(
-            self,
-            "libtrtmc_backend_trt*.so",
-            src=str(build),
-            dst=str(module_bin),
-            keep_path=False,
-        )
-        copy(
-            self,
-            "libtrtmc_byok_tvm_ffi.so",
-            src=str(build),
-            dst=str(module_bin),
-            keep_path=False,
-        )
         for executable in ("trtmc_benchmark_worker", "trtmc_dataset_benchmark"):
             copy(self, executable, src=str(build), dst=str(module_bin), keep_path=False)
         copy(
@@ -215,6 +200,8 @@ class TensorRTModelConnectConan(ConanFile):
         byok = module_bin / "libtrtmc_byok_tvm_ffi.so"
         benchmark_worker = module_bin / "trtmc_benchmark_worker"
         dataset_benchmark = module_bin / "trtmc_dataset_benchmark"
+        cmake_dir = module_bin.parent / "share" / "cmake" / "trtmc"
+        include_dir = module_bin.parent / "include" / "trtmc"
         if (
             not native.is_file()
             or not native_server.is_file()
@@ -223,6 +210,9 @@ class TensorRTModelConnectConan(ConanFile):
             or not byok.is_file()
             or not benchmark_worker.is_file()
             or not dataset_benchmark.is_file()
+            or not (cmake_dir / "trtmcTargets.cmake").is_file()
+            or not (cmake_dir / "trtmcRuntimeTargets.cmake").is_file()
+            or not (include_dir / "runtime" / "family_factory.h").is_file()
         ):
             raise ConanException("native runtime package is incomplete")
 

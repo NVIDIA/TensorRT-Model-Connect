@@ -4,15 +4,20 @@
  */
 
 #include "runtime/bundle/bundle_format.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/family_loader.h"
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -84,6 +89,133 @@ void check_rtx_options(const std::filesystem::path& runtime_root,
     dlclose(handle);
 }
 
+template <class ExpectedException>
+void check_declaration_failure(const std::filesystem::path& runtime_root,
+                               const std::string& family_id, const std::string& expected_substring,
+                               const char* label) {
+    const auto bundle = runtime_root / (family_id + ".bundle");
+    const auto sentinel_log = runtime_root / (family_id + ".factory_called.log");
+    std::filesystem::remove(sentinel_log);
+    ::setenv("TRTMC_TEST_FACTORY_CALL_LOG", sentinel_log.c_str(), 1);
+    write_bundle(bundle, family_id);
+    bool matched = false;
+    try {
+        (void)trtmc::load_task(bundle.string(), runtime_root.string());
+    } catch (const ExpectedException& error) {
+        matched = std::string(error.what()).find(expected_substring) != std::string::npos;
+    } catch (...) {
+        matched = false;
+    }
+    ::unsetenv("TRTMC_TEST_FACTORY_CALL_LOG");
+    std::filesystem::remove(bundle);
+    check(matched, label);
+    check(!std::filesystem::exists(sentinel_log),
+          "rejected plugin never invokes trtmc_create_family (persistent file sentinel)");
+    std::filesystem::remove(sentinel_log);
+}
+
+void check_missing_dso_error(const std::filesystem::path& bundle_path,
+                             const std::string& runtime_root, const std::string& backend_so,
+                             const std::string& family_so, const char* label) {
+    std::string message;
+    try {
+        (void)trtmc::load_task(bundle_path.string(), runtime_root);
+    } catch (const std::runtime_error& error) {
+        message = error.what();
+    }
+    check(message.find(backend_so) != std::string::npos &&
+              message.find(family_so) != std::string::npos &&
+              message.find("No fallback directory is searched.") != std::string::npos,
+          label);
+}
+
+void test_external_family_declarations_and_concurrency(const std::filesystem::path& runtime_root) {
+    // Positive control proving TRTMC_TEST_FACTORY_CALL_LOG actually records a valid factory call
+    // (so the negative !exists(sentinel_log) checks below cannot pass vacuously).
+    {
+        const auto probe_bundle = runtime_root / "sentinel_probe.bundle";
+        const auto probe_log = runtime_root / "sentinel_probe.factory_called.log";
+        std::filesystem::remove(probe_log);
+        ::setenv("TRTMC_TEST_FACTORY_CALL_LOG", probe_log.c_str(), 1);
+        write_bundle(probe_bundle, "fake");
+        auto probe_task = trtmc::load_task(probe_bundle.string(), runtime_root.string());
+        ::unsetenv("TRTMC_TEST_FACTORY_CALL_LOG");
+        check(dynamic_cast<trtmc::ITimeSeriesForecast*>(probe_task.get()) != nullptr,
+              "sentinel positive control loads valid fake family");
+        check(std::filesystem::exists(probe_log) && std::filesystem::file_size(probe_log) > 0,
+              "valid factory invocation writes persistent sentinel log");
+        std::filesystem::remove(probe_bundle);
+        std::filesystem::remove(probe_log);
+    }
+
+    // Version mismatch, family-ID mismatch, and incomplete declaration all fail pre-factory.
+    check_declaration_failure<trtmc::internal::VersionMismatch>(
+        runtime_root, "bad_version", "runtime version mismatch",
+        "wrong version with matching id throws VersionMismatch");
+    check_declaration_failure<std::invalid_argument>(runtime_root, "bad_id", "identity mismatch",
+                                                     "wrong family id throws invalid_argument");
+    check_declaration_failure<std::invalid_argument>(
+        runtime_root, "only_version", "must declare both",
+        "incomplete declaration throws invalid_argument");
+
+    // Failed load is not cached: swapping in a matching plugin succeeds on reload.
+    const auto reload_dir = runtime_root / "reload-dir";
+    std::filesystem::remove_all(reload_dir);
+    std::filesystem::create_directories(reload_dir);
+    const auto reload_bundle = reload_dir / "declared_ok.bundle";
+    const auto reload_so = reload_dir / "libtrtmc_model_declared_ok.so";
+    std::filesystem::copy_file(runtime_root / "libtrtmc_backend_fake.so",
+                               reload_dir / "libtrtmc_backend_fake.so",
+                               std::filesystem::copy_options::overwrite_existing);
+    write_bundle(reload_bundle, "declared_ok");
+    std::filesystem::copy_file(runtime_root / "libtrtmc_model_bad_version.so", reload_so,
+                               std::filesystem::copy_options::overwrite_existing);
+    bool failed_first = false;
+    try {
+        (void)trtmc::load_task(reload_bundle.string(), reload_dir.string());
+    } catch (const trtmc::internal::VersionMismatch&) {
+        failed_first = true;
+    }
+    check(failed_first, "initial bad version plugin fails load");
+    std::filesystem::copy_file(runtime_root / "libtrtmc_model_declared_ok.so", reload_so,
+                               std::filesystem::copy_options::overwrite_existing);
+    auto reloaded = trtmc::load_task(reload_bundle.string(), reload_dir.string());
+    check(dynamic_cast<trtmc::ITimeSeriesForecast*>(reloaded.get()) != nullptr,
+          "failed family load is not cached and succeeds after replacement");
+    std::filesystem::remove_all(reload_dir);
+
+    // Concurrent first-time load of hidden-visibility macro-declared external family.
+    const auto concurrent_bundle = runtime_root / "declared_ok.bundle";
+    write_bundle(concurrent_bundle, "declared_ok");
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> successes{0};
+    constexpr int kThreads = 8;
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int i = 0; i < kThreads; ++i) {
+        workers.emplace_back([&] {
+            ready.fetch_add(1);
+            while (!go.load())
+                std::this_thread::yield();
+            try {
+                auto loaded = trtmc::load_task(concurrent_bundle.string(), runtime_root.string());
+                if (dynamic_cast<trtmc::ITimeSeriesForecast*>(loaded.get()) != nullptr)
+                    successes.fetch_add(1);
+            } catch (...) {
+            }
+        });
+    }
+    while (ready.load() < kThreads)
+        std::this_thread::yield();
+    go.store(true);
+    for (auto& worker : workers)
+        worker.join();
+    std::filesystem::remove(concurrent_bundle);
+    check(successes.load() == kThreads, "concurrent first-time load succeeds with hidden "
+                                        "visibility and TRTMC_DECLARE_EXTERNAL_FAMILY");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -146,8 +278,15 @@ int main(int argc, char** argv) {
     auto automatic_task = trtmc::load_task(bundle_path.string());
     check(dynamic_cast<trtmc::ITimeSeriesForecast*>(automatic_task.get()) != nullptr,
           "empty runtime root loads DSOs beside libtrtmc_runtime");
-    check(load_throws(bundle_path, (runtime_root / "missing").string()),
-          "loader does not search outside explicit root");
+    check_missing_dso_error(bundle_path, (runtime_root / "missing").string(),
+                            "libtrtmc_backend_fake.so", "libtrtmc_model_fake.so",
+                            "missing backend reports both required DSOs without fallback");
+    const auto missing_family_bundle = runtime_root / "missing_family.bundle";
+    write_bundle(missing_family_bundle, "missing_family");
+    check_missing_dso_error(missing_family_bundle, runtime_root.string(),
+                            "libtrtmc_backend_fake.so", "libtrtmc_model_missing_family.so",
+                            "missing family plugin reports both required DSOs without fallback");
+    std::filesystem::remove(missing_family_bundle);
 
     const auto unsafe_bundle = runtime_root / "unsafe.bundle";
     write_bundle(unsafe_bundle, "../fake");
@@ -157,6 +296,8 @@ int main(int argc, char** argv) {
     write_bundle(mismatch_bundle, "fake", "text_generation");
     check(load_throws(mismatch_bundle, runtime_root.string()),
           "factory task must exactly match bundle task");
+
+    test_external_family_declarations_and_concurrency(runtime_root);
 
     std::filesystem::remove(bundle_path);
     std::filesystem::remove(unsafe_bundle);
