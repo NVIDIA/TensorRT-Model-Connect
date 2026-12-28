@@ -17,7 +17,11 @@ def test_conditional_checkpoint_resolves_to_encoder_features():
     )
     assert family == "switch_transformers"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert {(item.precision, item.quantization) for item in support.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+    }
     assert (
         describe(
             ModelMetadata({"model_type": "t5", "architectures": ["T5ForConditionalGeneration"]}, {})
