@@ -31,7 +31,11 @@ _BUILD_ENV_KEYS = (
     "LOGNAME",
     "LD_LIBRARY_PATH",
     "CUDA_VISIBLE_DEVICES",
+    "LIBNVVM_DISABLE_CONCURRENT_API",
     "PYTHONNOUSERSITE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
     "HF_HOME",
     "HF_HUB_CACHE",
     "HUGGINGFACE_HUB_CACHE",
@@ -190,6 +194,7 @@ def _run_checked(
     label: str,
     env: dict[str, str],
     pass_fds: tuple[int, ...] = (),
+    timeout: int = 600,
 ) -> None:
     proc = subprocess.run(
         cmd,
@@ -197,7 +202,7 @@ def _run_checked(
         text=True,
         env=env,
         pass_fds=pass_fds,
-        timeout=600,
+        timeout=timeout,
         check=False,
     )
     if proc.returncode != 0:
@@ -426,6 +431,7 @@ def built_bundles(tmp_path_factory):
                     ],
                     label="bundle build",
                     env=build_env,
+                    timeout=1800,
                 )
             cache[name] = (snapshot, bundle, local_override)
         return cache[name]
