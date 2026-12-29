@@ -24,7 +24,11 @@ class Graph:
         self.precision = precision
         self.dtype = COMPUTE_TYPES[precision]
         # TensorRT borrows constant buffers until engine serialization finishes.
-        self._owners: list[np.ndarray] = []
+        self._owners: list[object] = []
+
+    def retain(self, owner) -> None:
+        """Keep a buffer that TensorRT borrows alive until the plan is serialized."""
+        self._owners.append(owner)
 
     def constant(self, values, dtype: trt.DataType | None = None) -> trt.ITensor:
         target = self.dtype if dtype is None else dtype
