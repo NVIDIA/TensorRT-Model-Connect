@@ -65,7 +65,8 @@ void write_atomic_output(const std::string& path, const std::string& description
     const fs::path destination(path);
     const auto parent = destination.has_parent_path() ? destination.parent_path() : fs::path(".");
     const auto filename = destination.filename().string();
-    std::string temporary = path + ".tmp.XXXXXX";
+    // A valid destination may already use the full NAME_MAX.
+    std::string temporary = (parent / ".trtmc-XXXXXX").string();
     std::string temporary_name;
     const int parent_fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (parent_fd < 0)

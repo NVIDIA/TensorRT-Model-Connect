@@ -70,7 +70,7 @@ void check_atomic_output(const std::filesystem::path& root) {
     fs::path replacement;
     trtmc::app::write_atomic_output(output.string(), "codec output", [&](std::ostream& stream) {
         for (const auto& entry : fs::directory_iterator(root)) {
-            if (entry.path().filename().string().find("atomic.json.tmp.") == 0) {
+            if (entry.path().filename().string().find(".trtmc-") == 0) {
                 replacement = entry.path();
                 fs::rename(replacement, detached);
                 fs::create_directory(replacement);
@@ -109,7 +109,7 @@ void check_atomic_output(const std::filesystem::path& root) {
     check(restored == 0, "cannot restore file size limit");
     check(rejected && contents(output) == "replacement", "failed write replaced the old output");
     for (const auto& entry : fs::directory_iterator(root))
-        check(entry.path().filename().string().find("atomic.json.tmp.") != 0,
+        check(entry.path().filename().string().find(".trtmc-") != 0,
               "failed codec write leaked its staging directory");
 }
 } // namespace

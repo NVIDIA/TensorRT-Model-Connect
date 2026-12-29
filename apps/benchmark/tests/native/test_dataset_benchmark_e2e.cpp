@@ -11,6 +11,7 @@
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -85,14 +86,24 @@ int main(int argc, char** argv) {
                  << '\n';
             file << Json{{"sample_id", 2}, {"prompt", "Second question"}, {"answer", 42}} << '\n';
         }
-        auto invoke = [&](std::initializer_list<std::string> extra) {
+        auto invoke_to = [&](const std::filesystem::path& report,
+                             std::initializer_list<std::string> extra) {
             std::string command = quote(argv[1]) + " " + quote(model.string()) + " " +
-                                  quote(dataset.string()) + " " + quote(output.string()) +
+                                  quote(dataset.string()) + " " + quote(report.string()) +
                                   " --runtime-root " + quote(argv[2]);
             for (const auto& arg : extra)
                 command += " " + quote(arg);
             command += " 2>" + quote((root / "stderr.txt").string());
             return std::system(command.c_str());
+        };
+        const auto name_max = ::pathconf(root.c_str(), _PC_NAME_MAX);
+        if (name_max > 0) {
+            const auto longest = root / std::string(static_cast<std::size_t>(name_max), 'r');
+            check(invoke_to(longest, {}) == 0 && results(longest).size() == 2,
+                  "report basename at the filesystem limit succeeds");
+        }
+        auto invoke = [&](std::initializer_list<std::string> extra) {
+            return invoke_to(output, extra);
         };
         check(invoke({}) == 0, "SDK default workload succeeds");
         auto rows = results(output);
