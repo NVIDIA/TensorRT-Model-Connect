@@ -144,9 +144,10 @@ python -c 'from importlib.metadata import version; print(version("tensorrt-edgel
 For an editable source installation, `python -m pip install -e '.[edgellm]'`
 also builds Model Connect's native wheel, which requires the complete set of
 family DSOs and static `libjpeg` development files (for example,
-`libjpeg-turbo8-dev` on Ubuntu/Debian; direct CMake builds fall back to
-`stb_image` when `libjpeg` is absent unless `-DTRTMC_REQUIRE_LIBJPEG=ON` is
-passed). To build only selected native families, use CMake directly as below.
+`libjpeg-turbo8-dev` on Ubuntu or `libjpeg62-turbo-dev` on Debian; direct
+CMake builds fall back to `stb_image` when `libjpeg` is absent unless
+`-DTRTMC_REQUIRE_LIBJPEG=ON` is passed). To build only selected native
+families, use CMake directly as below.
 
 Install the builder in a separate environment. Match its TensorRT Python
 version to the native SDK; for example:

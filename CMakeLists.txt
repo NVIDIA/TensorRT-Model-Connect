@@ -436,7 +436,15 @@ if(NOT CMAKE_DISABLE_FIND_PACKAGE_JPEG)
     endif()
   endif()
   if(_trtmc_jpeg_have_include AND _trtmc_jpeg_have_library)
+    if(TRTMC_USE_STATIC_JPEG)
+      set(_trtmc_saved_find_library_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+      set(CMAKE_FIND_LIBRARY_SUFFIXES "${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    endif()
     find_package(JPEG)
+    if(TRTMC_USE_STATIC_JPEG)
+      set(CMAKE_FIND_LIBRARY_SUFFIXES "${_trtmc_saved_find_library_suffixes}")
+      unset(_trtmc_saved_find_library_suffixes)
+    endif()
   endif()
 endif()
 set(_trtmc_jpeg_is_static OFF)
@@ -656,8 +664,9 @@ if(JPEG_FOUND)
 endif()
 if(TRTMC_REQUIRE_LIBJPEG AND NOT JPEG_FOUND)
   message(FATAL_ERROR
-    "TRTMC_REQUIRE_LIBJPEG=ON requires libjpeg (install libjpeg-turbo8-dev on Ubuntu/Debian; "
-    "TRTMC_USE_STATIC_JPEG=ON requires libjpeg.a), but find_package(JPEG) did not find it")
+    "TRTMC_REQUIRE_LIBJPEG=ON requires libjpeg (install libjpeg-turbo8-dev on Ubuntu or "
+    "libjpeg62-turbo-dev on Debian; TRTMC_USE_STATIC_JPEG=ON requires libjpeg.a), "
+    "but find_package(JPEG) did not find it")
 endif()
 
 add_library(trtmc_media_io STATIC apps/cli/io.cpp)
