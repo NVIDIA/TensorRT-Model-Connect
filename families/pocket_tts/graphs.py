@@ -26,12 +26,14 @@ def causal_mask(positions, context):
 
 
 class _Graph(nn.Module):
-    def __init__(self, weights):
+    def __init__(self, weights, dtype=torch.float32):
         super().__init__()
+        # Work type of the plan; the engine inputs and outputs stay float32.
+        self.work_dtype = dtype
         self.names = {}
         for index, (name, value) in enumerate(weights.items()):
             slot = f"weight_{index}"
-            self.register_buffer(slot, value.float().contiguous())
+            self.register_buffer(slot, value.float().to(dtype).contiguous())
             self.names[name] = slot
 
     def weight(self, name):
@@ -54,8 +56,10 @@ class _Graph(nn.Module):
         log_frequency = -math.log(10000.0) / (head_dim // 2)
         half = torch.arange(head_dim // 2, dtype=torch.float32, device=x.device)
         angles = positions.float()[:, None] * (half * log_frequency).exp()[None, :]
-        cos, sin = angles.cos()[None, None], angles.sin()[None, None]
-        mask = causal_mask(positions, context)
+        # RoPE angles are computed in float32, then rounded once to the work type.
+        cos = angles.cos()[None, None].to(x.dtype)
+        sin = angles.sin()[None, None].to(x.dtype)
+        mask = causal_mask(positions, context).to(x.dtype)
 
         def rotate(tensor):
             pairs = tensor.reshape(1, heads, length, head_dim // 2, 2)
@@ -91,9 +95,9 @@ class _Graph(nn.Module):
 
 class Backbone(_Graph):
     def forward(self, embeddings):
-        x = self.transformer(embeddings, "flow_lm.transformer", 1024, 6, 16)
+        x = self.transformer(embeddings.to(self.work_dtype), "flow_lm.transformer", 1024, 6, 16)
         last = self.norm(x[:, -1, :], "flow_lm.out_norm", 1024)
-        return last, self.linear(last, "flow_lm.out_eos")
+        return last.float(), self.linear(last, "flow_lm.out_eos").float()
 
 
 class Flow(_Graph):
@@ -136,7 +140,8 @@ class Codec(_Graph):
         return expanded[..., :-stride]
 
     def forward(self, latents):
-        x = latents * self.weight("flow_lm.emb_std") + self.weight("flow_lm.emb_mean")
+        x = latents.to(self.work_dtype)
+        x = x * self.weight("flow_lm.emb_std") + self.weight("flow_lm.emb_mean")
         quantizer = self.weight("mimi.quantizer.output_proj.weight").transpose(1, 2)
         x = F.conv1d(x.transpose(1, 2), quantizer)
         x = self.upsample(x, "mimi.upsample.convtr.convtr.convtr", 16, 512)
@@ -157,4 +162,4 @@ class Codec(_Graph):
             block = layer + ".residuals.0.block"
             residual = self.conv(F.elu(x), block + ".0.conv.conv")
             x = x + self.conv(F.elu(residual), block + ".1.conv.conv")
-        return self.conv(F.elu(x), prefix + ".final_conv1d.conv.conv")
+        return self.conv(F.elu(x), prefix + ".final_conv1d.conv.conv").float()

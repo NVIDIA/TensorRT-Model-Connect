@@ -16,7 +16,7 @@ def test_support_requires_mlx_layout_and_conditioning():
     info = describe(ModelMetadata(config, {}, files))
     assert info.default_task == "text_to_speech"
     assert info.tasks == ("text_to_speech",)
-    assert info.default_precision == "fp32"
+    assert info.default_precision == "fp16"
     assert describe(ModelMetadata(config, {}, ("model.safetensors",))) is None
     config["mimi"]["channels"] = True
     assert describe(ModelMetadata(config, {}, files)) is None

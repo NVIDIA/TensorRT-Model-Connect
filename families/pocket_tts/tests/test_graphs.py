@@ -62,3 +62,31 @@ def test_mimi_feedforward_preserves_tanh_gelu_and_layer_scale():
     assert (actual - without_attention_scale).abs().max().item() > 0.01
     assert (actual - (residual + activated)).abs().max().item() > 0.01
     assert (actual - (residual + 0.01 * F.gelu(projected))).abs().max().item() > 1e-6
+
+
+def test_fp16_work_type_keeps_float32_interface_and_tracks_fp32():
+    from families.pocket_tts.graphs import Codec, _Graph
+
+    generator = torch.Generator().manual_seed(0)
+    prefix = "decoder.layers.0"
+    weights = {
+        f"{prefix}.norm1.weight": torch.ones(8),
+        f"{prefix}.norm1.bias": torch.zeros(8),
+        f"{prefix}.norm2.weight": torch.ones(8),
+        f"{prefix}.norm2.bias": torch.zeros(8),
+        f"{prefix}.self_attn.in_proj.weight": torch.randn(24, 8, generator=generator) * 0.3,
+        f"{prefix}.self_attn.out_proj.weight": torch.randn(8, 8, generator=generator) * 0.3,
+        f"{prefix}.linear1.weight": torch.randn(32, 8, generator=generator) * 0.3,
+        f"{prefix}.linear2.weight": torch.randn(8, 32, generator=generator) * 0.3,
+    }
+    x = torch.randn(1, 5, 8, generator=generator)
+    half = _Graph(weights, torch.float16)
+    assert half.work_dtype == torch.float16
+    assert all(buffer.dtype == torch.float16 for buffer in half.buffers())
+    expected = _Graph(weights).transformer(x, "decoder", 8, 1, 2)
+    actual = half.transformer(x.half(), "decoder", 8, 1, 2)
+    assert actual.dtype == torch.float16
+    torch.testing.assert_close(actual.float(), expected, rtol=0, atol=2e-2)
+
+    codec = Codec({"flow_lm.emb_std": torch.ones(32)}, torch.float16)
+    assert codec.weight("flow_lm.emb_std").dtype == torch.float16
