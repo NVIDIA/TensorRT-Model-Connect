@@ -56,3 +56,55 @@ Quality against the FP32 Transformers model on held-out WikiText-2 test text
 
 A few frequent function-word tokens ("the", ",") are sensitive: 13 of 37319 tokens
 stay under a cosine of 0.999 in fp16 (lowest 0.98).
+
+## FP8 quantization
+
+`--precision fp16 --quantization fp8` quantizes the original checkpoint at build
+time. No FP8 or NVFP4 GatorTron checkpoint and no official quantization config
+exist, so the recipe is the one of the BERT family and the public FP8 recipes of
+small text encoders: query, key, value, `intermediate.dense` and `output.dense` of
+all 24 layers get per-tensor FP8 weights (amax / 448) and static activation scales
+from `fp8_activation_scales.json` (ModelOpt `FP8_DEFAULT_CFG`, max calibration over
+544 WikiText-2 training passages, see `calibrate_fp8_scales.py`). Query, key and
+value share one Quantize. The attention output projection, embeddings, layer norms,
+attention, GELU and the final layer norm stay fp16 (layer-norm statistics in
+float32). FP8 builds use builder optimization level 3. The default stays
+`--quantization none`.
+
+TensorRT 11.5.0.63, engine GPU time per call (same method as above), one sequence:
+
+| Engine window | GPU | fp16 default (level 1) | fp16 at level 3 | FP8 | FP8 vs default |
+|---|---|---|---|---|---|
+| 512 tokens (default) | B200 | 1.32 ms | 1.25 ms | 1.09 ms | 1.22x |
+| 512 tokens (default) | B300 | 1.17 ms | 1.29 ms | 0.96 ms | 1.22x |
+| 128 tokens | B200 | 0.96 ms | 0.71 ms | 0.64 ms | 1.50x |
+| 128 tokens | B300 | 0.85 ms | 0.86 ms | 0.65 ms | 1.31x |
+
+FP8 is 1.12x to 1.34x faster than fp16 built at the same level 3. The plan shrinks
+from 679 to 417 MiB (-39%).
+
+Quality against the FP32 Transformers model on the same held-out data as above
+(B200 / B300):
+
+| Check | fp16 | FP8 |
+|---|---|---|
+| Masked-token accuracy (Transformers 61.89%) | 61.89% / 61.88% | 61.69% / 62.14% |
+| Same top token as Transformers | 99.9% / 99.8% | 95.8% / 95.6% |
+| Mean KL at the masks | 2e-6 / 1e-5 | 0.0072 / 0.0074 |
+| Mean per-token feature cosine | 0.999997 / 0.999983 | 0.9959 / 0.9959 |
+
+No output was non-finite. The feature cosine is lowest for frequent function-word
+tokens ("the", ",", "of"), the tokens that also move most in fp16; leaving any one
+projection kind (query/key/value, `intermediate.dense`, `output.dense`) or the first
+and last two layers in fp16 does not remove it. The attention output projection
+builds as FP8 on TensorRT 11.5 but gains at most 3% (none at 128 tokens) with a
+higher KL (0.0082), so it stays fp16.
+
+The FP8 premerge case (`gatortron-base-fp8`) allows a minimum per-token cosine of
+0.98 and a maximum relative L2 of 0.25 (measured 0.996 and 0.09). With every
+activation scale multiplied by 0.1 or 0.3 the case fails.
+
+NVFP4 was not tried: at one sequence of at most 512 rows the GEMMs are compute
+bound and the FP8 projection weights (264 MiB) take about 0.035 ms to read, 3% to 5%
+of a call, so 4-bit weights could not pay for the extra dynamic quantize of each
+projection.

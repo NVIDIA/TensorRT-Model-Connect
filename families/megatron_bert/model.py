@@ -171,8 +171,15 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         1,
     ):
         raise ValueError("Megatron-BERT requires batch size and parallel sizes of one")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("Megatron-BERT builds unquantized, with one precision for all layers")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if request.fp32_layers:
+        raise ValueError("Megatron-BERT builds one precision for all layers")
+    if quantization is not None and quantization != "fp8":
+        raise NotImplementedError(
+            f"Megatron-BERT supports quantization fp8 or none, got {quantization!r}"
+        )
+    if quantization == "fp8" and precision != "fp16":
+        raise ValueError("Megatron-BERT FP8 needs precision fp16")
     if request.dynamic_kv_cache:
         raise NotImplementedError("megatron_bert does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -193,10 +200,16 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     tokenizer, cls_id, sep_id = _tokenizer(request.model_dir, config)
     weights = _load_checkpoint(request.model_dir)
 
+    quant = None
+    if quantization == "fp8":
+        from .quantization import quantize_checkpoint
+
+        quant = quantize_checkpoint(config, weights, quantization, precision=precision)
+
     from .network import build_plan
 
     plan = build_plan(
-        config, weights, sequence_length, verbose=request.verbose, precision=precision
+        config, weights, sequence_length, verbose=request.verbose, precision=precision, quant=quant
     )
     writer.set_header(family="megatron_bert", task=request.task, backend=request.backend)
     writer.add_json(
