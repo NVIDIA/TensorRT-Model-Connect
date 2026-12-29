@@ -120,21 +120,29 @@ class Net:
     # -- layers ----------------------------------------------------------------------------
 
     def linear(self, rows: trt.ITensor, weight: np.ndarray, bias: np.ndarray | None = None,
-               *, output_dtype: trt.DataType | None = None
+               *, output_dtype: trt.DataType | None = None, wide: bool = True
                ) -> trt.ITensor:
-        """``rows [R, in] @ weight[out, in]^T (+ bias[out])`` with the checkpoint's weight layout."""
+        """``rows [R, in] @ weight[out, in]^T (+ bias[out])`` with the checkpoint's weight layout.
+
+        ``wide`` multiplies FP32 copies of the operands. Otherwise the product runs
+        in the network dtype (TensorRT accumulates BF16 products in FP32), its
+        result is rounded once to that dtype, and the bias is added in FP32.
+        """
         out_features, in_features = weight.shape
         if rows.shape[-1] != in_features:
             raise ValueError(f"linear input shape {rows.shape} cannot use weight {weight.shape}")
-        # Upcast the typed operands to make the accumulation boundary explicit.
-        lhs = self.cast(rows, trt.float32)
-        rhs = self.cast(self.constant(weight), trt.float32)
+        if wide:
+            # Upcast the typed operands to make the accumulation boundary explicit.
+            lhs = self.cast(rows, trt.float32)
+            rhs = self.cast(self.constant(weight), trt.float32)
+        else:
+            lhs, rhs = rows, self.constant(weight, rows.dtype)
         result = self.network.add_matrix_multiply(
             lhs, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         if bias is not None:
             shape = (1,) * (len(rows.shape) - 1) + (out_features,)
-            result = self.add(result, self.constant(bias.reshape(shape), trt.float32))
+            result = self.add(self.cast(result, trt.float32), self.constant(bias.reshape(shape), trt.float32))
         return self.cast(result, rows.dtype if output_dtype is None else output_dtype)
 
     def _mean_last(self, tensor: trt.ITensor) -> trt.ITensor:

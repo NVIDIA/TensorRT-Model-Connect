@@ -11,7 +11,8 @@ import pytest
 
 @pytest.mark.gpu
 @pytest.mark.trt
-@pytest.mark.parametrize("kind", ["linear_bias", "lm_head", "swiglu", "rotary", "attention"])
+@pytest.mark.parametrize("kind", ["linear_bias", "narrow_linear_bias", "lm_head", "swiglu", "rotary",
+                                  "attention"])
 def test_bf16_keeps_the_fp32_boundary(kind):
     import tensorrt as trt
     import torch
@@ -23,6 +24,10 @@ def test_bf16_keeps_the_fp32_boundary(kind):
     if kind == "linear_bias":
         source = {"x": torch.tensor([[256, 1]], dtype=torch.bfloat16)}
         expected = torch.tensor([[1.0]], dtype=torch.bfloat16)
+    elif kind == "narrow_linear_bias":
+        # The BF16 product 257 rounds to 256 before the FP32 bias.
+        source = {"x": torch.tensor([[256, 1]], dtype=torch.bfloat16)}
+        expected = torch.tensor([[0.0]], dtype=torch.bfloat16)
     elif kind == "lm_head":
         source = {"x": torch.tensor([[256, 1]], dtype=torch.bfloat16)}
         expected = torch.tensor([[256, 257]], dtype=torch.float32)
@@ -61,6 +66,12 @@ def test_bf16_keeps_the_fp32_boundary(kind):
         if kind == "linear_bias":
             result = net.linear(inputs["x"], np.ones((1, 2), dtype=np.float32),
                                 np.array([-256], dtype=np.float32))
+        elif kind == "narrow_linear_bias":
+            result = net.linear(inputs["x"], np.ones((1, 2), dtype=np.float32),
+                                np.array([-256], dtype=np.float32), wide=False)
+            products = [net.network.get_layer(i) for i in range(net.network.num_layers)
+                        if net.network.get_layer(i).type == trt.LayerType.MATRIX_MULTIPLY]
+            assert [layer.get_input(0).dtype for layer in products] == [trt.bfloat16]
         elif kind == "lm_head":
             result = net.linear(inputs["x"], np.array([[1, 0], [1, 1]], dtype=np.float32),
                                 output_dtype=trt.float32)
