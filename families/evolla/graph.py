@@ -9,6 +9,8 @@ from torch import nn
 
 
 class ProteinGraph(nn.Module):
+    """SaProt encoding and sequence compression; the engine output stays FP32."""
+
     def __init__(self, encoder):
         super().__init__()
         self.encoder = encoder
@@ -16,7 +18,7 @@ class ProteinGraph(nn.Module):
     def forward(self, protein_input_ids, protein_attention_mask):
         return self.encoder(
             protein_input_ids.long(), protein_attention_mask
-        ).sequence_compressor_output
+        ).sequence_compressor_output.float()
 
 
 class Attention(nn.Module):
@@ -31,6 +33,7 @@ class Attention(nn.Module):
         self.kv_heads = self.k_proj.weight.shape[0] // self.head_dim
 
     def forward(self, hidden_states, position_embeddings, attention_mask, **kwargs):
+        # The caller builds the mask in the body type, so scores, mask and values share one type.
         b, s, _ = hidden_states.shape
         q = self.q_proj(hidden_states).reshape(b, s, self.heads, self.head_dim).permute(0, 2, 1, 3)
         k = (
@@ -70,8 +73,15 @@ class Attention(nn.Module):
 
 
 class LanguageGraph(nn.Module):
-    def __init__(self, model):
+    """Text decoding with protein cross-attention; engine inputs and outputs stay FP32.
+
+    ``dtype`` is the body type: the mask constant, the rotary angles and the protein features follow it, so a
+    half-precision body never mixes types inside an attention.
+    """
+
+    def __init__(self, model, dtype=torch.float32):
         super().__init__()
+        self.dtype = dtype
         self.embedding = model.model.embed_tokens
         self.layers = model.model.layers
         self.norm = model.model.norm
@@ -80,12 +90,14 @@ class LanguageGraph(nn.Module):
         for layer in self.layers:
             if not isinstance(layer.self_attn, Attention):
                 layer.self_attn = Attention(layer.self_attn)
+        # Only the language parts take the body type; the SaProt encoder of the same checkpoint stays FP32.
+        self.to(dtype)
 
     def forward(self, input_ids, protein_features):
         hidden = self.embedding(input_ids.long())
         positions = torch.arange(input_ids.shape[1], device=input_ids.device)
         allowed = positions[None, :] <= positions[:, None]
-        mask = torch.where(allowed[None, None], 0.0, torch.finfo(torch.float32).min)
+        mask = torch.where(allowed[None, None], 0.0, torch.finfo(self.dtype).min).to(self.dtype)
         embeddings = self.rotary(hidden, position_ids=positions[None])
         for layer in self.layers:
             hidden = layer(
@@ -95,12 +107,12 @@ class LanguageGraph(nn.Module):
                 past_key_values=None,
                 use_cache=False,
                 cache_position=positions,
-                protein_kv_states=protein_features,
+                protein_kv_states=protein_features.to(self.dtype),
                 protein_batch_mask=torch.ones(1, dtype=torch.bool, device=input_ids.device),
                 query_attn_mask=torch.ones_like(input_ids),
                 position_embeddings=embeddings,
             )
-        return self.head(self.norm(hidden[:, input_ids.shape[1] - 1, :]))
+        return self.head(self.norm(hidden[:, input_ids.shape[1] - 1, :])).float()
 
 
 def export_plan(module, inputs, names, output, directory, language=False, verbose=False):

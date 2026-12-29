@@ -1,18 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build complete FP32 protein and autoregressive language engines."""
+"""Build the protein and autoregressive language engines; fp16 bodies by default, FP32 engine inputs and outputs."""
 
 import json
 from pathlib import Path
 import tempfile
 
 
+# Precision of the two component engines; their inputs and outputs stay FP32.
+PRECISIONS = ("fp16", "fp32")
+
+
 def build(request, writer):
     if request.task != "protein_text_to_text":
         raise ValueError("evolla supports protein_text_to_text")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("evolla builds backend=trt with precision=fp32")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in PRECISIONS:
+        raise NotImplementedError("evolla builds backend=trt with precision=fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("evolla does not support dynamic_kv_cache")
     if (
@@ -22,7 +27,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("evolla builds one protein question on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("evolla builds unquantized FP32")
+        raise NotImplementedError("evolla builds unquantized components")
     if (
         request.video_num_frames is not None
         or request.mtp_seq_len is not None
@@ -39,6 +44,7 @@ def build(request, writer):
     from transformers import EvollaForProteinText2Text, EvollaProcessor
     from . import graph
 
+    dtype = torch.float16 if precision == "fp16" else torch.float32
     model, info = EvollaForProteinText2Text.from_pretrained(
         directory, local_files_only=True, torch_dtype=torch.float32, output_loading_info=True
     )
@@ -108,7 +114,7 @@ def build(request, writer):
         writer.add_bytes(
             "language.plan",
             graph.export_plan(
-                graph.LanguageGraph(model),
+                graph.LanguageGraph(model, dtype),
                 (torch.ones(1, 128, dtype=torch.int32), torch.zeros(1, 64, 4096)),
                 ("input_ids", "protein_features"),
                 "logits",
