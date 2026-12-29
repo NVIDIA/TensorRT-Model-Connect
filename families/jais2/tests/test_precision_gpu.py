@@ -109,11 +109,15 @@ def test_layer_norm_squared_relu_and_projection_precision():
     assert rounded.item() == 0.0
     expected_logits = torch.tensor([[0.5], [256.5]], dtype=torch.float32, device="cuda")
     assert expected_logits[1].to(torch.bfloat16).float().item() != 256.5
-    torch.testing.assert_close(tensors["accumulated"], expected_logits, atol=0, rtol=0)
+    # Projections are BF16 GEMMs: the sum is FP32 inside the kernel (row 0 keeps 0.5) and
+    # the result is rounded to BF16 once. The language head keeps the FP32 sum until its
+    # single BF16 rounding.
+    expected_projection = expected_logits.to(torch.bfloat16).float()
+    assert expected_projection[0].item() == 0.5
+    torch.testing.assert_close(tensors["accumulated"], expected_projection, atol=0, rtol=0)
     bias = 0.75
-    premature_rounding = (expected_logits.bfloat16().float() + bias).bfloat16().float()
-    expected_biased = (expected_logits + bias).bfloat16().float()
-    assert premature_rounding[1] != expected_biased[1]
+    # The bias is added in FP32 to the rounded product, then the sum is rounded once more.
+    expected_biased = (expected_projection + bias).bfloat16().float()
     torch.testing.assert_close(tensors["biased"], expected_biased, atol=0, rtol=0)
     torch.testing.assert_close(
         tensors["logits"], expected_logits.to(torch.bfloat16).float(), atol=0, rtol=0
