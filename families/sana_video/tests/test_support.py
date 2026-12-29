@@ -24,6 +24,7 @@ def test_sana_video_diffusers_metadata_selects_text_to_video(tmp_path):
     assert {(variant.precision, variant.quantization) for variant in support.variants} >= {
         ("bf16", None),
         ("fp32", None),
+        ("bf16", "fp8"),
     }
 
 

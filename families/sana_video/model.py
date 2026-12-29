@@ -247,7 +247,7 @@ class Weights:
         return self[name] if name in self.readers else None
 
 
-def _write_plan(writer, root, section, component, precision, define, verbose):
+def _write_plan(writer, root, section, component, precision, define, verbose, detailed=False):
     import tensorrt as trt
 
     from .graph import Graph
@@ -262,12 +262,22 @@ def _write_plan(writer, root, section, component, precision, define, verbose):
         config.builder_optimization_level = 2
         config.clear_flag(trt.BuilderFlag.TF32)
         config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
+        if detailed:
+            config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
         plan = builder.build_serialized_network(network, config)
         if plan is None:
             raise RuntimeError(f"failed to build SANA-Video {section}")
         with writer.open_section(section) as output:
             output.write(memoryview(plan))
     return result
+
+
+def _denoiser_quant(weights, config, quantization):
+    if quantization is None:
+        return None
+    from .quantization import denoiser_quantization
+
+    return denoiser_quantization(weights, config, quantization)
 
 
 def _geometry(height, width, frames):
@@ -298,10 +308,13 @@ def build(request, writer):
         1,
     ):
         raise ValueError("SANA-Video requires batch size 1, TP1 and CP1")
-    if request.quantization not in (None, "none") or request.fp32_layers:
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, "fp8") or request.fp32_layers:
         raise ValueError(
-            "SANA-Video does not support quantization or per-layer precision overrides"
+            "SANA-Video supports fp8 quantization only and no per-layer precision overrides"
         )
+    if quantization is not None and precision != "bf16":
+        raise ValueError("SANA-Video fp8 quantization requires precision=bf16")
     if request.dynamic_kv_cache:
         raise NotImplementedError("sana_video does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None:
@@ -348,8 +361,16 @@ def build(request, writer):
         "denoiser.plan",
         "transformer",
         precision,
-        lambda g, w: define_transformer(g, w, transformer, latent_shape, text_length),
+        lambda g, w: define_transformer(
+            g,
+            w,
+            transformer,
+            latent_shape,
+            text_length,
+            _denoiser_quant(w, transformer, quantization),
+        ),
         request.verbose,
+        detailed=quantization is not None,
     )
     cache = _write_plan(
         *build_settings,

@@ -9,8 +9,14 @@ import numpy as np
 import tensorrt as trt
 
 
-def _linear(g, weights, x, key):
-    return g.linear(x, weights[key + ".weight"], weights.get(key + ".bias"))
+def _linear(g, weights, x, key, quant=None):
+    if quant is None or not quant.quantized(key):
+        return g.linear(x, weights[key + ".weight"], weights.get(key + ".bias"))
+    y = quant.linear(g, x, weights[key + ".weight"], key)
+    bias = weights.get(key + ".bias")
+    if bias is None:
+        return y
+    return g.add(y, g.constant(bias.reshape((1,) * (len(y.shape) - 1) + bias.shape), y.dtype))
 
 
 def _matmul(g, left, right, *, transpose_right=False):
@@ -18,19 +24,22 @@ def _matmul(g, left, right, *, transpose_right=False):
     return g.network.add_matrix_multiply(left, trt.MatrixOperation.NONE, right, op).get_output(0)
 
 
-def _conv(g, weights, x, key, *, stride=None, padding=None, groups=1):
+def _conv(g, weights, x, key, *, stride=None, padding=None, groups=1, quant=None):
     weight = weights[key + ".weight"]
     channels = weight.shape[0]
-    layer = g.network.add_convolution_nd(
-        x, channels, weight.shape[2:], trt.Weights(), trt.Weights()
-    )
-    layer.set_input(1, g.constant(weight, x.dtype))
-    if stride is not None:
-        layer.stride_nd = stride
-    if padding is not None:
-        layer.padding_nd = padding
-    layer.num_groups = groups
-    result = layer.get_output(0)
+    if quant is not None and quant.quantized(key):
+        result = quant.conv(g, x, weight, key)
+    else:
+        layer = g.network.add_convolution_nd(
+            x, channels, weight.shape[2:], trt.Weights(), trt.Weights()
+        )
+        layer.set_input(1, g.constant(weight, x.dtype))
+        if stride is not None:
+            layer.stride_nd = stride
+        if padding is not None:
+            layer.padding_nd = padding
+        layer.num_groups = groups
+        result = layer.get_output(0)
     bias = weights.get(key + ".bias")
     if bias is not None:
         result = g.add(
@@ -87,11 +96,11 @@ def _linear_attention(g, q, k, v, rope):
     return g.cast(g.div(_matmul(g, rq, kv), normalizer), dtype)
 
 
-def _attention(g, weights, inputs, key, heads, *, rope=None, mask=None):
+def _attention(g, weights, inputs, key, heads, *, rope=None, mask=None, quant=None):
     hidden, context = inputs
-    q = _linear(g, weights, hidden, key + ".to_q")
-    k = _linear(g, weights, context, key + ".to_k")
-    v = _linear(g, weights, context, key + ".to_v")
+    q = _linear(g, weights, hidden, key + ".to_q", quant)
+    k = _linear(g, weights, context, key + ".to_k", quant)
+    v = _linear(g, weights, context, key + ".to_v", quant)
     q = _split_heads(g, g.rms_norm(q, weights[key + ".norm_q.weight"], 1e-5), heads)
     k = _split_heads(g, g.rms_norm(k, weights[key + ".norm_k.weight"], 1e-5), heads)
     v = _split_heads(g, v, heads)
@@ -102,20 +111,20 @@ def _attention(g, weights, inputs, key, heads, *, rope=None, mask=None):
         attention = g.fp32_attention(q, k, v, mask)
     batch, _, tokens, head_dim = attention.shape
     merged = g.reshape(g.transpose(attention, (0, 2, 1, 3)), (batch, tokens, heads * head_dim))
-    return _linear(g, weights, merged, key + ".to_out.0")
+    return _linear(g, weights, merged, key + ".to_out.0", quant)
 
 
-def _feedforward(g, weights, x, key, grid):
+def _feedforward(g, weights, x, key, grid, quant=None):
     frames, height, width = grid
     _, _, channels = x.shape
     x = g.reshape(g.transpose(x, (0, 2, 1)), (channels, frames, height, width))
     x = g.transpose(x, (1, 0, 2, 3))
-    x = g.silu(_conv(g, weights, x, key + ".conv_inverted"))
+    x = g.silu(_conv(g, weights, x, key + ".conv_inverted", quant=quant))
     expanded = x.shape[1]
     x = _conv(g, weights, x, key + ".conv_depth", padding=(1, 1), groups=expanded)
     first = g.slice(x, (0, 0, 0, 0), (frames, expanded // 2, height, width))
     gate = g.slice(x, (0, expanded // 2, 0, 0), tuple(first.shape))
-    x = _conv(g, weights, g.mul(first, g.silu(gate)), key + ".conv_point")
+    x = _conv(g, weights, g.mul(first, g.silu(gate)), key + ".conv_point", quant=quant)
     x = g.reshape(g.transpose(x, (1, 0, 2, 3)), (1, channels, frames, height * width))
     x = g.add(x, _conv(g, weights, x, key + ".conv_temp", padding=(1, 0)))
     return g.transpose(g.reshape(x, (1, channels, frames * height * width)), (0, 2, 1))
@@ -146,22 +155,32 @@ def _time_embedding(g, weights, timestep):
     return _linear(g, weights, g.silu(x), "time_embed.emb.timestep_embedder.linear_2")
 
 
-def _block(g, weights, x, index, cond, grid, rotary, mask, config):
+def _block(g, weights, x, index, cond, grid, rotary, mask, config, quant=None):
     key = f"transformer_blocks.{index}"
     embedded_time, context = cond
     m0, m1, m2, m3, m4, m5 = _modulation(g, embedded_time, weights[key + ".scale_shift_table"])
     y = _affine(g, x, m0, m1)
-    y = _attention(g, weights, (y, y), key + ".attn1", config["num_attention_heads"], rope=rotary)
+    y = _attention(
+        g, weights, (y, y), key + ".attn1", config["num_attention_heads"], rope=rotary, quant=quant
+    )
     x = g.add(x, g.mul(g.cast(m2, x.dtype), y))
     y = _attention(
-        g, weights, (x, context), key + ".attn2", config["num_cross_attention_heads"], mask=mask
+        g,
+        weights,
+        (x, context),
+        key + ".attn2",
+        config["num_cross_attention_heads"],
+        mask=mask,
+        quant=quant,
     )
     x = g.add(x, y)
     y = _affine(g, x, m3, m4)
-    return g.add(x, g.mul(g.cast(m5, x.dtype), _feedforward(g, weights, y, key + ".ff", grid)))
+    y = _feedforward(g, weights, y, key + ".ff", grid, quant)
+    return g.add(x, g.mul(g.cast(m5, x.dtype), y))
 
 
-def define_transformer(g, weights, config, latent_shape, text_length):
+def define_transformer(g, weights, config, latent_shape, text_length, quant=None):
+    """Define the denoiser; ``quant`` (a ``quantization.QuantContext``) makes projections FP8."""
     _, channels, frames, height, width = latent_shape
     patch = tuple(config["patch_size"])
     grid = tuple(
@@ -184,7 +203,7 @@ def define_transformer(g, weights, config, latent_shape, text_length):
     context = g.rms_norm(context, weights["caption_norm.weight"], 1e-5)
     rotary = _rope(g, *grid, config["attention_head_dim"])
     for index in range(config["num_layers"]):
-        x = _block(g, weights, x, index, (modulation, context), grid, rotary, mask, config)
+        x = _block(g, weights, x, index, (modulation, context), grid, rotary, mask, config, quant)
 
     shift, scale = _modulation(g, embedded_time, weights["scale_shift_table"])
     x = _linear(g, weights, _affine(g, x, shift, scale, trt.float32), "proj_out")
