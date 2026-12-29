@@ -10,4 +10,6 @@ def test_xmod_owner():
     family, support = resolve_family(metadata)
     assert family == "xmod"
     assert support.default_task == "encoding"
+    assert support.default_precision == "fp16"
+    assert {(item.precision, item.quantization) for item in support.variants} == {("fp16", None), ("fp32", None)}
     assert describe(ModelMetadata(config={"model_type": "xlm-roberta"}, model_index={})) is None

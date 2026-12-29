@@ -81,16 +81,25 @@ def load_weights(root, config):
     return weights
 
 
+PRECISIONS = {"fp16": np.float16, "fp32": np.float32}
+
+
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    def __init__(self, network, config, weights, capacity, precision="fp32"):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.heads, self.dim = geometry(config)
+        # Work type of weights, activations, attention and the residual stream.
+        self.dtype = PRECISIONS[precision]
         self.constants = []
 
-    def constant(self, value, dtype=np.float32):
-        value = np.ascontiguousarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        value = np.ascontiguousarray(value, dtype=self.dtype if dtype is None else dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, x, dtype):
+        target = trt.float16 if dtype == np.float16 else trt.float32
+        return x if x.dtype == target else self.n.add_cast(x, target).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -110,10 +119,12 @@ class Graph:
         return x
 
     def norm(self, x, name):
-        layer = self.n.add_normalization(x, self.constant(self.w[name + ".weight"].reshape(1, -1)),
-            self.constant(self.w[name + ".bias"].reshape(1, -1)), 1 << 1)
+        # Layer norm statistics stay in float32 for every work type.
+        layer = self.n.add_normalization(self.cast(x, np.float32),
+            self.constant(self.w[name + ".weight"].reshape(1, -1), np.float32),
+            self.constant(self.w[name + ".bias"].reshape(1, -1), np.float32), 1 << 1)
         layer.epsilon = self.c["layer_norm_eps"]
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.dtype)
 
     def build(self):
         length, width = self.capacity, self.c["hidden_size"]
@@ -125,8 +136,11 @@ class Graph:
         x = self.binary(x, self.constant(self.w["roberta.embeddings.token_type_embeddings.weight"][:1]))
         position = self.n.add_gather(self.constant(self.w["roberta.embeddings.position_embeddings.weight"]), positions, 0).get_output(0)
         x = self.norm(self.binary(x, position), "roberta.embeddings.LayerNorm")
-        mask = self.binary(self.constant(np.ones(length)), mask, trt.ElementWiseOperation.SUB)
-        mask = self.reshape(self.binary(mask, self.constant([-1e9]), trt.ElementWiseOperation.PROD), (1, 1, length))
+        mask = self.binary(self.constant(np.ones(length), np.float32), mask, trt.ElementWiseOperation.SUB)
+        # -1e4 stays finite in fp16 and still removes padded keys after the softmax.
+        penalty = -1e9 if self.dtype == np.float32 else -1e4
+        mask = self.binary(mask, self.constant([penalty], np.float32), trt.ElementWiseOperation.PROD)
+        mask = self.reshape(self.cast(mask, self.dtype), (1, 1, length))
         for layer in range(self.c["num_hidden_layers"]):
             prefix = f"roberta.encoder.layer.{layer}"
             normalized = x
@@ -152,18 +166,19 @@ class Graph:
             adapter = self.n.add_activation(adapter, trt.ActivationType.GELU_ERF).get_output(0)
             adapter = self.linear(adapter, prefix + ".output.adapter_modules.en_XX.dense2")
             x = self.norm(self.binary(adapter, normalized), prefix + ".output.LayerNorm")
+        x = self.cast(x, np.float32)
         x.name = "hidden_states"
         self.n.mark_output(x)
 
 
-def compile_engine(config, weights, capacity, verbose=False):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    graph = Graph(network, config, weights, capacity, precision)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -176,8 +191,8 @@ def build(request, writer):
         raise NotImplementedError("xmod does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("xmod does not support max_prefill_tokens")
-    if request.task != "encoding" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("xmod requires encoding, precision=fp32, backend=trt")
+    if request.task != "encoding" or request.precision not in PRECISIONS or request.backend != "trt":
+        raise ValueError("xmod requires encoding, precision fp16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -215,7 +230,7 @@ def build(request, writer):
     ):
         raise ValueError("xmod requires split Metaspace with its published prefix")
     weights = load_weights(root, config)
-    plan = compile_engine(config, weights, capacity, request.verbose)
+    plan = compile_engine(config, weights, capacity, request.verbose, request.precision)
     writer.set_header(family="xmod", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", plan)
     writer.add_bytes("tokenizer.json", json.dumps(tokenizer, ensure_ascii=False).encode("utf-8"))

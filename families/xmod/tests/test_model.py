@@ -7,6 +7,7 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest
 from families.xmod.model import build, geometry, load_weights
+from tools.variant_coverage import covers_variant
 
 
 def test_english_adapter_geometry():
@@ -33,6 +34,19 @@ def test_checkpoint_requires_the_selected_adapter(tmp_path):
     torch.save(state, tmp_path / "pytorch_model.bin")
     with pytest.raises(ValueError, match="adapter_modules.en_XX.dense1.weight"):
         load_weights(tmp_path, config.to_dict())
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+@covers_variant(precision="fp32")
+@pytest.mark.parametrize("precision", ["fp32", "fp16"])
+def test_tiny_encoder_matches_upstream(precision):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    from families.xmod.tests.encoder_check import check_encoder
+
+    check_encoder(precision)
 
 
 def test_unsupported_profiles_fail_before_weights(tmp_path):

@@ -15,7 +15,8 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/xmod-base.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +33,8 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"xmod", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if model_filters and not model_filters.intersection({"xmod", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -42,16 +43,16 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     path = os.environ.get("TRTMC_XMOD_MODEL_DIR")
     if path:
         return Path(path)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+    return Path(snapshot_download(repo_id=manifest["hf_id"], revision=manifest["hf_revision"],
                                   local_files_only=True))
 
 
-def _reference(model_dir, texts, capacity):
+def _reference(manifest, model_dir, texts, capacity):
     import torch
     from transformers import AutoTokenizer, XmodModel
 
@@ -62,7 +63,7 @@ def _reference(model_dir, texts, capacity):
         model_dir, dtype=torch.float32, trust_remote_code=False, attn_implementation="eager",
         add_pooling_layer=False,
     ).cuda().eval()
-    model.set_default_language(MANIFEST["adapter_language"])
+    model.set_default_language(manifest["adapter_language"])
     results = []
     for text in texts:
         inputs = tokenizer(text, return_tensors="pt", padding="max_length", max_length=capacity).to("cuda")
@@ -73,15 +74,15 @@ def _reference(model_dir, texts, capacity):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    manifest, case = CASES[case_name]
     import numpy as np
     from transformers import AutoTokenizer
     from families.xmod.tests.encoder_check import check_encoder
 
     assert case["reference_precision"] == "fp32"
-    assert MANIFEST["adapter_language"] == "en_XX"
-    check_encoder()
-    model_dir = _checkpoint()
+    assert manifest["adapter_language"] == "en_XX"
+    check_encoder(manifest["precision"])
+    model_dir = _checkpoint(manifest)
     assert resolve_family(load_model_metadata(model_dir))[0] == "xmod"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
@@ -91,25 +92,26 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         subprocess.run(helper_build, check=True, timeout=1800)
     consumer = native_build / "xmod_e2e"
     assert consumer.is_file()
-    capacity = MANIFEST["max_sequence_length"]
+    capacity = manifest["max_sequence_length"]
     tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
     boundary = " ".join(["test"] * (capacity - 2))
     overflow = boundary + " test"
     assert len(tokenizer.encode(boundary)) == capacity
     assert len(tokenizer.encode(overflow)) == capacity + 1
     texts = [*case["texts"], "▁hello", boundary, case["texts"][0]]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
-                                    "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest["hf_id"],
+                                    "hf_revision": manifest["hf_revision"]})
     with evidence_stage("reference"):
-        expected = _reference(model_dir, texts, MANIFEST["max_sequence_length"])
+        expected = _reference(manifest, model_dir, texts, manifest["max_sequence_length"])
     assert expected[0]["data"] != expected[1]["data"], "reference must respond to its input"
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
-                           MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(model_dir, bundle, manifest["family"], manifest["task"],
+                           manifest["precision"], max_sequence_length=manifest["max_sequence_length"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           quantization=manifest.get("quantization")))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps({"texts": texts, "overflow": overflow, "capacity": capacity},
                                    ensure_ascii=False))
@@ -126,4 +128,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert native["dim"] == reference["dim"]
             assert len(native["data"]) == reference["dim"]
             np.testing.assert_allclose(native["data"], reference["data"], rtol=0, atol=case["max_abs_error"])
+            if "min_cosine" in case:
+                left, right = np.asarray(native["data"]), np.asarray(reference["data"])
+                cosine = float(left @ right / (np.linalg.norm(left) * np.linalg.norm(right)))
+                assert cosine >= case["min_cosine"], (cosine, native["source_ids"])
         assert actual[0] == actual[-1]

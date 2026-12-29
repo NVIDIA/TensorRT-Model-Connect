@@ -4,7 +4,11 @@
 """Exercise all encoder hidden values, position IDs, and padding with upstream."""
 
 
-def check_encoder():
+# Bounds against the float32 Transformers model for the tiny random encoder.
+TOLERANCE = {"fp32": 5e-5, "fp16": 5e-3}
+
+
+def check_encoder(precision="fp32"):
     import tensorrt as trt
     import torch
     from transformers import XmodConfig, XmodModel
@@ -19,7 +23,7 @@ def check_encoder():
     model = XmodModel(config, add_pooling_layer=False).eval()
     model.set_default_language("en_XX")
     weights = {"roberta." + name: tensor.numpy() for name, tensor in model.state_dict().items()}
-    plan = compile_engine(config.to_dict(), weights, 8)
+    plan = compile_engine(config.to_dict(), weights, 8, precision=precision)
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
     engine = runtime.deserialize_cuda_engine(plan)
     context = engine.create_execution_context()
@@ -37,4 +41,4 @@ def check_encoder():
         torch.cuda.synchronize()
         with torch.inference_mode():
             expected = model(input_ids=ids.long()[None], attention_mask=mask[None]).last_hidden_state[0]
-        torch.testing.assert_close(actual, expected, atol=5e-5, rtol=5e-5)
+        torch.testing.assert_close(actual, expected, atol=TOLERANCE[precision], rtol=TOLERANCE[precision])
