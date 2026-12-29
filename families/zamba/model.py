@@ -209,7 +209,7 @@ def build(request, writer) -> None:
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or request.graph_transform is not None
         or request.mtp_seq_len is not None
@@ -222,7 +222,10 @@ def build(request, writer) -> None:
             )
         )
     ):
-        raise ValueError("Zamba requires a single BF16 sequence with fixed KV and recurrent states")
+        raise ValueError(
+            "Zamba requires a single BF16 sequence with fixed KV and recurrent states "
+            "and quantization none or fp8"
+        )
 
     import json
 
@@ -262,7 +265,14 @@ def build(request, writer) -> None:
     from .graph import build_engine
 
     weights = load_weights(directory, tensor_shapes(config))
-    plan = build_engine(config, weights, request.verbose)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(
+            config, weights["model.final_layernorm.weight"], request.quantization
+        )
+    plan = build_engine(config, weights, request.verbose, quant)
     if len(plan) == 0 or len(plan) > (64 << 30):
         raise ValueError("Zamba engine.plan exceeds the 64 GiB bundle section limit")
 

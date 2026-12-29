@@ -18,9 +18,11 @@ _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 class _Network:
     dtype = trt.bfloat16
 
-    def __init__(self, network: trt.INetworkDefinition):
+    def __init__(self, network: trt.INetworkDefinition, quant=None):
         self.network = network
         self.arrays: list[np.ndarray] = []
+        # quantization.QuantContext (or None): projections it lists run as FP8 GEMMs.
+        self.quant = quant
 
     def constant(self, values: np.ndarray) -> trt.ITensor:
         array = np.asarray(values)
@@ -111,6 +113,22 @@ class _Network:
         output_dtype: trt.DataType | None = None,
     ) -> trt.ITensor:
         return self.linear_const(tensor, self.constant(weight), output_dtype=output_dtype)
+
+    def projection(
+        self,
+        tensor: trt.ITensor,
+        weight: np.ndarray,
+        physical: str,
+        scale_name: str,
+        weight_const: trt.ITensor | None = None,
+    ) -> trt.ITensor:
+        """``tensor @ weight.T`` in BF16; FP8 when the quantization lists ``scale_name``."""
+        if self.quant is not None and self.quant.quantized(scale_name):
+            x = self.cast(tensor, self.dtype)
+            return self.quant.linear(self.network, x, weight, physical, scale_name)
+        if weight_const is None:
+            return self.linear(tensor, weight)
+        return self.linear_const(tensor, weight_const)
 
     def rms_norm_const(
         self,
@@ -366,15 +384,19 @@ def _recurrent_state(net, x, dt, b, c, a_log, skip, previous, gate):
     return net.mul(readout, net.silu_fp32(gate)), present
 
 
-def _mamba(net, cfg, weights, prefix, hidden, conv_in, ssm_in):
+def _mamba(net, cfg, weights, prefix, hidden, conv_in, ssm_in, layer):
     inner, kernel = cfg.conv_dim, cfg.d_conv
     heads, channels, state, rank = cfg.mamba_heads, cfg.mamba_head_dim, cfg.d_state, cfg.dt_rank
 
     def weight(name):
         return weights[prefix + name]
 
+    def project(tensor, stem):
+        name = f"{stem}.weight"
+        return net.projection(tensor, weight(name), prefix + name, f"layer.{layer}.{stem}")
+
     # Each channel has an adjacent input/gate pair in the checkpoint.
-    projected = net.reshape(net.linear(hidden, weight("in_proj.weight")), (inner, 2))
+    projected = net.reshape(project(hidden, "in_proj"), (inner, 2))
     x = _slice(net, projected, (0, 0), (inner, 1))
     gate = _slice(net, projected, (0, 1), (inner, 1))
     history = _slice(net, conv_in, (0, 1), (inner, kernel - 1))
@@ -412,18 +434,21 @@ def _mamba(net, cfg, weights, prefix, hidden, conv_in, ssm_in):
         ssm_in,
         net.reshape(gate, (heads, channels, 1)),
     )
-    out = net.linear(net.cast(net.reshape(y, (1, inner)), net.dtype), weight("out_proj.weight"))
+    out = project(net.cast(net.reshape(y, (1, inner)), net.dtype), "out_proj")
     return out, conv_out, ssm_out
 
 
-def _shared_transformer(net, cfg, shared, hidden, original, caches, write_index, positions, mask):
+def _shared_transformer(
+    net, cfg, shared, hidden, original, caches, write_index, positions, mask, project
+):
+    """One run of the shared transformer; ``project(tensor, module)`` applies one of its linears."""
     normed = net.rms_norm_const(
         _concat(net, [hidden, original], 1), shared["input_layernorm.weight"], cfg.epsilon
     )
     query, key, value = (
         _rows_to_heads(
             net,
-            net.linear_const(normed, shared[f"self_attn.{name}_proj.weight"]),
+            project(normed, f"self_attn.{name}_proj"),
             cfg.heads,
             cfg.head_dim,
         )
@@ -440,17 +465,15 @@ def _shared_transformer(net, cfg, shared, hidden, original, caches, write_index,
 
     keys, values = [_active_rows(net, cache, positions) for cache in updates]
     context = _attention(net, cfg, query, keys, values, mask)
-    attended = net.linear_const(
-        _heads_to_rows(net, context, 2 * cfg.width), shared["self_attn.o_proj.weight"]
-    )
+    attended = project(_heads_to_rows(net, context, 2 * cfg.width), "self_attn.o_proj")
     ff_in = net.rms_norm_const(attended, shared["pre_ff_layernorm.weight"], cfg.epsilon)
-    gate = net.linear_const(ff_in, shared["feed_forward.gate_proj.weight"])
-    up = net.linear_const(ff_in, shared["feed_forward.up_proj.weight"])
+    gate = project(ff_in, "feed_forward.gate_proj")
+    up = project(ff_in, "feed_forward.up_proj")
     activated = net.cast(net.gelu_erf_fp32(gate), net.dtype)
     geglu = net.cast(
         net.mul(net.cast(activated, trt.float32), net.cast(up, trt.float32)), net.dtype
     )
-    return net.linear_const(geglu, shared["feed_forward.down_proj.weight"]), updates
+    return project(geglu, "feed_forward.down_proj"), updates
 
 
 def _mark_output(network, tensor, name):
@@ -489,12 +512,28 @@ def _add_graph(net, cfg, weights):
                 network.add_input(f"cache_{name}_{hybrid}", net.dtype, kv_shape)
                 for name in ("k", "v")
             )
+
+            def project(tensor, module, run=hybrid):
+                name = f"{module}.weight"
+                return net.projection(
+                    tensor,
+                    weights[owner + name],
+                    owner + name,
+                    f"hybrid.{run}.{module.rsplit('.', 1)[-1]}",
+                    shared[name],
+                )
+
             ff, updates = _shared_transformer(
-                net, cfg, shared, hidden, original, caches, write_index, positions, mask
+                net, cfg, shared, hidden, original, caches, write_index, positions, mask, project
             )
             for name, present in zip(("k", "v"), updates, strict=True):
                 _mark_output(network, present, f"present_{name}_{hybrid}")
-            transformer_hidden = net.linear(ff, weights[prefix + "linear.weight"])
+            transformer_hidden = net.projection(
+                ff,
+                weights[prefix + "linear.weight"],
+                prefix + "linear.weight",
+                f"layer.{index}.linear",
+            )
             mamba_input = _add_bf16(net, hidden, transformer_hidden)
             prefix += "mamba_decoder."
             hybrid += 1
@@ -502,7 +541,9 @@ def _add_graph(net, cfg, weights):
         normed = net.rms_norm(mamba_input, weights[prefix + "input_layernorm.weight"], cfg.epsilon)
         conv = network.add_input(f"conv_state_{index}", net.dtype, conv_shape)
         ssm = network.add_input(f"ssm_state_{index}", trt.float32, ssm_shape)
-        out, conv_out, ssm_out = _mamba(net, cfg, weights, prefix + "mamba.", normed, conv, ssm)
+        out, conv_out, ssm_out = _mamba(
+            net, cfg, weights, prefix + "mamba.", normed, conv, ssm, index
+        )
         _mark_output(network, conv_out, f"present_conv_{index}")
         _mark_output(network, ssm_out, f"present_ssm_{index}")
         hidden = _add_bf16(net, hidden, out)
@@ -512,7 +553,8 @@ def _add_graph(net, cfg, weights):
     _mark_output(network, logits, "logits")
 
 
-def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
+def build_engine(cfg: Config, weights: dict, verbose: bool, quant=None) -> bytes:
+    """Serialized plan; ``quant`` (a ``quantization.QuantContext``) makes the listed projections FP8."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -527,7 +569,9 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
         raise RuntimeError("Invalid Zamba attention profile")
     if settings.add_optimization_profile(profile) < 0:
         raise RuntimeError("Could not register the Zamba engine profile")
-    net = _Network(network)
+    if quant is not None:
+        quant.configure(settings)
+    net = _Network(network, quant)
     _add_graph(net, cfg, weights)
     plan = builder.build_serialized_network(network, settings)
     if plan is None:
