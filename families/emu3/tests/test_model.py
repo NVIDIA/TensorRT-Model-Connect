@@ -8,7 +8,7 @@ from families.emu3.graph import Graph
 
 def test_unsupported_profiles(tmp_path):
     for extra, message in (
-        ({"precision": "fp16"}, "FP32"),
+        ({"precision": "fp16"}, "bf16 or FP32"),
         ({"image_width": 980}, "512x512"),
         ({"max_sequence_length": 64}, "4480-token"),
     ):

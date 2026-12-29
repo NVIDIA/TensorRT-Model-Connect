@@ -27,7 +27,12 @@ def text(g, c, capacity=4480, debug=False):
         None, :, None
     ]
     cos, sin = g.constant(np.cos(angles)), g.constant(np.sin(angles))
-    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
+    # FP32 builds keep the explicit FP32 mask; bf16 builds use the causal attention layer.
+    fused = g.work != trt.float32
+    if not fused:
+        causal = g.constant(
+            np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1), None
+        )
 
     def rotate(value, nheads):
         value = g.reshape(value, (1, capacity, nheads, dim))
@@ -46,7 +51,11 @@ def text(g, c, capacity=4480, debug=False):
         v = g.linear(y, b + ".self_attn.v_proj", False)
         x = g.add(
             x,
-            g.linear(g.attention(q, k, v, heads, kv, dim, causal), b + ".self_attn.o_proj", False),
+            g.linear(
+                g.attention(q, k, v, heads, kv, dim, None if fused else causal, causal=fused),
+                b + ".self_attn.o_proj",
+                False,
+            ),
         )
         x = g.add(
             x, g.mlp(g.rms(x, b + ".post_attention_layernorm", c["rms_norm_eps"]), b + ".mlp")
@@ -55,17 +64,21 @@ def text(g, c, capacity=4480, debug=False):
             g.output(x, f"text_layer_{i}")
     x = g.rms(x, p + ".norm", c["rms_norm_eps"])
     x = g.n.add_gather(x, last, 1).get_output(0)
-    g.output(g.linear(x, "lm_head", False), "logits")
+    # One row: the head runs in FP32 in every precision, so near-equal logits keep their order.
+    g.output(g.linear(g.cast(x, trt.float32), "lm_head", False), "logits")
 
 
-def compile_engine(weights, config, mode, capacity=4480, size=512, debug=False, verbose=False):
+def compile_engine(
+    weights, config, mode, capacity=4480, size=512, debug=False, verbose=False, precision="fp32"
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights)
+    # The VQ encoder stays FP32 in every precision: its nearest-code search must match exactly.
+    g = Graph(network, weights, precision if mode == "text" else "fp32")
     if mode == "vision":
         vision(g, config["vq_config"], size, debug)
     elif mode == "text":
@@ -113,10 +126,10 @@ def build(request, writer):
         raise NotImplementedError("emu3 does not support max_prefill_tokens")
     if (
         request.task != "images_text_to_text"
-        or request.precision != "fp32"
+        or request.precision not in ("bf16", "fp32")
         or request.backend != "trt"
     ):
-        raise ValueError("emu3 requires images_text_to_text, FP32 and backend=trt")
+        raise ValueError("emu3 requires images_text_to_text, bf16 or FP32 and backend=trt")
     for name, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -197,7 +210,11 @@ def build(request, writer):
     weights = load_weights(root)
     writer.set_header(family="emu3", task=request.task, backend=request.backend)
     for mode in ("vision", "text"):
-        writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
+        plan = compile_engine(
+            weights, c, mode, verbose=request.verbose, precision=request.precision
+        )
+        writer.add_bytes(mode + ".plan", plan)
+        del plan
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",
