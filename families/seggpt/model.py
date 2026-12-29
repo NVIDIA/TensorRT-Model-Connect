@@ -8,10 +8,15 @@ from pathlib import Path
 from . import checkpoint
 from .support import TASK
 
+# fp16 runs the encoder, the feature merge and the decoder in float16 (see graph.py).
+PRECISIONS = ("fp16", "fp32")
+
 
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != (TASK, "trt", "fp32"):
-        raise ValueError("SegGPT requires exemplar semantic segmentation with fp32 TensorRT")
+    if (request.task, request.backend) != (TASK, "trt") or request.precision not in PRECISIONS:
+        raise ValueError(
+            "SegGPT requires exemplar semantic segmentation with fp16 or fp32 TensorRT"
+        )
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -45,7 +50,7 @@ def build(request, writer):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     # The graph owns host weights referenced through serialization.
-    graph = build_network(network, weights)
+    graph = build_network(network, weights, request.precision)
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)

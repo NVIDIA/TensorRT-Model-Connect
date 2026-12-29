@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native FP32 TensorRT graph for the SegGPT segmentation head."""
+"""Native TensorRT graph for the SegGPT segmentation head.
+
+The patch embedding, the position and token tables and the engine I/O are float32. The
+encoder, the feature merge and the decoder run in the work type of the build (float16 in
+an fp16 build, float32 otherwise); layer-norm statistics are float32 in both.
+"""
 
 import math
 
@@ -18,6 +23,8 @@ class GraphBuilder:
     def __init__(self, network: trt.INetworkDefinition) -> None:
         self.network = network
         self._buffers: list[np.ndarray] = []
+        # numpy type of new constants and weights; the encoder switches it to the work type.
+        self.dtype = np.float32
 
     def _keep(self, array: np.ndarray) -> trt.Weights:
         contiguous = np.ascontiguousarray(array)
@@ -34,13 +41,18 @@ class GraphBuilder:
     def shape(tensor: trt.ITensor) -> tuple[int, ...]:
         return tuple(int(value) for value in tensor.shape)
 
-    def constant(self, values, dtype=np.float32) -> trt.ITensor:
-        array = np.ascontiguousarray(np.asarray(values, dtype=dtype))
+    def constant(self, values, dtype=None) -> trt.ITensor:
+        array = np.ascontiguousarray(np.asarray(values, dtype=dtype or self.dtype))
         layer = self._check(self.network.add_constant(array.shape, self._keep(array)), "constant")
         return layer.get_output(0)
 
     def scalar(self, value: float, rank: int) -> trt.ITensor:
-        return self.constant(np.full((1,) * rank, value, dtype=np.float32))
+        return self.constant(np.full((1,) * rank, value))
+
+    def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+        if tensor.dtype == dtype:
+            return tensor
+        return self._check(self.network.add_cast(tensor, dtype), "cast").get_output(0)
 
     def elementwise(
         self, left: trt.ITensor, right: trt.ITensor, op: trt.ElementWiseOperation
@@ -127,7 +139,7 @@ class GraphBuilder:
         self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray | None = None
     ) -> trt.ITensor:
         rank = len(self.shape(tensor))
-        matrix = np.ascontiguousarray(np.asarray(weight, dtype=np.float32).T)
+        matrix = np.ascontiguousarray(np.asarray(weight, dtype=self.dtype).T)
         if self.shape(tensor)[-1] != matrix.shape[0]:
             raise ValueError(
                 f"linear input width {self.shape(tensor)[-1]} does not match weight {matrix.shape}"
@@ -137,35 +149,39 @@ class GraphBuilder:
         )
         if bias is None:
             return output
-        bias_arr = np.asarray(bias, dtype=np.float32).reshape((1,) * (rank - 1) + (-1,))
+        bias_arr = np.asarray(bias, dtype=self.dtype).reshape((1,) * (rank - 1) + (-1,))
         return self.add(output, self.constant(bias_arr))
 
     def layer_norm(
         self, tensor: trt.ITensor, gamma: np.ndarray, beta: np.ndarray, eps: float
     ) -> trt.ITensor:
+        original = tensor.dtype
+        tensor = self.cast(tensor, trt.float32)
         rank = len(self.shape(tensor))
         dims = (1,) * (rank - 1) + (self.shape(tensor)[-1],)
-        scale = self.constant(np.asarray(gamma, dtype=np.float32).reshape(dims))
-        bias = self.constant(np.asarray(beta, dtype=np.float32).reshape(dims))
+        scale = self.constant(np.asarray(gamma).reshape(dims), np.float32)
+        bias = self.constant(np.asarray(beta).reshape(dims), np.float32)
         layer = self._check(
             self.network.add_normalization_v2(tensor, scale, bias, 1 << (rank - 1)), "layer norm"
         )
         layer.epsilon = float(eps)
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), original)
 
     def layer_norm_2d(
         self, tensor: trt.ITensor, gamma: np.ndarray, beta: np.ndarray, eps: float
     ) -> trt.ITensor:
         """Channel-wise LayerNorm on an NCHW tensor (SegGPT decoder)."""
 
+        original = tensor.dtype
+        tensor = self.cast(tensor, trt.float32)
         channels = self.shape(tensor)[1]
-        scale = self.constant(np.asarray(gamma, dtype=np.float32).reshape(1, channels, 1, 1))
-        bias = self.constant(np.asarray(beta, dtype=np.float32).reshape(1, channels, 1, 1))
+        scale = self.constant(np.asarray(gamma).reshape(1, channels, 1, 1), np.float32)
+        bias = self.constant(np.asarray(beta).reshape(1, channels, 1, 1), np.float32)
         layer = self._check(
             self.network.add_normalization_v2(tensor, scale, bias, 1 << 1), "layer norm 2d"
         )
         layer.epsilon = float(eps)
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), original)
 
     def conv2d(
         self,
@@ -177,10 +193,10 @@ class GraphBuilder:
         padding: int = 0,
         groups: int = 1,
     ) -> trt.ITensor:
-        weight_arr = np.ascontiguousarray(np.asarray(weight, dtype=np.float32))
+        weight_arr = np.ascontiguousarray(np.asarray(weight, dtype=self.dtype))
         out_channels, _, kernel_h, kernel_w = weight_arr.shape
         bias_weights = (
-            self._keep(np.asarray(bias, dtype=np.float32)) if bias is not None else trt.Weights()
+            self._keep(np.asarray(bias, dtype=self.dtype)) if bias is not None else trt.Weights()
         )
         layer = self._check(
             self.network.add_convolution_nd(
@@ -313,13 +329,19 @@ def _encode(graph, weights, x):
     return graph.concat(features, axis=3)
 
 
-def build_network(network, weights):
+WORK_TYPES = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
+
+
+def build_network(network, weights, precision="fp32"):
+    work, work_np = WORK_TYPES[precision]
     graph = GraphBuilder(network)
     pair = network.add_input("image_pair", trt.float32, (1, 3, cfg.CANVAS_HEIGHT, cfg.CANVAS_WIDTH))
     mask = network.add_input(
         "exemplar_mask", trt.float32, (1, 3, cfg.CANVAS_HEIGHT // 2, cfg.CANVAS_WIDTH)
     )
-    x = _encode(graph, weights, _embed(graph, weights, pair, mask))
+    embedded = _embed(graph, weights, pair, mask)
+    graph.dtype = work_np
+    x = _encode(graph, weights, graph.cast(embedded, work))
     x = _linear(graph, weights, x, "decoder.decoder_embed")
     x = graph.shuffle(
         x,
@@ -338,6 +360,7 @@ def build_network(network, weights):
     x = _conv(graph, weights, graph.gelu(x), prefix + "head")
     mask_shape = (1, 3, cfg.CANVAS_HEIGHT // 2, cfg.CANVAS_WIDTH)
     predicted = graph.slice_static(x, (0, 0, cfg.CANVAS_HEIGHT // 2, 0), mask_shape)
+    predicted = graph.cast(predicted, trt.float32)
     predicted.name = "predicted_mask"
     network.mark_output(predicted)
     return graph
