@@ -8,6 +8,7 @@ Choose the smallest current ownership boundary that matches the change.
 | Goal | Extension point |
 | --- | --- |
 | Add support for a checkpoint family | [Add a Model Family](add-model-family.md): add one complete `families/<family>/` vertical slice. |
+| Bring a private out-of-tree model family offline | [Bring Your Own Model](bring-your-own-model.md): build and run an external family with `--family-dir` and an installed native prefix without modifying the repo. |
 | Add behavior to an existing family | Edit that family's `model.py`, `runtime/`, and family-owned tests. There is no separate runtime-strategy registry. |
 | Find or implement a Task | Check [Task interfaces](../api/task-interfaces.md) and the required request and result types. The family owns the implementation. |
 | Add a family-only build option | Keep it inside that family when it can be derived from checkpoint identity, task, or existing request fields. |

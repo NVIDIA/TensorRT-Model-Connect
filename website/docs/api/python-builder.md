@@ -106,3 +106,6 @@ External builds enforce these invariants:
   `writer.record_build()` calls, requires `model.build()` to return `None`, and
   aborts atomically on failure without overwriting an existing destination
   bundle.
+
+See [Bring Your Own Model (Offline BYOM)](../extend/bring-your-own-model.md) for
+the full end-to-end Python builder and native C++ plugin workflow.

@@ -793,6 +793,28 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME family_loader COMMAND test_family_loader "${_trtmc_test_runtime_root}")
   set_tests_properties(family_loader PROPERTIES LABELS "cpu")
 
+  set(_trtmc_byom_fake_trt_dir "${CMAKE_BINARY_DIR}/tests/byom-fake-trt")
+  add_library(trtmc_test_backend_fake_trt SHARED core/runtime/tests/fake_backend.cpp)
+  target_include_directories(trtmc_test_backend_fake_trt PRIVATE
+    ${PROJECT_SOURCE_DIR}/core/runtime/include
+  )
+  target_link_libraries(trtmc_test_backend_fake_trt PRIVATE CUDA::cudart)
+  target_compile_definitions(trtmc_test_backend_fake_trt PRIVATE
+    TRTMC_FAKE_BACKEND_NAME="trt"
+  )
+  set_target_properties(trtmc_test_backend_fake_trt PROPERTIES
+    OUTPUT_NAME trtmc_backend_trt
+    LIBRARY_OUTPUT_DIRECTORY "${_trtmc_byom_fake_trt_dir}"
+  )
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME byom_out_of_tree_cpu COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/examples/byom/tests/check_byom_cpu.py"
+    --build-dir "${CMAKE_BINARY_DIR}"
+    --source-dir "${PROJECT_SOURCE_DIR}"
+    --fake-trt-backend $<TARGET_FILE:trtmc_test_backend_fake_trt>
+  )
+  set_tests_properties(byom_out_of_tree_cpu PROPERTIES LABELS "cpu;e2e")
+
   add_executable(test_trt_backend_without_cuda core/runtime/tests/test_trt_backend_without_cuda.cpp)
   target_include_directories(test_trt_backend_without_cuda PRIVATE
     ${PROJECT_SOURCE_DIR}/core/runtime/include
