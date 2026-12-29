@@ -351,7 +351,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
             {"top_p", internal::ConfigKind::F64, 1.0, "Nucleus probability"},
             {"min_p", internal::ConfigKind::F64, 0.0, "Minimum relative probability"},
             {"seed", internal::ConfigKind::I64, std::int64_t{-1},
-             "Sampling seed; negative uses random entropy"},
+             "Sampling seed; -1 uses random entropy"},
         };
     }
 

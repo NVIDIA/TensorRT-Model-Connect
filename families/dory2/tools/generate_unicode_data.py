@@ -88,7 +88,7 @@ def parse_whitespace_ranges(prop_list: Path) -> list[tuple[int, int]]:
     return merged
 
 
-def _wrap_entries(items: list[str], width: int = 96) -> list[str]:
+def _wrap_entries(items: list[str], width: int = 100) -> list[str]:
     lines: list[str] = []
     current = "   "
     for item in items:
@@ -141,7 +141,7 @@ def render_header(
         "};",
         "",
         "// clang-format off",
-        "constexpr ClassRange kClassRanges[] = {",
+        "constexpr ClassRange kClasses[] = {",
     ]
     class_items = [f"{{0x{lo:X}, 0x{hi:X}, {cls}}}," for lo, hi, cls in class_ranges]
     space_items = [f"{{0x{lo:X}, 0x{hi:X}}}," for lo, hi in space_ranges]

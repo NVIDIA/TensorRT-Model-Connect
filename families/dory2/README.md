@@ -50,7 +50,7 @@ The Unicode License v3 notice (`UNICODE_LICENSE.txt`) and third-party provenance
 - `top_k` (`int64`, default `1`): top-k sampling (`0` selects the full vocabulary; `1` selects greedy)
 - `top_p` (`float64`, default `1.0`): nucleus probability
 - `min_p` (`float64`, default `0.0`): minimum relative probability
-- `seed` (`int64`, default `-1`): sampling seed (`< 0` uses random entropy; `>= 0` is deterministic)
+- `seed` (`int64`, default `-1`): sampling seed (`-1` uses random entropy; `>= 0` is deterministic)
 
 ## Build & Validate
 
@@ -65,14 +65,16 @@ cmake -S . -B build -G Ninja \
   -DTRTMC_BUILD_FAMILIES=dory2
 cmake --build build --target \
   trtmc trtmc_backend_trt trtmc_byok_tvm_ffi trtmc_model_dory2 \
-  test_dory2_text_runtime test_dory2_sdk_c test_dory2_sdk_cpp
-ctest --test-dir build -R test_dory2_text_runtime --output-on-failure
+  test_dory2_text_runtime test_dory2_pipeline_recovery \
+  test_dory2_sdk_c test_dory2_sdk_cpp
+ctest --test-dir build -R 'test_dory2_(text_runtime|pipeline_recovery)' --output-on-failure
 ```
 
 ### 2. Build Bundle & Run Inference
 
 ```bash
-PYTHONPATH=core/builder:. python3 -m tensorrt_model_connect build \
+CMAKE_PREFIX_PATH="$PWD/build" PYTHONPATH=core/builder:. \
+  python3 -m tensorrt_model_connect build \
   nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 \
   -o dory2-4b-bf16.bundle --max-sequence-length 512
 

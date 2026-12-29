@@ -651,7 +651,14 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
 }
 
 std::string Tokenizer::decode(const std::vector<std::int32_t>& ids) const {
+    std::string out;
     std::string raw;
+    auto flush_raw = [&]() {
+        if (!raw.empty()) {
+            out.append(utf8_lossy(raw));
+            raw.clear();
+        }
+    };
     for (const auto id : ids) {
         if (id < 0 || id >= vocab_size_)
             throw std::invalid_argument("dory2 decode received an out-of-range token ID");
@@ -660,20 +667,21 @@ std::string Tokenizer::decode(const std::vector<std::int32_t>& ids) const {
             continue;
         const auto& piece = id_to_token_[idx];
         const auto points = decode_utf8(piece, 0, piece.size());
-        for (std::size_t i = 0; i < points.size(); ++i) {
-            const auto& pt = points[i];
-            const auto found = char_to_byte_.find(pt.value);
-            if (found != char_to_byte_.end()) {
-                raw.push_back(static_cast<char>(found->second));
-            } else if (literal_added_[idx]) {
-                const auto next_byte = i + 1 < points.size() ? points[i + 1].byte : piece.size();
-                raw.append(piece, pt.byte, next_byte - pt.byte);
-            } else {
-                throw std::runtime_error("dory2 vocab token contains a non-ByteLevel symbol");
-            }
+        const bool all_byte_level = std::all_of(points.begin(), points.end(), [&](const auto& pt) {
+            return char_to_byte_.find(pt.value) != char_to_byte_.end();
+        });
+        if (all_byte_level) {
+            for (const auto& pt : points)
+                raw.push_back(static_cast<char>(char_to_byte_.at(pt.value)));
+        } else if (literal_added_[idx]) {
+            flush_raw();
+            out.append(piece);
+        } else {
+            throw std::runtime_error("dory2 vocab token contains a non-ByteLevel symbol");
         }
     }
-    return utf8_lossy(raw);
+    flush_raw();
+    return out;
 }
 
 } // namespace trtmc::dory2

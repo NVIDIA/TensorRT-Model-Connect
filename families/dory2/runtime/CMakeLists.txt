@@ -21,6 +21,29 @@ if(NOT TARGET trtmc_byok_tvm_ffi)
     add_test(NAME test_dory2_text_runtime COMMAND test_dory2_text_runtime)
     set_tests_properties(test_dory2_text_runtime PROPERTIES LABELS "cpu")
 
+    add_executable(test_dory2_pipeline_recovery
+      ../tests/cpp/test_pipeline_recovery.cpp
+      plugin.cpp
+      sampler.cpp
+      tokenizer.cpp
+      ${PROJECT_SOURCE_DIR}/core/runtime/primitives/device_tensor.cpp
+    )
+    target_include_directories(test_dory2_pipeline_recovery PRIVATE
+      ${PROJECT_SOURCE_DIR}
+      ${PROJECT_SOURCE_DIR}/core/runtime/include
+    )
+    target_include_directories(test_dory2_pipeline_recovery SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+    target_link_libraries(test_dory2_pipeline_recovery PRIVATE nlohmann_json::nlohmann_json)
+    target_compile_definitions(test_dory2_pipeline_recovery PRIVATE
+      TRTMC_RUNTIME_VERSION_STRING="${PROJECT_VERSION}"
+    )
+    target_compile_options(test_dory2_pipeline_recovery PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(test_dory2_pipeline_recovery PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    add_test(NAME test_dory2_pipeline_recovery COMMAND test_dory2_pipeline_recovery)
+    set_tests_properties(test_dory2_pipeline_recovery PROPERTIES LABELS "cpu")
+
     foreach(_language IN ITEMS c cpp)
       add_executable(test_dory2_sdk_${_language}
         ${PROJECT_SOURCE_DIR}/families/dory2/tests/sdk_consumer.${_language}
@@ -88,6 +111,29 @@ if(TRTMC_BUILD_TESTS)
   )
   add_test(NAME test_dory2_text_runtime COMMAND test_dory2_text_runtime)
   set_tests_properties(test_dory2_text_runtime PROPERTIES LABELS "cpu")
+
+  add_executable(test_dory2_pipeline_recovery
+    ../tests/cpp/test_pipeline_recovery.cpp
+    plugin.cpp
+    sampler.cpp
+    tokenizer.cpp
+    ${PROJECT_SOURCE_DIR}/core/runtime/primitives/device_tensor.cpp
+  )
+  target_include_directories(test_dory2_pipeline_recovery PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/core/runtime/include
+  )
+  target_include_directories(test_dory2_pipeline_recovery SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_dory2_pipeline_recovery PRIVATE nlohmann_json::nlohmann_json)
+  target_compile_definitions(test_dory2_pipeline_recovery PRIVATE
+    TRTMC_RUNTIME_VERSION_STRING="${PROJECT_VERSION}"
+  )
+  target_compile_options(test_dory2_pipeline_recovery PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(test_dory2_pipeline_recovery PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  add_test(NAME test_dory2_pipeline_recovery COMMAND test_dory2_pipeline_recovery)
+  set_tests_properties(test_dory2_pipeline_recovery PROPERTIES LABELS "cpu")
 
   foreach(_language IN ITEMS c cpp)
     add_executable(test_dory2_sdk_${_language}

@@ -99,8 +99,6 @@ def _run_trt_stage_logits(
         for prof in (0, 1)
     }
     stream = torch.cuda.Stream()
-    for (_, prof), ctx in contexts.items():
-        ctx.set_optimization_profile_async(prof, stream.cuda_stream)
 
     def alloc_stage(begin: int, end: int) -> dict[str, torch.Tensor]:
         bufs: dict[str, torch.Tensor] = {}
@@ -150,77 +148,79 @@ def _run_trt_stage_logits(
             ctx.set_tensor_address(name, int(t.data_ptr()))
         assert ctx.execute_async_v3(stream.cuda_stream)
 
-    in_bufs = alloc_stage(0, n_in)
-    rec_bufs = [alloc_stage(n_in, n_in + n_rec) for _ in range(num_loops)]
-    out_bufs = alloc_stage(n_in + n_rec, len(layer_types))
-    input_h = torch.empty((max_chunk, h), dtype=torch.bfloat16, device="cuda")
-    states = [
-        torch.empty((max_chunk, h), dtype=torch.bfloat16, device="cuda"),
-        torch.empty((max_chunk, h), dtype=torch.bfloat16, device="cuda"),
-    ]
-    logits_buf = torch.empty((1, vocab_size), dtype=torch.float32, device="cuda")
-
+    step_logits: list[object] = []
     pos = 0
+    with torch.cuda.stream(stream):
+        for (_, prof), ctx in contexts.items():
+            ctx.set_optimization_profile_async(prof, stream.cuda_stream)
 
-    def step(toks: list[int]) -> torch.Tensor:
-        nonlocal pos
-        count = len(toks)
-        prof = 1 if count == 1 else 0
-        tok_t = torch.tensor(toks, dtype=torch.int32, device="cuda")
-        w_idx = torch.tensor([pos], dtype=torch.int32, device="cuda")
-        k_len = torch.tensor([pos + count], dtype=torch.int32, device="cuda")
+        in_bufs = alloc_stage(0, n_in)
+        rec_bufs = [alloc_stage(n_in, n_in + n_rec) for _ in range(num_loops)]
+        out_bufs = alloc_stage(n_in + n_rec, len(layer_types))
+        input_h = torch.empty((max_chunk, h), dtype=torch.bfloat16, device="cuda")
+        states = [
+            torch.empty((max_chunk, h), dtype=torch.bfloat16, device="cuda"),
+            torch.empty((max_chunk, h), dtype=torch.bfloat16, device="cuda"),
+        ]
+        logits_buf = torch.empty((1, vocab_size), dtype=torch.float32, device="cuda")
 
-        in_io = dict(in_bufs)
-        in_io.update(
-            token_id=tok_t,
-            cache_write_idx=w_idx,
-            kv_len=k_len,
-            input_h=input_h[:count],
-        )
-        run_ctx("input", prof, in_io)
-        swap_gdp(in_bufs, 0, n_in)
-        states[0][:count].copy_(input_h[:count])
+        def step(toks: list[int]) -> torch.Tensor:
+            nonlocal pos
+            count = len(toks)
+            prof = 1 if count == 1 else 0
+            tok_t = torch.tensor(toks, dtype=torch.int32, device="cuda")
+            w_idx = torch.tensor([pos], dtype=torch.int32, device="cuda")
+            k_len = torch.tensor([pos + count], dtype=torch.int32, device="cuda")
 
-        cur = 0
-        for loop in range(num_loops):
-            nxt = 1 - cur
-            cond_row = torch.tensor(
-                [num_loops * (num_loops - 1) // 2 + loop], dtype=torch.int32, device="cuda"
-            )
-            reentry = torch.tensor([1 if loop > 0 else 0], dtype=torch.int32, device="cuda")
-            rec_io = dict(rec_bufs[loop])
-            rec_io.update(
-                input_h=input_h[:count],
-                state=states[cur][:count],
-                new_state=states[nxt][:count],
-                cond_row=cond_row,
-                is_reentry=reentry,
+            in_io = dict(in_bufs)
+            in_io.update(
+                token_id=tok_t,
                 cache_write_idx=w_idx,
                 kv_len=k_len,
+                input_h=input_h[:count],
             )
-            run_ctx("recurrent", prof, rec_io)
-            swap_gdp(rec_bufs[loop], n_in, n_in + n_rec)
-            cur = nxt
+            run_ctx("input", prof, in_io)
+            swap_gdp(in_bufs, 0, n_in)
+            states[0][:count].copy_(input_h[:count])
 
-        out_cond = torch.tensor([num_loops - 1], dtype=torch.int32, device="cuda")
-        out_io = dict(out_bufs)
-        out_io.update(
-            state=states[cur][:count],
-            cond_row=out_cond,
-            cache_write_idx=w_idx,
-            kv_len=k_len,
-            logits=logits_buf,
-        )
-        run_ctx("output", prof, out_io)
-        swap_gdp(out_bufs, n_in + n_rec, len(layer_types))
-        stream.synchronize()
-        pos += count
-        return logits_buf.squeeze(0).detach().cpu().clone()
+            cur = 0
+            for loop in range(num_loops):
+                nxt = 1 - cur
+                cond_row = torch.tensor(
+                    [num_loops * (num_loops - 1) // 2 + loop], dtype=torch.int32, device="cuda"
+                )
+                reentry = torch.tensor([1 if loop > 0 else 0], dtype=torch.int32, device="cuda")
+                rec_io = dict(rec_bufs[loop])
+                rec_io.update(
+                    input_h=input_h[:count],
+                    state=states[cur][:count],
+                    new_state=states[nxt][:count],
+                    cond_row=cond_row,
+                    is_reentry=reentry,
+                    cache_write_idx=w_idx,
+                    kv_len=k_len,
+                )
+                run_ctx("recurrent", prof, rec_io)
+                swap_gdp(rec_bufs[loop], n_in, n_in + n_rec)
+                cur = nxt
 
-    step_logits: list[object] = []
-    offset = 0
-    last_logits = None
-    with torch.cuda.stream(stream):
+            out_cond = torch.tensor([num_loops - 1], dtype=torch.int32, device="cuda")
+            out_io = dict(out_bufs)
+            out_io.update(
+                state=states[cur][:count],
+                cond_row=out_cond,
+                cache_write_idx=w_idx,
+                kv_len=k_len,
+                logits=logits_buf,
+            )
+            run_ctx("output", prof, out_io)
+            swap_gdp(out_bufs, n_in + n_rec, len(layer_types))
+            stream.synchronize()
+            pos += count
+            return logits_buf.squeeze(0).detach().cpu().clone()
+
+        offset = 0
+        last_logits = None
         while offset < len(prompt_ids):
             chunk = prompt_ids[offset : offset + max_chunk]
             last_logits = step(chunk)
@@ -231,6 +231,7 @@ def _run_trt_stage_logits(
             nxt_tok = int(last_logits.argmax().item())
             last_logits = step([nxt_tok])
             step_logits.append(last_logits)
+        stream.synchronize()
     final_states = {
         f"input_{i}": in_bufs[f"cache_state_{i}"].detach().cpu().clone()
         for i in range(n_in)
@@ -547,9 +548,27 @@ def test_unicode_generator_roundtrip(tmp_path: Path) -> None:
     ]
     assert spaces == [(0x9, 0xD), (0x20, 0x20)]
     rendered = render_header(classes, spaces)
-    assert "constexpr ClassRange kClassRanges[]" in rendered
+    checked_in = (
+        Path(__file__).resolve().parent.parent / "runtime" / "unicode_data.h"
+    ).read_text(encoding="utf-8")
+    assert "constexpr ClassRange kClasses[] = {" in rendered
+    assert "constexpr CodeRange kWhiteSpace[] = {" in rendered
+    assert "constexpr ClassRange kClasses[] = {" in checked_in
+    assert "constexpr CodeRange kWhiteSpace[] = {" in checked_in
     assert "{0x4E00, 0x4E05, kOtherLetter}" in rendered
     assert "{0x9, 0xD}" in rendered
+
+    import re
+
+    checked_classes = [
+        (int(lo, 16), int(hi, 16), cls)
+        for lo, hi, cls in re.findall(r"\{0x([0-9A-F]+), 0x([0-9A-F]+), (k[A-Za-z]+)\}", checked_in)
+    ]
+    checked_spaces = [
+        (int(lo, 16), int(hi, 16))
+        for lo, hi in re.findall(r"\{0x([0-9A-F]+), 0x([0-9A-F]+)\}", checked_in)
+    ]
+    assert render_header(checked_classes, checked_spaces) == checked_in
 
 
 def test_native_tokenizer_added_token_bytelevel_parity(tmp_path: Path) -> None:
@@ -564,7 +583,20 @@ def test_native_tokenizer_added_token_bytelevel_parity(tmp_path: Path) -> None:
 
     tok_data = make_synthetic_tokenizer_json()
     vocab = tok_data["model"]["vocab"]
-    added_cases = ["<think>", "\u00e9", "\u0120", "a\u0120b", "\u4f60\u597d", "\U0001f680"]
+    added_cases = [
+        "<think>",
+        "\u00e9",
+        "\u0120",
+        "a\u0120b",
+        "\u4f60\u597d",
+        "\U0001f680",
+        "a\u0120\u4f60",
+        "\u4f60\u00e9",
+        "\u00e9\u4f60",
+        "\u0120\U0001f680",
+        "\u00c3\u00a9",
+        "\u00c3\u00a9\u4f60",
+    ]
     for content in added_cases:
         if content not in vocab:
             vocab[content] = len(vocab)
@@ -586,7 +618,13 @@ def test_native_tokenizer_added_token_bytelevel_parity(tmp_path: Path) -> None:
     tok_path.write_text(json.dumps(tok_data), encoding="utf-8")
     hf = HfTokenizer.from_file(str(tok_path))
 
-    for sample in added_cases:
+    probe_samples = [
+        *added_cases,
+        " a\u0120\u4f60 ",
+        "\u00c3\u00a9 \u4f60\u00e9 a\u0120b",
+        "hello \u0120\U0001f680 world",
+    ]
+    for sample in probe_samples:
         got = _run_json([str(probe), "probe", str(tok_path), sample])
         expected_ids = hf.encode(sample, add_special_tokens=False).ids
         expected_decoded = hf.decode(expected_ids, skip_special_tokens=True)

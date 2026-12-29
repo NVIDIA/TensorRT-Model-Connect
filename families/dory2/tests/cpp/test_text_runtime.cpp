@@ -197,8 +197,9 @@ void test_tokenizer_encode_decode() {
     const auto ff_ids = tok->encode("\xC3\xA9", 8);
     check(tok->decode({ff_ids[0]}) == "\xEF\xBF\xBD", "truncated UTF-8 decodes to U+FFFD");
 
-    // Non-special added tokens follow Hugging Face ByteLevel decoding: ByteLevel alphabet symbols
-    // map back to bytes while non-ByteLevel code points pass through verbatim.
+    // Non-special added tokens follow Hugging Face ByteLevel decoding: tokens whose characters
+    // all lie in the ByteLevel alphabet decode as bytes, while tokens containing any non-ByteLevel
+    // character are preserved verbatim as a whole token.
     {
         auto added_root = make_tokenizer_json();
         std::int32_t next_id = static_cast<std::int32_t>(added_root["model"]["vocab"].size());
@@ -221,18 +222,35 @@ void test_tokenizer_encode_decode() {
         };
         const auto id_e_acute = register_added("\xC3\xA9");   // U+00E9 -> byte 0xE9 -> U+FFFD
         const auto id_space_sym = register_added("\xC4\xA0"); // U+0120 'Ġ' -> ' '
-        const auto id_mixed = register_added("a\xC4\xA0"
-                                             "b");                      // "aĠb" -> "a b"
+        const auto id_pure_bl = register_added("a\xC4\xA0"
+                                               "b");                    // "aĠb" -> "a b"
         const auto id_cjk = register_added("\xE4\xBD\xA0\xE5\xA5\xBD"); // non-ByteLevel -> verbatim
+        const auto id_mixed_a = register_added("a\xC4\xA0\xE4\xBD\xA0");    // "aĠ你" -> "aĠ你"
+        const auto id_mixed_b = register_added("\xE4\xBD\xA0\xC3\xA9");     // "你é" -> "你é"
+        const auto id_mixed_c = register_added("\xC4\xA0\xF0\x9F\x9A\x80"); // "Ġ🚀" -> "Ġ🚀"
+        const auto id_utf8_hi = register_added("\xC3\x83");                 // U+00C3 -> byte 0xC3
+        const auto id_utf8_lo = register_added("\xC2\xA9");                 // U+00A9 -> byte 0xA9
         const auto added_tok = Tokenizer::create(added_root.dump());
         check(added_tok->decode({id_e_acute}) == "\xEF\xBF\xBD",
               "non-special added U+00E9 must ByteLevel-decode to U+FFFD");
         check(added_tok->decode({id_space_sym}) == " ",
               "non-special added U+0120 must ByteLevel-decode to space");
-        check(added_tok->decode({id_mixed}) == "a b",
-              "non-special added mixed ByteLevel token must decode");
+        check(added_tok->decode({id_pure_bl}) == "a b",
+              "non-special added pure ByteLevel token must decode");
         check(added_tok->decode({id_cjk}) == "\xE4\xBD\xA0\xE5\xA5\xBD",
               "non-special added non-ByteLevel CJK token must pass through");
+        check(added_tok->decode({id_mixed_a}) == "a\xC4\xA0\xE4\xBD\xA0",
+              "mixed ByteLevel+CJK added token must be preserved verbatim");
+        check(added_tok->decode({id_mixed_b}) == "\xE4\xBD\xA0\xC3\xA9",
+              "mixed CJK+ByteLevel added token must be preserved verbatim");
+        check(added_tok->decode({id_mixed_c}) == "\xC4\xA0\xF0\x9F\x9A\x80",
+              "mixed ByteLevel+emoji added token must be preserved verbatim");
+        check(added_tok->decode({id_utf8_hi, id_utf8_lo}) == "\xC3\xA9",
+              "adjacent pure ByteLevel added tokens must compose UTF-8");
+        check(added_tok->decode({id_utf8_hi, id_mixed_a, id_utf8_lo}) == "\xEF\xBF\xBD"
+                                                                         "a\xC4\xA0\xE4\xBD\xA0"
+                                                                         "\xEF\xBF\xBD",
+              "mixed added token must flush pending ByteLevel bytes before verbatim output");
     }
 
     // Exceeding max_tokens must throw.
