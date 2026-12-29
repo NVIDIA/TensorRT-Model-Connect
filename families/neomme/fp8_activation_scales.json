@@ -1,0 +1,21 @@
+{
+  "neomme-h1024-l17-i3584-a16x4x64-v131072": {
+    "layers.0.mlp.down_proj": 7.030758449009487,
+    "layers.1.mlp.down_proj": 2.1882399150303433,
+    "layers.10.mlp.down_proj": 1.224109513419015,
+    "layers.11.mlp.down_proj": 0.9756372315543038,
+    "layers.12.mlp.down_proj": 3.4535530635288785,
+    "layers.13.mlp.down_proj": 1.8439068113054549,
+    "layers.14.mlp.down_proj": 2.556044442313058,
+    "layers.15.mlp.down_proj": 69.07021222795758,
+    "layers.16.mlp.down_proj": 10.923500061035156,
+    "layers.2.mlp.down_proj": 0.958552633013044,
+    "layers.3.mlp.down_proj": 5.127899714878628,
+    "layers.4.mlp.down_proj": 14.173334394182477,
+    "layers.5.mlp.down_proj": null,
+    "layers.6.mlp.down_proj": 2.508735384259905,
+    "layers.7.mlp.down_proj": 9.971498761858259,
+    "layers.8.mlp.down_proj": 1.1789509909493583,
+    "layers.9.mlp.down_proj": 22.220014299665177
+  }
+}

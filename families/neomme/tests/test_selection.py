@@ -141,7 +141,7 @@ def test_sibling_selection_detected_without_failing_neomme() -> None:
         is False
     )
     assert _has_other_runnable_e2e([sibling_skipped, sibling_unmatched]) is False
-    assert len(CASES) == 5
+    assert len(CASES) == 8
 
     # Exact manifest metadata exposed on a sibling item allows session-wide skip cleanly.
     bitnet_meta_req = SimpleNamespace(
