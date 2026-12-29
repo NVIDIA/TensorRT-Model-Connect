@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned checkpoint -> bundle -> native task -> independent CPU reference."""
+"""Pinned checkpoint -> bundle -> native task -> independent CPU reference.
+
+Every manifest in ``manifests/`` is one case. The fp32 case is the structural gate: each map
+must match the reference within ``atol=0.001`` and ``rtol=0.0001``. A case that names
+``max_relative_l2`` (the fp16 one) is gated by the largest absolute error, the relative L2 error
+of each map and the smallest per-position cosine over the channels, because fp16 rounding
+alone already moves single values far past the fp32 tolerance.
+"""
 
 import json
 import os
@@ -16,12 +23,17 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "tipsv2_dpt"
 TASKS = frozenset({"image_to_spatial_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/tipsv2-b14-dpt.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
-    if not _selected(pytestconfig, case_name):
+    manifest, case = CASES[case_name]
+    if not _selected(pytestconfig, manifest, case_name):
         pytest.skip("select tipsv2_dpt with an explicit E2E selector")
     import torch
     from PIL import Image
@@ -29,11 +41,11 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from safetensors.torch import load_file
     from torchvision import transforms
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_TIPSV2_DPT_MODEL_DIR")
     staged_reference = None
     if model_dir:
-        reference_file = Path(model_dir) / MANIFEST["external_files"][0]["path"]
+        reference_file = Path(model_dir) / manifest["external_files"][0]["path"]
         if reference_file.is_file():
             staged_reference = reference_file
             if not (Path(model_dir) / "config.json").is_file():
@@ -42,23 +54,23 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary, runtime = Path(os.environ["TRTMC_BINARY"]), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_tipsv2_dpt.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=Path(model_dir),
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     torch.set_num_threads(4)
-    code = MANIFEST["reference_code"]
+    code = manifest["reference_code"]
     explicit = os.environ.get("TRTMC_TIPSV2_DPT_REFERENCE_ROOT")
     if explicit:
         reference_path = Path(explicit) / code["filename"]
@@ -112,7 +124,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(path),
             ],
@@ -142,14 +154,36 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             assert np.isfinite(values).all()
             record_evidence("native", values)
             record_evidence("reference", features)
-            np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+            _check_map(native["name"], values, features, case)
         transform = actual["source_to_processed"]
         assert transform["scale_y"] == transform["scale_x"] == 1.0
         assert transform["offset_y"] == transform["offset_x"] == 0.0
         assert transform["coordinates"] == "image_edges"
 
 
-def _selected(config, case_name):
+def _check_map(name, values, features, case):
+    if "max_relative_l2" not in case:
+        np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+        return
+    error = values.astype(np.float64) - features
+    largest = float(np.abs(error).max())
+    relative = float(np.linalg.norm(error) / np.linalg.norm(features))
+    columns = values.reshape(len(values), -1).astype(np.float64)
+    expected = features.reshape(len(features), -1).astype(np.float64)
+    cosine = float(
+        (
+            (columns * expected).sum(0)
+            / (np.linalg.norm(columns, axis=0) * np.linalg.norm(expected, axis=0))
+        ).min()
+    )
+    print(f"{name}: max abs {largest:.3e} relative L2 {relative:.3e} min cosine {cosine:.6f}")
+    record_evidence("metrics", {"map": name, "max_abs": largest, "relative_l2": relative})
+    assert largest <= case["max_abs_error"], (name, largest)
+    assert relative <= case["max_relative_l2"], (name, relative)
+    assert cosine >= case["min_token_cosine"], (name, cosine)
+
+
+def _selected(config, manifest, case_name):
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(value.split(","))
@@ -165,6 +199,6 @@ def _selected(config, case_name):
         cases.update(value.split(","))
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, manifest["name"], case_name}))
         and (not cases or case_name in cases)
     )
