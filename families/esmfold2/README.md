@@ -133,6 +133,45 @@ output).
   at 1024), and TensorRT cannot build the plans at 2046 residues; longer chains need chunked pair updates.
 - Samples per request: at most the checkpoint's 32 (the denoiser's profile).
 
+### FP8 quantization study (not shipped)
+
+FP8 was measured and is not built: the plans' matrix products are too small a share of the fold, so quantizing all
+of them changes nothing a user would notice, and the structure output is the family's most precision-sensitive
+result. `--quantization none` stays the only quantized option.
+
+The study quantized every projection of a plan (static per-tensor activation scale, weight scale `amax / 448`,
+`activation -> Quantize -> Dequantize -> MatMul` with an FP8 weight through a Dequantize), which is the optimistic
+bound: a shippable recipe would quantize fewer of them. Per-call plan times, `biohub/ESMFold2-Fast`, TensorRT 11.5,
+same job per GPU, median of 5 timed calls after 3 warmup calls, bf16 default build against the FP8 build:
+
+| Plan | Calls per request | B300 bf16 | B300 FP8 | B200 bf16 | B200 FP8 |
+|---|---|---|---|---|---|
+| `esmc` (128 residues) | 1 | 8.60 ms | 7.22 ms (1.19x) | - | - |
+| `loop` (128 residues) | 4 | 7.59 ms | 7.78 ms (0.98x) | 7.80 ms | 7.79 ms (1.00x) |
+| `denoise` (128 residues) | 34 | 9.99 ms | 9.77 ms (1.02x) | 10.34 ms | 10.12 ms (1.02x) |
+| `confidence` (128 residues) | 32 | 1.28 ms | 1.22 ms (1.05x) | 1.27 ms | 1.26 ms (1.01x) |
+| `loop` (512 residues) | 4 | 79.2 ms | 74.3 ms (1.07x) | - | - |
+| `denoise` (512 residues) | 34 | 49.2 ms | 48.1 ms (1.02x) | - | - |
+| `confidence` (512 residues) | 32 | 12.19 ms | 11.75 ms (1.04x) | - | - |
+
+Weighted by the calls of one request (the Performance section's controls: 4 trunk iterations, 34 sampling steps, 32
+samples), the plans of a 128-residue fold take 420 ms in bf16 and 411 ms in FP8 on B300 (1.02x), 433 ms and 425 ms
+on B200 (1.02x), and a 512-residue fold 2.38 s and 2.31 s on B300 (1.03x). Host work (featurization, sampler,
+alignment, ranking, structure text) is about a third of a request, so the whole request gains about 1 to 2%.
+
+Why so little: a DETAILED layer profile of the two plans that carry the fold shows matrix products at 33% of
+`denoise` and 27% of `loop`; the rest is the windowed atom neighborhood (gather, concatenation, layout), the
+adaptive norms and gates, softmax and the pair updates, which stay bf16. Most of the quantized products are also
+small enough to be launch bound (182 of them in `denoise`, about 0.02 to 0.04 ms each), where FP8 saves nothing and
+the added Quantize costs. The language model is the one place FP8 pays (1.19x), but it runs once per request and is
+2% of the fold.
+
+FP8 does halve the plans: `esmc` 11.83 to 5.94 GiB, `denoise` 254 to 135 MiB, `loop` 89 to 52 MiB, `confidence`
+16 to 10 MiB, so a bundle would shrink from 12.2 to about 6.3 GiB. Device memory at load is dominated by the
+activation memory of the largest profile (see Performance), not by the weights, and a size-only gain does not
+justify quantizing a structure predictor's trunk, so the study stops here. Every FP8 plan built and produced
+finite output; accuracy against the reference fold was not measured, because the speed result already decides it.
+
 ## Not supported
 
 - Complexes, nucleic acids, ligands, modified residues, covalent bonds and user MSAs (the publisher's `esm` package
