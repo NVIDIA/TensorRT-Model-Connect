@@ -13,6 +13,8 @@ trtmc build poolside/Laguna-XS.2 --revision a397bde04501591d0ac3d74a5d9d0a4ec298
 ```
 
 `bf16` (default) keeps the checkpoint's weights as stored; the Laguna-XS.2 engine holds 62.35 GiB of constants.
+`--quantization fp8` (with `bf16`) quantizes the feed-forward blocks while the engine is built (see below); the
+default is `none`.
 `fp32` widens them and is meant for exact small-model parity runs. The engine has a 1..128-row prefill profile and
 a one-row decode profile; every routed expert is evaluated on every row and unselected experts get weight zero. The
 sliding window of the sliding-attention layers is applied inside the engine from the position IDs, so the runtime
@@ -45,6 +47,54 @@ sliding window are rejected although they still give the expected answers, as is
 1.0. Single positions are not bounded: on Laguna-XS.2 isolated BF16 positions deviate in every implementation (the
 engine at one position of the beyond-window case, transformers BF16 at one of the code case), while an `fp32` build of
 the same graph matches transformers FP32 on every position.
+
+## FP8 quantization
+
+`quantization="fp8"` quantizes the original BF16 checkpoint while the engine is built (`quantization.py`); FP8 weights
+are never stored and a quantized checkpoint is refused. The recipe is the layer list of poolside's own quantized
+checkpoints (`poolside/Laguna-XS.2-FP8` and `-NVFP4`); their formats (128x128 block weight scales with dynamic
+activations and rotated weights, and compressed-tensors NVFP4) are not used directly:
+
+| Part | Precision |
+|---|---|
+| gate, up and down projections of the dense MLP (layer 0), the shared experts and all 256 routed experts (94% of the weights) | FP8 W8A8: weight scale `amax / 448` per tensor (per expert for the routed experts), static input scale |
+| q, k, v, o and output-gate projections, router, embedding, `lm_head`, norms, attention core, KV cache | build precision |
+
+The engine runs every routed expert on every row, so each decode step reads all expert weights; FP8 halves those bytes.
+The input scales in `fp8_activation_scales.json` are `max(abs(input)) / 448` (the ModelOpt `FP8_DEFAULT_CFG`
+statistic) over 192 Nemotron post-training chat, code, math and STEM conversations, at most 2048 tokens each
+(`calibrate_scales.py`, Transformers 5.22.2). The gate and up projections of a layer's dense MLP, shared expert and
+routed experts read the same rows and share one input scale; the routed experts' down projections share the largest
+input of the layer's experts, each over the tokens routed to it. The file is keyed by the config and the first values of
+the final norm weight; other checkpoints raise.
+
+TensorRT 11.5, 4096-row cache, batch 1. Decode and prompt time in the native runtime (`trtmc run`, a wikitext prompt of
+about 500 tokens or one sentence and 128 new tokens, medians of 4 runs); plan size of the engine. Short prompts gain
+nothing (the activation Quantize layers cost about as much as the smaller weight reads save):
+
+| GPU | Decode BF16 / FP8 | 500-token prompt | One-sentence prompt | Plan |
+|---|---|---|---|---|
+| B200 | 63.2 / 99.6 tokens/s (1.58x) | 298 / 241 ms (1.24x) | 90 / 97 ms (0.92x) | 62.36 / 32.95 GiB |
+| B300 | 62.2 / 83.8 tokens/s (1.35x) | 300 / 304 ms (0.99x) | 131 / 156 ms (0.84x) | 62.36 / 32.95 GiB |
+
+Teacher-forced on 32 held-out wikitext-2 test articles (BOS plus 255 tokens; the first 64 prefilled, then 192 decode
+steps each, 6,144 scored tokens) against Transformers BF16, the FP8 engine has a mean KL of 0.073 to 0.074 and 90.3 to 90.8% top-1 agreement (BF16 engine:
+0.044 and 92.2 to 93.0%; this sigmoid-routed MoE already moves under BF16 rounding); the perplexity is 13.17 to 13.28
+(BF16 engine 13.12 to 13.19, Transformers 13.12 to 13.14). No non-finite logit occurred. Keeping the three shared-expert
+down projections whose inputs are 23 to 62 times the median scale (layers 29, 38, 39) in BF16 did not lower the KL
+(0.0727), so every feed-forward projection is quantized.
+
+The premerge E2E case `laguna-xs-2-fp8-beyond-window` (`tests/manifests/laguna-xs-2-fp8.json`) checks the answer and
+bounds the teacher-forced trace against Transformers BF16 on all rows and on the rows past the sliding window
+(`tests/thresholds/laguna-xs-2-fp8-beyond-window.json`: KL at most 0.15, top-1 at least 0.80, median cosine at least
+0.97). Measured: KL 0.071 to 0.076 on all rows and 0.085 to 0.103 past the window; with every input scale multiplied by
+0.3 the KL is 0.24 to 0.37 and the case fails.
+
+NVFP4 was measured with poolside's `poolside/Laguna-XS.2-NVFP4` (same layer list, packed weights and block scales
+reused, dynamic NVFP4 activations with the checkpoint's input scale) and is not used: decode is 1.11x (B300) to 1.18x
+(B200) faster than FP8 (20.09 GiB plan), but the KL is 0.257 to 0.264, 3.5 times the FP8 KL (top-1 80.9 to 81.1%). Its
+dequantized weights differ from the BF16 weights as much as a plain NVFP4 rounding of them (9.5% relative), so the loss
+is the 4-bit format's, not the engine's.
 
 ## Provenance and licenses
 

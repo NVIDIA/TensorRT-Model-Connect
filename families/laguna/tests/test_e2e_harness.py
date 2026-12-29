@@ -88,23 +88,35 @@ def _outcomes(monkeypatch, collected: set[str] | None = None, **options: object)
 
 
 def test_a_testcase_that_selects_no_case_fails(monkeypatch) -> None:
-    for model in ("laguna", "laguna-xs-2"):
-        outcomes = _outcomes(monkeypatch, e2e_model=[model], e2e_testcase=["laguna-xs-2-chta"])
-        assert set(outcomes.values()) == {"fail"}, (model, outcomes)
-    assert _outcomes(monkeypatch, e2e_model=["laguna-xs-2-chat"], e2e_testcase=["laguna-xs-2-code"]) == {
+    outcomes = _outcomes(monkeypatch, e2e_model=["laguna"], e2e_testcase=["laguna-xs-2-chta"])
+    assert set(outcomes.values()) == {"fail"}, outcomes
+    # A manifest name selects only its own cases; the other manifest's cases skip.
+    outcomes = _outcomes(monkeypatch, e2e_model=["laguna-xs-2"], e2e_testcase=["laguna-xs-2-chta"])
+    assert outcomes == {
+        "laguna-xs-2-beyond-window": "fail",
+        "laguna-xs-2-chat": "fail",
+        "laguna-xs-2-code": "fail",
+        "laguna-xs-2-fp8-beyond-window": "skip",
+    }
+    assert _outcomes(
+        monkeypatch, e2e_model=["laguna-xs-2-chat"], e2e_testcase=["laguna-xs-2-code"]
+    ) == {
         "laguna-xs-2-beyond-window": "skip",
         "laguna-xs-2-chat": "fail",
         "laguna-xs-2-code": "skip",
+        "laguna-xs-2-fp8-beyond-window": "skip",
     }
     # Without --e2e-model, a testcase must name an E2E case that this session collected, of any family.
     assert set(_outcomes(monkeypatch, e2e_testcase=["laguna-xs-2-chta"]).values()) == {"fail"}
     assert set(_outcomes(monkeypatch, e2e_testcase=["qwen3-0.6b"]).values()) == {"fail"}
     with_qwen = set(e2e._CASES) | {"qwen3-0.6b"}
     assert set(_outcomes(monkeypatch, with_qwen, e2e_testcase=["qwen3-0.6b"]).values()) == {"skip"}
-    assert set(_outcomes(monkeypatch, with_qwen, e2e_model=["qwen"], e2e_testcase=["qwen3-0.6b"]).values()) == {
-        "skip"
-    }
-    assert set(_outcomes(monkeypatch, e2e_model=["qwen"], e2e_testcase=["laguna-xs-2-chat"]).values()) == {"skip"}
+    assert set(
+        _outcomes(monkeypatch, with_qwen, e2e_model=["qwen"], e2e_testcase=["qwen3-0.6b"]).values()
+    ) == {"skip"}
+    assert set(
+        _outcomes(monkeypatch, e2e_model=["qwen"], e2e_testcase=["laguna-xs-2-chat"]).values()
+    ) == {"skip"}
 
 
 def _item(originalname: str, **parameters: object) -> SimpleNamespace:
@@ -125,9 +137,16 @@ def test_the_collected_cases_are_the_case_parameters_of_e2e_tests() -> None:
 
 
 def test_a_testcase_narrows_the_selected_family_to_that_case(monkeypatch) -> None:
-    only_chat = {"laguna-xs-2-beyond-window": "skip", "laguna-xs-2-chat": "run", "laguna-xs-2-code": "skip"}
+    only_chat = {
+        "laguna-xs-2-beyond-window": "skip",
+        "laguna-xs-2-chat": "run",
+        "laguna-xs-2-code": "skip",
+        "laguna-xs-2-fp8-beyond-window": "skip",
+    }
 
-    assert _outcomes(monkeypatch, e2e_model=["laguna"], e2e_testcase=["laguna-xs-2-chat"]) == only_chat
+    assert (
+        _outcomes(monkeypatch, e2e_model=["laguna"], e2e_testcase=["laguna-xs-2-chat"]) == only_chat
+    )
     assert _outcomes(monkeypatch, e2e_testcase=["laguna-xs-2-chat"]) == only_chat
     assert set(_outcomes(monkeypatch, e2e_model=["laguna"]).values()) == {"run"}
     premerge = _outcomes(monkeypatch, e2e_testcase=[_PREMERGE])
@@ -140,7 +159,10 @@ def test_a_case_marked_past_the_window_must_reach_it() -> None:
 
     with pytest.raises(AssertionError):
         e2e._trace_segments(500, 512, beyond_window, e2e._THRESHOLDS)
-    assert set(e2e._trace_segments(617, 512, beyond_window, e2e._THRESHOLDS)) == {"all_rows", "rows_past_window"}
+    assert set(e2e._trace_segments(617, 512, beyond_window, e2e._THRESHOLDS)) == {
+        "all_rows",
+        "rows_past_window",
+    }
     assert set(e2e._trace_segments(69, 512, chat, e2e._THRESHOLDS)) == {"all_rows"}
 
 
@@ -162,7 +184,9 @@ def test_a_case_flag_must_be_a_boolean(tmp_path, flag, value) -> None:
     path.write_text(json.dumps({**manifest, "testcases": [{**case, flag: True}]}), encoding="utf-8")
     assert e2e._load_cases(tmp_path)["laguna-xs-2-chat"][1][flag] is True
 
-    path.write_text(json.dumps({**manifest, "testcases": [{**case, flag: value}]}), encoding="utf-8")
+    path.write_text(
+        json.dumps({**manifest, "testcases": [{**case, flag: value}]}), encoding="utf-8"
+    )
     with pytest.raises(AssertionError, match=flag):
         e2e._load_cases(tmp_path)
 
@@ -183,7 +207,16 @@ def test_stop_ids_come_from_the_generation_config(tmp_path) -> None:
 class _Tokenizer:
     """Decodes through a fixed vocabulary in which, as in the checkpoint, only the EOS token is special."""
 
-    _VOCAB = {2: "<|EOS|>", 7: " is", 13: ".", 24: "</assistant>", 55: "X", 111: "Jup", 268: "\n", 21789: "iter"}
+    _VOCAB = {
+        2: "<|EOS|>",
+        7: " is",
+        13: ".",
+        24: "</assistant>",
+        55: "X",
+        111: "Jup",
+        268: "\n",
+        21789: "iter",
+    }
 
     def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
         return "".join(self._VOCAB[i] for i in ids if not (skip_special_tokens and i == 2))
@@ -193,6 +226,7 @@ def test_a_short_answer_must_be_exactly_the_expected_text() -> None:
     assert {name for name, (_, case) in e2e._CASES.items() if case.get("exact_answer")} == {
         "laguna-xs-2-chat",
         _PREMERGE,
+        "laguna-xs-2-fp8-beyond-window",
     }
     expected = e2e._normalized(e2e._CASES["laguna-xs-2-chat"][1]["expected_continuation_text"])
     tokenizer, stop_ids = _Tokenizer(), {2, 24}
@@ -201,11 +235,51 @@ def test_a_short_answer_must_be_exactly_the_expected_text() -> None:
         return e2e._answer(tokenizer, list(ids), stop_ids)
 
     # The recorded answer, "\nJupiter\n</assistant>", and the same word ending differently.
-    for ids in ((268, 111, 21789, 268, 24), (111, 21789, 24), (111, 21789, 13, 268, 24), (111, 21789, 2)):
+    for ids in (
+        (268, 111, 21789, 268, 24),
+        (111, 21789, 24),
+        (111, 21789, 13, 268, 24),
+        (111, 21789, 2),
+    ):
         assert answer(*ids) == expected, ids
     # "JupiterX" passes the edit distance and the substring check, but is not the answer.
     native, reference = "\nJupiterX\n</assistant>", "\nJupiter\n</assistant>"
-    assert e2e._normalized_edit_distance(native, reference) <= e2e._THRESHOLDS["normalized_text_edit_distance"]
+    assert (
+        e2e._normalized_edit_distance(native, reference)
+        <= e2e._THRESHOLDS["normalized_text_edit_distance"]
+    )
     assert answer(268, 111, 21789, 55, 268, 24) == "jupiterx" != expected
     # An answer cut by the token budget has no stop token and keeps all its text.
     assert answer(111, 21789, 7) == "jupiter is" != expected
+
+
+def test_quantized_cases_have_trace_bounds_and_a_kl_of_zero_for_equal_logits() -> None:
+    quantized = [name for name, (manifest, _) in e2e._CASES.items() if manifest.get("quantization")]
+    assert quantized == ["laguna-xs-2-fp8-beyond-window"]
+    for name in quantized:
+        thresholds = e2e._case_thresholds(name)
+        for key in ("quantized_kl_mean", "quantized_top1_agreement", "quantized_cosine_p50"):
+            assert isinstance(thresholds[key], float), (name, key)
+        assert e2e._CASES[name][1].get("premerge") is True
+    # Unquantized cases keep the family thresholds.
+    assert e2e._case_thresholds(_PREMERGE) == e2e._THRESHOLDS
+    rng = np.random.default_rng(0)
+    logits = rng.standard_normal((4, 32)).astype(np.float32) * 5
+    assert e2e._mean_kl(logits, logits) == pytest.approx(0.0, abs=1e-12)
+    shifted = logits + 3.0  # a constant shift leaves the distribution unchanged
+    assert e2e._mean_kl(shifted, logits) == pytest.approx(0.0, abs=1e-9)
+    flattened = logits * 0.5
+    assert e2e._mean_kl(flattened, logits) > 0.01
+
+
+def test_quantized_bounds_reject_each_statistic() -> None:
+    thresholds = {
+        "quantized_kl_mean": 0.05,
+        "quantized_top1_agreement": 0.9,
+        "quantized_cosine_p50": 0.99,
+    }
+    good = {"kl_mean": 0.01, "top1_agreement": 0.95, "cosine_p50": 0.999}
+    e2e._assert_quantized(good, thresholds)
+    for name, value in (("kl_mean", 0.06), ("top1_agreement", 0.85), ("cosine_p50", 0.98)):
+        with pytest.raises(AssertionError):
+            e2e._assert_quantized({**good, name: value}, thresholds)
