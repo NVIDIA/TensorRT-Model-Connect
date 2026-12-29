@@ -98,6 +98,13 @@ def test_zamba2_precision_boundaries():
         ("softplus", net.stable_softplus_fp32(dt_in), (1, 4)),
         ("geglu", net.mul(net.gelu_erf_fp32(gelu_in), net.cast(up_in, trt.float32)), (1, 2)),
         ("linear", net.linear(dot_in, bf16_bits([[1.0, 0.5, 1.0]]), output_dtype=trt.float32), (2, 1)),
+        (
+            "linear_fp32",
+            net.linear_const_fp32(
+                dot_in, net.constant(bf16_bits([[1.0, 0.5, 1.0]])), output_dtype=trt.float32
+            ),
+            (2, 1),
+        ),
     )
     tensors = _execute(
         trt,
@@ -151,8 +158,11 @@ def test_zamba2_precision_boundaries():
     assert (bf16_geglu - expected_geglu).abs().max().item() > 1e-3
     torch.testing.assert_close(tensors["geglu"], expected_geglu, atol=1e-5, rtol=1e-5)
 
-    expected_lin = torch.tensor([[0.5], [256.5]], dtype=torch.float32, device="cuda")
+    # FP32 accumulation keeps the 0.5 of 256 + 0.5 - 256; the BF16 GEMM output rounds 256.5 to 256.
+    expected_lin = torch.tensor([[0.5], [256.0]], dtype=torch.float32, device="cuda")
     torch.testing.assert_close(tensors["linear"], expected_lin, atol=0, rtol=0)
+    expected_lin_fp32 = torch.tensor([[0.5], [256.5]], dtype=torch.float32, device="cuda")
+    torch.testing.assert_close(tensors["linear_fp32"], expected_lin_fp32, atol=0, rtol=0)
 
 
 @pytest.mark.gpu

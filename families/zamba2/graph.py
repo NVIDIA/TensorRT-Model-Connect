@@ -104,6 +104,19 @@ class _Network:
         *,
         output_dtype: trt.DataType | None = None,
     ) -> trt.ITensor:
+        """``tensor @ weight.T`` as a BF16 GEMM; TensorRT accumulates in FP32."""
+        lhs = self.cast(tensor, trt.bfloat16)
+        result = self.matmul(lhs, self.cast(weight_const, trt.bfloat16), transpose_b=True)
+        return self.cast(result, self.dtype if output_dtype is None else output_dtype)
+
+    def linear_const_fp32(
+        self,
+        tensor: trt.ITensor,
+        weight_const: trt.ITensor,
+        *,
+        output_dtype: trt.DataType | None = None,
+    ) -> trt.ITensor:
+        """``tensor @ weight.T`` with FP32 inputs and output rounding (the language-model head)."""
         lhs = self.cast(tensor, trt.float32)
         rhs = self.cast(weight_const, trt.float32)
         result = self.matmul(lhs, rhs, transpose_b=True)
@@ -841,7 +854,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
-    settings.builder_optimization_level = 1
+    settings.builder_optimization_level = 3
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     settings.clear_flag(trt.BuilderFlag.TF32)
     net = _Network(network)
@@ -988,7 +1001,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
         cfg.epsilon,
     )
     lm_head_const = embed_const if cfg.tie_word_embeddings else net.constant(weights["lm_head.weight"])
-    logits = net.linear_const(final_hidden, lm_head_const, output_dtype=trt.float32)
+    logits = net.linear_const_fp32(final_hidden, lm_head_const, output_dtype=trt.float32)
     logits.name = "logits"
     network.mark_output(logits)
 
