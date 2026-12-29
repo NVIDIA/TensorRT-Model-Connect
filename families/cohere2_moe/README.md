@@ -51,3 +51,37 @@ token.
 
 The independent full-prefix PyTorch reference follows the public
 [Transformers Cohere2 MoE implementation](https://github.com/huggingface/transformers/blob/v5.14.0/src/transformers/models/cohere2_moe/modeling_cohere2_moe.py).
+
+## FP8 quantization study (not shipped)
+
+FP8 was measured and is not offered: against the BF16 default it makes the decode step slower
+on B200 and B300 (0.74x and 0.57x) and raises the KL against the FP32 reference about 3x. The
+only gain is a smaller plan.
+
+Recipe: the packed gate/up and down projections of the routed experts of layers 1 to 48 (95% of
+the weights; the layer list of the publisher's
+[North-Mini-Code-1.0-fp8](https://huggingface.co/CohereLabs/North-Mini-Code-1.0-fp8) checkpoint,
+whose dynamic per-token activation scales TensorRT cannot run as a static FP8 GEMM), as
+`Quantize -> Dequantize(fp32) -> MatMul` with one FP8 weight scale `amax / 448` per expert
+(computed at build time) and one static input scale per layer and projection (`max(abs(input)) /
+448` over 512 Nemotron post-training and cnn_dailymail samples). Three down projections whose
+input scale was 29 to 38 times the median stayed BF16. Each selected expert was picked with one
+dynamic slice from a constant of FP8 grid values (a Gather over the FP8 stack was slower); the
+plan runs 93 FP8 GEMMs per decode step. The slice starts come from the router, so the FP8 step
+cannot be captured in a CUDA graph.
+
+TensorRT 11.5, default 2,048-row cache, 128 decode steps run like the native runtime (plain
+enqueue, present rows copied into the cache), medians of 9 interleaved rounds; quality
+teacher-forced on the 40 held-out texts of the precision table:
+
+| Item | BF16 (default) | FP8 experts |
+|---|---|---|
+| Decode step, B200 | 5.76 ms | 7.81 ms (0.74x) |
+| Decode step, B300 | 5.69 ms | 9.94 ms (0.57x) |
+| Plan | 56.8 to 57.8 GiB | 30.4 GiB |
+| KL mean / top-1 | 0.0023 / 98.0% | 0.0068 to 0.0069 / 96.4% to 96.7% |
+| Non-finite values | 0 | 0 |
+
+NVFP4 for the routed experts (block 16, weights only) was measured against the earlier FP32
+default and was slower than FP8 with 3.5 times its KL (0.022, top-1 94.1%); it is not offered
+either.
