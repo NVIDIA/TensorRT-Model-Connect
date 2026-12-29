@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "mean_psnr_min": 22.5,
+    "min_psnr_min": 21.5
+  }
+}
