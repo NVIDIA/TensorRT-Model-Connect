@@ -11,12 +11,14 @@ from tensorrt_model_connect.model_support import ModelMetadata
 
 from .support import describe
 
+_PRECISIONS = ("fp16", "fp32")
+
 
 def build(request, writer):
     if request.task != "context_question_answering":
         raise ValueError("rag supports context_question_answering")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("rag builds backend=trt with precision=fp32")
+    if request.backend != "trt" or request.precision not in _PRECISIONS:
+        raise NotImplementedError("rag builds backend=trt with precision fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("rag does not support dynamic_kv_cache")
     if (
@@ -26,7 +28,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("rag builds for one question and context on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("rag builds unquantized FP32")
+        raise NotImplementedError("rag builds are unquantized")
     if (
         request.video_num_frames is not None
         or request.mtp_seq_len is not None
@@ -69,6 +71,14 @@ def build(request, writer):
         if len(forced_eos) != 1:
             raise NotImplementedError("rag requires one forced EOS token")
         forced_eos = forced_eos[0]
+    if request.precision == "fp16":
+        # Exporting the FP16 modules needs CUDA kernels; the engine I/O stays FP32.
+        if not torch.cuda.is_available():
+            raise RuntimeError("rag FP16 builds need a CUDA device to export the modules")
+        dtype, device = torch.float16, torch.device("cuda")
+    else:
+        dtype, device = torch.float32, torch.device("cpu")
+    generator = generator.to(device=device, dtype=dtype)
     writer.set_header(family="rag", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="rag-") as temporary:
         root = Path(temporary)
@@ -76,7 +86,10 @@ def build(request, writer):
             "encoder.plan",
             graph.export_plan(
                 graph.EncoderGraph(generator),
-                (torch.zeros((1, 300), dtype=torch.int32), torch.ones((1, 300), dtype=torch.int32)),
+                (
+                    torch.zeros((1, 300), dtype=torch.int32, device=device),
+                    torch.ones((1, 300), dtype=torch.int32, device=device),
+                ),
                 ("input_ids", "attention_mask"),
                 "encoder_hidden",
                 root / "encoder",
@@ -88,9 +101,9 @@ def build(request, writer):
             graph.export_plan(
                 graph.DecoderGraph(generator),
                 (
-                    torch.zeros((1, 8), dtype=torch.int32),
-                    torch.zeros((1, 300, 1024)),
-                    torch.ones((1, 300), dtype=torch.int32),
+                    torch.zeros((1, 8), dtype=torch.int32, device=device),
+                    torch.zeros((1, 300, 1024), device=device),
+                    torch.ones((1, 300), dtype=torch.int32, device=device),
                 ),
                 ("decoder_ids", "encoder_hidden", "attention_mask"),
                 "logits",

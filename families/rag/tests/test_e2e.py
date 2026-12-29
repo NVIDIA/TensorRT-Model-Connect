@@ -12,10 +12,14 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/rag-sequence-nq-fp32.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Every manifest pins the same checkpoint; only the build precision differs.
+assert len({(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS}) == 1
+MANIFEST = MANIFESTS[0]
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     names = set()
     for option in ("--e2e-model", "--e2e-testcase"):
         for raw in config.getoption(option) or []:
@@ -28,7 +32,7 @@ def selected(config, case):
             if line.strip() and not line.lstrip().startswith("#")
         )
     return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+        names & {manifest["family"], manifest["name"], case["name"]}
     )
 
 
@@ -47,20 +51,27 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("rag") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def get(manifest):
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("rag") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -85,21 +96,21 @@ def reference(checkpoint):
     return model, tokenizer
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest, case = CASES[case_name]
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest)
     model, tokenizer = request.getfixturevalue("reference")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(directory),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
         },
     )
     source, destination = tmp_path / "input.json", tmp_path / "output.json"
