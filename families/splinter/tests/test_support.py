@@ -17,6 +17,7 @@ def test_headless_checkpoint_metadata_resolves_to_features():
     assert {(item.precision, item.quantization) for item in support.variants} == {
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     }
     assert (
         describe(ModelMetadata({"model_type": "bert", "architectures": ["BertModel"]}, {})) is None

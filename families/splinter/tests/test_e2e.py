@@ -35,7 +35,17 @@ _BOUNDS = {
     # fp16 tactics change from build to build; the worst request seen reaches 0.36 / 0.9972 /
     # 0.99967 / 0.025 (B300).
     "fp16": {"max_abs": 1.0, "min_cosine": 0.99, "mean_cosine": 0.999, "relative": 0.05},
+    # FP8 on the synthetic IDs reaches 4.9 / 0.70 / 0.87 / 0.50 (B200, B300); activation scales
+    # x0.3 or x0.1 give a mean cosine of 0.70 or less and a relative error of 0.78 or more.
+    "fp8": {"max_abs": 8.0, "min_cosine": 0.6, "mean_cosine": 0.8, "relative": 0.7},
 }
+# A question and passage in the checkpoint's cased WordPiece vocabulary, so the quantized
+# variants also see in-distribution text besides the synthetic IDs.
+_TEXT = (
+    "Which river flows through Paris?",
+    "The Seine is a 777-kilometre-long river in northern France. It flows through Paris "
+    "into the English Channel at Le Havre.",
+)
 
 
 def _variant(manifest):
@@ -67,6 +77,7 @@ def _selected(config, case_name):
 @pytest.mark.parametrize("case_name", sorted(CASES))
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select splinter with an explicit E2E selector")
@@ -114,12 +125,19 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             *arguments,
         ]
 
+    from transformers import BertTokenizer
+
+    requests = []
     for length in (1, 5, 13, 32, 64, 5):
         ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
         if length > 1:
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
             ids[2] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+        requests.append(ids)
+    requests.append(BertTokenizer.from_pretrained(model_dir, do_lower_case=False).encode(*_TEXT))
+    for ids in requests:
+        length = len(ids)
         record_evidence("inputs", {"token_ids": ids})
         completed = subprocess.run(
             invocation(["--token-ids", json.dumps(ids)]),

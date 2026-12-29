@@ -11,6 +11,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import FORMATS, quantize_splinter, reject_quantized_checkpoint
 
 
 def resolve(root, max_sequence_length=None):
@@ -61,12 +62,12 @@ def resolve(root, max_sequence_length=None):
 PRECISIONS = ("fp16", "fp32")
 
 
-def build_engine(weights, cfg, *, precision="fp32", verbose=False):
+def build_engine(weights, cfg, *, precision="fp32", quant_ctx=None, verbose=False):
     """Build the encoder plan.
 
     ``precision`` is the type of the projections, attention and GELU. The embedding sum and
     every layer norm take their statistics in fp32, and the output stays fp32 in both
-    precisions.
+    precisions. ``quant_ctx`` (``quantization.SplinterQuantContext``) adds FP8 projections.
     """
     if precision not in PRECISIONS:
         raise ValueError(f"splinter precision must be one of {PRECISIONS}, got {precision!r}")
@@ -86,6 +87,8 @@ def build_engine(weights, cfg, *, precision="fp32", verbose=False):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        quant_ctx.configure_build(trt, settings)
     ids = network.add_input("input_ids", trt.int32, (1, -1))
     positions = network.add_input("position_ids", trt.int32, (1, -1))
     profile = builder.create_optimization_profile()
@@ -107,8 +110,16 @@ def build_engine(weights, cfg, *, precision="fp32", verbose=False):
         )
 
     def linear(source, prefix):
+        matmul = None
+        if quant_ctx is not None and quant_ctx.should_quantize(prefix):
+            matmul = quant_ctx.matmul(prefix)
         return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype=work
+            network,
+            source,
+            weights[prefix + ".weight"],
+            weights[prefix + ".bias"],
+            dtype=work,
+            matmul=matmul,
         )
 
     def embed(source, prefix, rows):
@@ -184,8 +195,13 @@ def build(request, writer):
     precision = request.precision
     if precision not in PRECISIONS:
         raise NotImplementedError(f"splinter builds {' or '.join(PRECISIONS)}, got {precision!r}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("splinter builds unquantized")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"splinter quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
+    if quantization is not None and precision != "fp16":
+        raise NotImplementedError(f"splinter FP8 requires precision fp16, got {precision!r}")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -205,6 +221,8 @@ def build(request, writer):
             "splinter does not support image, video, or decoder build options"
         )
     cfg = resolve(request.model_dir, request.max_sequence_length)
+    if quantization is not None:
+        reject_quantized_checkpoint(request.model_dir)
     import torch
 
     tensors = torch.load(
@@ -216,7 +234,12 @@ def build(request, writer):
         name.removeprefix("splinter."): value.float().numpy() for name, value in tensors.items()
     }
     writer.set_header(family="splinter", task=request.task, backend=request.backend)
-    plan = build_engine(weights, cfg, precision=precision, verbose=request.verbose)
+    quant_ctx = None
+    if quantization is not None:
+        quant_ctx = quantize_splinter(cfg, weights, quantization, precision=precision)
+    plan = build_engine(
+        weights, cfg, precision=precision, quant_ctx=quant_ctx, verbose=request.verbose
+    )
     writer.add_bytes("model.plan", plan)
     writer.add_json(
         "runtime.json",
