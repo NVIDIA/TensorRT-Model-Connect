@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import copy
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -11,19 +13,44 @@ from typing import Any, Mapping
 import yaml
 
 CONFIG_ROOT = Path(__file__).resolve().parent.parent / "config"
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_CACHE: dict[str, tuple[bytes, Any]] = {}
+_YAML_CACHE_MAX = 512
 
 
 class ConfigError(ValueError):
     pass
 
 
+def load_yaml_cached(path: Path) -> Any:
+    """Parse YAML using libyaml when available, validated against exact file bytes.
+
+    Returns the cached parsed object directly; callers that mutate the result must copy it.
+    """
+    raw = path.read_bytes()
+    key = os.fspath(path)
+    cached = _YAML_CACHE.get(key)
+    if cached is not None and cached[0] == raw:
+        return cached[1]
+    value = yaml.load(raw.decode("utf-8"), Loader=_YAML_LOADER)
+    if len(_YAML_CACHE) >= _YAML_CACHE_MAX and key not in _YAML_CACHE:
+        _YAML_CACHE.clear()
+    _YAML_CACHE[key] = (raw, value)
+    return value
+
+
+def load_tasks(root: Path = CONFIG_ROOT) -> Mapping[str, Any]:
+    """Read-only view of ``config/tasks.yaml`` validated against exact file bytes."""
+    return load_yaml_cached(root / "tasks.yaml")
+
+
 def _load(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise ConfigError(f"missing configuration file: {path}")
-    value = yaml.safe_load(path.read_text())
+    value = load_yaml_cached(path)
     if not isinstance(value, dict):
         raise ConfigError(f"{path} must contain a mapping")
-    return value
+    return copy.deepcopy(value)
 
 
 def require(mapping: Mapping[str, Any], key: str, where: str) -> Any:

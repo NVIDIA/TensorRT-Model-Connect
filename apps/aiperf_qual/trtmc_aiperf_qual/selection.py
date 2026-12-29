@@ -31,9 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-import yaml
-
-from .config import CONFIG_ROOT, EXCLUSIONS, ConfigError, Environment, exclusions
+from .config import CONFIG_ROOT, EXCLUSIONS, ConfigError, Environment, exclusions, load_tasks
 
 KEYS = {"include", "exclude", "max_checkpoint_gib"}
 TASKS_SOURCE = "config/tasks.yaml"
@@ -56,10 +54,13 @@ def catalog(repository: Path, root: Path = CONFIG_ROOT) -> list[Profile]:
     """Ready catalog profiles (the qualification scope) with their Task, checkpoint, and why no machine runs one."""
     from .models import catalog_profiles
 
-    tasks = yaml.safe_load((root / "tasks.yaml").read_text())["tasks"]
+    tasks_doc = load_tasks(root)
+    tasks = tasks_doc["tasks"]
     rules = exclusions(root)
+    raw_entries = catalog_profiles(repository)
+    entries_by_name = {entry.name: entry for entry in raw_entries}
     profiles = []
-    for entry in catalog_profiles(repository):
+    for entry in raw_entries:
         model = entry.model  # what ManifestCatalog.resolve returns, without reading every manifest again
         reason, source = None, None
         rule = next((rule for rule in rules if fnmatch.fnmatchcase(entry.name, rule["profile"])), None)
@@ -67,14 +68,25 @@ def catalog(repository: Path, root: Path = CONFIG_ROOT) -> list[Profile]:
             reason, source = f"no Task defaults for {model.task!r}", TASKS_SOURCE
         elif rule:
             reason, source = rule["reason"], EXCLUSIONS_SOURCE
-        elif entry.operation == "generate_image" and (missing := _unstated_image_controls(entry, repository, root)):
+        elif entry.operation == "generate_image" and (
+            missing := _unstated_image_controls(
+                entry, repository, root, entries=entries_by_name, tasks=tasks_doc
+            )
+        ):
             reason, source = (f"its catalog request leaves {', '.join(missing)} to the pipeline's default; its "
                               "configuration's request states none of them"), MODELS_SOURCE
         profiles.append(Profile(entry.name, model.task, model.hf_id, model.hf_revision or None, reason, source))
     return profiles
 
 
-def _unstated_image_controls(entry: Any, repository: Path, root: Path) -> list[str]:
+def _unstated_image_controls(
+    entry: Any,
+    repository: Path,
+    root: Path,
+    *,
+    entries: Mapping[str, Any] | None = None,
+    tasks: Mapping[str, Any] | None = None,
+) -> list[str]:
     """The image controls the profile's catalog request, with its ``config/models`` ``request``, leaves unstated.
 
     A profile whose configuration or catalog request cannot resolve is kept: its run reports what it finds (its
@@ -82,11 +94,20 @@ def _unstated_image_controls(entry: Any, repository: Path, root: Path) -> list[s
     from trtmc_benchmark.catalog import resolve_case
     from trtmc_benchmark.types import BenchmarkError
 
-    from .models import resolve_model
+    from . import models
     from .suites import unstated_defaults
 
     try:
-        model = resolve_model(entry.name, Environment({"repo": str(repository)}), root)
+        if (
+            entries is not None
+            and tasks is not None
+            and models.resolve_model is models._DEFAULT_RESOLVE_MODEL
+        ):
+            model = models._resolve_model_from_entries(
+                entry.name, Environment({"repo": str(repository)}), root, entries, tasks
+            )
+        else:
+            model = models.resolve_model(entry.name, Environment({"repo": str(repository)}), root)
         stated = model.get("catalog_request", {})
         request = {**dict(resolve_case(entry.model, Path(f"{entry.name}.bundle")).request), **stated}
     except (BenchmarkError, ConfigError):

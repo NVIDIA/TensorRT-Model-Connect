@@ -195,8 +195,8 @@ def prepare_inputs(inputs: Path, destination: Path, base: dict[str, Any], *,
 
 def profile(environment: Environment, name: str, bundle: Path, inputs: Path, out: Path, *,
             requests: int = 5, warmup: int = 1, group: str = "images") -> dict[str, Any]:
-    from trtmc_benchmark.catalog import ManifestCatalog, resolve_case
-    from .models import resolve_model
+    from trtmc_benchmark.catalog import resolve_case
+    from .models import manifest_entries, resolve_model
 
     if requests < 1 or warmup < 0:
         raise ConfigError("request count must be positive and warmup nonnegative")
@@ -210,7 +210,7 @@ def profile(environment: Environment, name: str, bundle: Path, inputs: Path, out
                 if v["profile"] == name and v["status"] == "ready" and not v["partial"]]
     if len(variants) != 1:
         raise ConfigError("select an existing full single-process profile for this workload")
-    entry, = [e for e in ManifestCatalog(repo / "families").entries() if e.name == name]
+    entry, = [e for e in manifest_entries(repo) if e.name == name]
     out.mkdir(parents=True, exist_ok=False)
     prepared = out / "inputs.jsonl"
     base = {key: value for key, value in {**dict(resolve_case(entry.model, bundle).request),

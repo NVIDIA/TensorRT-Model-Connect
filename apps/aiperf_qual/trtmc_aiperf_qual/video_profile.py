@@ -65,7 +65,8 @@ def check_controls(payload: dict, record: dict, workloads: list[dict]):
 
 def profile(environment: Environment, name: str, bundle: Path, inputs: Path, out: Path, *,
             requests: int = 2, warmup: int = 1) -> dict:
-    from trtmc_benchmark.catalog import ManifestCatalog, resolve_case
+    from trtmc_benchmark.catalog import resolve_case
+    from .models import manifest_entries
 
     if requests < 1 or warmup < 0:
         raise ConfigError("request count must be positive and warmup nonnegative")
@@ -74,7 +75,7 @@ def profile(environment: Environment, name: str, bundle: Path, inputs: Path, out
                 if v["profile"] == name and v["status"] == "ready" and not v["partial"]]
     if len(variants) != 1:
         raise ConfigError("select an existing full single-process text-to-video profile")
-    entry, = [e for e in ManifestCatalog(repo / "families").entries() if e.name == name]
+    entry, = [e for e in manifest_entries(repo) if e.name == name]
     manifest = json.loads(entry.model.manifest_path.read_text())
     out.mkdir(parents=True, exist_ok=False)
     prepared = out / "inputs.jsonl"
