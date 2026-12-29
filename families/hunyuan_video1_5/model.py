@@ -258,7 +258,7 @@ def build(request, writer) -> None:
         request.mtp_seq_len is not None
         or request.graph_transform is not None
         or request.fp32_layers
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
     ):
         raise ValueError("unsupported HunyuanVideo 1.5 build option")
     if request.dynamic_kv_cache:
@@ -347,6 +347,7 @@ def build(request, writer) -> None:
             text_tokens=text_tokens,
             glyph_tokens=_GLYPH_TOKENS,
             verbose=request.verbose,
+            quantization=None if request.quantization in (None, "none") else request.quantization,
         )
 
     with writer.open_section("vae.plan") as section:
