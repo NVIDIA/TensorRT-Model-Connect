@@ -5,11 +5,14 @@
 
 import json
 import os
+import struct
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 from tensorrt_model_connect import BuildRequest, build
+from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
@@ -145,9 +148,11 @@ def bundles(checkpoint, tmp_path_factory):
     return bundle
 
 
-def _cases(precision):
+def _cases(precision, quantization=None):
     return sorted(
-        name for name, manifest in CASE_MANIFESTS.items() if manifest["precision"] == precision
+        name
+        for name, manifest in CASE_MANIFESTS.items()
+        if manifest["precision"] == precision and manifest.get("quantization") == quantization
     )
 
 
@@ -166,6 +171,15 @@ def test_slanext_wired_e2e(case_name, tmp_path, request):
 @covers_variant(precision="fp16")
 @pytest.mark.parametrize("case_name", _cases("fp16"))
 def test_slanext_wired_fp16_e2e(case_name, tmp_path, request):
+    _check_case(case_name, tmp_path, request)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@pytest.mark.e2e
+@covers_variant(precision="fp16", quantization="fp8")
+@pytest.mark.parametrize("case_name", _cases("fp16", "fp8"))
+def test_slanext_wired_fp8_e2e(case_name, tmp_path, request):
     _check_case(case_name, tmp_path, request)
 
 
@@ -248,3 +262,54 @@ def _check_case(case_name, tmp_path, request):
     assert actual_ids == reference_ids
     assert row_count == case["table_rows"]
     assert cell_count == case["table_cells"]
+    if "max_feature_relative_error" in case:
+        # Greedy structure tokens of these clean tables survive even badly scaled FP8
+        # activations, so quantized builds also bound the encoder features.
+        relative = _feature_error(native_bundle, image)
+        record_evidence("encoder_features", {"relative": relative})
+        assert relative <= case["max_feature_relative_error"]
+
+
+def _bundle_section(path, name):
+    with path.open("rb") as handle:
+        assert handle.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+        (size,) = struct.unpack("<Q", handle.read(8))
+        entry = json.loads(handle.read(size).decode())["sections"][name]
+        handle.seek(len(BUNDLE_MAGIC) + 8 + size + entry["offset"])
+        return handle.read(entry["length"])
+
+
+def _feature_error(bundle_path, image):
+    """Relative L2 error of the engine's image features against the FP32 Transformers backbone."""
+    import tensorrt as trt
+    import torch
+
+    # Written by tests/reference.py:encoder_reference with Transformers 5.16.1, which the
+    # test environment does not have: the resized RGB bytes of the processor and the FP32
+    # backbone output for them.
+    with np.load(ROOT / "references/encoder_features.npz", allow_pickle=False) as saved:
+        assert str(saved["transformers_version"]) == "5.16.1"
+        resized = saved[f"{image.stem}_pixels"]
+        expected = saved[f"{image.stem}_features"].astype(np.float32)
+    mean = np.asarray([0.485, 0.456, 0.406], np.float32)[:, None, None] * np.float32(255)
+    std = np.asarray([0.229, 0.224, 0.225], np.float32)[:, None, None] * np.float32(255)
+    pixels = np.zeros((1, 3, 512, 512), np.float32)
+    pixels[0, :, : resized.shape[1], : resized.shape[2]] = (resized - mean) / std
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(
+        _bundle_section(bundle_path, "encoder.plan")
+    )
+    context = engine.create_execution_context()
+    inputs = torch.from_numpy(pixels).cuda().contiguous()
+    outputs = {
+        name: torch.empty(tuple(engine.get_tensor_shape(name)), device="cuda")
+        for name in ("image_features", "attention_features")
+    }
+    context.set_tensor_address("pixel_values", inputs.data_ptr())
+    for name, tensor in outputs.items():
+        context.set_tensor_address(name, tensor.data_ptr())
+    stream = torch.cuda.current_stream()
+    assert context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+    actual = outputs["image_features"].cpu().numpy()
+    assert np.isfinite(actual).all()
+    return float(np.linalg.norm(actual - expected) / np.linalg.norm(expected))

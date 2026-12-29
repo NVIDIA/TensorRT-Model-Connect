@@ -1,0 +1,28 @@
+{
+  "slanext-h768-l12-i3072-s512-w14": {
+    "backbone.vision_tower.layers.0.mlp.lin1": 0.01967315375804901,
+    "backbone.vision_tower.layers.0.mlp.lin2": 0.03486308455467224,
+    "backbone.vision_tower.layers.1.mlp.lin1": 0.011149578860827855,
+    "backbone.vision_tower.layers.1.mlp.lin2": 0.01729328078883035,
+    "backbone.vision_tower.layers.2.mlp.lin1": 0.011122390627861023,
+    "backbone.vision_tower.layers.2.mlp.lin2": 0.013886420854500361,
+    "backbone.vision_tower.layers.3.mlp.lin1": 0.009220485176358904,
+    "backbone.vision_tower.layers.3.mlp.lin2": 0.017935224941798618,
+    "backbone.vision_tower.layers.4.mlp.lin1": 0.01119090084518705,
+    "backbone.vision_tower.layers.4.mlp.lin2": 0.016362011432647705,
+    "backbone.vision_tower.layers.5.mlp.lin1": 0.011524145092282976,
+    "backbone.vision_tower.layers.5.mlp.lin2": 0.016088883791651045,
+    "backbone.vision_tower.layers.6.mlp.lin1": 0.010884626635483332,
+    "backbone.vision_tower.layers.6.mlp.lin2": 0.01796897394316537,
+    "backbone.vision_tower.layers.7.mlp.lin1": 0.011112675070762634,
+    "backbone.vision_tower.layers.7.mlp.lin2": 0.017493754625320435,
+    "backbone.vision_tower.layers.8.mlp.lin1": 0.013128374304090227,
+    "backbone.vision_tower.layers.8.mlp.lin2": 0.02068162603037698,
+    "backbone.vision_tower.layers.9.mlp.lin1": 0.01469284508909498,
+    "backbone.vision_tower.layers.9.mlp.lin2": 0.02542949148586818,
+    "backbone.vision_tower.layers.10.mlp.lin1": 0.013967520424297877,
+    "backbone.vision_tower.layers.10.mlp.lin2": 0.029786527156829834,
+    "backbone.vision_tower.layers.11.mlp.lin1": 0.012639105319976807,
+    "backbone.vision_tower.layers.11.mlp.lin2": 0.027104107396943227
+  }
+}
