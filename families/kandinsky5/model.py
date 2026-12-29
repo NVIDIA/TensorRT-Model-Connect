@@ -22,8 +22,10 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise NotImplementedError("kandinsky5 builds one image on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("kandinsky5 builds unquantized engines")
+    if request.quantization not in (None, "none", "fp8") or request.fp32_layers:
+        raise NotImplementedError("kandinsky5 supports quantization fp8 or none, no fp32_layers")
+    if request.quantization == "fp8" and precision != "bf16":
+        raise NotImplementedError("kandinsky5 builds FP8 on top of the bf16 build")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("kandinsky5 accepts image generation requests")
     if request.max_sequence_length not in (None, 512):
@@ -72,6 +74,10 @@ def build(request, writer):
         raise NotImplementedError(
             "kandinsky5 requires the published deterministic static-shift flow Euler scheduler"
         )
+    from .quantization import denoiser_fp8
+
+    # Read before the BF16 build casts the transformer; empty when unquantized.
+    fp8 = denoiser_fp8(request.quantization, pipeline.transformer)
     prefix, suffix = pipeline.prompt_template.split("{}")
     writer.set_header(family="kandinsky5", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="kandinsky5-") as temporary:
@@ -120,6 +126,7 @@ def build(request, writer):
                 root / "denoiser",
                 mode="denoiser",
                 precision=precision,
+                fp8=fp8,
                 verbose=bool(request.verbose),
             ),
         )
