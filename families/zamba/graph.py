@@ -517,7 +517,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
-    settings.builder_optimization_level = 1
+    settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     profile = builder.create_optimization_profile()
