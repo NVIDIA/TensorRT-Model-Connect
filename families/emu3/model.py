@@ -9,6 +9,7 @@ import numpy as np
 from safetensors.numpy import load_file
 import tensorrt as trt
 from .graph import Graph
+from .quantization import QUANTIZATIONS, text_quantization
 from .vision import vision
 
 
@@ -44,22 +45,15 @@ def text(g, c, capacity=4480, debug=False):
         )
 
     for i in range(c["num_hidden_layers"]):
-        b = f"{p}.layers.{i}"
+        b, key = f"{p}.layers.{i}", f"layer.{i}."
         y = g.rms(x, b + ".input_layernorm", c["rms_norm_eps"])
         q = rotate(g.linear(y, b + ".self_attn.q_proj", False), heads)
         k = rotate(g.linear(y, b + ".self_attn.k_proj", False), kv)
         v = g.linear(y, b + ".self_attn.v_proj", False)
-        x = g.add(
-            x,
-            g.linear(
-                g.attention(q, k, v, heads, kv, dim, None if fused else causal, causal=fused),
-                b + ".self_attn.o_proj",
-                False,
-            ),
-        )
-        x = g.add(
-            x, g.mlp(g.rms(x, b + ".post_attention_layernorm", c["rms_norm_eps"]), b + ".mlp")
-        )
+        y = g.attention(q, k, v, heads, kv, dim, None if fused else causal, causal=fused)
+        x = g.add(x, g.linear(y, b + ".self_attn.o_proj", False))
+        y = g.rms(x, b + ".post_attention_layernorm", c["rms_norm_eps"])
+        x = g.add(x, g.mlp(y, b + ".mlp", key))
         if debug:
             g.output(x, f"text_layer_{i}")
     x = g.rms(x, p + ".norm", c["rms_norm_eps"])
@@ -69,7 +63,15 @@ def text(g, c, capacity=4480, debug=False):
 
 
 def compile_engine(
-    weights, config, mode, capacity=4480, size=512, debug=False, verbose=False, precision="fp32"
+    weights,
+    config,
+    mode,
+    capacity=4480,
+    size=512,
+    debug=False,
+    verbose=False,
+    precision="fp32",
+    quant=None,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -78,10 +80,14 @@ def compile_engine(
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     # The VQ encoder stays FP32 in every precision: its nearest-code search must match exactly.
-    g = Graph(network, weights, precision if mode == "text" else "fp32")
+    # The graph keeps the constant buffers alive until the plan is serialized.
     if mode == "vision":
+        g = Graph(network, weights)
         vision(g, config["vq_config"], size, debug)
     elif mode == "text":
+        g = Graph(network, weights, precision, quant)
+        if quant is not None:
+            quant.configure(options)
         text(g, config["text_config"], capacity, debug)
     else:
         raise ValueError("emu3 unknown engine")
@@ -144,8 +150,11 @@ def build(request, writer):
         raise ValueError("emu3 requires 512x512 RGB images")
     if request.max_sequence_length not in (None, 4480):
         raise ValueError("emu3 requires a 4480-token profile")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("emu3 does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, *QUANTIZATIONS):
+        raise ValueError(f"emu3 quantization must be none or fp8, not {quantization!r}")
+    if quantization is not None and request.precision != "bf16":
+        raise ValueError("emu3 quantization requires --precision bf16")
     from transformers import Emu3Config, Emu3Processor
 
     root = Path(request.model_dir)
@@ -208,10 +217,18 @@ def build(request, writer):
     if vocab["<|extra_200|>"] != 151846:
         raise ValueError("emu3 unsupported image end-of-line token")
     weights = load_weights(root)
+    quant = None
+    if quantization is not None:
+        quant = text_quantization(c, weights["model.text_model.norm.weight"], quantization)
     writer.set_header(family="emu3", task=request.task, backend=request.backend)
     for mode in ("vision", "text"):
         plan = compile_engine(
-            weights, c, mode, verbose=request.verbose, precision=request.precision
+            weights,
+            c,
+            mode,
+            verbose=request.verbose,
+            precision=request.precision,
+            quant=quant if mode == "text" else None,
         )
         writer.add_bytes(mode + ".plan", plan)
         del plan

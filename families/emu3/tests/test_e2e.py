@@ -5,7 +5,7 @@
 Oracles: every case requires the bundle's VQ image codes to equal the FP32
 Transformers model's (the VQ encoder is FP32 in every precision). A case without
 ``logit_margin`` (FP32 bundle) must also generate exactly the FP32 Transformers
-model's greedy tokens and text. A case with ``logit_margin`` (bf16 bundles, whose
+model's greedy tokens and text. A case with ``logit_margin`` (bf16 and FP8 bundles, whose
 rounding can flip a near tie) passes when every native token is within that
 margin of the FP32 model's largest logit given the same image and the bundle's own
 earlier tokens, and the text engine's teacher-forced KL divergence from the FP32
@@ -415,7 +415,7 @@ def _check_case(case_name, tmp_path):
 
 
 def _near_greedy(tmp_path, processor, actual, requests, gaps, kl, case):
-    """A bf16 bundle: every native token near the FP32 greedy choice and teacher-forced
+    """A bf16 or FP8 bundle: every native token near the FP32 greedy choice and teacher-forced
     logits close to the FP32 model."""
     eos = processor.tokenizer.eos_token_id
     largest = max(max(values) for values in gaps)
@@ -470,4 +470,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 @pytest.mark.gpu
 @covers_variant(precision="bf16")
 def test_official_checkpoint_bf16_e2e(case_name, tmp_path):
+    _check_case(case_name, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16", quantization="fp8")
+def test_official_checkpoint_fp8_e2e(case_name, tmp_path):
     _check_case(case_name, tmp_path)
