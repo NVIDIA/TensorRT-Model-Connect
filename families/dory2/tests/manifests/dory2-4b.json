@@ -1,0 +1,53 @@
+{
+  "name": "dory2-4b",
+  "hf_id": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+  "hf_revision": "9707c00c3ead134b9aa301a8ee568b03607e25a3",
+  "bundle": "dory2-4b-bf16.bundle",
+  "family": "dory2",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "dory2-4b-months-l4",
+      "premerge": true,
+      "prompt_file": "months.txt",
+      "max_new_tokens": 8,
+      "num_loops": 4,
+      "expected": "March, April, May, June,"
+    },
+    {
+      "name": "dory2-4b-counting-l4",
+      "premerge": true,
+      "prompt_file": "counting.txt",
+      "max_new_tokens": 8,
+      "num_loops": 4,
+      "expected": "4, 5, 6"
+    },
+    {
+      "name": "dory2-4b-months-l2",
+      "premerge": true,
+      "prompt_file": "months.txt",
+      "max_new_tokens": 8,
+      "num_loops": 2,
+      "expected": "March, April, May, June,"
+    },
+    {
+      "name": "dory2-4b-puzzle-l4",
+      "premerge": true,
+      "prompt_file": "puzzle.txt",
+      "max_new_tokens": 16,
+      "num_loops": 4,
+      "expected": "The total cost of the bat and the ball is $1.10."
+    },
+    {
+      "name": "dory2-4b-puzzle-l1",
+      "premerge": true,
+      "prompt_file": "puzzle.txt",
+      "max_new_tokens": 16,
+      "num_loops": 1,
+      "expected": "Let the cost of the ball be x dollars. Then the cost of the bat"
+    }
+  ]
+}

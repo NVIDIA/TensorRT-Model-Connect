@@ -1,0 +1,21 @@
+Dory2.0 looped hybrid architecture (Gated DeltaProduct, loop conditioning, seam,
+and state update) follows the reference implementation in NVIDIA NeMo Automodel
+and vLLM:
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright contributors to the vLLM project.
+Licensed under Apache License 2.0.
+
+Tekken pre-tokenizer pattern and byte-level BPE settings (runtime/tokenizer.cpp):
+Byte-level BPE merge procedure of Hugging Face Tokenizers, reimplemented in C++:
+Copyright the HuggingFace Inc. team.
+Licensed under Apache License 2.0.
+
+Unicode character data 16.0.0 (UnicodeData.txt, PropList.txt), packaged as
+runtime/unicode_data.h, are covered by the Unicode License v3 in
+UNICODE_LICENSE.txt.
+
+The validated checkpoint is not contained in this directory:
+https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16
+Revision 9707c00c3ead134b9aa301a8ee568b03607e25a3
+Bundles built from it contain its weights and tokenizer.json and remain subject
+to its license terms.
