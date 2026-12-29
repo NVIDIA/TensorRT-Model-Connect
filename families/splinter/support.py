@@ -14,6 +14,10 @@ def describe(metadata):
             ("text_to_token_features",),
             "text_to_token_features",
             "fp16",
-            variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+            variants=(
+                Variant(precision="fp16"),
+                Variant(precision="fp32"),
+                Variant(precision="fp16", quantization="fp8"),
+            ),
         )
     return None
