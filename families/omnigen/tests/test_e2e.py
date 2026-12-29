@@ -19,8 +19,22 @@ from tools.variant_coverage import covers_variant
 
 FAMILY = "omnigen"
 TEST_ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((TEST_ROOT / "manifests/omnigen-v1-edit.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    path.stem: json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((TEST_ROOT / "manifests").glob("*.json"))
+}
+CASES = {case["name"]: case for manifest in MANIFESTS.values() for case in manifest["testcases"]}
+CASE_MANIFESTS = {case["name"]: manifest for manifest in MANIFESTS.values() for case in manifest["testcases"]}
+assert len(CASES) == sum(len(manifest["testcases"]) for manifest in MANIFESTS.values())
+# One pinned 512×512 replay on NVIDIA Blackwell per case; the unchanged-source control is 16.10 dB.
+CALIBRATION = {
+    "omnigen-v1-edit-apple": "One pinned replay: 33.95 dB native and 16.10 dB unchanged-source control",
+    "omnigen-v1-edit-fp8-apple": (
+        "One pinned FP8 replay: 33.43 dB native, 24.43 dB with every activation scale x0.3 "
+        "and 16.10 dB unchanged-source control"
+    ),
+}
+assert set(CALIBRATION) == set(CASES)
 
 
 def _terms(config, name):
@@ -36,8 +50,12 @@ def _require_selection(case_name, request):
     cases = _terms(request.config, "--e2e-testcase")
     if not models and not cases:
         pytest.skip("direct E2E requires an explicit selector")
-    broad_selection = not models or bool(models & {FAMILY, MANIFEST["name"]})
-    model_cases = set(CASES) if broad_selection else models & CASES.keys()
+    if not models or FAMILY in models:
+        model_cases = set(CASES)
+    else:
+        model_cases = {
+            name for name, manifest in CASE_MANIFESTS.items() if models & {manifest["name"], name}
+        }
     if models and not model_cases:
         pytest.skip("not selected")
     if cases:
@@ -63,11 +81,11 @@ def _required_path(value: str | None, label: str) -> Path:
     return path
 
 
-def _model_dir():
+def _model_dir(manifest):
     from huggingface_hub import snapshot_download
 
     return Path(snapshot_download(
-        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True,
+        repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True,
     ))
 
 
@@ -116,7 +134,7 @@ def _posterior_noise(seed, shape):
     return noise[:count].astype(np.float32).reshape(shape)
 
 
-def _reference(model, image, case, output, noise):
+def _reference(model, image, case, output, noise, manifest):
     from unittest.mock import patch
 
     import torch
@@ -143,7 +161,7 @@ def _reference(model, image, case, output, noise):
     ):
         result = pipe(
             prompt=case["prompt"], input_images=[opened.convert("RGB")],
-            height=MANIFEST["image_height"], width=MANIFEST["image_width"],
+            height=manifest["image_height"], width=manifest["image_width"],
             latents=torch.from_numpy(noise).to("cuda"), num_inference_steps=case["num_inference_steps"],
             guidance_scale=case["guidance_scale"], img_guidance_scale=case["image_guidance_scale"],
         ).images[0]
@@ -180,21 +198,23 @@ def test_e2e(case_name, request, tmp_path):
     import torch
 
     case = CASES[case_name]
+    manifest = CASE_MANIFESTS[case_name]
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
-    model = _model_dir()
+    model = _model_dir(manifest)
     build_dir = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
     native_tokenizer_test = build_dir / "families" / FAMILY / "test_omnigen_conditioning"
     subprocess.run([str(native_tokenizer_test), str(model / "tokenizer/tokenizer.json")],
                    check=True, timeout=60)
-    h, w = MANIFEST["image_height"], MANIFEST["image_width"]
+    h, w = manifest["image_height"], manifest["image_width"]
     source = tmp_path / "model-input.png"
     _make_input(source, h, w)
     assert _pixels(source).shape == (h, w, 3)
 
-    bundle = tmp_path / MANIFEST["bundle"]
-    build(BuildRequest(model_dir=model, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
-                       precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"], image_height=h, image_width=w))
+    bundle = tmp_path / manifest["bundle"]
+    build(BuildRequest(model_dir=model, output_path=bundle, family=FAMILY, task=manifest["task"],
+                       precision=manifest["precision"], tensor_parallel_size=manifest["tensor_parallel_size"],
+                       image_height=h, image_width=w, quantization=manifest.get("quantization")))
     _check_request_preflight(binary, runtime, bundle, source, tmp_path)
     generator = torch.Generator("cpu").manual_seed(case["seed"])
     noise = torch.randn((1, 4, h // 8, w // 8), generator=generator, dtype=torch.float32).numpy()
@@ -218,16 +238,14 @@ def test_e2e(case_name, request, tmp_path):
     ], check=True, timeout=1800)
     record_evidence("native", {"image": native})
     reference = tmp_path / "reference.png"
-    _reference(model, source, case, reference, noise)
+    _reference(model, source, case, reference, noise, manifest)
     native_rgb, reference_rgb = _pixels(native), _pixels(reference)
     assert native_rgb.shape == reference_rgb.shape == (h, w, 3)
     native_psnr = _psnr(native_rgb, reference_rgb)
     no_edit_psnr = _psnr(_pixels(source), reference_rgb)
     path = TEST_ROOT / "thresholds" / f"{case_name}.json"
     thresholds = json.loads(path.read_text(encoding="utf-8"))["threshold_overrides"]
-    # One pinned 512×512 replay on NVIDIA Blackwell: 33.95 dB native,
-    # 16.10 dB when bypassing the edit and returning the source.
-    calibration = "One pinned replay: 33.95 dB native and 16.10 dB unchanged-source control"
+    calibration = CALIBRATION[case_name]
     checks = [
         ("psnr_db", "Native vs Diffusers PSNR (dB)", native_psnr, thresholds["min_psnr_db"]),
         ("no_edit_margin_db", "PSNR gain over returning the unchanged input (dB)",

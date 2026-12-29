@@ -30,6 +30,8 @@ def test_valid_profile(height, width):
     {"max_batch_size": 2},
     {"max_sequence_length": 130},
     {"fp32_layers": ["layers.0"]},
+    {"quantization": "nvfp4"},
+    {"quantization": "int8"},
 ])
 def test_unimplemented_profiles_reject(overrides):
     from families.omnigen.model import build
