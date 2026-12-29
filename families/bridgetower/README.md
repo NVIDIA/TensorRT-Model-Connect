@@ -54,6 +54,38 @@ the same top caption for every image; image, text and cross-modal embedding cosi
 0.9991; image-to-text ITC retrieval over the 100 captions 88% top-1, as in fp32, with the same
 pick for every image. No non-finite output.
 
+## FP8 quantization
+
+`--quantization fp8` (with the fp16 default precision) quantizes every attention and MLP
+projection of the three stacks: the fused q/k/v `in_proj`, `out_proj`, `c_fc` and `c_proj` of
+the 24 image-tower layers, query/key/value, the attention output, intermediate and output
+dense layers of the 24 text-tower layers, and the same projections (self- and
+cross-attention) of the 6 + 6 cross-modal layers, 360 in all. Weights are quantized per tensor
+at build time (amax / 448, with a floor of 2^-24); activations use static per-tensor scales
+from `fp8_activation_scales.json` (max calibration on 128 COCO validation images, each with
+its caption, another image's caption, for every fourth image a long query and for every
+eighth image a 512-token query; `calibrate_fp8_scales.py`). No projection is an outlier (all scales are within 20x of the
+median of their kind). The patch convolution, embeddings, layer norms, attention matmuls,
+GELU, the bridge and link projections, the poolers and the ITC / ITM heads stay as in fp16.
+
+Batch 1, TensorRT 11.5, against the fp16 default on the same GPU type:
+
+| GPU | fp16 ms | FP8 ms | FP8 vs fp16 | 512-token query fp16 / FP8 ms | bundle MiB fp16 / FP8 |
+|---|---|---|---|---|---|
+| B200 | 2.84 | 2.57 | 1.11x | 4.58 / 3.69 | 1778 / 1008 |
+| B300 | 2.57 | 2.66 | 0.97x | 3.74 / 3.48 | 1778 / 1010 |
+
+On the 100 held-out images (as in [Precision](#precision)) against Transformers fp32: the
+same top caption for every image; ITM logit error mean 0.10, largest 1.6 (fp16: 0.004 and
+0.07); embedding cosine mean 0.993 to 0.995, lowest 0.985; ITC image-to-text top-1 87%
+(fp32: 88%), with the same pick for 99% of the images. No non-finite output. The plans run
+e4m3 CUTLASS GEMMs for the quantized projections.
+
+The premerge FP8 E2E case allows a text-embedding cosine of 0.95: its 512-token query (the
+caption followed by one repeated word) gives 0.967 on B200 and B300. The same loss shows in
+PyTorch with FP8 rounding of the text-tower projections only, spread over all projection
+kinds; a 512-token query of real captions keeps 0.993.
+
 ## Assets and Licenses
 
 See `ASSET_LICENSES.md` for test-asset provenance and `NOTICE` for third-party code attribution.
