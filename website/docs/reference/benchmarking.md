@@ -192,6 +192,13 @@ in typed request fields, never in Config. A quantile or channel axis is not a
 request batch. Joint forecasts retain both point and quantile outputs from one
 family evaluation.
 
+For rebuilt RWKV bundles, the worker passes an explicit `max_new_tokens=0`
+through to `text_continuation`. This returns zero tokens. Older RWKV workers
+used a 128-token budget for that request. Omit the field to keep that budget.
+The dataset tool accepts zero for both `--max-new-tokens` and `--top-k`.
+At zero token budget the phase timings and `tokens_per_sec` are zero.
+`wall_ms` still measures the task call, including input handling.
+
 Audio SDK inputs retain WAV sample rate and interleaved channels. Duration uses
 frames divided by sample rate; `num_samples`/`output_samples` remain scalar PCM
 counts, with explicit `channels` and `output_frames`. Transcription retains text,

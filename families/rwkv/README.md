@@ -37,7 +37,14 @@ The [C](tests/sdk_consumer.c) and [C++](tests/sdk_consumer.cpp) tests show
 how to request a continuation and read its owned result after model release.
 The result includes host timings in milliseconds for request setup (including
 tokenization and state reset), prefill and decode. An empty continuation at
-zero budget reports zero timings.
+zero budget reports zero phase timings.
+
+The benchmark worker used to treat an explicit `max_new_tokens=0` as a
+128-token budget. With a rebuilt bundle, it returns zero tokens. Omit the
+limit to keep the worker's 128-token default. The dataset runner has its own
+default of 12000. It now accepts `--max-new-tokens 0` and `--top-k 0`.
+With the other sampling defaults, `top_k=0` still selects greedy decoding.
+Negative limits and negative `top_k` values fail.
 
 ## Quantization
 

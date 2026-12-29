@@ -303,17 +303,33 @@ def _check_dataset_report(bundle, runtime_root, prompt, case, native, tmp_path):
     for flag, value, field in (
         ("--stop-check-interval", "0", "stop_check_interval"),
         ("--max-new-tokens", "-1", "max_new_tokens"),
+        ("--top-k", "-1", "top_k"),
     ):
         result = run(flag, value)
         assert result.returncode == 1 and field in result.stderr, result.stderr
         assert report.read_bytes() == previous, flag
 
-    result = run("--max-new-tokens", str(case["max_new_tokens"]))
-    assert result.returncode == 0, result.stderr
-    row = json.loads(report.read_text(encoding="utf-8"))
-    assert row["sample_id"] == "one"
-    assert row["generated_token_ids"] == native["token_ids"]
-    assert row["text"] == native["text"]
+    def read_row(limit, *options):
+        result = run("--max-new-tokens", str(limit), *options)
+        assert result.returncode == 0, result.stderr
+        row = json.loads(report.read_text(encoding="utf-8"))
+        assert row["sample_id"] == "one"
+        assert row["task"] == row["bundle_task"] == "text_continuation"
+        assert row["submitted_config"]["max_new_tokens"] == limit
+        assert row["generated_tokens"] == len(row["generated_token_ids"])
+        assert math.isfinite(row["wall_ms"]) and row["wall_ms"] >= 0
+        return row
+
+    empty = read_row(0)
+    assert empty["generated_token_ids"] == [] and empty["text"] == ""
+    assert empty["setup_ms"] == empty["prefill_ms"] == empty["decode_ms"] == 0
+    assert empty["tokens_per_sec"] == 0
+
+    for top_k, options in ((1, ()), (0, ("--top-k", "0"))):
+        row = read_row(case["max_new_tokens"], *options)
+        assert row["submitted_config"]["top_k"] == top_k
+        assert row["generated_token_ids"] == native["token_ids"]
+        assert row["text"] == native["text"]
 
 
 def _render_prompt(tokenizer, prompt: str, case: dict):
