@@ -303,7 +303,8 @@ def test_neomme_trt_bf16_parity() -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    _check_variant_parity("bf16", atol_hidden=2e-2, atol_logits=3e-2)
+    # bf16 projections run as bf16 GEMMs: max row error about 0.02, window mutants 0.29 and 1.06.
+    _check_variant_parity("bf16", atol_hidden=4e-2, atol_logits=3e-2)
 
 
 @covers_variant(precision="fp16")

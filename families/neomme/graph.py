@@ -381,6 +381,9 @@ def populate_neomme_network(
 
     g = _Graph(network, precision)
     fp32_wide = precision == "fp16"
+    # fp16 keeps the projections in fp32 (fp16 range); bf16 has the fp32 exponent range, so
+    # its projections run as bf16 GEMMs with fp32 accumulation.
+    proj_f32 = precision != "bf16"
 
     input_ids = network.add_input("input_ids", trt.int32, (-1,))
     attention_mask = network.add_input("attention_mask", trt.int32, (-1,))
@@ -470,19 +473,19 @@ def populate_neomme_network(
             normed,
             weights[f"{p}self_attn.q_proj.weight"],
             weights.get(f"{p}self_attn.q_proj.bias"),
-            fp32_accum=True,
+            fp32_accum=proj_f32,
         )
         k = g.linear_f32(
             normed,
             weights[f"{p}self_attn.k_proj.weight"],
             weights.get(f"{p}self_attn.k_proj.bias"),
-            fp32_accum=True,
+            fp32_accum=proj_f32,
         )
         v = g.linear_f32(
             normed,
             weights[f"{p}self_attn.v_proj.weight"],
             weights.get(f"{p}self_attn.v_proj.bias"),
-            fp32_accum=True,
+            fp32_accum=proj_f32,
         )
 
         q_heads = g.reshape(q, (-1, num_heads, head_dim), second_transpose=(1, 0, 2))
@@ -575,7 +578,7 @@ def populate_neomme_network(
             g.reshape(gated_lh, (-1, q_width)),
             weights[f"{p}self_attn.output_projection.o_proj.weight"],
             weights.get(f"{p}self_attn.output_projection.o_proj.bias"),
-            fp32_accum=True,
+            fp32_accum=proj_f32,
         )
         hidden = g.add(hidden, g.mul(res_mult, o_out))
 
@@ -588,8 +591,18 @@ def populate_neomme_network(
             post_norm,
             weights[f"{p}mlp.up_proj.weight"],
             weights.get(f"{p}mlp.up_proj.bias"),
-            fp32_accum=True,
+            fp32_accum=proj_f32,
         )
+        if precision == "bf16":
+            # relu2 in fp32 (no overflow in the bf16 exponent range), then one bf16 GEMM; the
+            # exponent buckets below only guard the fp16 range and exact fp32.
+            down = g.linear_f32(
+                g.relu2_f32(up),
+                weights[f"{p}mlp.down_proj.weight"],
+                weights.get(f"{p}mlp.down_proj.bias"),
+            )
+            hidden = g.add(hidden, g.mul(res_mult, down))
+            continue
         relu_raw = network.add_activation(up, trt.ActivationType.RELU).get_output(0)
 
         # Elementwise dyadic exponent partitioning on BOTH down_proj weights and ReLU activations:
