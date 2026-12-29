@@ -7,12 +7,17 @@ import json
 from pathlib import Path
 import tempfile
 
+# Engine work type per build precision; the engine inputs and outputs stay float32.
+_WORK_TYPES = {"fp16": "float16", "fp32": "float32"}
+
 
 def build(request, writer):
     if request.task != "text_image_to_relevance":
         raise ValueError("colultravbert supports text_image_to_relevance")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("colultravbert builds backend=trt with precision=fp32")
+    if request.backend != "trt" or request.precision not in _WORK_TYPES:
+        raise NotImplementedError(
+            f"colultravbert builds backend=trt with precision {sorted(_WORK_TYPES)}"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("colultravbert does not support dynamic_kv_cache")
     if (
@@ -22,7 +27,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("colultravbert builds one document on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("colultravbert builds unquantized FP32")
+        raise NotImplementedError("colultravbert builds unquantized plans")
     if (
         request.video_num_frames is not None
         or request.mtp_seq_len is not None
@@ -68,6 +73,8 @@ def build(request, writer):
     from . import graph
 
     model, projection = graph.load_checkpoint(directory, config)
+    work_type = getattr(torch, _WORK_TYPES[request.precision])
+    model, projection = model.to(work_type), projection.to(work_type)
     tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
     tiles = ""
     for row in range(5):

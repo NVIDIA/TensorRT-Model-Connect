@@ -55,9 +55,10 @@ class VisionGraph(torch.nn.Module):
         self.connector = model.connector
 
     def forward(self, pixel_values):
-        return self.connector(
-            self.vision(pixel_values, return_dict=True).last_hidden_state
-        ).reshape(1, 1664, 768)
+        # The engine input and output stay float32; the tower runs in its weight type.
+        dtype = self.connector.modality_projection.weight.dtype
+        hidden = self.vision(pixel_values.to(dtype), return_dict=True).last_hidden_state
+        return self.connector(hidden).reshape(1, 1664, 768).float()
 
 
 class EmbeddingGraph(torch.nn.Module):
@@ -74,11 +75,14 @@ class EmbeddingGraph(torch.nn.Module):
             min=0, max=image_features.shape[1] - 1
         )
         images = image_features[0].index_select(0, image_indices.reshape(-1)).unsqueeze(0)
-        hidden = torch.where(image_mask.unsqueeze(-1), images, self.language.embed_tokens(ids))
-        full = torch.zeros((1, 1, ids.shape[1], ids.shape[1]), device=hidden.device)
+        tokens = self.language.embed_tokens(ids)
+        dtype = tokens.dtype
+        hidden = torch.where(image_mask.unsqueeze(-1), images.to(dtype), tokens)
+        full = torch.zeros((1, 1, ids.shape[1], ids.shape[1]), device=hidden.device, dtype=dtype)
         distance = (positions[:, None] - positions[None, :]).abs()
+        blocked = torch.full((), torch.finfo(dtype).min, dtype=dtype, device=hidden.device)
         sliding = torch.where(
-            distance <= self.language.config.sliding_window, 0.0, torch.finfo(torch.float32).min
+            distance <= self.language.config.sliding_window, torch.zeros_like(blocked), blocked
         )[None, None]
         masks = {"full_attention": full, "sliding_attention": sliding}
         rotary = {kind: self.language.rotary_emb(hidden, positions[None], kind) for kind in masks}
@@ -90,7 +94,7 @@ class EmbeddingGraph(torch.nn.Module):
                 position_ids=positions[None],
                 position_embeddings=rotary[kind],
             )
-        features = self.projection(self.language.norm(hidden))
+        features = self.projection(self.language.norm(hidden)).float()
         return torch.nn.functional.normalize(features, p=2, dim=-1)
 
 
@@ -98,10 +102,13 @@ def export_plan(module, inputs, names, output, directory: Path, *, max_length=No
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "graph.onnx"
     axes = None if max_length is None else {"input_ids": {1: "length"}, output: {1: "length"}}
+    # Trace 16-bit graphs on the GPU: half-precision CPU kernels are slow on some hosts.
+    work_type = next(module.parameters()).dtype
+    device = "cuda" if work_type != torch.float32 and torch.cuda.is_available() else "cpu"
     with torch.inference_mode():
         torch.onnx.export(
-            module.cpu().eval(),
-            inputs,
+            module.to(device).eval(),
+            tuple(value.to(device) for value in inputs),
             str(path),
             input_names=list(names),
             output_names=[output],
