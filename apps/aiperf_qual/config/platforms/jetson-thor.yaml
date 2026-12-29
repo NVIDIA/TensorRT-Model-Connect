@@ -77,6 +77,30 @@ models:
       reason: "14B fp32 checkpoint (~55 GiB): fp32 weights and TRT build buffers exceed the 128 GB unified memory"
     - profile: lfm2.5-24b-a2b
       reason: "24B MoE fp32 build: fp32 weights and TRT build buffers exceed the 128 GB unified memory"
+    - profile: deepseek-v3.2
+      reason: "685B MoE checkpoint (~642 GiB): exceeds the 128 GB unified memory"
+    - profile: mistral4-reap-89e-fp32
+      reason: "84B MoE fp32 build from ~168 GB bf16 weights: exceeds the 128 GB unified memory"
+    - profile: mimo-v2-flash
+      reason: "310B MoE checkpoint (~292 GiB; ~291 GiB TRT bundle): exceeds the 128 GB unified memory"
+    - profile: qwen3-next-bf16
+      reason: "80B MoE bf16 checkpoint (~148 GiB): exceeds the 128 GB unified memory"
+    - profile: kolibri-1-fp16
+      reason: "78B fp16 checkpoint (~73 GiB; ~146 GiB TRT bundle): exceeds the 128 GB unified memory"
+    - profile: flint-bf16
+      reason: "40B bf16 checkpoint (~74 GiB; ~77 GiB TRT bundle): native bf16 reference OOMs on the 128 GB unified memory"
+    - profile: hermes-4.3-36b-fp8
+      reason: "36B fp8 build from ~67 GiB bf16 weights: loads full bf16 weights for TRT build and native bf16 reference, exceeding the 128 GB unified memory"
+    - profile: c4ai-command-r-v01
+      reason: "35B fp16 checkpoint (~65 GiB): exceeds the 128 GB unified memory alongside build buffers"
+    - profile: laguna-xs-2
+      reason: "33B bf16 checkpoint (~62 GiB): OOM-killed during TRT engine build on the 128 GB unified memory"
+    - profile: glm-4.7-flash-bf16
+      reason: "30B MoE bf16 checkpoint (~59 GiB): OOM-killed during TRT engine build on the 128 GB unified memory"
+    - profile: trinity-mini
+      reason: "26B MoE bf16 checkpoint (~49 GiB): OOM-killed during TRT engine build on the 128 GB unified memory"
+    - profile: trinity-mini-fp8
+      reason: "26B MoE fp8 build from ~49 GiB bf16 checkpoint: OOM-killed during TRT engine build on the 128 GB unified memory"
 
 # AIPerf runs (seconds) that take or may take longer than the 12-hour default here: text and vision-language
 # generation runs about 6-11x slower than on GB300.
