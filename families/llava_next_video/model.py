@@ -9,6 +9,7 @@ import numpy as np
 from safetensors.numpy import load_file
 import tensorrt as trt
 from .graph import Graph
+from .quantization import QUANTIZATIONS, text_quantization
 
 
 def vision(g, c, frames=2, debug=False):
@@ -137,17 +138,22 @@ def text(g, c, capacity=512, frames=2, debug=False):
 
 
 def compile_engine(
-    weights, c, mode, capacity=512, frames=2, debug=False, verbose=False, half=False
+    weights, c, mode, capacity=512, frames=2, debug=False, verbose=False, half=False, quant=None
 ):
     """``half`` runs the projections as FP16 GEMMs and keeps the embedding table FP16; norms,
-    attention, activations, residuals and logits stay FP32."""
+    attention, activations, residuals and logits stay FP32. ``quant`` applies to
+    the text engine only."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     n = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(n, weights, half=half)
+    if quant is not None and mode == "text":
+        quant.configure(options)
+    else:
+        quant = None
+    g = Graph(n, weights, half=half, quant=quant)
     if mode == "vision":
         vision(g, c, frames, debug)
     elif mode == "text":
@@ -233,8 +239,11 @@ def build(request, writer):
         raise ValueError("llava_next_video requires 336x336 RGB frames")
     if request.max_sequence_length not in (None, 512):
         raise ValueError("llava_next_video requires a 512-token profile")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("llava_next_video does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", *QUANTIZATIONS):
+        raise ValueError("llava_next_video quantization must be none or fp8")
+    if quantization != "none" and request.precision != "fp16":
+        raise ValueError("llava_next_video quantization requires precision fp16")
     from transformers import LlavaNextVideoConfig, AutoTokenizer
 
     root = Path(request.model_dir)
@@ -283,12 +292,19 @@ def build(request, writer):
     ):
         raise ValueError("llava_next_video unsupported video preprocessing")
     weights = load_weights(root)
+    quant = None
+    if quantization != "none":
+        if c.get("quantization_config") or c["text_config"].get("quantization_config"):
+            raise ValueError("llava_next_video checkpoint is already quantized")
+        quant = text_quantization(
+            c["text_config"], weights["model.language_model.norm.weight"], quantization
+        )
     half = request.precision == "fp16"
     writer.set_header(family="llava_next_video", task=request.task, backend=request.backend)
     for mode in ("vision", "text"):
         writer.add_bytes(
             mode + ".plan",
-            compile_engine(weights, c, mode, verbose=request.verbose, half=half),
+            compile_engine(weights, c, mode, verbose=request.verbose, half=half, quant=quant),
         )
     writer.add_bytes("tokenizer.model", tokenizer_model(root))
     writer.add_json(
