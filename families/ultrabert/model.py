@@ -6,7 +6,8 @@
 The default build runs the weights, embeddings, residual stream, rotary embedding and
 GEMMs in fp16; the RMS norm statistics, the attention scores, mask and softmax and the
 final norm stay FP32, and the plan still writes FP32 features. ``--precision fp32``
-builds the FP32 plan with TF32 off.
+builds the FP32 plan with TF32 off. ``--quantization fp8`` (fp16 only) runs the encoder
+projections as FP8 GEMMs (see ``quantization.py``).
 """
 
 import json
@@ -16,6 +17,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import FORMATS, quantize_ultrabert, reject_quantized_checkpoint
 
 PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
@@ -72,7 +74,7 @@ def resolve(root, max_sequence_length=None):
     return dict(cfg, max_sequence_length=maximum)
 
 
-def build_engine(weights, cfg, *, precision="fp32", verbose=False):
+def build_engine(weights, cfg, *, precision="fp32", quant_ctx=None, verbose=False):
     work, work_np = PRECISIONS[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -80,6 +82,8 @@ def build_engine(weights, cfg, *, precision="fp32", verbose=False):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        quant_ctx.configure_build(trt, settings)
     maximum, width, heads, kv_heads = (
         cfg["max_sequence_length"],
         cfg["hidden_size"],
@@ -98,6 +102,8 @@ def build_engine(weights, cfg, *, precision="fp32", verbose=False):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(source, prefix):
+        if quant_ctx is not None and quant_ctx.should_quantize(prefix):
+            return quant_ctx.linear(trt, network, source, prefix)
         return g.add_linear(network, source, weights[prefix + ".weight"], dtype=work_np)
 
     def cast(source, dtype):
@@ -241,8 +247,11 @@ def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("ultrabert supports text_to_token_features on TensorRT")
     precision = str(request.precision).lower()
-    if precision not in PRECISIONS or request.quantization not in (None, "none"):
-        raise NotImplementedError("ultrabert supports unquantized fp16 or fp32")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if precision not in PRECISIONS or quantization not in (None, *FORMATS):
+        raise NotImplementedError("ultrabert supports fp16 or fp32, unquantized or fp8")
+    if quantization is not None and precision != "fp16":
+        raise NotImplementedError("ultrabert FP8 requires precision fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -264,6 +273,8 @@ def build(request, writer):
             "ultrabert does not support image, video, or generation build options"
         )
     cfg = resolve(request.model_dir, request.max_sequence_length)
+    if quantization is not None:
+        reject_quantized_checkpoint(request.model_dir)
     from safetensors.torch import load_file
 
     weights = {
@@ -273,10 +284,14 @@ def build(request, writer):
         ).items()
         if key.startswith("encoder.")
     }
+    quant_ctx = None
+    if quantization is not None:
+        quant_ctx = quantize_ultrabert(cfg, weights, quantization, precision=precision)
     writer.set_header(family="ultrabert", task=request.task, backend=request.backend)
-    writer.add_bytes(
-        "model.plan", build_engine(weights, cfg, precision=precision, verbose=request.verbose)
+    plan = build_engine(
+        weights, cfg, precision=precision, quant_ctx=quant_ctx, verbose=request.verbose
     )
+    writer.add_bytes("model.plan", plan)
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},

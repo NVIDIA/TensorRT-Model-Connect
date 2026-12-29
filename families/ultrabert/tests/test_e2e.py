@@ -63,8 +63,8 @@ def _compare_features(reference, actual, ids, case):
     if "max_relative_l2" not in case:
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
         return
-    # 16-bit cases bound the relative L2 error and the mean per-token cosine (single
-    # tokens of the synthetic IDs move more in 16 bits, as they do in PyTorch fp16).
+    # 16-bit and FP8 cases bound the relative L2 error and the mean per-token cosine
+    # (single tokens of the synthetic IDs move more in 16 bits, as they do in PyTorch fp16).
     cosine = (native * expected).sum(-1) / (
         np.linalg.norm(native, axis=-1) * np.linalg.norm(expected, axis=-1)
     )
@@ -80,6 +80,7 @@ def _compare_features(reference, actual, ids, case):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 @pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):

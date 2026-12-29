@@ -14,6 +14,7 @@ def test_ultrabert_backbone_resolves_without_claiming_decision_heads():
     assert {(item.precision, item.quantization) for item in support.variants} == {
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     }
     assert (
         describe(ModelMetadata(dict(metadata.config, architectures=["UltrabertForMaskedLM"]), {}))
