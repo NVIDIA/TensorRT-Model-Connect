@@ -9,4 +9,5 @@ def test_pe_audio_video_owner():
         ModelMetadata(config={"model_type": "pe_audio_video"}, model_index={})
     )
     assert family == "pe_audio_video" and support.default_task == "audio_video_text_embedding"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "pe_audio"}, model_index={})) is None

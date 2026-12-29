@@ -29,3 +29,15 @@ def test_frame_profile_is_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="two ordered"):
         build(request, None)
+
+
+def test_other_precisions_are_rejected(tmp_path):
+    request = BuildRequest(
+        tmp_path,
+        tmp_path / "features.bundle",
+        "pe_audio_video",
+        "audio_video_text_embedding",
+        "bf16",
+    )
+    with pytest.raises(ValueError, match="FP16 or FP32"):
+        build(request, None)

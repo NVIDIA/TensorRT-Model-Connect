@@ -20,23 +20,30 @@ def interleaved_rotary(g, x, heads, dim, angles):
 def conv1d(g, x, padding, name):
     weight = g.weight(name + ".weight")
     layer = g.n.add_convolution_nd(
-        x, weight.shape[0], (weight.shape[-1], 1), weight[..., None], g.weight(name + ".bias")
+        x,
+        weight.shape[0],
+        (weight.shape[-1], 1),
+        g.kernel(weight[..., None], x),
+        g.kernel(g.weight(name + ".bias"), x),
     )
     layer.padding_nd = (padding, 0)
     return layer.get_output(0)
 
 
 def groupnorm(g, x, name):
+    """Group norm with FP32 statistics; the result has the type of ``x``."""
+    dtype = x.dtype
+    x = g.cast(x, trt.float32)
     axes = 2 | 4 | 8
     mean = g.n.add_reduce(x, trt.ReduceOperation.AVG, axes, True).get_output(0)
     centered = g.sub(x, mean)
     var = g.n.add_reduce(g.mul(centered, centered), trt.ReduceOperation.AVG, axes, True).get_output(
         0
     )
-    norm = g.div(centered, g.unary(g.add(var, 1e-5), trt.UnaryOperation.SQRT))
+    norm = g.cast(g.div(centered, g.unary(g.add(var, 1e-5), trt.UnaryOperation.SQRT)), dtype)
     return g.add(
-        g.mul(norm, g.constant(g.weight(name + ".weight").reshape(1, -1, 1, 1))),
-        g.constant(g.weight(name + ".bias").reshape(1, -1, 1, 1)),
+        g.mul(norm, g.constant(g.weight(name + ".weight").reshape(1, -1, 1, 1), like=dtype)),
+        g.constant(g.weight(name + ".bias").reshape(1, -1, 1, 1), like=dtype),
     )
 
 
@@ -91,7 +98,7 @@ def video(g, c, frames=2, debug=False):
     )
     squared = g.n.add_reduce(g.mul(logits, logits), trt.ReduceOperation.SUM, 4, True).get_output(0)
     norm = g.binary(g.unary(squared, trt.UnaryOperation.SQRT), 1e-12, trt.ElementWiseOperation.MAX)
-    logits = g.div(logits, norm)
+    logits = g.cast(g.div(logits, norm), g.dtype)
     p = "video_model.video_encoder"
     x = g.linear(logits, p + ".embedder.proj", False)
     x = g.linear(x, p + ".embedder.data_proj")
@@ -101,12 +108,8 @@ def video(g, c, frames=2, debug=False):
 
 def fusion(g, c, audio_frames=50, video_frames=2, debug=False):
     h = c["hidden_size"]
-    audio = g.n.add_input(
-        "audio_hidden", trt.float32, (1, audio_frames, c["audio_config"]["hidden_size"])
-    )
-    video = g.n.add_input(
-        "video_hidden", trt.float32, (1, video_frames, c["video_config"]["hidden_size"])
-    )
+    audio = g.input("audio_hidden", (1, audio_frames, c["audio_config"]["hidden_size"]))
+    video = g.input("video_hidden", (1, video_frames, c["video_config"]["hidden_size"]))
     p = "audio_video_encoder"
     projection = g.weight(p + ".embedder.video_proj.weight")[:, :, 0]
     value = g.n.add_matrix_multiply(

@@ -7,12 +7,7 @@ import tensorrt as trt
 
 
 def norm(g, x, name, eps):
-    shape = (1,) * (len(x.shape) - 1) + (-1,)
-    scale = g.constant(g.weight(name + ".weight").reshape(shape))
-    bias = g.constant(np.zeros((1,) * (len(x.shape) - 1) + (x.shape[-1],), np.float32))
-    layer = g.n.add_normalization(x, scale, bias, 1 << (len(x.shape) - 1))
-    layer.epsilon = eps
-    return layer.get_output(0)
+    return g.norm(x, name, eps, bias=np.zeros(x.shape[-1], np.float32))
 
 
 def rotate(g, x, heads, dim, theta):
@@ -37,7 +32,7 @@ def text(g, c, capacity=64, debug=False):
     h, heads = c["hidden_size"], c["num_attention_heads"]
     dim = h // heads
     ids = g.n.add_input("input_ids", trt.int32, (1, capacity))
-    mask = g.n.add_input("attention_mask", trt.float32, (1, capacity))
+    mask = g.input("attention_mask", (1, capacity))
     p = "text_model"
     x = g.n.add_gather(
         g.constant(g.weight(p + ".embeddings.tok_embeddings.weight")), ids, 0
@@ -57,7 +52,8 @@ def text(g, c, capacity=64, debug=False):
             positions = np.arange(capacity)
             allowed = np.abs(positions[:, None] - positions[None, :]) <= window
             keep = g.mul(keep, g.constant(allowed.astype(np.float32)[None, None]))
-        am = g.mul(g.sub(keep, 1), 1e30)
+        # A large finite bias hides a key; FP16 cannot hold 1e30.
+        am = g.mul(g.sub(keep, 1), 3e4 if g.dtype == trt.float16 else 1e30)
         # SDPA returns zero attention for a row with no visible keys.
         has_key = g.n.add_reduce(keep, trt.ReduceOperation.MAX, 8, True).get_output(0)
         has_key = g.reshape(has_key, (1, keep.shape[2], 1))

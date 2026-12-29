@@ -18,8 +18,8 @@ def vision(g, c, frames=2, debug=False):
     grid = size // patch
     dim = hidden // heads
     p = "video_model.video_encoder.embedder.vision_model.timm_model"
-    x = g.n.add_input("pixel_values", trt.float32, (frames, 3, size, size))
-    weight = g.weight(p + ".patch_embed.proj.weight")
+    x = g.input("pixel_values", (frames, 3, size, size))
+    weight = g.kernel(g.weight(p + ".patch_embed.proj.weight"), x)
     conv = g.n.add_convolution_nd(x, hidden, (patch, patch), weight, trt.Weights())
     conv.stride_nd = (patch, patch)
     x = g.transpose(g.reshape(conv.get_output(0), (frames, hidden, grid * grid)), (0, 2, 1))

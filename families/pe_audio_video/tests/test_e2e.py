@@ -16,7 +16,12 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/pe-av-large.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "pe-av-large")
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +37,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"pe_audio_video", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"pe_audio_video", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -123,7 +128,12 @@ def check_inputs(root, native_build, tmp_path, processor, audios, videos):
             source, destination = tmp_path / f"pre-{i}.{kind}", tmp_path / f"pre-{i}-{kind}.out"
             (video if kind == "u8" else video.astype(np.float32) / np.float32(255)).tofile(source)
             subprocess.run(
-                [str(native_build / "pe_audio_video_preprocess"), str(source), kind, str(destination)],
+                [
+                    str(native_build / "pe_audio_video_preprocess"),
+                    str(source),
+                    kind,
+                    str(destination),
+                ],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -231,18 +241,44 @@ def reference(root, case, audios, videos, processor):
     return results
 
 
+def check_embedding(observed, wanted, case, mode):
+    """FP32 cases bound every value; reduced-precision cases bound the cosine similarity
+    and the relative error of each embedding."""
+    observed = np.asarray(observed, np.float64)
+    wanted = np.asarray(wanted, np.float64)
+    assert np.isfinite(observed).all()
+    if "min_cosine" not in case:
+        np.testing.assert_allclose(
+            observed, wanted, atol=case["embedding_atol"], rtol=case["embedding_rtol"]
+        )
+        return
+    cosine = observed @ wanted / (np.linalg.norm(observed) * np.linalg.norm(wanted))
+    relative = np.linalg.norm(observed - wanted) / np.linalg.norm(wanted)
+    record_evidence("accuracy", {f"{mode}_min_cosine": cosine, f"{mode}_relative": relative})
+    assert cosine >= case["min_cosine"][mode], (mode, cosine)
+    assert relative <= case["max_relative"][mode], (mode, relative)
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from PIL import Image
     import soundfile as sf
     from transformers import PeAudioVideoProcessor
     from families.pe_audio_video.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "pe_audio_video_e2e", "pe_audio_video_preprocess", "pe_audio_video_tokenizer"]
+    helper_build = [
+        "cmake",
+        "--build",
+        str(native_build),
+        "--target",
+        "pe_audio_video_e2e",
+        "pe_audio_video_preprocess",
+        "pe_audio_video_tokenizer",
+    ]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
@@ -251,7 +287,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     processor = PeAudioVideoProcessor.from_pretrained(root, trust_remote_code=False)
     audios, videos = fixtures()
     check_inputs(root, native_build, tmp_path, processor, audios, videos)
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case))
+    record_evidence("inputs", dict(manifest=manifest, case=case))
     record_evidence(
         "checkpoint",
         dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
@@ -260,20 +296,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         expected = reference(root, case, audios, videos, processor)
     assert expected[0] == expected[-1]
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                image_height=MANIFEST["image_height"],
-                image_width=MANIFEST["image_width"],
-                video_num_frames=MANIFEST["video_num_frames"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                image_height=manifest["image_height"],
+                image_width=manifest["image_width"],
+                video_num_frames=manifest["video_num_frames"],
             )
         )
     requests = []
@@ -305,9 +341,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert item["media_dim"] == item["text_dim"] == 1024
         for mode in ("media", "text"):
             assert len(item[mode]) == len(ref[mode]) == 1024
-            np.testing.assert_allclose(
-                item[mode], ref[mode], atol=case["embedding_atol"], rtol=case["embedding_rtol"]
-            )
+            check_embedding(item[mode], ref[mode], case, mode)
     assert actual[0] == actual[-1]
     with evidence_stage("cli"):
         audio = tmp_path / "audio.wav"
@@ -334,11 +368,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             )
             value = json.loads(result.stdout.strip().splitlines()[-1])
             assert value["dim"] == 1024
-            np.testing.assert_allclose(
-                value["values"],
-                expected[0][mode],
-                atol=case["embedding_atol"],
-                rtol=case["embedding_rtol"],
-            )
+            check_embedding(value["values"], expected[0][mode], case, mode)
             record_evidence("commands", dict(argv=command))
     record_evidence("native", actual)
