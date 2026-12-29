@@ -11,6 +11,7 @@ def test_exact_owner_and_meaningful_default():
     )
     assert support.tasks == ("context_question_answering",)
     assert support.default_task == "context_question_answering"
+    assert support.default_precision == "fp16"
 
 
 def test_other_models_are_not_claimed():

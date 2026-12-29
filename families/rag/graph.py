@@ -13,12 +13,14 @@ class EncoderGraph(torch.nn.Module):
         self.encoder = generator.model.encoder
 
     def forward(self, input_ids, attention_mask):
-        mask = (1 - attention_mask.to(torch.float32)[:, None, None, :]).expand(
+        # The engine inputs and outputs stay FP32 for every build precision.
+        dtype = self.encoder.embed_tokens.weight.dtype
+        mask = (1 - attention_mask.to(dtype)[:, None, None, :]).expand(
             1, 1, 300, 300
-        ) * torch.finfo(torch.float32).min
+        ) * torch.finfo(dtype).min
         return self.encoder(
             input_ids=input_ids.to(torch.int64), attention_mask=mask, return_dict=True
-        ).last_hidden_state
+        ).last_hidden_state.float()
 
 
 class DecoderGraph(torch.nn.Module):
@@ -29,22 +31,25 @@ class DecoderGraph(torch.nn.Module):
         self.register_buffer("bias", generator.final_logits_bias)
 
     def forward(self, decoder_ids, encoder_hidden, attention_mask):
+        dtype = self.bias.dtype
         positions = torch.arange(decoder_ids.shape[1], device=decoder_ids.device)
         causal = torch.where(
-            positions[:, None] >= positions[None, :], 0.0, torch.finfo(torch.float32).min
+            positions[:, None] >= positions[None, :],
+            torch.zeros((), dtype=dtype, device=decoder_ids.device),
+            torch.full((), torch.finfo(dtype).min, dtype=dtype, device=decoder_ids.device),
         )[None, None]
-        cross = (1 - attention_mask.to(torch.float32)[:, None, None, :]).expand(
+        cross = (1 - attention_mask.to(dtype)[:, None, None, :]).expand(
             1, 1, decoder_ids.shape[1], 300
-        ) * torch.finfo(torch.float32).min
+        ) * torch.finfo(dtype).min
         output = self.decoder(
             input_ids=decoder_ids.to(torch.int64),
             attention_mask=causal,
-            encoder_hidden_states=encoder_hidden,
+            encoder_hidden_states=encoder_hidden.to(dtype),
             encoder_attention_mask=cross,
             use_cache=False,
             return_dict=True,
         ).last_hidden_state
-        return self.head(output[:, -1]) + self.bias
+        return (self.head(output[:, -1]) + self.bias).float()
 
 
 def export_plan(module, inputs, names, output, directory: Path, verbose=False, decoder=False):
@@ -55,7 +60,7 @@ def export_plan(module, inputs, names, output, directory: Path, verbose=False, d
     axes = {"decoder_ids": {1: "decoder_length"}} if decoder else None
     with torch.inference_mode():
         torch.onnx.export(
-            module.cpu().eval(),
+            module.eval(),
             inputs,
             str(path),
             input_names=list(names),
