@@ -513,6 +513,155 @@ void test_frontend_and_chunking() {
     expect_throws_containing(
         [&] { extract_mel_features(extreme.data(), extreme.size(), undithered, filters); },
         "overflow", "reject finite audio overflowing float32 preemphasis");
+
+    // Independent direct-DFT + dense-mel + strided-norm oracle covering n_fft=2, 4, 8, and 512,
+    // plus sparse triangular, gapped, boundary-bin, and all-zero filter rows.
+    auto direct_mel_oracle = [](const std::vector<float>& samples, const FrontendConfig& cfg,
+                                const std::vector<float>& fb) {
+        constexpr double kPi = 3.141592653589793238462643383279502884;
+        constexpr float kLogGuard = 1.0F / 16777216.0F;
+        constexpr float kEps = 1.0e-5F;
+        const std::size_t n_fft = static_cast<std::size_t>(cfg.n_fft);
+        const std::size_t win_len = static_cast<std::size_t>(cfg.win_length);
+        const std::size_t hop = static_cast<std::size_t>(cfg.hop_length);
+        const std::size_t n_mels = static_cast<std::size_t>(cfg.feature_size);
+        const std::size_t n_freq = n_fft / 2 + 1;
+        const std::size_t valid_frames = samples.size() / hop;
+        const std::size_t num_frames = valid_frames + 1;
+        const std::size_t pad = n_fft / 2;
+        std::vector<float> padded(samples.size() + 2 * pad, 0.0F);
+        const float pre = static_cast<float>(cfg.preemphasis);
+        padded[pad] = samples[0];
+        for (std::size_t i = 1; i < samples.size(); ++i)
+            padded[pad + i] = samples[i] - pre * samples[i - 1];
+        std::vector<double> win(n_fft, 0.0);
+        const std::size_t win_off = (n_fft - win_len) / 2;
+        for (std::size_t i = 0; i < win_len; ++i)
+            win[win_off + i] = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) /
+                                                     static_cast<double>(win_len - 1)));
+        std::vector<float> out(num_frames * n_mels, 0.0F);
+        for (std::size_t f = 0; f < valid_frames; ++f) {
+            std::vector<double> pwr(n_freq, 0.0);
+            for (std::size_t k = 0; k < n_freq; ++k) {
+                double re = 0.0;
+                double im = 0.0;
+                const double w = -2.0 * kPi * static_cast<double>(k) / static_cast<double>(n_fft);
+                for (std::size_t n = 0; n < n_fft; ++n) {
+                    const double x = static_cast<double>(padded[f * hop + n]) * win[n];
+                    const double ang = w * static_cast<double>(n);
+                    re += x * std::cos(ang);
+                    im += x * std::sin(ang);
+                }
+                pwr[k] = re * re + im * im;
+            }
+            for (std::size_t m = 0; m < n_mels; ++m) {
+                double acc = 0.0;
+                for (std::size_t k = 0; k < n_freq; ++k)
+                    acc += static_cast<double>(fb[m * n_freq + k]) * pwr[k];
+                out[f * n_mels + m] =
+                    static_cast<float>(std::log(acc + static_cast<double>(kLogGuard)));
+            }
+        }
+        const double inv_n = 1.0 / static_cast<double>(valid_frames);
+        const double inv_nm1 = 1.0 / static_cast<double>(valid_frames - 1);
+        for (std::size_t m = 0; m < n_mels; ++m) {
+            double sum = 0.0;
+            for (std::size_t f = 0; f < valid_frames; ++f)
+                sum += static_cast<double>(out[f * n_mels + m]);
+            const double mean = sum * inv_n;
+            double var = 0.0;
+            for (std::size_t f = 0; f < valid_frames; ++f) {
+                const double d = static_cast<double>(out[f * n_mels + m]) - mean;
+                var += d * d;
+            }
+            const float mean_f = static_cast<float>(mean);
+            const float denom = static_cast<float>(std::sqrt(var * inv_nm1)) + kEps;
+            for (std::size_t f = 0; f < valid_frames; ++f)
+                out[f * n_mels + m] = (out[f * n_mels + m] - mean_f) / denom;
+        }
+        return out;
+    };
+
+    for (const double preemphasis : {0.0, 0.97}) {
+        // Without preemphasis, the float32 preemphasis FMA contraction difference on ARM64
+        // vanishes and RealFftPowerPlan + mel spans + normalization match within 1e-5. With
+        // preemphasis=0.97, match the 1e-4 tolerance used by the Transformers reference checks.
+        const float max_tol = (preemphasis == 0.0) ? 1e-5F : 1e-4F;
+        for (const std::int32_t test_nfft : {2, 4, 8, 64, 512}) {
+            FrontendConfig small_cfg = undithered;
+            small_cfg.preemphasis = preemphasis;
+            small_cfg.n_fft = test_nfft;
+            small_cfg.win_length = test_nfft;
+            small_cfg.hop_length = std::max(1, test_nfft / 2);
+            small_cfg.feature_size = 6;
+            small_cfg.max_mel_frames = 256;
+            const std::size_t n_freq = static_cast<std::size_t>(test_nfft / 2 + 1);
+            std::vector<float> edge_fb(6 * n_freq, 0.0F);
+            // Row 0: all-zero filter; Row 1: DC only; Row 2: Nyquist only;
+            // Row 3: gapped non-triangular; Row 4: full dense weights;
+            // Row 5: sparse triangular band on a narrow interior window.
+            edge_fb[1 * n_freq + 0] = 1.25F;
+            edge_fb[2 * n_freq + (n_freq - 1)] = 0.75F;
+            edge_fb[3 * n_freq + 0] = 0.4F;
+            edge_fb[3 * n_freq + (n_freq - 1)] = 0.6F;
+            for (std::size_t k = 0; k < n_freq; ++k)
+                edge_fb[4 * n_freq + k] = 0.1F * static_cast<float>(k + 1);
+            const std::size_t mid = n_freq / 2;
+            edge_fb[5 * n_freq + mid] = 1.0F;
+            if (mid > 0)
+                edge_fb[5 * n_freq + (mid - 1)] = 0.5F;
+            if (mid + 1 < n_freq)
+                edge_fb[5 * n_freq + (mid + 1)] = 0.5F;
+
+            const std::size_t frame_count = test_nfft >= 512 ? 4 : 9;
+            std::vector<float> wave(static_cast<std::size_t>(small_cfg.hop_length) * frame_count +
+                                    3);
+            for (std::size_t i = 0; i < wave.size(); ++i)
+                wave[i] = 0.3F * std::sin(0.27F * static_cast<float>(i)) -
+                          0.15F * std::cos(0.61F * static_cast<float>(i));
+
+            const auto actual = extract_mel_features(wave.data(), wave.size(), small_cfg, edge_fb);
+            const auto expected = direct_mel_oracle(wave, small_cfg, edge_fb);
+            expect(actual.data.size() == expected.size(), "oracle output size matches");
+            float max_diff = 0.0F;
+            std::size_t worst_idx = 0;
+            bool has_non_finite = false;
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const float diff = std::abs(actual.data[i] - expected[i]);
+                if (!std::isfinite(actual.data[i]) || !std::isfinite(expected[i]) ||
+                    !std::isfinite(diff)) {
+                    max_diff = diff;
+                    worst_idx = i;
+                    has_non_finite = true;
+                    break;
+                }
+                if (diff > max_diff) {
+                    max_diff = diff;
+                    worst_idx = i;
+                }
+            }
+            if (has_non_finite || !(max_diff < max_tol)) {
+                const std::size_t worst_frame = worst_idx / 6;
+                const std::size_t worst_mel = worst_idx % 6;
+                std::cerr << "FAILED: real FFT and narrowed mel spans match direct DFT oracle"
+                          << " (test_nfft=" << test_nfft << ", preemphasis=" << preemphasis
+                          << ", frame=" << worst_frame << ", mel=" << worst_mel
+                          << ", actual=" << actual.data[worst_idx]
+                          << ", expected=" << expected[worst_idx] << ", max_diff=" << max_diff
+                          << ", tol=" << max_tol << ")\n";
+                std::exit(1);
+            }
+        }
+    }
+
+    // Non-power-of-two n_fft must be rejected cleanly.
+    FrontendConfig bad_fft = undithered;
+    bad_fft.n_fft = 6;
+    bad_fft.win_length = 4;
+    std::vector<float> bad_fb(4 * 4, 0.25F);
+    expect_throws_containing(
+        [&] { extract_mel_features(silent.data(), silent.size(), bad_fft, bad_fb); },
+        "power of two", "reject non-power-of-two n_fft");
 }
 
 void test_engine_binding_validation() {
