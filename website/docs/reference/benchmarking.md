@@ -192,12 +192,9 @@ in typed request fields, never in Config. A quantile or channel axis is not a
 request batch. Joint forecasts retain both point and quantile outputs from one
 family evaluation.
 
-For rebuilt RWKV bundles, the worker passes an explicit `max_new_tokens=0`
-through to `text_continuation`. This returns zero tokens. Older RWKV workers
-used a 128-token budget for that request. Omit the field to keep that budget.
-The dataset tool accepts zero for both `--max-new-tokens` and `--top-k`.
-At zero token budget the phase timings and `tokens_per_sec` are zero.
-`wall_ms` still measures the task call, including input handling.
+With a rebuilt RWKV `text_continuation` bundle, the worker returns zero tokens
+for an explicit `max_new_tokens=0`. The old RWKV `text_generation` runtime used
+a 128-token budget for that request. Omit the field to keep that budget.
 
 Audio SDK inputs retain WAV sample rate and interleaved channels. Duration uses
 frames divided by sample rate; `num_samples`/`output_samples` remain scalar PCM
@@ -253,6 +250,12 @@ application workload choices, not shared runtime or QuickStart defaults.
 `--set NAME=VALUE` accepts additional declared scalar/list controls on semantic
 bundles, using the same text parser as the CLI. Each successful sample records
 the exact `submitted_config`; absent, family-computed values are not fabricated.
+
+For RWKV's `text_continuation` Task, the dataset benchmark accepts zero for
+both `--max-new-tokens` and `--top-k`. A zero token budget gives empty text
+and IDs, zero phase timings and zero `tokens_per_sec`. The `wall_ms` field
+still measures the task call. The legacy `text_generation` path requires
+both options to be at least 1.
 
 The dataset benchmark stages the JSONL report beside the destination and
 atomically replaces it only after every sample succeeds and the file closes.
