@@ -7,12 +7,14 @@ import tensorrt as trt
 
 
 class Graph:
-    """``half`` runs the projections as FP16 GEMMs."""
+    """``half`` runs the projections as FP16 GEMMs; ``quant`` (a
+    ``quantization.QuantContext``) makes the decoder projections it lists FP8."""
 
-    def __init__(self, network, weights, half=False):
+    def __init__(self, network, weights, half=False, quant=None):
         self.n = network
         self.w = weights
         self.half = half
+        self.quant = quant
         self.storage = []
 
     def weight(self, name, keep=True):
@@ -96,7 +98,9 @@ class Graph:
     def linear(self, x, name, bias=True, half=None):
         """``x @ W.T (+ b)`` as an FP32 tensor; in FP16 mode an FP16 GEMM cast back to FP32."""
         half = self.half if half is None else half
-        if half:
+        if self.quant is not None and self.quant.quantized(name):
+            y = self.quant.project(self.n, x, self.weight(name + ".weight", keep=False), name)
+        elif half:
             weight = self.half_weight(name + ".weight")
             w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape), np.float16)
             y = self.n.add_matrix_multiply(

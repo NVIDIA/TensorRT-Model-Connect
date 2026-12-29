@@ -10,8 +10,8 @@ The profile accepts exactly two ordered 336×336 RGB frames, batch one, a
 frame sampling and arbitrary frame resizing are outside this profile. Prompts use
 the checkpoint's one-turn user/video chat template. Raw prompts are limited to
 256 KiB before tokenization. Multi-turn conversations,
-custom system prompts, sampling, image inputs, KV caching, and quantization are
-unsupported and rejected.
+custom system prompts, sampling, image inputs and KV caching are unsupported
+and rejected. FP8 quantization of the decoder is described below.
 
 ```bash
 python -m tensorrt_model_connect build /path/to/checkpoint -o video.bundle --family llava_next_video \
@@ -56,8 +56,8 @@ and decoder boundaries, exact published tokenizer behavior, both frame formats,
 full-checkpoint greedy tokens and text, repeated and reversed inputs, invalid
 requests followed by recovery, and the command-line frame ordering contract.
 The FP32 manifest must reproduce the Transformers FP32 greedy tokens exactly.
-The FP16 manifest is compared with the same FP32 model: forced through the
-native tokens, it must rank each of them within the tolerance of
+The FP16 and FP8 manifests are compared with the same FP32 model: forced through the
+native tokens, the model must rank each of them within the tolerance of
 `tests/thresholds/<case>.json` of its top logit, and the bundle's engines must
 stay below the mean KL bound along a 48-token teacher-forced description.
 For OCRBench qualification each still image is letterboxed to 336×336 and
@@ -66,3 +66,51 @@ image, so overriding the image replaces both frames. The direct checkpoint
 test also exercises distinct and reversed frame pairs.
 
 Native builds require ICU. The family reads the bundle’s SentencePiece BPE model directly.
+
+## Quantization
+
+```bash
+python -m tensorrt_model_connect build /path/to/checkpoint -o video-fp8.bundle --family llava_next_video \
+  --task video_text_to_text --precision fp16 --quantization fp8 --video-num-frames 2 \
+  --image-height 336 --image-width 336 --max-sequence-length 512
+```
+
+No FP8 or NVFP4 checkpoint of this model exists, so `--quantization fp8`
+quantizes the original checkpoint while it builds the text engine
+(`quantization.py`); FP8 weights are never stored. The default stays `none`.
+The recipe follows the dense-text and VLM guidelines of ModelOpt (language
+model only, static per-tensor scales, max calibration):
+
+| Part | Precision |
+|---|---|
+| q, k, v, o, gate, up and down projections of the 32 decoder layers | FP8 W8A8: weight scale `amax / 448`, static input scale |
+| `down_proj` of layers 1 and 30 (input scales 42 and 109 times the median of their kind) | FP16 |
+| CLIP tower, projector, embedding, head, norms, attention core | unchanged |
+
+The input scales in `fp8_activation_scales.json` come from ModelOpt
+`FP8_DEFAULT_CFG` over 256 two-frame clips from COCO validation images (an
+image and a shifted crop) with questions and teacher-forced CNN/DailyMail
+answers, cut to the 512-token profile (`calibrate_scales.py`). The file is
+keyed by the decoder config and the first values of the final norm weight;
+other checkpoints raise and point to the calibration tool. The attention is
+explicit (FP32 scores, softmax and matmul), so the FP8 Quantize in front of
+the attention output projection builds. The Dequantize writes FP16 like the
+unquantized GEMMs; the fused gate/up kernel is turned off.
+
+TensorRT 11.5, same timing and quality setup as in Precision (KL and top-1
+against the Transformers FP32 model):
+
+| GPU | Build | Text call | 64-token request | Text plan | Mean KL | Top-1 |
+|---|---|---|---|---|---|---|
+| B200 | FP16 | 13.0 ms | 0.83 s | 12.8 GiB | 0.000014 | 99.9% |
+| B200 | FP8 | 10.3 ms | 0.66 s | 6.9 GiB | 0.0030 | 96.0% |
+| B200 | NVFP4 (not shipped) | 9.6 ms | 0.62 s | 4.3 GiB | 0.0285 | 90.8% |
+| B300 | FP16 | 11.9 ms | 0.77 s | 12.8 GiB | 0.000078 | 99.6% |
+| B300 | FP8 | 10.6 ms | 0.68 s | 6.9 GiB | 0.0034 | 96.4% |
+| B300 | NVFP4 (not shipped) | 9.9 ms | 0.64 s | 4.3 GiB | 0.0290 | 90.2% |
+
+FP8 makes a request 1.26x faster on B200 and 1.13x faster on B300 than FP16
+and halves the text plan, with no non-finite logit. NVFP4 (the same
+projections and outliers as W4A4 with e4m3 block scales, global input scale
+`amax / 2688` from the same calibration) is only 1.07x and 1.06x faster than
+FP8 while its KL is 9.5 and 8.5 times the FP8 KL, so it is not offered.
