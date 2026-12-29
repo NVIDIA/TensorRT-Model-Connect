@@ -213,15 +213,13 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
     """Re-apply the current judge to recorded statistics (no model is run); with an environment, also
     today's judging settings from the configuration. The run's own report is kept next to the result
     (``preserve_original``)."""
-    import yaml
-
     from . import absolute, compat, judge
-    from .config import CONFIG_ROOT
+    from .config import CONFIG_ROOT, load_tasks
     from .report import write_report
     from .runner import (CONVERSION_PARITY, conversion_parity, expected_suites, informational_suites, mark_informational,
                          missing_results, smoke_verdict)
 
-    tasks = yaml.safe_load((CONFIG_ROOT / "tasks.yaml").read_text())
+    tasks = load_tasks(CONFIG_ROOT)
     if selection_cache is not None:
         from .accuracy_recovery import SelectionArchive, recover
 

@@ -229,11 +229,11 @@ def profile(environment: Environment, name: str, bundle: Path, inputs: Path, out
             *, token_limit: int = 120, tokenizer: str | None = None,
             tokenizer_revision: str | None = None) -> dict[str, Any]:
     """One serial model run: native verification, then 5 warmups and 50 measured requests."""
-    from trtmc_benchmark.catalog import ManifestCatalog
+    from .models import manifest_entries
     from trtmc_perf_serving.backends.trtmc import TrtmcWorkerBackend
 
     repo = environment.path("repo")
-    entry = next((e for e in ManifestCatalog(repo / "families").entries() if e.name == name), None)
+    entry = next((e for e in manifest_entries(repo) if e.name == name), None)
     group = next((g for g, tasks in GROUP_TASKS.items()
                   if entry and entry.model and entry.model.task in tasks), None)
     if group is None:

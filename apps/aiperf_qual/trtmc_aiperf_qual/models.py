@@ -17,16 +17,27 @@ A precision variant without a configuration of its own takes its highest-precisi
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
+import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
 import yaml
 
-from .config import CONFIG_ROOT, ConfigError, Environment, load_suite
+from .config import CONFIG_ROOT, ConfigError, Environment, load_suite, load_tasks, load_yaml_cached
 from .compat import configuration
+
+_JSON_CACHE: dict[str, tuple[bytes, Any]] = {}
+_JSON_CACHE_MAX = 4096
+_MANIFEST_CATALOG_CACHE: dict[tuple[Path, Path], tuple[Any, tuple[Any, ...]]] = {}
+_MANIFEST_CATALOG_CACHE_MAX = 16
+# Guard window (ns) for coarse kernel filesystem timestamps (~1-4 ms on Linux): files modified
+# within this window also hash their contents so rapid same-length overwrites never hit stale cache.
+_RACY_STAT_WINDOW_NS = 100_000_000
 
 
 def _load_generic_adapter_registry() -> tuple[set[str], set[str]]:
@@ -124,14 +135,124 @@ def smoke_variant(name: str, hf_id: str) -> bool:
     return "-l0-" in f"-{suffix}-" or "-regression-" in f"-{suffix}-"
 
 
+def _load_json_cached(path: Path) -> Any:
+    raw = path.read_bytes()
+    key = os.fspath(path)
+    cached = _JSON_CACHE.get(key)
+    if cached is not None and cached[0] == raw:
+        return cached[1]
+    value = json.loads(raw.decode("utf-8"))
+    if len(_JSON_CACHE) >= _JSON_CACHE_MAX and key not in _JSON_CACHE:
+        _JSON_CACHE.clear()
+    _JSON_CACHE[key] = (raw, value)
+    return value
+
+
+def _file_fingerprint(path: str | Path, st: os.stat_result, cutoff_ns: int) -> tuple[Any, ...]:
+    base: tuple[Any, ...] = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    if max(st.st_mtime_ns, st.st_ctime_ns) < cutoff_ns:
+        return base
+    try:
+        digest = hashlib.blake2b(Path(path).read_bytes(), digest_size=16).digest()
+    except OSError:
+        digest = None
+    return (*base, digest)
+
+
+def _manifest_catalog_signature(families_root: Path, cli_root: Path) -> tuple[Any, ...]:
+    cutoff_ns = time.time_ns() - _RACY_STAT_WINDOW_NS
+    records: list[tuple[str, tuple[Any, ...] | None, tuple[tuple[str, tuple[Any, ...] | None], ...]]] = []
+    with os.scandir(families_root) as family_it:
+        for fam in family_it:
+            try:
+                is_dir = fam.is_dir(follow_symlinks=True)
+            except OSError:
+                is_dir = False
+            if not is_dir:
+                continue
+            cli_path = cli_root / fam.name / "cli.json"
+            try:
+                cst = cli_path.stat()
+                cli_sig: tuple[Any, ...] | None = _file_fingerprint(cli_path, cst, cutoff_ns)
+            except OSError:
+                cli_sig = None
+            manifests_dir = os.path.join(fam.path, "tests", "manifests")
+            manifests: list[tuple[str, tuple[Any, ...] | None]] = []
+            try:
+                with os.scandir(manifests_dir) as manifest_it:
+                    for entry in manifest_it:
+                        if not entry.name.endswith(".json"):
+                            continue
+                        try:
+                            fst = entry.stat(follow_symlinks=True)
+                            manifests.append((entry.name, _file_fingerprint(entry.path, fst, cutoff_ns)))
+                        except OSError:
+                            manifests.append((entry.name, None))
+            except OSError:
+                pass
+            manifests.sort()
+            records.append((fam.name, cli_sig, tuple(manifests)))
+    records.sort()
+    extra_cli: list[tuple[str, tuple[Any, ...]]] = []
+    if cli_root != families_root and cli_root.is_dir():
+        with os.scandir(cli_root) as cli_it:
+            for fam in cli_it:
+                cli_path = Path(fam.path) / "cli.json"
+                try:
+                    cst = cli_path.stat()
+                except OSError:
+                    continue
+                extra_cli.append((fam.name, _file_fingerprint(cli_path, cst, cutoff_ns)))
+        extra_cli.sort()
+    return (tuple(records), tuple(extra_cli))
+
+
+def manifest_entries(repository: Path) -> tuple[Any, ...]:
+    """Catalog entries for ``repository / 'families'``, cached against manifest and CLI declaration stats."""
+    _import_repository(repository)
+    import trtmc_benchmark.catalog as catalog_mod
+    from tensorrt_model_connect import family_cli as family_cli_mod
+
+    families_dir = repository / "families"
+    cacheable = (
+        families_dir.is_dir()
+        and getattr(catalog_mod.ManifestCatalog, "__module__", None) == "trtmc_benchmark.catalog"
+        and getattr(catalog_mod.ManifestCatalog, "__qualname__", None) == "ManifestCatalog"
+        and getattr(catalog_mod.ManifestCatalog.entries, "__qualname__", None)
+        == "ManifestCatalog.entries"
+        and getattr(catalog_mod.ManifestCatalog._load, "__qualname__", None)
+        == "ManifestCatalog._load"
+        and getattr(catalog_mod.family_build_spec, "__qualname__", None) == "family_build_spec"
+        and getattr(catalog_mod._parallel_sizes, "__qualname__", None) == "_parallel_sizes"
+        and getattr(catalog_mod.default_operation, "__qualname__", None) == "default_operation"
+        and getattr(family_cli_mod.load_family_cli, "__module__", None)
+        == "tensorrt_model_connect.family_cli"
+        and getattr(family_cli_mod.load_family_cli, "__qualname__", None) == "load_family_cli"
+    )
+    if not cacheable:
+        return tuple(catalog_mod.ManifestCatalog(families_dir).entries())
+    families_root = families_dir.resolve()
+    cli_root = family_cli_mod._root().resolve()
+    cache_key = (families_root, cli_root)
+    sig = (
+        _manifest_catalog_signature(families_root, cli_root),
+        tuple(sorted(catalog_mod.supported_tasks())),
+    )
+    cached = _MANIFEST_CATALOG_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    entries = tuple(catalog_mod.ManifestCatalog(families_dir).entries())
+    if len(_MANIFEST_CATALOG_CACHE) >= _MANIFEST_CATALOG_CACHE_MAX and cache_key not in _MANIFEST_CATALOG_CACHE:
+        _MANIFEST_CATALOG_CACHE.clear()
+    _MANIFEST_CATALOG_CACHE[cache_key] = (sig, entries)
+    return entries
+
+
 def catalog_profiles(repository: Path) -> list[Any]:
     """Ready catalog profiles, excluding L0 smoke and regression variants (release coverage rule)."""
-    _import_repository(repository)
-    from trtmc_benchmark.catalog import ManifestCatalog
-
     return [
         entry
-        for entry in ManifestCatalog(repository / "families").entries()
+        for entry in manifest_entries(repository)
         if entry.status == "ready" and not smoke_variant(entry.name, entry.hf_id)
     ]
 
@@ -197,7 +318,7 @@ def _absolute(
     for entry in names:
         overrides = dict(entry) if isinstance(entry, Mapping) else {"name": entry}
         name = overrides.pop("name", None)
-        if name not in definitions:
+        if not isinstance(name, str) or name not in definitions:
             raise ConfigError(f"unknown absolute-accuracy benchmark {name!r}")
         item = {**definitions[name], **overrides}
         gates = {
@@ -228,7 +349,7 @@ def _definition(path: Path) -> Any:
     """A definition file's YAML. One that cannot be read or parsed is a ConfigError: an error of its profile alone,
     which the catalog listing (``selection.catalog``) and a campaign's other profiles survive."""
     try:
-        return yaml.safe_load(path.read_text())
+        return load_yaml_cached(path)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as error:
         raise ConfigError(f"{path}: {error}") from error
 
@@ -290,11 +411,11 @@ def profile_override(profile: str, root: Path = CONFIG_ROOT) -> dict[str, Any]:
         raise ConfigError(
             f"{profile}: exclude belongs in config/exclusions.yaml, not in the profile's configuration"
         )
-    return override
+    return copy.deepcopy(override)
 
 
-def _catalog_manifest(entry: Any) -> dict[str, Any]:
-    return json.loads(Path(entry.model.manifest_path).read_text())
+def _catalog_manifest(entry: Any) -> Mapping[str, Any]:
+    return _load_json_cached(Path(entry.model.manifest_path))
 
 
 def qualified_as(profile: str, entries: Mapping[str, Any]) -> str:
@@ -316,14 +437,17 @@ def highest_precision_sibling(profile: str, entries: Mapping[str, Any]) -> str:
         return PRECISION_RANK.get(manifest.get("quantization") or manifest.get("precision"), 0)
 
     own, manifest = entries[profile].model, _catalog_manifest(entries[profile])
+    own_family, own_task, own_stem = own.family, own.task, stem(profile)
     best, best_rank = profile, rank(manifest)
-    for name, entry in sorted(entries.items()):
-        if name == profile or (entry.model.family, entry.model.task, stem(name)) != (
-            own.family,
-            own.task,
-            stem(profile),
-        ):
-            continue
+    matches = [
+        (name, entry)
+        for name, entry in entries.items()
+        if name != profile
+        and entry.model.family == own_family
+        and entry.model.task == own_task
+        and stem(name) == own_stem
+    ]
+    for name, entry in sorted(matches, key=lambda pair: pair[0]):
         candidate = rank(_catalog_manifest(entry))
         if candidate > best_rank:
             best, best_rank = name, candidate
@@ -335,13 +459,24 @@ def resolve_model(
 ) -> dict[str, Any]:
     repository = environment.path("repo")
     entries = {entry.name: entry for entry in catalog_profiles(repository)}
+    tasks = load_tasks(root)
+    return _resolve_model_from_entries(profile, environment, root, entries, tasks)
+
+
+def _resolve_model_from_entries(
+    profile: str,
+    environment: Environment,
+    root: Path,
+    entries: Mapping[str, Any],
+    tasks: Mapping[str, Any],
+) -> dict[str, Any]:
+    repository = environment.path("repo")
     if profile not in entries:
         raise ConfigError(f"{profile} is not a ready catalog profile")
     catalog_model = entries[
         profile
     ].model  # what ManifestCatalog.resolve returns, without reading every manifest again
-    manifest = json.loads(Path(catalog_model.manifest_path).read_text())
-    tasks = yaml.safe_load((root / "tasks.yaml").read_text())
+    manifest = _catalog_manifest(entries[profile])
     if catalog_model.task not in tasks["tasks"]:
         raise ConfigError(f"no Task defaults for {catalog_model.task!r} ({profile})")
     override = profile_override(profile, root)
@@ -356,12 +491,10 @@ def resolve_model(
         inherited.pop("candidate", None)
         inherited.pop("capacity_limits", None)  # the sibling's build size, not this candidate's
         override = deep_merge(inherited, override)
-    config = deep_merge(
-        deep_merge(
-            configuration(tasks["defaults"]), configuration(tasks["tasks"][catalog_model.task])
-        ),
-        override,
+    task_config = deep_merge(
+        configuration(tasks["defaults"]), configuration(tasks["tasks"][catalog_model.task])
     )
+    config = deep_merge(task_config, override)
     candidate = dict(config.get("candidate", {}))
     # Quantized candidates (the catalog's `quantization`, or a quantized checkpoint declared in
     # config/models) are held to the benchmarks' quantization gates.
@@ -399,16 +532,33 @@ def resolve_model(
     if build:  # a bundle other than the catalog's: its own name, so the catalog bundle is never served instead
         build.setdefault("name", f"{profile}-qual")
 
-    definitions = deep_merge(tasks.get("benchmarks", {}), config.get("benchmarks", {}))
+    task_benchmarks = tasks.get("benchmarks") or {}
+    config_benchmarks = config.get("benchmarks") or {}
+    absolute_names = list(config.get("absolute") or [])
+    definitions: dict[str, Any] = {}
+    for entry in absolute_names:
+        name = entry.get("name") if isinstance(entry, Mapping) else entry
+        if not isinstance(name, str) or name in definitions:
+            continue
+        in_task, in_config = name in task_benchmarks, name in config_benchmarks
+        if in_task and in_config:
+            if isinstance(task_benchmarks[name], Mapping) and isinstance(
+                config_benchmarks[name], Mapping
+            ):
+                definitions[name] = deep_merge(task_benchmarks[name], config_benchmarks[name])
+            else:
+                definitions[name] = copy.deepcopy(config_benchmarks[name])
+        elif in_config:
+            definitions[name] = copy.deepcopy(config_benchmarks[name])
+        elif in_task:
+            definitions[name] = copy.deepcopy(task_benchmarks[name])
     # A quantized profile answers the benchmarks on its base's route (chat or completions), as the base does; the
     # sampling stays its own catalog request's, the request its server starts from.
     testcase = {
         **(manifest.get("testcases") or [{}])[0],
         "use_chat_template": (native_manifest.get("testcases") or [{}])[0].get("use_chat_template"),
     }
-    absolute = _absolute(
-        list(config.get("absolute") or []), definitions, testcase, bool(quantization)
-    )
+    absolute = _absolute(absolute_names, definitions, testcase, bool(quantization))
     for (
         item
     ) in absolute:  # gold suites: the suite definition, with the benchmark's request settings
@@ -515,9 +665,7 @@ def resolve_model(
     size = checkpoint_bytes(
         reference_model or catalog_model.hf_id, reference_revision
     )  # the native's checkpoint
-    task_measurement = deep_merge(
-        configuration(tasks["defaults"]), configuration(tasks["tasks"][catalog_model.task])
-    )["performance"]["measurement"]
+    task_measurement = task_config["performance"]["measurement"]
     if (
         size
         and size > LARGE_CHECKPOINT_BYTES
@@ -576,6 +724,9 @@ def resolve_model(
             else {}
         ),
     }
+
+
+_DEFAULT_RESOLVE_MODEL = resolve_model
 
 
 def capacity_limits(profile: str, limits: Any) -> dict[str, str]:

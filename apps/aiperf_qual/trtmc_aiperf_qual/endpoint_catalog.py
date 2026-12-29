@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable
 
-from .models import _import_repository, smoke_variant
+from .models import manifest_entries, smoke_variant
 
 
 GROUP_TASKS = {
@@ -74,10 +74,7 @@ def group_inventory(entries: Iterable[Any], group: str) -> list[dict[str, Any]]:
 
 
 def inventory(repository: Path, group: str) -> list[dict[str, Any]]:
-    _import_repository(repository)
-    from trtmc_benchmark.catalog import ManifestCatalog
-
-    return group_inventory(ManifestCatalog(repository / "families").entries(), group)
+    return group_inventory(manifest_entries(repository), group)
 
 
 def print_inventory(repository: Path, group: str) -> None:
