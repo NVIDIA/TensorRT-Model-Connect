@@ -7,18 +7,23 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    """``half`` runs the projections as FP16 GEMMs."""
+
+    def __init__(self, network, weights, half=False):
         self.n = network
         self.w = weights
+        self.half = half
         self.storage = []
 
-    def weight(self, name):
+    def weight(self, name, keep=True):
+        """FP32 copy of a checkpoint tensor; ``keep=False`` when only a converted copy is used."""
         if name not in self.w:
             raise ValueError(f"LlavaNextVideo checkpoint is missing {name}")
         value = np.ascontiguousarray(self.w[name], dtype=np.float32)
         if not np.isfinite(value).all():
             raise ValueError(f"LlavaNextVideo checkpoint contains nonfinite {name}")
-        self.storage.append(value)
+        if keep:
+            self.storage.append(value)
         return value
 
     def constant(self, value, dtype=np.float32):
@@ -78,12 +83,35 @@ class Graph:
     def slice(self, x, start, size):
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
-    def linear(self, x, name, bias=True):
-        weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
+
+    def half_weight(self, name):
+        """FP16 copy of an FP32 checkpoint tensor; a value beyond the FP16 range raises."""
+        value = self.weight(name, keep=False)
+        if np.abs(value).max() > np.finfo(np.float16).max:
+            raise ValueError(f"LlavaNextVideo {name} exceeds the FP16 range")
+        return value.astype(np.float16)
+
+    def linear(self, x, name, bias=True, half=None):
+        """``x @ W.T (+ b)`` as an FP32 tensor; in FP16 mode an FP16 GEMM cast back to FP32."""
+        half = self.half if half is None else half
+        if half:
+            weight = self.half_weight(name + ".weight")
+            w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape), np.float16)
+            y = self.n.add_matrix_multiply(
+                self.cast(x, trt.float16),
+                trt.MatrixOperation.NONE,
+                w,
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
+            y = self.cast(y, trt.float32)
+        else:
+            weight = self.weight(name + ".weight")
+            w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         if bias:
             y = self.add(
                 y,

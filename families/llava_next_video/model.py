@@ -77,7 +77,11 @@ def text(g, c, capacity=512, frames=2, debug=False):
     indices = g.n.add_input("video_indices", trt.int32, (1, capacity))
     last = g.n.add_input("last_index", trt.int32, (1,))
     features = g.n.add_input("video_features", trt.float32, (count, h))
-    x = g.n.add_gather(g.constant(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
+    if g.half:
+        table = g.constant(g.half_weight(p + ".embed_tokens.weight"), np.float16)
+        x = g.cast(g.n.add_gather(table, ids, 0).get_output(0), trt.float32)
+    else:
+        x = g.n.add_gather(g.constant(g.weight(p + ".embed_tokens.weight")), ids, 0).get_output(0)
     zero = g.constant([[0]], np.int32)
     gather_indices = g.n.add_elementwise(indices, zero, trt.ElementWiseOperation.MAX).get_output(0)
     video = g.n.add_gather(features, gather_indices, 0).get_output(0)
@@ -128,17 +132,22 @@ def text(g, c, capacity=512, frames=2, debug=False):
             g.output(x, f"text_layer_{i}")
     x = g.rms(x, p + ".norm", t["rms_norm_eps"])
     x = g.n.add_gather(x, last, 1).get_output(0)
-    g.output(g.linear(x, "lm_head", False), "logits")
+    # One row: the head keeps FP32 weights and logits in every precision.
+    g.output(g.linear(x, "lm_head", False, half=False), "logits")
 
 
-def compile_engine(weights, c, mode, capacity=512, frames=2, debug=False, verbose=False):
+def compile_engine(
+    weights, c, mode, capacity=512, frames=2, debug=False, verbose=False, half=False
+):
+    """``half`` runs the projections as FP16 GEMMs and keeps the embedding table FP16; norms,
+    attention, activations, residuals and logits stay FP32."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     n = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(n, weights)
+    g = Graph(n, weights, half=half)
     if mode == "vision":
         vision(g, c, frames, debug)
     elif mode == "text":
@@ -203,11 +212,11 @@ def build(request, writer):
         raise NotImplementedError("llava_next_video does not support max_prefill_tokens")
     if (
         request.task != "video_text_to_text"
-        or request.precision != "fp32"
+        or request.precision not in ("fp16", "fp32")
         or request.backend != "trt"
     ):
         raise ValueError(
-            "llava_next_video requires video_text_to_text, FP32 and backend=trt"
+            "llava_next_video requires video_text_to_text, FP16 or FP32 and backend=trt"
         )
     for name, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
@@ -274,9 +283,13 @@ def build(request, writer):
     ):
         raise ValueError("llava_next_video unsupported video preprocessing")
     weights = load_weights(root)
+    half = request.precision == "fp16"
     writer.set_header(family="llava_next_video", task=request.task, backend=request.backend)
     for mode in ("vision", "text"):
-        writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
+        writer.add_bytes(
+            mode + ".plan",
+            compile_engine(weights, c, mode, verbose=request.verbose, half=half),
+        )
     writer.add_bytes("tokenizer.model", tokenizer_model(root))
     writer.add_json(
         "runtime.json",
