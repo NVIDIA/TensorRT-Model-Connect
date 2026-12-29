@@ -148,6 +148,6 @@ def _define_encoder(graph):
     graph.mark(graph.cast(attention, trt.float32), "attention_features")
 
 
-def build_encoder(weights, *, precision="fp16", verbose):
+def build_encoder(weights, *, precision="fp16", quant=None, verbose):
     dtype = {"fp16": np.float16, "fp32": np.float32}[precision]
-    return build_engine(weights, _define_encoder, dtype=dtype, verbose=verbose)
+    return build_engine(weights, _define_encoder, dtype=dtype, quant=quant, verbose=verbose)

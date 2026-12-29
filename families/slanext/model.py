@@ -106,8 +106,10 @@ def build(request, writer):
         raise ValueError("SLANeXt supports batch 1, TP1, and CP1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("slanext does not support dynamic_kv_cache")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise ValueError("SLANeXt FP8 quantizes the fp16 vision encoder; use --precision fp16")
     if (
-        request.quantization not in (None, "none")
+        request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or any(
             value is not None
@@ -121,7 +123,7 @@ def build(request, writer):
             )
         )
     ):
-        raise ValueError("SLANeXt uses an unquantized fixed image and output profile")
+        raise ValueError("SLANeXt uses a fixed image and output profile, unquantized or fp8")
     directory = Path(request.model_dir)
     check_config(directory)
 
@@ -140,7 +142,16 @@ def build(request, writer):
                 raise ValueError(f"Nonfinite SLANeXt checkpoint tensor: {name}")
             weights[name] = widened
     # fp16 applies to the vision encoder; the recurrent structure decoder stays FP32.
-    encoder = build_encoder(weights, precision=request.precision, verbose=request.verbose)
+    # fp8: the encoder MLP projections are quantized from the original checkpoint while the
+    # graph is built, with the stored activation scales. FP8 weights are never stored.
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context
+
+        quant = make_quant_context(weights, VISION)
+    encoder = build_encoder(
+        weights, precision=request.precision, quant=quant, verbose=request.verbose
+    )
     decoder = build_decoder(weights, verbose=request.verbose)
     writer.set_header(family="slanext", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", encoder)

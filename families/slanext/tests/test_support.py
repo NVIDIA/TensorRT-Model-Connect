@@ -16,6 +16,9 @@ def test_published_model_type_with_or_without_architecture(architectures):
     assert support.default_task == "images_text_to_text"
     assert support.default_precision == "fp16"
     assert {variant.precision for variant in support.variants} == {"fp16", "fp32"}
+    assert ("fp16", "fp8") in {
+        (variant.precision, variant.quantization) for variant in support.variants
+    }
 
 
 @pytest.mark.parametrize(

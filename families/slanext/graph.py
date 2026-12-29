@@ -10,8 +10,9 @@ import tensorrt as trt
 class Graph:
     """Family-owned mathematical operators and constant-buffer lifetimes."""
 
-    def __init__(self, network, weights, dtype=np.float32):
+    def __init__(self, network, weights, dtype=np.float32, quant=None):
         self.net, self.weights, self.dtype = network, weights, np.dtype(dtype)
+        self.quant = quant
         self.trt_dtype = trt.float16 if self.dtype == np.float16 else trt.float32
         self.buffers, self.constants = [], {}
 
@@ -55,10 +56,13 @@ class Graph:
         return self.net.add_gather(value, indices, axis).get_output(0)
 
     def linear(self, value, name, *, bias=False):
-        weight = self.weight(name + ".weight")
         rank = len(value.shape)
-        weight = self.reshape(weight, (1,) * (rank - 2) + tuple(weight.shape))
-        result = self.matmul(value, weight, transpose_right=True)
+        if self.quant is not None and self.quant.should_quantize(name):
+            result = self.quant.matmul(self.net, value, name, self.weights[name + ".weight"])
+        else:
+            weight = self.weight(name + ".weight")
+            weight = self.reshape(weight, (1,) * (rank - 2) + tuple(weight.shape))
+            result = self.matmul(value, weight, transpose_right=True)
         if bias:
             result = self.add(
                 result, self.reshape(self.weight(name + ".bias"), (1,) * (rank - 1) + (-1,))
@@ -87,7 +91,7 @@ class Graph:
         self.net.mark_output(value)
 
 
-def build_engine(weights, define, *, dtype=np.float32, verbose):
+def build_engine(weights, define, *, dtype=np.float32, quant=None, verbose):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -95,7 +99,10 @@ def build_engine(weights, define, *, dtype=np.float32, verbose):
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
-    graph = Graph(network, weights, dtype)
+    if quant is not None:
+        # Kernel names in the plan show that the projections run as FP8 GEMMs.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, weights, dtype, quant)
     define(graph)
     serialized = builder.build_serialized_network(network, settings)
     if serialized is None:

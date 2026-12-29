@@ -1,0 +1,31 @@
+{
+  "name": "slanext-wired-fp8",
+  "hf_id": "PaddlePaddle/SLANeXt_wired_safetensors",
+  "hf_revision": "d97b77b5078951c313807747f77ec07beab07e4e",
+  "bundle": "slanext-wired-fp8.bundle",
+  "family": "slanext",
+  "task": "images_text_to_text",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "slanext-wired-inventory-fp8",
+      "prompt": "",
+      "test_image": "data/inventory.png",
+      "table_rows": 3,
+      "table_cells": 9,
+      "max_feature_relative_error": 0.08,
+      "premerge": true
+    },
+    {
+      "name": "slanext-wired-schedule-fp8",
+      "prompt": "",
+      "test_image": "data/schedule.png",
+      "table_rows": 4,
+      "table_cells": 8,
+      "max_feature_relative_error": 0.08,
+      "premerge": true
+    }
+  ]
+}
