@@ -24,6 +24,15 @@ the bundle EOS. For text, `use_chat_template` defaults to false and
 `enable_thinking` defaults to true where supported. Pass token IDs already
 formatted and leave `use_chat_template` off.
 
+RWKV decodes autoregressively (`generation_mode` defaults to `auto` and also
+accepts `ar` and `autoregressive`). As before, it accepts a positive
+`repetition_penalty` but samples unpenalized logits. The dataset runner can
+pass `stop_on_boxed_answer` and a positive `stop_check_interval`. RWKV stops
+at EOS or the token limit without checking for a boxed answer.
+
+Chat clients may pass `system_prompt`, but RWKV does not insert it into the
+prefix. Include any required instructions in the prompt itself.
+
 The [C](tests/sdk_consumer.c) and [C++](tests/sdk_consumer.cpp) tests show
 how to request a continuation and read its owned result after model release.
 The result includes host timings in milliseconds for request setup (including

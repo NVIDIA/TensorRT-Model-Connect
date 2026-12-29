@@ -66,6 +66,12 @@ void check_config() {
                                    {"max_new_tokens", false},
                                    {"max_new_tokens", int64_t{-1}},
                                    {"top_k", int64_t{-1}},
+                                   {"stop_check_interval", int64_t{0}},
+                                   {"stop_check_interval", int64_t{1} << 32},
+                                   {"stop_on_boxed_answer", int64_t{1}},
+                                   {"system_prompt", false},
+                                   {"repetition_penalty", 0.0},
+                                   {"generation_mode", std::string_view{"diffusion"}},
                                    {"temperature", -1.0},
                                    {"top_p", 1.0000000001},
                                    {"min_p", -0.1},
@@ -101,18 +107,33 @@ void check_prefix() {
         rejects<std::invalid_argument>([&] { prefix(tokens); });
     }
     ids[2] = 7;
-    cfg.use_chat_template = true;
-    cfg.enable_thinking = false;
+    const ConfigEntry chat[] = {{"use_chat_template", true},
+                                {"system_prompt", std::string_view{"Be concise."}},
+                                {"enable_thinking", false}};
+    cfg = rwkv::continuation_config(chat, model.vocab_size);
     check(prefix(std::string_view{"abc"}) == std::vector<int32_t>({1, 3}) &&
-              tokenizer.prompt.find("<think>\n\n</think>") != std::string::npos,
-          "templated BOS");
+              tokenizer.prompt == "<|im_start|>user\nabc<|im_end|>\n<|im_start|>assistant\n"
+                                  "<think>\n\n</think>\n\n",
+          "chat uses only the user prefix and deduplicates BOS");
     rejects<ConfigError>([&] { prefix(tokens); });
+}
+
+void check_application_options() {
+    const ConfigEntry options[] = {{"stop_on_boxed_answer", true},
+                                   {"stop_check_interval", int64_t{4}},
+                                   {"repetition_penalty", 1.25},
+                                   {"generation_mode", std::string_view{"autoregressive"}}};
+    const auto cfg = rwkv::continuation_config(options, 8);
+    const auto params = rwkv_sampling_params_from_config(cfg, 2);
+    check(cfg.max_new_tokens == 128 && params.eos_token_id == 2 && params.top_k == 1,
+          "dataset and CLI controls preserve RWKV decoding defaults");
 }
 } // namespace
 
 int main() try {
     check_config();
     check_prefix();
+    check_application_options();
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -42,6 +42,16 @@ inline Span<const internal::ConfigField> continuation_fields() {
          "Render a text prefix using the bundled template"},
         {"enable_thinking", ConfigKind::Bool, ConfigValue{true},
          "Enable thinking if supported by the template"},
+        {"system_prompt", ConfigKind::String, ConfigValue{std::string_view{}},
+         "Accepted from chat clients. RWKV only tokenizes the user prefix."},
+        {"stop_on_boxed_answer", ConfigKind::Bool, ConfigValue{false},
+         "Accepted from the dataset runner. RWKV stops at EOS or the token limit."},
+        {"stop_check_interval", ConfigKind::I64, ConfigValue{std::int64_t{16}},
+         "Positive dataset interval. RWKV does not scan for boxed answers."},
+        {"repetition_penalty", ConfigKind::F64, ConfigValue{1.0},
+         "Must be positive. RWKV samples unpenalized logits."},
+        {"generation_mode", ConfigKind::String, ConfigValue{std::string_view{"auto"}},
+         "Autoregressive decoding (auto, ar, autoregressive)"},
     };
     return fields;
 }
@@ -77,6 +87,16 @@ inline TextGenerationConfig continuation_config(internal::ConfigView supplied, i
         throw ConfigError("eos_token_id outside the vocabulary");
     cfg.use_chat_template = config_get<bool>(supplied, fields, "use_chat_template").value();
     cfg.enable_thinking = config_get<bool>(supplied, fields, "enable_thinking").value();
+
+    // The dataset runner, server and CLI also pass controls that the original
+    // RWKV pipeline accepted without changing its prefix or sampling behavior.
+    if (integer("stop_check_interval") < 1)
+        throw ConfigError("stop_check_interval must be positive");
+    if (real("repetition_penalty", std::numeric_limits<float>::max()) <= 0)
+        throw ConfigError("repetition_penalty must be positive");
+    const auto mode = config_get<std::string_view>(supplied, fields, "generation_mode").value();
+    if (mode != "auto" && mode != "ar" && mode != "autoregressive")
+        throw ConfigError("RWKV only supports autoregressive generation");
     return cfg;
 }
 
