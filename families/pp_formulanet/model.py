@@ -97,7 +97,17 @@ def resolve(root):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+PRECISIONS = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
+
+def build_engine(weights, cfg, *, precision="fp16", verbose=False):
+    """Build the encoder and projector plan in ``precision``.
+
+    In fp16 every weight, activation and normalization runs in half precision; the
+    engine input pixels and the output feature map stay FP32 in both precisions, so the
+    native runtime is unchanged.
+    """
+    dtype, trt_dtype = PRECISIONS[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -112,7 +122,7 @@ def build_engine(weights, cfg, *, verbose=False):
     grid, dim = size // patch, width // heads
 
     def constant(values):
-        values = np.ascontiguousarray(values, dtype=np.float32)
+        values = np.ascontiguousarray(values, dtype=dtype)
         return network.add_constant(values.shape, values).get_output(0)
 
     def shuffle(source, shape, transpose=None):
@@ -126,7 +136,9 @@ def build_engine(weights, cfg, *, verbose=False):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype
+        )
 
     def norm(source, prefix, eps=None):
         return g.add_layer_norm(
@@ -135,6 +147,7 @@ def build_engine(weights, cfg, *, verbose=False):
             weights[prefix + ".weight"],
             weights[prefix + ".bias"],
             cfg["layer_norm_eps"] if eps is None else eps,
+            dtype,
         )
 
     def attention(source, prefix, batch, side):
@@ -150,6 +163,7 @@ def build_engine(weights, cfg, *, verbose=False):
                     source,
                     qkv[i * width : (i + 1) * width],
                     bias[i * width : (i + 1) * width],
+                    dtype,
                 ),
                 (batch, rows, heads, dim),
                 (0, 2, 1, 3),
@@ -200,12 +214,15 @@ def build_engine(weights, cfg, *, verbose=False):
         return linear(shuffle(context, (batch, side, side, width)), prefix + ".proj")
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
+    if trt_dtype != trt.float32:
+        pixels = network.add_cast(pixels, trt_dtype).get_output(0)
     hidden = g.add_conv2d(
         network,
         pixels,
         weights["patch_embed.projection.weight"],
         weights["patch_embed.projection.bias"],
         stride=(patch, patch),
+        dtype=dtype,
     )
     hidden = shuffle(hidden, (1, width, grid, grid), (0, 2, 3, 1))
     if weights["pos_embed"].shape != (1, grid, grid, width):
@@ -244,7 +261,10 @@ def build_engine(weights, cfg, *, verbose=False):
         hidden = g.add_sum(
             network,
             hidden,
-            linear(g.add_gelu(network, linear(source, prefix + ".mlp.lin1")), prefix + ".mlp.lin2"),
+            linear(
+                g.add_gelu(network, linear(source, prefix + ".mlp.lin1"), dtype),
+                prefix + ".mlp.lin2",
+            ),
         )
 
     hidden = shuffle(hidden, (1, grid, grid, width), (0, 3, 1, 2))
@@ -255,7 +275,7 @@ def build_engine(weights, cfg, *, verbose=False):
             hidden,
             channels,
             tuple(weight.shape[-2:]),
-            trt.Weights(np.ascontiguousarray(weight)),
+            trt.Weights(np.ascontiguousarray(weight, dtype=dtype)),
             trt.Weights(),
         )
         if index == 2:
@@ -269,7 +289,7 @@ def build_engine(weights, cfg, *, verbose=False):
             hidden,
             weight.shape[0],
             tuple(weight.shape[-2:]),
-            trt.Weights(np.ascontiguousarray(weight)),
+            trt.Weights(np.ascontiguousarray(weight, dtype=dtype)),
             trt.Weights(),
         )
         conv.stride_nd = (2, 2)
@@ -283,6 +303,8 @@ def build_engine(weights, cfg, *, verbose=False):
         linear(hidden, "multi_modal_projector.linear_1"), "multi_modal_projector.linear_2"
     )
     hidden = shuffle(hidden, (1, target_grid, target_grid, cfg["projection_dim"]), (0, 3, 1, 2))
+    if trt_dtype != trt.float32:
+        hidden = network.add_cast(hidden, trt.float32).get_output(0)
     hidden.name = "formula_features"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
@@ -294,8 +316,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("pp_formulanet supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("pp_formulanet supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("pp_formulanet supports unquantized fp16 and fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pp_formulanet does not support dynamic_kv_cache")
     if (
@@ -327,5 +349,8 @@ def build(request, writer):
     if not weights:
         raise ValueError("pp_formulanet checkpoint has no vision encoder weights")
     writer.set_header(family="pp_formulanet", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+    )
     writer.add_json("runtime.json", runtime)
