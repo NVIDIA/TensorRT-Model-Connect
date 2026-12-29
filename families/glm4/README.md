@@ -12,9 +12,14 @@ the prefix with the checkpoint's chat template before calling the Task.
 Set the build's maximum sequence length to the combined prompt and generation
 budget you need. The manifest tests use a 2,048-token budget.
 
-The pinned E2E cases compare greedy token IDs and decoded text with the
-BF16 Transformers checkpoint. Run the cases with the GLM4 runtime plugin
-and the pinned checkpoint available in the local Hugging Face cache.
+The pinned E2E cases validate greedy continuation against the BF16 Transformers
+checkpoint: `glm-z1-32b-0414-chinese` enforces exact greedy token-ID and text
+parity, while `glm-z1-32b-0414-english` uses a teacher-forced near-tie oracle
+(every generated token must be within 0.25 logit — two BF16 ULPs at logit ~20 —
+of the BF16 Transformers reference maximum over the tokenizer vocabulary, and
+native text must exactly match the official tokenizer's decode of the native
+token IDs). Run the cases with the GLM4 runtime plugin and the pinned
+checkpoint available in the local Hugging Face cache.
 
 ```sh
 pytest families/glm4/tests/test_e2e.py \
