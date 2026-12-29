@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact token IDs -> bundle -> native dynamic encoder -> reference features."""
+"""Exact token IDs -> bundle -> native dynamic encoder -> reference features.
+
+The fp32 case matches the Transformers features element by element. The fp16 case bounds
+the largest feature error and the smallest per-token cosine against the same fp32
+reference.
+"""
 
 import json
 import os
@@ -13,10 +18,29 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import record_evidence
+from tools.variant_coverage import covers_variant
 
 FAMILY = "splinter"
 TASKS = frozenset({"text_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/splinter.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Bounds against the Transformers fp32 features per request, per variant (precision, or
+# quantization when quantized): largest absolute feature error, smallest and mean per-token
+# cosine, and relative error ``|native - reference| / |reference|`` over all features. fp32 is
+# checked element by element instead.
+_BOUNDS = {
+    # fp16 tactics change from build to build; the worst request seen reaches 0.36 / 0.9972 /
+    # 0.99967 / 0.025 (B300).
+    "fp16": {"max_abs": 1.0, "min_cosine": 0.99, "mean_cosine": 0.999, "relative": 0.05},
+}
+
+
+def _variant(manifest):
+    quantization = manifest.get("quantization")
+    return manifest["precision"] if quantization in (None, "none") else quantization
 
 
 def _selected(config, case_name):
@@ -35,39 +59,44 @@ def _selected(config, case_name):
         cases.update(item.strip() for item in value.split(",") if item.strip())
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, case_name, CASES[case_name][0]["name"]}))
         and (not cases or case_name in cases)
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
+@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select splinter with an explicit E2E selector")
     import torch
     from transformers import SplinterModel
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    manifest, _ = CASES[case_name]
+    variant = _variant(manifest)
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_SPLINTER_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_splinter.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             Path(model_dir),
             bundle,
             FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            manifest["task"],
+            manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
+            quantization=manifest.get("quantization"),
         )
     )
     torch.set_num_threads(4)
@@ -81,7 +110,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
@@ -110,7 +139,28 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("native", native)
         record_evidence("reference", expected)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        if variant == "fp32":
+            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        else:
+            cosines = (native * expected).sum(-1) / (
+                np.linalg.norm(native, axis=-1) * np.linalg.norm(expected, axis=-1)
+            )
+            metrics = {
+                "max_abs": float(np.abs(native - expected).max()),
+                "min_cosine": float(cosines.min()),
+                "mean_cosine": float(cosines.mean()),
+                "relative": float(np.linalg.norm(native - expected) / np.linalg.norm(expected)),
+            }
+            record_evidence("parity", {"length": length, **metrics})
+            print(
+                f"{case_name} length {length}: "
+                + ", ".join(f"{k} {v:.6f}" for k, v in metrics.items())
+            )
+            bounds = _BOUNDS[variant]
+            assert metrics["max_abs"] <= bounds["max_abs"], metrics
+            assert metrics["min_cosine"] >= bounds["min_cosine"], metrics
+            assert metrics["mean_cosine"] >= bounds["mean_cosine"], metrics
+            assert metrics["relative"] <= bounds["relative"], metrics
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(

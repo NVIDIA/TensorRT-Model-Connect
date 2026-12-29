@@ -4,10 +4,58 @@
 from dataclasses import replace
 import json
 
+import numpy as np
 import pytest
 
-from families.splinter.model import build, resolve
+from families.splinter.model import build, build_engine, resolve
 from tensorrt_model_connect import BuildRequest
+
+
+HIDDEN, INTER, LAYERS, HEADS, VOCAB, POSITIONS = 64, 128, 2, 4, 16, 32
+_CONFIG = {
+    "model_type": "splinter",
+    "architectures": ["SplinterForQuestionAnswering"],
+    "hidden_size": HIDDEN,
+    "num_attention_heads": HEADS,
+    "num_hidden_layers": LAYERS,
+    "intermediate_size": INTER,
+    "vocab_size": VOCAB,
+    "max_position_embeddings": POSITIONS,
+    "type_vocab_size": 2,
+    "layer_norm_eps": 1e-12,
+}
+
+
+def _weights(seed=0):
+    rng = np.random.default_rng(seed)
+
+    def normal(*shape):
+        return (rng.standard_normal(shape) * 0.05).astype(np.float32)
+
+    weights = {
+        "embeddings.word_embeddings.weight": normal(VOCAB, HIDDEN),
+        "embeddings.position_embeddings.weight": normal(POSITIONS, HIDDEN),
+        "embeddings.token_type_embeddings.weight": normal(2, HIDDEN),
+        "embeddings.LayerNorm.weight": np.ones(HIDDEN, np.float32),
+        "embeddings.LayerNorm.bias": np.zeros(HIDDEN, np.float32),
+    }
+    shapes = {
+        "attention.self.query": (HIDDEN, HIDDEN),
+        "attention.self.key": (HIDDEN, HIDDEN),
+        "attention.self.value": (HIDDEN, HIDDEN),
+        "attention.output.dense": (HIDDEN, HIDDEN),
+        "intermediate.dense": (INTER, HIDDEN),
+        "output.dense": (HIDDEN, INTER),
+    }
+    for layer in range(LAYERS):
+        prefix = f"encoder.layer.{layer}."
+        for name, shape in shapes.items():
+            weights[prefix + name + ".weight"] = normal(*shape)
+            weights[prefix + name + ".bias"] = normal(shape[0])
+        for norm in ("attention.output.LayerNorm", "output.LayerNorm"):
+            weights[prefix + norm + ".weight"] = np.ones(HIDDEN, np.float32)
+            weights[prefix + norm + ".bias"] = np.zeros(HIDDEN, np.float32)
+    return weights
 
 
 def _config(root):
@@ -65,7 +113,7 @@ def test_unsupported_topology_is_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"backend": "trt_rtx"},
         {"task": "text_to_head_scores"},
         {"max_batch_size": 2},
@@ -80,3 +128,36 @@ def test_unsupported_requests_fail_before_loading_checkpoint(tmp_path, changes):
     )
     with pytest.raises((ValueError, NotImplementedError)):
         build(replace(request, **changes), None)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_tiny_fp16_engine_matches_fp32(tmp_path):
+    trt = pytest.importorskip("tensorrt")
+    torch = pytest.importorskip("torch")
+    (tmp_path / "config.json").write_text(json.dumps(_CONFIG))
+    cfg = resolve(tmp_path, 16)
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    ids = torch.tensor([[1, 5, 9, 2, 15, 0, 7, 3]], dtype=torch.int32, device="cuda")
+    positions = torch.arange(ids.shape[1], dtype=torch.int32, device="cuda")[None]
+    features = {}
+    for precision in ("fp16", "fp32"):
+        engine = runtime.deserialize_cuda_engine(build_engine(_weights(), cfg, precision=precision))
+        assert engine.get_tensor_dtype("last_hidden_state") == trt.float32
+        context = engine.create_execution_context()
+        output = torch.empty((1, ids.shape[1], HIDDEN), device="cuda")
+        for name, tensor in (
+            ("input_ids", ids),
+            ("position_ids", positions),
+            ("last_hidden_state", output),
+        ):
+            if name != "last_hidden_state":
+                context.set_input_shape(name, tuple(tensor.shape))
+            context.set_tensor_address(name, tensor.data_ptr())
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        features[precision] = output.cpu()
+    assert torch.isfinite(features["fp16"]).all()
+    assert torch.allclose(features["fp16"], features["fp32"], atol=2e-2)
+    with pytest.raises(ValueError, match="precision"):
+        build_engine(_weights(), cfg, precision="bf16")

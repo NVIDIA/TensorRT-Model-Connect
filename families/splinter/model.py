@@ -58,7 +58,28 @@ def resolve(root, max_sequence_length=None):
     return dict(cfg, layer_norm_eps=eps, max_sequence_length=length)
 
 
-def build_engine(weights, cfg, *, verbose=False):
+PRECISIONS = ("fp16", "fp32")
+
+
+def build_engine(weights, cfg, *, precision="fp32", verbose=False):
+    """Build the encoder plan.
+
+    ``precision`` is the type of the projections, attention and GELU. The embedding sum and
+    every layer norm take their statistics in fp32, and the output stays fp32 in both
+    precisions.
+    """
+    if precision not in PRECISIONS:
+        raise ValueError(f"splinter precision must be one of {PRECISIONS}, got {precision!r}")
+    work = np.float16 if precision == "fp16" else np.float32
+    work_trt = trt.float16 if precision == "fp16" else trt.float32
+    if work is not np.float32:
+        # Cast the projection weights once; the dict keeps them alive until the plan is built.
+        weights = {
+            name: value.astype(work)
+            if name.startswith("encoder.") and ".LayerNorm." not in name
+            else value
+            for name, value in weights.items()
+        }
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -86,7 +107,9 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype=work
+        )
 
     def embed(source, prefix, rows):
         table = weights[prefix + ".weight"]
@@ -113,6 +136,9 @@ def build_engine(weights, cfg, *, verbose=False):
         embed(positions, "embeddings.position_embeddings", cfg["max_position_embeddings"]),
     )
     hidden = norm(hidden, "embeddings.LayerNorm")
+    if work_trt != trt.float32:
+        # The layer norms below take fp32 statistics of this stream and cast back.
+        hidden = network.add_cast(hidden, work_trt).get_output(0)
     indices = {int(name.split(".")[2]) for name in weights if name.startswith("encoder.layer.")}
     if indices != set(range(cfg["num_hidden_layers"])):
         raise ValueError("splinter encoder depth disagrees with checkpoint")
@@ -125,7 +151,9 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(1 / math.sqrt(head_dim)))
+        scale = g.add_constant(
+            network, (1, 1, 1, 1), np.asarray(1 / math.sqrt(head_dim)), dtype=work
+        )
         scores = network.add_elementwise(scores, scale, trt.ElementWiseOperation.PROD).get_output(0)
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
@@ -137,9 +165,11 @@ def build_engine(weights, cfg, *, verbose=False):
         combined.reshape_dims = (0, 0, width)
         attention = linear(combined.get_output(0), prefix + ".attention.output.dense")
         hidden = norm(g.add_sum(network, hidden, attention), prefix + ".attention.output.LayerNorm")
-        inner = g.add_gelu(network, linear(hidden, prefix + ".intermediate.dense"))
+        inner = g.add_gelu(network, linear(hidden, prefix + ".intermediate.dense"), dtype=work)
         inner = linear(inner, prefix + ".output.dense")
         hidden = norm(g.add_sum(network, hidden, inner), prefix + ".output.LayerNorm")
+    if work_trt != trt.float32:
+        hidden = network.add_cast(hidden, trt.float32).get_output(0)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
@@ -151,8 +181,11 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("splinter supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("splinter supports unquantized fp32")
+    precision = request.precision
+    if precision not in PRECISIONS:
+        raise NotImplementedError(f"splinter builds {' or '.join(PRECISIONS)}, got {precision!r}")
+    if request.quantization not in (None, "none"):
+        raise NotImplementedError("splinter builds unquantized")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -183,7 +216,8 @@ def build(request, writer):
         name.removeprefix("splinter."): value.float().numpy() for name, value in tensors.items()
     }
     writer.set_header(family="splinter", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, precision=precision, verbose=request.verbose)
+    writer.add_bytes("model.plan", plan)
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},
