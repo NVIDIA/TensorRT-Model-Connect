@@ -14,10 +14,18 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/kandinsky5-t2i-lite-fp32.json").read_text())
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))
+    )
+}
+CASES = [(manifest, case) for manifest in MANIFESTS.values() for case in manifest["testcases"]]
+# FP32 replays the publisher's FP32 arithmetic; other manifests carry their own limits.
+FP32_THRESHOLDS = {"absolute_pixel_error": 0.01, "mean_absolute_error": 0.002, "psnr_db": 40.0}
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     names = set()
     for option in ("--e2e-model", "--e2e-testcase"):
         for raw in config.getoption(option) or []:
@@ -30,7 +38,7 @@ def selected(config, case):
             if line.strip() and not line.lstrip().startswith("#")
         )
     return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+        names & {manifest["family"], manifest["name"], case["name"]}
     )
 
 
@@ -61,28 +69,33 @@ def checkpoint():
         return Path(explicit)
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
+    (revision,) = {(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS.values()}
+    return Path(snapshot_download(revision[0], revision=revision[1], local_files_only=True))
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("kandinsky5") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def get(manifest):
+        # Build each manifest's bundle once, only when one of its cases is selected.
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("kandinsky5") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -123,21 +136,21 @@ def _native_environment():
     return env
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", [case["name"] for _, case in CASES])
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest, case = next(item for item in CASES if item[1]["name"] == case_name)
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest)
     pipeline = request.getfixturevalue("reference")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(directory),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
         },
     )
     noise = initial_noise(case["seed"])
@@ -187,9 +200,8 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             # consumer can load all four engines independently on this GPU.
             pipeline.to("cpu")
             torch.cuda.empty_cache()
-    record_evidence(
-        "thresholds", {"absolute_pixel_error": 0.01, "mean_absolute_error": 0.002, "psnr_db": 40.0}
-    )
+    limits = manifest.get("thresholds", FP32_THRESHOLDS)
+    record_evidence("thresholds", limits)
     with evidence_stage("compare"):
         assert metadata == {"height": 1024, "width": 1024, "channels": 3}
         assert np.isfinite(actual).all() and np.isfinite(expected).all()
@@ -204,8 +216,11 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                 "psnr_db": psnr,
             },
         )
-        np.testing.assert_allclose(actual, expected, atol=0.01, rtol=0)
-        assert mean_absolute_error <= 0.002
-        assert psnr >= 40.0
+        if "absolute_pixel_error" in limits:
+            np.testing.assert_allclose(
+                actual, expected, atol=limits["absolute_pixel_error"], rtol=0
+            )
+        assert mean_absolute_error <= limits["mean_absolute_error"]
+        assert psnr >= limits["psnr_db"]
     record_evidence("native", {"pixels": str(destination) + ".f32"})
     record_evidence("reference", {"shape": list(expected.shape), "psnr_db": float(psnr)})

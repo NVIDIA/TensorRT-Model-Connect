@@ -11,8 +11,9 @@ import tempfile
 def build(request, writer):
     if request.task != "text_to_image":
         raise ValueError("kandinsky5 supports text_to_image")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("kandinsky5 builds backend=trt with precision=fp32")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in ("bf16", "fp32"):
+        raise NotImplementedError("kandinsky5 builds backend=trt with precision=bf16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("kandinsky5 does not support dynamic_kv_cache")
     if (
@@ -22,7 +23,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("kandinsky5 builds one image on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("kandinsky5 builds unquantized FP32")
+        raise NotImplementedError("kandinsky5 builds unquantized engines")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("kandinsky5 accepts image generation requests")
     if request.max_sequence_length not in (None, 512):
@@ -102,7 +103,11 @@ def build(request, writer):
         writer.add_bytes(
             "denoiser.plan",
             graph.export_plan(
-                graph.DenoisingGraph(pipeline.transformer),
+                # BF16 runs the image transformer as the publisher's BF16 pipeline does;
+                # FP32 binds the publisher's FP32 arithmetic for replay.
+                (graph.BFloat16DenoisingGraph if precision == "bf16" else graph.DenoisingGraph)(
+                    pipeline.transformer
+                ),
                 (
                     torch.zeros((1, 16, 128, 128), dtype=torch.float32),
                     torch.zeros((1, 32, 3584), dtype=torch.float32),
@@ -114,6 +119,7 @@ def build(request, writer):
                 "prediction",
                 root / "denoiser",
                 mode="denoiser",
+                precision=precision,
                 verbose=bool(request.verbose),
             ),
         )

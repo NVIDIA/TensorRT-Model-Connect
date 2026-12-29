@@ -1,0 +1,22 @@
+{
+  "name": "kandinsky5-t2i-lite-bf16",
+  "family": "kandinsky5",
+  "task": "text_to_image",
+  "hf_id": "kandinskylab/Kandinsky-5.0-T2I-Lite-sft-Diffusers",
+  "hf_revision": "c0158b5b20858d1fc02088db7ed4d805a296498b",
+  "bundle": "kandinsky5-bf16.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "thresholds": {"mean_absolute_error": 0.013, "psnr_db": 34.0},
+  "testcases": [
+    {
+      "name": "kandinsky5-bf16-lake-replay",
+      "prompt": "A quiet mountain lake at sunrise.",
+      "num_steps": 3,
+      "guidance_scale": 3.5,
+      "seed": 13,
+      "replay": true,
+      "premerge": true
+    }
+  ]
+}

@@ -198,3 +198,40 @@ def test_rotary_tensor_rt_matches_separate_fp32_products(tmp_path, dynamic):
     assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
     torch.cuda.synchronize()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_bf16_denoiser_keeps_the_publisher_fp32_modules():
+    import torch
+
+    from families.kandinsky5.graph import BFloat16DenoisingGraph, RootMeanSquareNorm
+
+    class Transformer(torch.nn.Module):
+        _keep_in_fp32_modules = ["time_embeddings"]
+
+        def __init__(self):
+            super().__init__()
+            self.time_embeddings = torch.nn.Linear(2, 2)
+            self.visual_embeddings = torch.nn.Linear(2, 2)
+            self.norm = torch.nn.RMSNorm(2)
+
+    model = Transformer()
+    wrapper = BFloat16DenoisingGraph(model)
+    assert model.time_embeddings.weight.dtype == torch.float32
+    assert model.visual_embeddings.weight.dtype == torch.bfloat16
+    assert isinstance(model.norm, RootMeanSquareNorm)
+    assert model.norm.weight.dtype == torch.bfloat16
+
+    seen = []
+
+    class Graph(torch.nn.Module):
+        def forward(self, *inputs):
+            seen.extend(value.dtype for value in inputs)
+            return inputs[0]
+
+    wrapper.graph = Graph()
+    positions = torch.arange(4, dtype=torch.int32)
+    prediction = wrapper(
+        torch.ones(1, 2), torch.ones(1, 2), torch.ones(1, 2), torch.ones(1), positions
+    )
+    assert seen == [torch.bfloat16] * 4 + [torch.int32]
+    assert prediction.dtype == torch.float32

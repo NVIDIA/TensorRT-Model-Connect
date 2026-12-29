@@ -33,8 +33,14 @@ def test_unimplemented_profiles_are_rejected(tmp_path, change):
         build(replace(request, **change), None)
 
 
-@pytest.mark.parametrize("stochastic", [False, True], ids=["deterministic", "stochastic"])
-def test_build_uses_deterministic_scheduler_and_fp32_exports(tmp_path, monkeypatch, stochastic):
+@pytest.mark.parametrize(
+    ("stochastic", "precision"),
+    [(False, "fp32"), (False, "bf16"), (True, "fp32")],
+    ids=["deterministic", "deterministic-bf16", "stochastic"],
+)
+def test_build_uses_deterministic_scheduler_and_fp32_exports(
+    tmp_path, monkeypatch, stochastic, precision
+):
     import torch
 
     diffusers = pytest.importorskip("diffusers")
@@ -46,7 +52,7 @@ def test_build_uses_deterministic_scheduler_and_fp32_exports(tmp_path, monkeypat
         output_path=tmp_path / "model.bundle",
         family="kandinsky5",
         task="text_to_image",
-        precision="fp32",
+        precision=precision,
     )
     pipeline = Mock(
         scheduler=diffusers.FlowMatchEulerDiscreteScheduler(stochastic_sampling=stochastic),
@@ -55,6 +61,8 @@ def test_build_uses_deterministic_scheduler_and_fp32_exports(tmp_path, monkeypat
     )
     pipeline.vae.modules.return_value = []
     pipeline.transformer.named_children.return_value = []
+    pipeline.transformer.named_parameters.return_value = []
+    pipeline.transformer._keep_in_fp32_modules = []
     pipeline.transformer.config = Mock(
         in_visual_dim=16,
         in_text_dim=3584,
@@ -94,6 +102,11 @@ def test_build_uses_deterministic_scheduler_and_fp32_exports(tmp_path, monkeypat
         "decoder",
     ]
     denoiser, decoder = export_plan.call_args_list[2:]
+    assert denoiser.kwargs["precision"] == precision
+    assert isinstance(
+        denoiser.args[0],
+        graph.BFloat16DenoisingGraph if precision == "bf16" else graph.DenoisingGraph,
+    )
     *denoiser_inputs, visual_positions = denoiser.args[1]
     assert all(tensor.dtype == torch.float32 for tensor in denoiser_inputs)
     assert visual_positions.dtype == torch.int32

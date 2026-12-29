@@ -7,4 +7,5 @@ describe = family_support(
     pipeline_classes=("Kandinsky5T2IPipeline",),
     tasks=("text_to_image",),
     default_task="text_to_image",
+    default_precision="bf16",
 )
