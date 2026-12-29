@@ -3,7 +3,11 @@
 """Compare rectangular BEiT and both metric branches with upstream modules."""
 
 
-def check_stages(tmp_path):
+# Bounds against the float32 Transformers model for the tiny random model.
+TOLERANCE = {"fp32": 5e-5, "fp16": 2e-2}
+
+
+def check_stages(tmp_path, precision="fp32"):
     import torch
     import tensorrt as trt
     from transformers import BeitConfig, ZoeDepthConfig, ZoeDepthForDepthEstimation
@@ -62,7 +66,7 @@ def check_stages(tmp_path):
         weights = {
             name: value.detach().numpy().copy() for name, value in model.state_dict().items()
         }
-        plan = build_engine(weights, config.to_dict(), 64, 96, debug=True)
+        plan = build_engine(weights, config.to_dict(), 64, 96, debug=True, precision=precision)
         engine = runtime.deserialize_cuda_engine(plan)
         assert engine is not None
         context = engine.create_execution_context()
@@ -106,5 +110,6 @@ def check_stages(tmp_path):
                 float((actual[name] - value).abs().max()),
                 flush=True,
             )
-            torch.testing.assert_close(actual[name], value, atol=5e-5, rtol=5e-5)
+            tolerance = TOLERANCE[precision]
+            torch.testing.assert_close(actual[name], value, atol=tolerance, rtol=tolerance)
         del tensors, context, engine
