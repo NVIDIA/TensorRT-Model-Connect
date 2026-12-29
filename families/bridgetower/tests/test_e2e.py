@@ -210,6 +210,7 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
             task=manifest["task"],
             precision=manifest["precision"],
             tensor_parallel_size=int(manifest["tensor_parallel_size"]),
+            quantization=manifest.get("quantization"),
         )
     )
 

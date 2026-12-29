@@ -18,6 +18,7 @@ _SUPPORTED_TASKS = (
     "text_image_to_relevance",
 )
 _SUPPORTED_PRECISIONS = frozenset({"fp16", "fp32"})
+_SUPPORTED_QUANTIZATIONS = (None, "none", "fp8")
 
 
 def _require_optional_int(value: object, name: str) -> int | None:
@@ -39,9 +40,9 @@ def _validate_request(request, cfg: BridgeTowerConfig) -> int:
         raise NotImplementedError(
             f"bridgetower supports precision 'fp16' or 'fp32', got precision={request.precision!r}"
         )
-    if request.quantization is not None:
+    if request.quantization not in _SUPPORTED_QUANTIZATIONS:
         raise NotImplementedError(
-            f"bridgetower does not support quantization={request.quantization!r}"
+            f"bridgetower supports quantization 'fp8' or none, got {request.quantization!r}"
         )
     if request.tensor_parallel_size != 1:
         raise NotImplementedError("bridgetower supports only tensor_parallel_size=1")
@@ -106,9 +107,9 @@ def build(request, writer) -> None:
         raise NotImplementedError(
             f"bridgetower supports precision 'fp16' or 'fp32', got precision={request.precision!r}"
         )
-    if request.quantization is not None:
+    if request.quantization not in _SUPPORTED_QUANTIZATIONS:
         raise NotImplementedError(
-            f"bridgetower does not support quantization={request.quantization!r}"
+            f"bridgetower supports quantization 'fp8' or none, got {request.quantization!r}"
         )
     if request.tensor_parallel_size != 1:
         raise NotImplementedError("bridgetower supports only tensor_parallel_size=1")
@@ -149,6 +150,19 @@ def build(request, writer) -> None:
     tokenizer_bytes = validate_tokenizer_json(model_dir / "tokenizer.json", cfg)
     weights = load_weights(model_dir, cfg)
     _require_task_heads(request.task, weights.has_itc_heads, weights.has_itm_head)
+    quant = None
+    if request.quantization == "fp8":
+        from .config import load_json_no_duplicates
+        from .quantization import calibrate_bridgetower
+
+        # The projections are quantized from the original checkpoint; only the Q/DQ
+        # constants of the quantized projections are new.
+        quant = calibrate_bridgetower(
+            weights.tensors,
+            load_json_no_duplicates(model_dir / "config.json"),
+            "fp8",
+            precision=request.precision,
+        )
 
     import tensorrt as trt
 
@@ -167,13 +181,13 @@ def build(request, writer) -> None:
 
     vision_keepalive: list = []
     vision_net = builder.create_network(flags)
-    build_vision_network(vision_net, cfg, weights, request.precision, vision_keepalive)
-    vision_plan = serialize_engine(builder, vision_net)
+    build_vision_network(vision_net, cfg, weights, request.precision, vision_keepalive, quant)
+    vision_plan = serialize_engine(builder, vision_net, quant=quant)
     del vision_net, vision_keepalive
 
     text_keepalive: list = []
     text_net = builder.create_network(flags)
-    build_text_network(text_net, cfg, weights, request.precision, text_keepalive)
+    build_text_network(text_net, cfg, weights, request.precision, text_keepalive, quant)
     text_plan = serialize_engine(
         builder,
         text_net,
@@ -182,12 +196,13 @@ def build(request, writer) -> None:
             "position_ids": ((1, 1), (1, opt_seq), (1, max_seq_len)),
             "attention_mask": ((1, 1), (1, opt_seq), (1, max_seq_len)),
         },
+        quant=quant,
     )
     del text_net, text_keepalive
 
     cm_keepalive: list = []
     cm_net = builder.create_network(flags)
-    build_cross_modal_network(cm_net, cfg, weights, request.precision, cm_keepalive)
+    build_cross_modal_network(cm_net, cfg, weights, request.precision, cm_keepalive, quant)
     k_layers = cfg.num_hidden_layers
     d = cfg.hidden_size
     n_img = cfg.vision.num_positions
@@ -207,6 +222,7 @@ def build(request, writer) -> None:
             ),
             "attention_mask": ((1, 1), (1, opt_seq), (1, max_seq_len)),
         },
+        quant=quant,
     )
     del cm_net, cm_keepalive
 
