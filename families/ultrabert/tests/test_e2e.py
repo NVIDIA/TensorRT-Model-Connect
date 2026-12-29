@@ -13,10 +13,15 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import record_evidence
+from tools.variant_coverage import covers_variant
 
 FAMILY = "ultrabert"
 TASKS = frozenset({"text_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/ultrabert.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _selected(config, case_name):
@@ -33,14 +38,15 @@ def _selected(config, case_name):
     cases = set()
     for value in config.getoption("--e2e-testcase") or []:
         cases.update(item.strip() for item in value.split(",") if item.strip())
+    manifest = CASES[case_name][0]
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, manifest["name"], case_name}))
         and (not cases or case_name in cases)
     )
 
 
-def _compare_features(reference, actual, ids):
+def _compare_features(reference, actual, ids, case):
     import torch
 
     inputs = torch.tensor([ids])
@@ -54,10 +60,27 @@ def _compare_features(reference, actual, ids):
     record_evidence("native", native)
     record_evidence("reference", expected)
     assert np.isfinite(native).all()
-    np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+    if "max_relative_l2" not in case:
+        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        return
+    # 16-bit cases bound the relative L2 error and the mean per-token cosine (single
+    # tokens of the synthetic IDs move more in 16 bits, as they do in PyTorch fp16).
+    cosine = (native * expected).sum(-1) / (
+        np.linalg.norm(native, axis=-1) * np.linalg.norm(expected, axis=-1)
+    )
+    relative_l2 = float(np.linalg.norm(native - expected) / np.linalg.norm(expected))
+    print(
+        f"ultrabert {case['name']} {len(ids)} tokens: min cosine {cosine.min():.6f}, "
+        f"mean cosine {cosine.mean():.6f}, relative L2 {relative_l2:.5f}"
+    )
+    assert cosine.mean() >= case["min_mean_cosine"]
+    assert relative_l2 <= case["max_relative_l2"]
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.gpu
+@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select ultrabert with an explicit E2E selector")
@@ -67,29 +90,31 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from .reference.configuration_ultrabert import UltrabertConfig
     from .reference.modeling_ultrabert import UltrabertModel
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_ULTRABERT_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     sdk = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_ultrabert_sdk_cpp"
     assert (runtime / "libtrtmc_model_ultrabert.so").is_file()
     assert sdk.is_file(), f"selected E2E requires {sdk}"
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             Path(model_dir),
             bundle,
             FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            manifest["task"],
+            manifest["precision"],
+            quantization=manifest.get("quantization"),
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
         )
     )
     torch.set_num_threads(4)
@@ -116,7 +141,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
@@ -128,7 +153,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ids[2] = 0  # Zero participates in attention like every supplied ID.
         return ids
 
-    max_length = MANIFEST["max_sequence_length"]
+    max_length = manifest["max_sequence_length"]
     for length in (1, 5, 128, 129, max_length):
         ids = token_ids(length)
         completed = subprocess.run(
@@ -139,7 +164,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=60,
         )
         actual = json.loads(completed.stdout)
-        _compare_features(reference, actual, ids)
+        _compare_features(reference, actual, ids, case)
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
@@ -158,7 +183,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         timeout=60,
     )
     for output, ids in zip(json.loads(completed.stdout), requests, strict=True):
-        _compare_features(reference, output, ids)
+        _compare_features(reference, output, ids, case)
 
     bad_count = "ultrabert token count is outside the built sequence profile"
     bad_id = "ultrabert token ID is outside the checkpoint vocabulary"
@@ -166,7 +191,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         (["--token-ids", "[]"], bad_count),
         (["--token-ids", "[-1]"], bad_id),
         (["--token-ids", json.dumps([reference.config.vocab_size])], bad_id),
-        (["--token-ids", json.dumps([2] * (MANIFEST["max_sequence_length"] + 1))], bad_count),
+        (["--token-ids", json.dumps([2] * (manifest["max_sequence_length"] + 1))], bad_count),
         (
             ["--text", "pretokenized IDs are required"],
             "ultrabert token-feature runtime requires pretokenized IDs",

@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Ultrabert bidirectional token features with per-layer local windows and rotary bases."""
+"""Ultrabert bidirectional token features with per-layer local windows and rotary bases.
+
+The default build runs the weights, embeddings, residual stream, rotary embedding and
+GEMMs in fp16; the RMS norm statistics, the attention scores, mask and softmax and the
+final norm stay FP32, and the plan still writes FP32 features. ``--precision fp32``
+builds the FP32 plan with TF32 off.
+"""
 
 import json
 from pathlib import Path
@@ -10,6 +16,8 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
 def resolve(root, max_sequence_length=None):
@@ -64,7 +72,8 @@ def resolve(root, max_sequence_length=None):
     return dict(cfg, max_sequence_length=maximum)
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, precision="fp32", verbose=False):
+    work, work_np = PRECISIONS[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -89,9 +98,16 @@ def build_engine(weights, cfg, *, verbose=False):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"])
+        return g.add_linear(network, source, weights[prefix + ".weight"], dtype=work_np)
 
-    def norm(source, prefix):
+    def cast(source, dtype):
+        if source.dtype == dtype:
+            return source
+        return network.add_cast(source, dtype).get_output(0)
+
+    def norm(source, prefix, output=None):
+        # Statistics and scale in FP32, then back to the work type (or ``output``).
+        source = cast(source, trt.float32)
         square = multiply(source, source)
         variance = network.add_reduce(
             square, trt.ReduceOperation.AVG, 1 << (len(source.shape) - 1), True
@@ -104,9 +120,10 @@ def build_engine(weights, cfg, *, verbose=False):
             g.add_constant(network, (1, 1, 1), [1.0]), inverse, trt.ElementWiseOperation.DIV
         ).get_output(0)
         normalized = multiply(source, inverse)
-        return multiply(
+        scaled = multiply(
             normalized, g.add_constant(network, (1, 1, width), weights[prefix + ".weight"])
         )
+        return cast(scaled, work if output is None else output)
 
     def split(source, count):
         layer = network.add_shuffle(source)
@@ -143,7 +160,7 @@ def build_engine(weights, cfg, *, verbose=False):
         rows = []
         for table in (np.cos(angles), np.sin(angles)):
             value = network.add_gather(
-                g.add_constant(network, table.shape, table), positions, 0
+                g.add_constant(network, table.shape, table, work_np), positions, 0
             ).get_output(0)
             shaped = network.add_shuffle(value)
             shaped.reshape_dims = (1, 1, -1, head_dim)
@@ -154,7 +171,7 @@ def build_engine(weights, cfg, *, verbose=False):
     )
     signs = np.concatenate([-np.ones(head_dim // 2), np.ones(head_dim // 2)])
     rotation = g.add_constant(network, (head_dim,), order, np.int32)
-    signs = g.add_constant(network, (1, 1, 1, head_dim), signs)
+    signs = g.add_constant(network, (1, 1, 1, head_dim), signs, work_np)
     repeated_heads = np.repeat(np.arange(kv_heads, dtype=np.int32), heads // kv_heads)
     repeated_heads = g.add_constant(network, (heads,), repeated_heads, np.int32)
 
@@ -167,7 +184,9 @@ def build_engine(weights, cfg, *, verbose=False):
     table = weights["embed_tokens.weight"]
     if table.shape != (cfg["vocab_size"], width):
         raise ValueError("ultrabert token embeddings disagree with metadata")
-    hidden = network.add_gather(g.add_constant(network, table.shape, table), ids, 0).get_output(0)
+    hidden = network.add_gather(
+        g.add_constant(network, table.shape, table, work_np), ids, 0
+    ).get_output(0)
     indices = {int(k.split(".")[1]) for k in weights if k.startswith("layers.")}
     if indices != set(range(cfg["num_hidden_layers"])):
         raise ValueError("ultrabert layer depth disagrees with checkpoint")
@@ -184,14 +203,21 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = multiply(scores, g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)))
+        # Scale, mask and softmax in FP32; the probabilities go back to the work type.
+        scores = multiply(
+            cast(scores, trt.float32),
+            g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)),
+        )
         mask = masks[cfg["attention_windows"][index]]
         probabilities = network.add_softmax(
             scores if mask is None else g.add_sum(network, scores, mask)
         )
         probabilities.axes = 1 << 3
         context = network.add_matrix_multiply(
-            probabilities.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+            cast(probabilities.get_output(0), work),
+            trt.MatrixOperation.NONE,
+            v,
+            trt.MatrixOperation.NONE,
         ).get_output(0)
         merged = network.add_shuffle(context)
         merged.first_transpose = (0, 2, 1, 3)
@@ -202,7 +228,7 @@ def build_engine(weights, cfg, *, verbose=False):
         sigmoid = network.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         inner = multiply(multiply(gate, sigmoid), linear(source, prefix + ".mlp.up_proj"))
         hidden = g.add_sum(network, hidden, linear(inner, prefix + ".mlp.down_proj"))
-    hidden = norm(hidden, "norm")
+    hidden = norm(hidden, "norm", trt.float32)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
@@ -214,8 +240,9 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("ultrabert supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("ultrabert supports unquantized fp32")
+    precision = str(request.precision).lower()
+    if precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("ultrabert supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -247,7 +274,9 @@ def build(request, writer):
         if key.startswith("encoder.")
     }
     writer.set_header(family="ultrabert", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan", build_engine(weights, cfg, precision=precision, verbose=request.verbose)
+    )
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},
