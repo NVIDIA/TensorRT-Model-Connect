@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 from . import graph as g
+from .quantization import fp8_quantization
 
 
 def resolve(root):
@@ -92,7 +93,7 @@ def resolve(root):
 PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
 
 
-def build_engine(weights, cfg, *, verbose=False, dtype=trt.float32):
+def build_engine(weights, cfg, *, verbose=False, dtype=trt.float32, quant=None):
     """The image-feature plan with ``dtype`` matrix products.
 
     The projections and the two attention products run in ``dtype`` (fp32
@@ -100,6 +101,7 @@ def build_engine(weights, cfg, *, verbose=False, dtype=trt.float32):
     patch convolution, embeddings, the residual stream, layer norms, attention
     scaling and softmax, QuickGELU, the exact GELU and the features. With an
     fp16 residual stream the features drift twice as far from the fp32 model.
+    ``quant`` (``quantization.QuantContext``) makes the projections it lists FP8.
     """
     stream, attention = trt.float32, dtype
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -108,6 +110,8 @@ def build_engine(weights, cfg, *, verbose=False, dtype=trt.float32):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(settings)
     width, heads, size, patch = (
         cfg[k] for k in ("hidden_size", "num_attention_heads", "image_size", "patch_size")
     )
@@ -124,12 +128,14 @@ def build_engine(weights, cfg, *, verbose=False, dtype=trt.float32):
         )
 
     def linear(source, prefix):
+        matmul = quant.matmul(prefix) if quant is not None else None
         output = g.add_linear(
             network,
             g.add_cast(network, source, dtype),
-            weights[prefix + ".weight"],
+            None if matmul else weights[prefix + ".weight"],
             weights.get(prefix + ".bias"),
             dtype=dtype,
+            matmul=matmul,
         )
         return g.add_cast(network, output, stream)
 
@@ -243,8 +249,11 @@ def build(request, writer):
         raise ValueError("vipllava supports image_to_spatial_features on TensorRT")
     if request.precision not in PRECISIONS:
         raise NotImplementedError("vipllava supports fp32, fp16 and bf16")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("vipllava does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError("vipllava quantization must be none or fp8")
+    if quantization == "fp8" and request.precision not in ("fp16", "bf16"):
+        raise NotImplementedError("vipllava fp8 builds need fp16 or bf16 precision")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -290,6 +299,11 @@ def build(request, writer):
                     weights[name.removeprefix("vision_tower.")] = (
                         stream.get_tensor(name).float().numpy()
                     )
+    quant = None
+    if quantization == "fp8":
+        if any(name.endswith(("_scale", ".scales")) for name in index):
+            raise ValueError("vipllava quantizes the original checkpoint; it is already quantized")
+        quant = fp8_quantization(cfg, weights)
     writer.set_header(family="vipllava", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",
@@ -298,6 +312,7 @@ def build(request, writer):
             cfg,
             verbose=request.verbose,
             dtype=PRECISIONS[request.precision],
+            quant=quant,
         ),
     )
     writer.add_json("runtime.json", runtime)

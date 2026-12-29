@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "relative_l2_max": 0.08,
+    "cosine_min": 0.997
+  }
+}
