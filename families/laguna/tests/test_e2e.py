@@ -21,6 +21,13 @@ fed token) and compares with transformers on the same tokens:
   by the less favourable value of each statistic, keeps an absolute floor on the
   median row, and repeats the relative bounds on the rows past the sliding
   window, where the window changes the result.
+
+A quantized bundle (``quantization`` in its manifest) is compared with
+transformers at the manifest's ``reference_precision`` on the original
+checkpoint instead: its trace must stay within the ``quantized_*`` bounds of
+the case's ``thresholds/<case>.json`` on the mean KL divergence from the
+reference, top-1 agreement and median cosine, on all rows and on the rows past
+the sliding window, and its answers and prefill prediction are checked as above.
 """
 
 from __future__ import annotations
@@ -113,7 +120,10 @@ def _collected_cases(items) -> set[str]:
     cases = set()
     for item in items:
         parameters = getattr(getattr(item, "callspec", None), "params", {})
-        if re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or "") and "case_name" in parameters:
+        if (
+            re.fullmatch(r"test_.*e2e", getattr(item, "originalname", "") or "")
+            and "case_name" in parameters
+        ):
             cases.add(str(parameters["case_name"]))
     return cases
 
@@ -128,13 +138,17 @@ def _require_selected(case_name: str, manifest: dict, config, collected: set[str
         # Testcases narrow the selection. When they share no case with what --e2e-model selects in this family, or,
         # without --e2e-model, with the E2E cases collected in this session, the selection is wrong, and it must not
         # pass by running none. A testcase of another family collected in this session skips here.
-        selected = {name for name, (other, _) in _CASES.items() if {_FAMILY, other["name"], name} & models}
+        selected = {
+            name for name, (other, _) in _CASES.items() if {_FAMILY, other["name"], name} & models
+        }
         if models and not selected & testcases:
             pytest.fail(
                 f"--e2e-testcase {sorted(testcases)} matches none of the selected {_FAMILY} cases: {sorted(selected)}"
             )
         if not models and not testcases & collected:
-            pytest.fail(f"--e2e-testcase {sorted(testcases)} matches no E2E case collected in this session")
+            pytest.fail(
+                f"--e2e-testcase {sorted(testcases)} matches no E2E case collected in this session"
+            )
         pytest.skip(f"{case_name} was not selected")
 
 
@@ -188,6 +202,7 @@ def _bundle(bundles: dict, manifest: dict, model_dir: Path) -> Path:
                 family=_FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 max_sequence_length=manifest["max_sequence_length"],
             )
         )
@@ -301,7 +316,10 @@ def _reference(model_dir: Path, manifest: dict, case: dict, fed_ids: list[int], 
         # framework at the bundle precision on the same tokens, once per attention
         # implementation.
         runs = [("reference", manifest["reference_precision"], "eager")]
-        runs += [(f"baseline_{name}", manifest["precision"], name) for name in _BASELINE_ATTENTION]
+        if not manifest.get("quantization"):
+            runs += [
+                (f"baseline_{name}", manifest["precision"], name) for name in _BASELINE_ATTENTION
+            ]
         for role, precision, attention in runs:
             model = AutoModelForCausalLM.from_pretrained(
                 model_dir,
@@ -353,6 +371,33 @@ def _logit_statistics(actual: np.ndarray, reference: np.ndarray) -> dict:
         "relative_l2_p95": float(np.percentile(relative_l2, 95)),
         "top1_agreement": float(np.mean(np.argmax(actual, 1) == np.argmax(reference, 1))),
     }
+
+
+def _mean_kl(actual: np.ndarray, reference: np.ndarray) -> float:
+    """Mean over rows of KL(softmax(reference) || softmax(actual))."""
+
+    def log_softmax(logits: np.ndarray) -> np.ndarray:
+        shifted = logits.astype(np.float64) - logits.max(axis=-1, keepdims=True)
+        return shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
+
+    expected = log_softmax(reference)
+    return float(np.mean(np.sum(np.exp(expected) * (expected - log_softmax(actual)), axis=-1)))
+
+
+def _case_thresholds(case_name: str) -> dict:
+    """The family thresholds with the case's ``thresholds/<case>.json`` overrides, if any."""
+    path = _TEST_DIR / "thresholds" / f"{case_name}.json"
+    overrides = {}
+    if path.is_file():
+        overrides = json.loads(path.read_text(encoding="utf-8"))["threshold_overrides"]
+    return {**_THRESHOLDS, **overrides}
+
+
+def _assert_quantized(engine: dict, thresholds: dict) -> None:
+    """Bounds a quantized engine's statistics by the case's ``quantized_*`` thresholds."""
+    assert engine["kl_mean"] <= thresholds["quantized_kl_mean"], (engine, thresholds)
+    assert engine["top1_agreement"] >= thresholds["quantized_top1_agreement"], (engine, thresholds)
+    assert engine["cosine_p50"] >= thresholds["quantized_cosine_p50"], (engine, thresholds)
 
 
 def _trace_segments(rows: int, window: int, case: dict, thresholds: dict) -> dict[str, slice]:
@@ -415,9 +460,13 @@ def _normalized(text: str) -> str:
 
 def _stop_ids(model_dir: Path) -> set[int]:
     """The token IDs that end generation: ``eos_token_id`` of the checkpoint's generation configuration."""
-    value = json.loads((model_dir / "generation_config.json").read_text(encoding="utf-8"))["eos_token_id"]
+    value = json.loads((model_dir / "generation_config.json").read_text(encoding="utf-8"))[
+        "eos_token_id"
+    ]
     ids = value if isinstance(value, list) else [value]
-    assert ids and all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in ids), value
+    assert ids and all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in ids), (
+        value
+    )
     return set(ids)
 
 
@@ -473,29 +522,39 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles) -> None:
     )
 
     with evidence_stage("compare"):
-        thresholds = record_evidence("thresholds", dict(_THRESHOLDS))
+        thresholds = record_evidence("thresholds", _case_thresholds(case_name))
         prompt_length = len(reference["prompt_ids"])
         assert fed_ids[:prompt_length] == reference["prompt_ids"], "prompt token IDs differ"
         assert native["token_ids"] and len(native["token_ids"]) <= case["max_new_tokens"]
         target = reference["reference_logits"]
         segments = _trace_segments(trace.shape[0], reference["window"], case, thresholds)
+        quantized = bool(manifest.get("quantization"))
         statistics = {}
         for segment, rows in segments.items():
+            engine = _logit_statistics(trace[rows], target[rows])
+            if quantized:
+                engine["kl_mean"] = _mean_kl(trace[rows], target[rows])
+                statistics[segment] = {"engine": engine}
+                continue
             runs = {
                 name: _logit_statistics(reference[f"baseline_{name}_logits"][rows], target[rows])
                 for name in _BASELINE_ATTENTION
             }
             statistics[segment] = {
-                "engine": _logit_statistics(trace[rows], target[rows]),
+                "engine": engine,
                 "baselines": runs,
                 "envelope": _envelope(list(runs.values())),
             }
         prefill_token, prefill_cosine = _prefill_prediction(prefill_last, target[prompt_length - 1])
         record_evidence("diagnostics", {"logits": statistics, "prefill_cosine": prefill_cosine})
         engine = statistics["all_rows"]["engine"]
-        assert engine["cosine_p50"] >= thresholds["logit_cosine_p50_floor"], engine
         for segment in statistics.values():
-            _assert_logits(segment["engine"], segment["envelope"], thresholds)
+            if quantized:
+                _assert_quantized(segment["engine"], thresholds)
+            else:
+                _assert_logits(segment["engine"], segment["envelope"], thresholds)
+        if not quantized:
+            assert engine["cosine_p50"] >= thresholds["logit_cosine_p50_floor"], engine
         assert prefill_token == int(np.argmax(target[prompt_length - 1])), (
             "the prefill context predicts a different next token"
         )

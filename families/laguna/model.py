@@ -7,6 +7,8 @@ The bundle holds ``engine.plan`` (profile 0 prefills up to 128 rows per launch,
 profile 1 decodes one row), ``runtime.json`` and the tokenizer files. Weights
 stay at the checkpoint's native BF16 (``precision="bf16"``, the default) or are
 widened to FP32 (``precision="fp32"``) for exact small-model parity runs.
+``quantization="fp8"`` (BF16 builds) quantizes the feed-forward blocks while the
+engine is built (``quantization.py``).
 """
 
 from __future__ import annotations
@@ -76,7 +78,7 @@ def _chat_template(model_dir: Path) -> str | None:
 
 
 def _build_plan(
-    cfg: LagunaConfig, weights: LagunaWeights, max_cache: int, verbose: bool
+    cfg: LagunaConfig, weights: LagunaWeights, max_cache: int, verbose: bool, quant=None
 ) -> tuple[trt.IHostMemory, int]:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -87,7 +89,9 @@ def _build_plan(
     if weights.storage == np.float32:
         # An FP32 build is an exactness build: keep FP32 GEMMs off TF32.
         config.clear_flag(trt.BuilderFlag.TF32)
-    graph = define_network(network, cfg, weights, max_cache)
+    if quant is not None:
+        quant.configure(config)
+    graph = define_network(network, cfg, weights, max_cache, quant)
     chunk = add_profiles(builder, config, max_cache)
     plan = builder.build_serialized_network(network, config)
     del graph, network, config, builder
@@ -128,8 +132,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("laguna supports only task=text_continuation")
     if request.backend != "trt":
         raise ValueError("laguna supports only the trt backend")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(f"laguna does not support quantization={request.quantization!r}")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(f"laguna does not support quantization={quantization!r}")
     if request.fp32_layers:
         raise NotImplementedError("laguna does not expose mixed-precision layer selection")
     if request.mtp_seq_len is not None:
@@ -139,8 +144,16 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     if precision not in _STORAGE:
         raise ValueError("laguna precision must be bf16 (native) or fp32")
+    if quantization != "none" and precision != "bf16":
+        raise ValueError("laguna quantization=fp8 needs precision=bf16")
 
     model_dir = Path(request.model_dir)
+    raw_config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    if (model_dir / "hf_quant_config.json").is_file() or "quantization_config" in raw_config:
+        raise ValueError(
+            "laguna needs the original BF16 checkpoint; this one is already quantized "
+            "(quantization=fp8 quantizes the original weights while the engine is built)"
+        )
     cfg = load_config(model_dir)
     max_cache = request.max_sequence_length or min(
         cfg.max_position_embeddings, DEFAULT_MAX_SEQUENCE_LENGTH
@@ -157,9 +170,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         f"loaded {weights.nbytes() / 2**30:.2f} GiB of {precision} weights "
         f"in {time.monotonic() - started:.0f} s"
     )
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(cfg, weights.tensors["final_norm"], quantization)
     started = time.monotonic()
-    plan, chunk = _build_plan(cfg, weights, max_cache, bool(request.verbose))
+    plan, chunk = _build_plan(cfg, weights, max_cache, bool(request.verbose), quant)
     weights.release()
+    del quant
     _log(f"built a {plan.nbytes / 2**30:.2f} GiB engine in {time.monotonic() - started:.0f} s")
 
     writer.set_header(family="laguna", task=request.task, backend=request.backend)

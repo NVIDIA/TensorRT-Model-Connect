@@ -54,9 +54,10 @@ def layer_tensor_name(stem: str, layer: int) -> str:
 class _Graph:
     """Network plus the host arrays its raw-pointer constants reference."""
 
-    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType) -> None:
+    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType, quant=None) -> None:
         self.net = network
         self.work = work
+        self.quant = quant
         self._keep: list[np.ndarray] = []
 
     def const(self, array: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -95,6 +96,19 @@ class _Graph:
         rank = len(x.shape)
         w = self.const(weight, (1,) * (rank - 2) + tuple(weight.shape))
         return self.net.add_matrix_multiply(x, _NONE, w, _TRANSPOSE).get_output(0)
+
+    def product(self, x: trt.ITensor, w: dict[str, np.ndarray], key: str) -> trt.ITensor:
+        """``x @ w[key].T`` over the last two axes, quantized when the build has a quantization
+        context. A 2-D weight multiplies ``[rows, in]`` rows; a stacked ``[experts, out, in]``
+        weight multiplies ``[experts, rows, in]`` rows.
+        """
+        if self.quant is not None:
+            return self.quant.matmul(self, x, w[key], key)
+        if w[key].ndim == 3:
+            return self.net.add_matrix_multiply(
+                x, _NONE, self.const(w[key]), _TRANSPOSE
+            ).get_output(0)
+        return self.linear(x, w[key])
 
     def rms_norm(self, x: trt.ITensor, gamma: np.ndarray, eps: float, axis: int) -> trt.ITensor:
         """``gamma * (x / sqrt(mean(x^2) + eps)).to(dtype)`` with FP32 statistics."""
@@ -264,9 +278,15 @@ def _attention(
     return g.linear(gated, w[f"{p}.o_proj"]), k, v
 
 
-def _swiglu(g: _Graph, x: trt.ITensor, gate: np.ndarray, up: np.ndarray, down: np.ndarray):
-    hidden = g.ew(g.silu(g.linear(x, gate)), g.linear(x, up), _EW.PROD)
-    return g.linear(hidden, down)
+def _swiglu(g: _Graph, x: trt.ITensor, w: dict[str, np.ndarray], prefix: str) -> trt.ITensor:
+    """SwiGLU over ``<prefix>.gate_proj`` / ``up_proj`` / ``down_proj``; every product follows the
+    quantization recipe."""
+    hidden = g.ew(
+        g.silu(g.product(x, w, f"{prefix}.gate_proj")),
+        g.product(x, w, f"{prefix}.up_proj"),
+        _EW.PROD,
+    )
+    return g.product(hidden, w, f"{prefix}.down_proj")
 
 
 def _moe(
@@ -310,15 +330,9 @@ def _moe(
         g.cast(g.const(np.ones((experts, 1, 1), dtype=np.float32)), g.work),
         _EW.PROD,
     )
-    gate = g.net.add_matrix_multiply(
-        rows, _NONE, g.const(w[f"{p}.experts.gate_proj"]), _TRANSPOSE
-    ).get_output(0)
-    up = g.net.add_matrix_multiply(
-        rows, _NONE, g.const(w[f"{p}.experts.up_proj"]), _TRANSPOSE
-    ).get_output(0)
-    expert_out = g.net.add_matrix_multiply(
-        g.ew(g.silu(gate), up, _EW.PROD), _NONE, g.const(w[f"{p}.experts.down_proj"]), _TRANSPOSE
-    ).get_output(0)
+    gate = g.product(rows, w, f"{p}.experts.gate_proj")
+    up = g.product(rows, w, f"{p}.experts.up_proj")
+    expert_out = g.product(g.ew(g.silu(gate), up, _EW.PROD), w, f"{p}.experts.down_proj")
     dense_t = g.net.add_shuffle(dense)
     dense_t.first_transpose = trt.Permutation([1, 0])
     dense_t.reshape_dims = (0, 0, 1)
@@ -329,9 +343,7 @@ def _moe(
         keep_dims=False,
     ).get_output(0)
     routed = g.ew(routed, g.scalar(cfg.routed_scaling_factor, 2, g.work), _EW.PROD)
-    shared = _swiglu(
-        g, x, w[f"{p}.shared.gate_proj"], w[f"{p}.shared.up_proj"], w[f"{p}.shared.down_proj"]
-    )
+    shared = _swiglu(g, x, w, f"{p}.shared")
     return g.ew(routed, shared, _EW.SUM)
 
 
@@ -349,10 +361,14 @@ def define_network(
     cfg: LagunaConfig,
     weights: LagunaWeights,
     max_cache: int,
+    quant=None,
 ) -> _Graph:
-    """Populate ``network``; the returned graph must live until the engine is built."""
+    """Populate ``network``; the returned graph must live until the engine is built.
+
+    ``quant`` (a ``quantization.QuantContext``) quantizes the feed-forward products.
+    """
     work = trt.bfloat16 if weights.storage == BF16 else trt.float32
-    g = _Graph(network, work)
+    g = _Graph(network, work, quant)
     w = weights.tensors
     kv_width = cfg.kv_width
 
@@ -387,9 +403,7 @@ def define_network(
         hidden = g.ew(hidden, attn, _EW.SUM)
         normed = g.rms_norm(hidden, w[f"{p}.post_attn_norm"], cfg.rms_norm_eps, 1)
         if cfg.mlp_layer_types[layer] == "dense":
-            mlp = _swiglu(
-                g, normed, w[f"{p}.mlp.gate_proj"], w[f"{p}.mlp.up_proj"], w[f"{p}.mlp.down_proj"]
-            )
+            mlp = _swiglu(g, normed, w, f"{p}.mlp")
         else:
             mlp = _moe(g, cfg, w, p, normed)
         hidden = g.ew(hidden, mlp, _EW.SUM)

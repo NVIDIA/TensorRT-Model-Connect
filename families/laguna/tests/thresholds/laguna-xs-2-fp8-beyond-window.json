@@ -1,0 +1,7 @@
+{
+  "threshold_overrides": {
+    "quantized_kl_mean": 0.15,
+    "quantized_top1_agreement": 0.8,
+    "quantized_cosine_p50": 0.97
+  }
+}
