@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned Jais-2-8B-Chat text continuation through the public C++ SDK."""
+"""Pinned Jais-2-8B-Chat text continuation through the public C++ SDK.
+
+Every manifest in ``manifests`` is a case. A case without ``logit_margin`` needs the exact
+greedy token IDs and text of the Transformers BF16 model. A case with ``logit_margin`` (the FP8
+build, whose rounding can flip a near tie) instead needs every generated token to be within
+that margin of the Transformers model's largest logit given the same prefix, and at least
+``min_equal_tokens`` tokens equal to its greedy tokens at the same position.
+"""
 
 import json
 import os
@@ -16,6 +23,11 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/jais-2-8b-chat.json").read_text(encoding="utf-8"))
 CASE = MANIFEST["testcases"][0]
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _require_selected(case_name, request):
@@ -41,7 +53,8 @@ def _require_selected(case_name, request):
         )
     if not model_filters and not testcase_filters and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("Jais 2 E2E has no explicit selection")
-    if not model_filters & {MANIFEST["family"], MANIFEST["name"], case_name} and model_filters:
+    manifest = CASES.get(case_name, (MANIFEST, CASE))[0]
+    if not model_filters & {manifest["family"], manifest["name"], case_name} and model_filters:
         collected = set()
         for item in request.session.items:
             if not (getattr(item, "originalname", "") or "").endswith("e2e"):
@@ -94,7 +107,7 @@ def test_required_directory_reports_missing_variable(monkeypatch, name):
         _required_dir(name)
 
 
-def _reference(directory, prompt, count):
+def _reference(directory, prompt, count, native_ids=None):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -117,7 +130,17 @@ def _reference(directory, prompt, count):
     with torch.inference_mode():
         output = model.generate(**inputs, do_sample=False, use_cache=True, max_new_tokens=count)
     ids = output[0, inputs.input_ids.shape[1] :].tolist()
-    return ids, tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    text = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    gaps = None
+    if native_ids is not None:
+        # The model's largest logit minus the logit of each native token, given the same prefix.
+        prompt_ids = inputs.input_ids[0].tolist()
+        sequence = torch.tensor([prompt_ids + list(native_ids)], device="cuda")
+        with torch.inference_mode():
+            logits = model(sequence, use_cache=False).logits[0, len(prompt_ids) - 1 : -1].float()
+        chosen = logits.gather(1, torch.tensor(native_ids, device="cuda")[:, None])[:, 0]
+        gaps = (logits.max(-1).values - chosen).tolist()
+    return ids, text, gaps
 
 
 def _native(command):
@@ -207,16 +230,16 @@ def _check_tokenizer(build_dir, directory, prompt, output_dir):
 @pytest.mark.e2e
 @pytest.mark.gpu
 @pytest.mark.trt
-@pytest.mark.parametrize("case_name", [CASE["name"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_e2e(case_name, request, tmp_path):
     _require_selected(case_name, request)
-    case = CASE
+    manifest, case = CASES[case_name]
 
     import torch
 
     from tensorrt_model_connect import BuildRequest, build
 
-    assert MANIFEST["trust_remote_code"] is False
+    assert manifest["trust_remote_code"] is False
     assert torch.cuda.is_available(), "selected Jais 2 E2E requires CUDA"
     build_dir = _required_dir("TRTMC_NATIVE_BUILD_DIR")
     runtime = _required_dir("TRTMC_RUNTIME_ROOT")
@@ -224,24 +247,25 @@ def test_e2e(case_name, request, tmp_path):
     assert consumer.is_file(), f"Build the test_jais2_sdk_cpp CMake target: {consumer}"
     with evidence_stage("checkpoint"):
         directory = _checkpoint_directory()
-    record_evidence("checkpoint", {"id": MANIFEST["hf_id"], "revision": MANIFEST["hf_revision"]})
+    record_evidence("checkpoint", {"id": manifest["hf_id"], "revision": manifest["hf_revision"]})
     prompt_path = ROOT / "data" / case["input_fixture"]
     prompt = json.loads(prompt_path.read_text(encoding="utf-8"))["prompt"]
     record_evidence("inputs", {"prompt": prompt, "prompt_file": prompt_path})
     with evidence_stage("tokenizer"):
         _check_tokenizer(build_dir, directory, prompt, tmp_path)
 
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 model_dir=directory,
                 output_path=bundle,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                family=manifest["family"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     with evidence_stage("runtime"):
@@ -254,8 +278,12 @@ def test_e2e(case_name, request, tmp_path):
         ]
         record_evidence("commands", {"argv": command})
         native = _native(command)
+    margin = case.get("logit_margin")
+    native_ids, native_text = native["token_ids"], native["text"]
     with evidence_stage("reference"):
-        reference_ids, reference_text = _reference(directory, prompt, case["max_new_tokens"])
+        reference_ids, reference_text, gaps = _reference(
+            directory, prompt, case["max_new_tokens"], None if margin is None else native_ids
+        )
     record_evidence("native", native)
     record_evidence(
         "reference",
@@ -265,28 +293,43 @@ def test_e2e(case_name, request, tmp_path):
             "reference_text": reference_text,
         },
     )
-    record_evidence("thresholds", {"token_ids": "exact", "text": "exact"})
     native_path, reference_path = tmp_path / "native.json", tmp_path / "reference.json"
-    native_ids, native_text = native["token_ids"], native["text"]
     native_path.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
     reference_path.write_text(
         json.dumps({"token_ids": reference_ids, "text": reference_text}, ensure_ascii=False),
         encoding="utf-8",
     )
+    if margin is None:
+        record_evidence("thresholds", {"token_ids": "exact", "text": "exact"})
+        checks = [
+            ("Exact generated token IDs", "token_ids", native_ids == reference_ids),
+            ("Exact decoded text", "text", native_text == reference_text),
+        ]
+    else:
+        equal = sum(a == b for a, b in zip(native_ids, reference_ids, strict=False))
+        minimum = case.get("min_equal_tokens", 0)
+        print(
+            f"Jais 2 logit margin: largest gap {max(gaps):.4g} (bound {margin}), "
+            f"{equal}/{len(gaps)} tokens equal to the reference greedy tokens (minimum {minimum})"
+        )
+        record_evidence("thresholds", {"logit_margin": margin, "min_equal_tokens": minimum})
+        record_evidence("logit_margin", {"gaps": gaps, "equal_tokens": equal})
+        checks = [
+            ("Every token within the logit margin", "logit_margin", max(gaps) <= margin),
+            ("Enough tokens equal the reference", "equal_tokens", equal >= minimum),
+            ("Visible native text", "native_text", bool(native_text.strip())),
+        ]
     comparisons = [
         {
             "label": label,
             "name": key,
             "scope": "independent_reference",
-            "actual": int(actual == expected),
+            "actual": int(passed),
             "operator": "==",
             "expected": 1,
-            "passed": actual == expected,
+            "passed": passed,
         }
-        for label, key, actual, expected in (
-            ("Exact generated token IDs", "token_ids", native_ids, reference_ids),
-            ("Exact decoded text", "text", native_text, reference_text),
-        )
+        for label, key, passed in checks
     ]
     record_evidence(
         "reference_comparison",
@@ -301,5 +344,4 @@ def test_e2e(case_name, request, tmp_path):
     )
     with evidence_stage("comparison"):
         assert reference_text.strip(), "The reference completion must contain visible text"
-        assert native_ids == reference_ids
-        assert native_text == reference_text
+        assert all(passed for _, _, passed in checks), [k for _, k, ok in checks if not ok]
