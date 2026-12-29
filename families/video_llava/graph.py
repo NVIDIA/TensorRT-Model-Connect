@@ -451,14 +451,19 @@ def _mask_4d(g: _Graph, mask: trt.ITensor) -> trt.ITensor:
 
 
 def build_decoder(
-    config: ModelConfig, weights, capacity: int, max_input: int, *, verbose: bool
+    config: ModelConfig, weights, capacity: int, max_input: int, *, verbose: bool, quant=None
 ) -> bytes:
-    """Compile the Llama-7B prefill/decode engine with fused RoPE, IAttention, and FP32 norms."""
+    """Compile the Llama-7B prefill/decode engine with fused RoPE, IAttention, and FP32 norms.
+
+    ``quant`` (a ``quantization.QuantContext``) makes the projections it lists FP8.
+    """
     text = config.text
     if not 1 <= max_input <= capacity <= text.max_position_embeddings:
         raise ValueError("Video-LLaVA decoder input/cache capacity exceeds checkpoint context")
     g = _Graph(verbose)
     n = g.network
+    if quant is not None:
+        quant.configure(g.config)
     hidden, d = text.hidden_size, text.head_dim
     heads, kv_heads, kv_width = text.num_attention_heads, text.num_key_value_heads, text.kv_width
 
@@ -489,12 +494,19 @@ def build_decoder(
 
     for layer in range(text.num_hidden_layers):
         prefix = f"{TEXT}.layers.{layer}"
+
+        def project(value: trt.ITensor, key: str) -> trt.ITensor:
+            name = f"{prefix}.{key}"
+            if quant is not None and quant.quantized(name):
+                return quant.project(n, value, weights[f"{name}.weight"], name)
+            return g.linear_bf16(value, weights[f"{name}.weight"])
+
         normed = g.rms_norm(
             x, weights[f"{prefix}.input_layernorm.weight"], text.rms_norm_eps, trt.bfloat16
         )
         q = _rope(
             g,
-            g.linear_bf16(normed, weights[f"{prefix}.self_attn.q_proj.weight"]),
+            project(normed, "self_attn.q_proj"),
             heads,
             d,
             tables,
@@ -502,13 +514,13 @@ def build_decoder(
         )
         k = _rope(
             g,
-            g.linear_bf16(normed, weights[f"{prefix}.self_attn.k_proj.weight"]),
+            project(normed, "self_attn.k_proj"),
             kv_heads,
             d,
             tables,
             position_rows,
         )
-        v = g.linear_bf16(normed, weights[f"{prefix}.self_attn.v_proj.weight"])
+        v = project(normed, "self_attn.v_proj")
         g.output(k, f"present_k_{layer}")
         g.output(v, f"present_v_{layer}")
 
@@ -532,20 +544,16 @@ def build_decoder(
         attn.decomposable = True
         attn.mask = bool_mask
         attended = _heads_to_rows(g, attn.get_output(0), heads * d)
-        attn_out = g.cast(
-            g.linear_bf16(attended, weights[f"{prefix}.self_attn.o_proj.weight"]), trt.float32
-        )
+        attn_out = g.cast(project(attended, "self_attn.o_proj"), trt.float32)
         x = g.add(x, attn_out)
 
         normed = g.rms_norm(
             x, weights[f"{prefix}.post_attention_layernorm.weight"], text.rms_norm_eps, trt.bfloat16
         )
-        gate = g.linear_bf16(normed, weights[f"{prefix}.mlp.gate_proj.weight"])
-        up = g.linear_bf16(normed, weights[f"{prefix}.mlp.up_proj.weight"])
+        gate = project(normed, "mlp.gate_proj")
+        up = project(normed, "mlp.up_proj")
         mlp_hidden = g.swiglu(gate, up)
-        mlp_out = g.cast(
-            g.linear_bf16(mlp_hidden, weights[f"{prefix}.mlp.down_proj.weight"]), trt.float32
-        )
+        mlp_out = g.cast(project(mlp_hidden, "mlp.down_proj"), trt.float32)
         x = g.add(x, mlp_out)
 
     # Slice the final sequence row [L - 1, :] for next-token logits in FP32.

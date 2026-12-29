@@ -11,6 +11,7 @@ import numpy as np
 
 from .checkpoint import IMAGE_TOWER, TEXT, VIDEO_TOWER, CheckpointWeights, expected_shapes
 from .config import ModelConfig, parse_preprocessor, read_json
+from .quantization import QUANTIZATIONS, decoder_quantization
 from .tokenizer_config import inspect_tokenizer
 
 TASKS = ("images_text_to_text", "video_text_to_text", "image_video_text_to_text")
@@ -33,8 +34,9 @@ def build(request, writer):
     """Compile the dual CLIP vision/video towers and Llama-7B decoder into one bundle."""
     if request.backend != "trt" or request.task not in TASKS:
         raise ValueError("Video-LLaVA requires an image/video text task and the TensorRT backend")
-    if request.precision.lower() != "bf16" or request.quantization not in (None, "none"):
-        raise ValueError("Video-LLaVA supports unquantized bf16 weights only")
+    quantization = request.quantization or "none"
+    if request.precision.lower() != "bf16" or quantization not in ("none", *QUANTIZATIONS):
+        raise ValueError("Video-LLaVA supports bf16 with quantization none or fp8")
     if request.dynamic_kv_cache:
         raise NotImplementedError("video_llava does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -75,6 +77,7 @@ def build(request, writer):
         if not np.all(np.isfinite(embed_bf16.astype(np.float32))):
             raise ValueError("Video-LLaVA embedding table contains non-finite values")
         from .graph import build_decoder, build_vision
+
         writer.set_header(family="video_llava", task=request.task, backend=request.backend)
         writer.add_bytes(
             "image_vision.plan",
@@ -100,9 +103,12 @@ def build(request, writer):
                 verbose=request.verbose,
             ),
         )
+        quant = None
+        if quantization != "none":
+            quant = decoder_quantization(model.text, weights[f"{TEXT}.norm.weight"], quantization)
         writer.add_bytes(
             "decoder.plan",
-            build_decoder(model, weights, capacity, chunk, verbose=request.verbose),
+            build_decoder(model, weights, capacity, chunk, verbose=request.verbose, quant=quant),
         )
         with writer.open_section("embeddings.bf16") as section:
             section.write(np.ascontiguousarray(embed_bf16).view(np.uint16).astype("<u2").tobytes())
