@@ -7,12 +7,17 @@ import json
 from pathlib import Path
 import tempfile
 
+# Precision of the three engines. Engine inputs and outputs stay float32 in both, so the
+# runtime and runtime.json do not depend on the build precision.
+PRECISIONS = ("bf16", "fp32")
+
 
 def build(request, writer):
     if request.task != "text_to_image":
         raise ValueError("ovis_image supports text_to_image")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("ovis_image builds backend=trt with precision=fp32")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in PRECISIONS:
+        raise NotImplementedError("ovis_image builds backend=trt with precision bf16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("ovis_image does not support dynamic_kv_cache")
     if (
@@ -22,7 +27,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("ovis_image builds one image on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("ovis_image builds unquantized FP32")
+        raise NotImplementedError("ovis_image builds unquantized engines")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("ovis_image accepts image generation requests")
     if request.max_sequence_length not in (None, 256):
@@ -40,8 +45,10 @@ def build(request, writer):
     from diffusers.models.attention_processor import Attention, AttnProcessor
     from . import graph
 
+    # bf16 is the published precision of the checkpoint; fp32 keeps the previous engines.
+    dtype = torch.bfloat16 if precision == "bf16" else torch.float32
     pipeline = OvisImagePipeline.from_pretrained(
-        directory, local_files_only=True, torch_dtype=torch.float32
+        directory, local_files_only=True, torch_dtype=dtype
     )
     pipeline.text_encoder.eval()
     pipeline.text_encoder.set_attn_implementation("eager")
@@ -80,7 +87,7 @@ def build(request, writer):
         writer.add_bytes(
             "text.plan",
             graph.export_plan(
-                graph.TextGraph(pipeline.text_encoder),
+                graph.Precision(graph.TextGraph(pipeline.text_encoder), dtype),
                 (torch.ones((1, 284), dtype=torch.int32), torch.ones((1, 284), dtype=torch.int32)),
                 ("input_ids", "attention_mask"),
                 "conditioning",
@@ -91,7 +98,7 @@ def build(request, writer):
         writer.add_bytes(
             "denoiser.plan",
             graph.export_plan(
-                graph.DenoisingGraph(pipeline.transformer),
+                graph.Precision(graph.DenoisingGraph(pipeline.transformer), dtype),
                 (
                     torch.zeros((1, 16, 64, 64)),
                     torch.zeros((1, 256, 2048)),
@@ -106,7 +113,7 @@ def build(request, writer):
         writer.add_bytes(
             "decoder.plan",
             graph.export_plan(
-                graph.DecodeGraph(pipeline.vae),
+                graph.Precision(graph.DecodeGraph(pipeline.vae), dtype),
                 (torch.zeros((1, 16, 64, 64)),),
                 ("latents",),
                 "image",

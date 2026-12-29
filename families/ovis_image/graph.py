@@ -8,6 +8,24 @@ import numpy as np
 import torch
 
 
+class Precision(torch.nn.Module):
+    """Run a component in ``dtype`` behind float32 inputs and outputs.
+
+    The wrapped module already holds its weights in ``dtype``; integer inputs pass as they are.
+    """
+
+    def __init__(self, module, dtype):
+        super().__init__()
+        self.module = module
+        self.dtype = dtype
+
+    def forward(self, *inputs):
+        if self.dtype == torch.float32:
+            return self.module(*inputs)
+        inputs = tuple(x.to(self.dtype) if x.is_floating_point() else x for x in inputs)
+        return self.module(*inputs).float()
+
+
 class TextGraph(torch.nn.Module):
     def __init__(self, model):
         super().__init__()
@@ -16,15 +34,16 @@ class TextGraph(torch.nn.Module):
         self.register_buffer("causal", positions[None, :] <= positions[:, None])
 
     def forward(self, input_ids, attention_mask):
+        dtype = self.model.dtype
         allowed = self.causal[None, None] & attention_mask[:, None, None, :].bool()
-        mask = torch.where(allowed, 0.0, torch.finfo(torch.float32).min)
+        mask = torch.where(allowed, 0.0, torch.finfo(dtype).min).to(dtype)
         hidden = self.model(
             input_ids=input_ids.to(torch.int64),
             attention_mask=mask,
             use_cache=False,
             return_dict=True,
         ).last_hidden_state
-        return (hidden * attention_mask[:, :, None])[:, 28:, :]
+        return (hidden * attention_mask[:, :, None].to(hidden.dtype))[:, 28:, :]
 
 
 class FixedPosition(torch.nn.Module):
@@ -39,7 +58,10 @@ class FixedPosition(torch.nn.Module):
 
 
 class RootMeanSquareNorm(torch.nn.Module):
-    """Explicit FP32 RMS math for the published one-dimensional norms."""
+    """Explicit RMS math for the published one-dimensional norms.
+
+    The statistic is taken in fp32 also in bf16 builds; the weight multiplies in the input type.
+    """
 
     def __init__(self, original):
         super().__init__()
@@ -47,11 +69,10 @@ class RootMeanSquareNorm(torch.nn.Module):
         self.epsilon = original.eps
 
     def forward(self, hidden):
-        return (
-            hidden
-            * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + self.epsilon)
-            * self.weight
-        )
+        dtype = hidden.dtype
+        hidden = hidden.float()
+        hidden = hidden * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + self.epsilon)
+        return hidden.to(dtype) * self.weight
 
 
 def lower_rms_norms(module):
