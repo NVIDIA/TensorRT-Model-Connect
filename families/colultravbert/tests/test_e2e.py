@@ -14,9 +14,9 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/colultravbert-fp32.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
 def selected(config, case_name):
     models = {
@@ -40,7 +40,8 @@ def selected(config, case_name):
         )
     if not models and not cases:
         return os.environ.get("TRTMC_E2E") == "1"
-    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+    manifest = CASES[case_name][0]
+    return (not models or bool(models & {manifest["family"], manifest["name"]})) and (
         not cases or case_name in cases
     )
 
@@ -49,10 +50,9 @@ def selected(config, case_name):
 def checkpoint():
     from huggingface_hub import snapshot_download
 
+    (source,) = {(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS}
     snapshot = Path(
-        snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
+        snapshot_download(source[0], revision=source[1], local_files_only=True)
     ).resolve()
     explicit = os.environ.get("TRTMC_COLULTRAVBERT_MODEL_DIR")
     if explicit and Path(explicit).resolve() != snapshot:
@@ -60,22 +60,28 @@ def checkpoint():
     return snapshot
 
 
-
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("colultravbert") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("colultravbert") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return bundle
 
 
 @pytest.fixture(scope="module")
@@ -96,9 +102,11 @@ def reference(checkpoint):
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
     if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
-    case = CASES[case_name]
+    manifest, case = CASES[case_name]
+    # Largest absolute MaxSim score error against the FP32 publisher reference.
+    tolerance = case.get("max_score_error", 0.01)
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest)
     model = request.getfixturevalue("reference")
     image = Image.open(ROOT / "fixtures" / case["fixture"]).convert("RGB")
     pixels = tmp_path / "pixels.u8"
@@ -114,13 +122,13 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             }
         )
     )
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(directory),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
         },
     )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
@@ -148,7 +156,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             documents = model.encode([image], task="document", show_progress_bar=False)[0]
             expected = (queries @ documents.T).max(dim=1).values.sum().item()
             expected_pixels = model.preprocess([image], task="document")["pixel_values"][0].numpy()
-    record_evidence("thresholds", {"absolute_score_error": 0.01})
+    record_evidence("thresholds", {"absolute_score_error": tolerance})
     with evidence_stage("compare"):
         actual_pixels = np.fromfile(str(destination) + ".pixels.f32", dtype=np.float32).reshape(
             26, 3, 512, 512
@@ -156,6 +164,6 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         np.testing.assert_allclose(actual_pixels, expected_pixels, atol=2 / 255 + 1e-6, rtol=0)
         assert actual["kind"] == 3
         assert np.isfinite(actual["score"]) and np.isfinite(expected)
-        assert abs(actual["score"] - expected) <= 0.01
+        assert abs(actual["score"] - expected) <= tolerance
     record_evidence("native", actual)
     record_evidence("reference", {"score": expected})
