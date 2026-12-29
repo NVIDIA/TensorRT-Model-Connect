@@ -1,0 +1,33 @@
+{
+  "name": "persimmon-8b-base-fp8",
+  "hf_id": "adept/persimmon-8b-base",
+  "hf_revision": "94dc4e0bb7eeb26ec521eb3f78c36c91f6fe866b",
+  "trust_remote_code": false,
+  "family": "persimmon",
+  "task": "text_continuation",
+  "bundle": "persimmon-8b-base-fp8.bundle",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "persimmon-8b-base-fp8-capital",
+      "premerge": true,
+      "input_fixture": "capital.txt",
+      "max_new_tokens": 2,
+      "expected_answer": "Paris",
+      "teacher_forced_tokens": 96,
+      "teacher_forced_prompt": "The history of astronomy begins with"
+    },
+    {
+      "name": "persimmon-8b-base-fp8-gas-giant",
+      "premerge": true,
+      "input_fixture": "gas_giant.txt",
+      "max_new_tokens": 2,
+      "expected_answer": "Jupiter",
+      "teacher_forced_tokens": 96,
+      "teacher_forced_prompt": "A refrigerator keeps food cold by"
+    }
+  ]
+}

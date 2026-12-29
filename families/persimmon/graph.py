@@ -14,7 +14,8 @@ FP32 = trt.float32
 
 
 class Graph:
-    def __init__(self, verbose=False):
+    def __init__(self, verbose=False, quant=None):
+        self.quant = quant
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -75,8 +76,14 @@ class Graph:
         ).get_output(0)
 
     def affine(self, value, weights, prefix, *, dtype=trt.bfloat16, bias=True):
-        weight = self.cast(self.const(weights[prefix + ".weight"]), dtype)
-        product = self.matmul(self.cast(value, dtype), weight, transpose=True)
+        name = prefix.removeprefix("model.")
+        if self.quant is not None and self.quant.quantized(name):
+            # FP8 GEMM with a BF16 output; the bias and what follows keep ``dtype``.
+            product = self.quant.linear(self.net, value, weights[prefix + ".weight"], name)
+            product = self.cast(product, dtype)
+        else:
+            weight = self.cast(self.const(weights[prefix + ".weight"]), dtype)
+            product = self.matmul(self.cast(value, dtype), weight, transpose=True)
         if bias:
             offset = self.cast(self.const(weights[prefix + ".bias"][None, :]), dtype)
             product = self.add(product, offset)
@@ -139,8 +146,11 @@ class Graph:
         return plan
 
 
-def build_engine(config, weights, capacity, *, verbose=False):
-    g = Graph(verbose)
+def build_engine(config, weights, capacity, *, verbose=False, quant=None):
+    """``quant`` (a ``quantization.QuantContext``) makes the projections it lists FP8."""
+    g = Graph(verbose, quant)
+    if quant is not None:
+        quant.configure(g.config)
     width, heads, head_dim = config.width, config.heads, config.head_dim
     rotary = config.rotary_width
     maximum = min(capacity, PREFILL_ROWS)
