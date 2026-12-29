@@ -18,8 +18,9 @@ _MASKED_SCORE = float("-inf")
 class _Network:
     dtype = trt.bfloat16
 
-    def __init__(self, network):
+    def __init__(self, network, quant_ctx=None):
         self.network = network
+        self.quant = quant_ctx
         self.arrays = []
 
     def constant(self, values):
@@ -56,17 +57,22 @@ class _Network:
         layer.reshape_dims = dims
         return layer.get_output(0)
 
-    def linear(self, tensor, weight, bias=None, *, output_dtype=None):
+    def linear(self, tensor, weight, bias=None, *, output_dtype=None, name=""):
         """One BF16 GEMM on the checkpoint's BF16 weight; the kernel accumulates in FP32.
 
-        The product is rounded to BF16 once, then the bias is added in FP32.
+        The product is rounded to BF16 once, then the bias is added in FP32. With a
+        quantization context, the projection ``name`` is an FP8 GEMM instead.
         """
-        result = self.network.add_matrix_multiply(
-            self.cast(tensor, trt.bfloat16),
-            trt.MatrixOperation.NONE,
-            self.constant(weight),
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
+        tensor = self.cast(tensor, trt.bfloat16)
+        if self.quant is not None and self.quant.should_quantize(name):
+            result = self.quant.matmul(self.network, tensor, name, weight)
+        else:
+            result = self.network.add_matrix_multiply(
+                tensor,
+                trt.MatrixOperation.NONE,
+                self.constant(weight),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
         return self._finish(result, bias, output_dtype)
 
     def _finish(self, result, bias, output_dtype):
@@ -291,14 +297,14 @@ def _rope(
     return layer.get_output(0)
 
 
-def _decoder_layer(net, cfg, w, hidden, caches, io):
+def _decoder_layer(net, cfg, w, hidden, caches, io, prefix=""):
     normed = net.layer_norm(
         hidden, w["input_layernorm.weight"], w["input_layernorm.bias"], cfg.epsilon
     )
 
     def project(name, heads, rotary):
-        prefix = "self_attn." + name
-        rows = net.linear(normed, w[prefix + ".weight"], w[prefix + ".bias"])
+        stem = "self_attn." + name
+        rows = net.linear(normed, w[stem + ".weight"], w[stem + ".bias"], name=prefix + stem)
         rows = _rows_to_heads(net, rows, heads, cfg.head_dim)
         if rotary:
             rows = _rope(
@@ -321,19 +327,29 @@ def _decoder_layer(net, cfg, w, hidden, caches, io):
     keys, values = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
     context = _attention(net, cfg, query, keys, values, io["masks"])
     attended = _heads_to_rows(net, context, cfg.query_width)
-    hidden = net.add(
-        hidden, net.linear(attended, w["self_attn.o_proj.weight"], w["self_attn.o_proj.bias"])
+    output = net.linear(
+        attended,
+        w["self_attn.o_proj.weight"],
+        w["self_attn.o_proj.bias"],
+        name=prefix + "self_attn.o_proj",
     )
+    hidden = net.add(hidden, output)
     normed = net.layer_norm(
         hidden,
         w["post_attention_layernorm.weight"],
         w["post_attention_layernorm.bias"],
         cfg.epsilon,
     )
-    up = net.linear(normed, w["mlp.up_proj.weight"], w["mlp.up_proj.bias"])
-    hidden = net.add(
-        hidden, net.linear(net.square_relu(up), w["mlp.down_proj.weight"], w["mlp.down_proj.bias"])
+    up = net.linear(
+        normed, w["mlp.up_proj.weight"], w["mlp.up_proj.bias"], name=prefix + "mlp.up_proj"
     )
+    down = net.linear(
+        net.square_relu(up),
+        w["mlp.down_proj.weight"],
+        w["mlp.down_proj.bias"],
+        name=prefix + "mlp.down_proj",
+    )
+    hidden = net.add(hidden, down)
     return hidden, updates
 
 
@@ -356,7 +372,7 @@ def _rope_tables(cfg):
     )
 
 
-def build_engine(cfg: Config, weights: dict, verbose: bool):
+def build_engine(cfg: Config, weights: dict, verbose: bool, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -364,7 +380,10 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
     settings.builder_optimization_level = 3
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     settings.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network)
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    net = _Network(network, quant_ctx)
 
     token = network.add_input("token_id", trt.int32, (-1,))
     position = network.add_input("position_id", trt.int32, (-1,))
@@ -408,7 +427,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool):
         layer_weights = {
             key[len(prefix) :]: value for key, value in weights.items() if key.startswith(prefix)
         }
-        hidden, presents = _decoder_layer(net, cfg, layer_weights, hidden, caches, io)
+        hidden, presents = _decoder_layer(net, cfg, layer_weights, hidden, caches, io, prefix)
         for kind, present in zip(("k", "v"), presents, strict=True):
             present.name = f"present_{kind}_{layer}"
             network.mark_output(present)
