@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <random>
 
 namespace trtmc::dory2 {
 namespace {
@@ -49,12 +50,10 @@ class RandomSampler final : public Sampler {
         const double temperature = params.temperature;
         const double top_p = params.top_p;
         const double min_p = params.min_p;
-        if (temperature == 0.0 || top_p == 0.0)
+        if (temperature == 0.0 || top_p == 0.0 || params.top_k == 1)
             return argmax(logits, vocab_size, params);
 
-        const bool full_vocabulary =
-            params.top_k == 0 || (params.top_k == 1 && top_p_enabled(top_p));
-        const std::int32_t k = full_vocabulary ? vocab_size : std::min(params.top_k, vocab_size);
+        const std::int32_t k = params.top_k == 0 ? vocab_size : std::min(params.top_k, vocab_size);
         std::vector<std::int32_t> order(static_cast<std::size_t>(vocab_size));
         std::iota(order.begin(), order.end(), 0);
         std::partial_sort(order.begin(), order.begin() + k, order.end(),
@@ -119,11 +118,16 @@ bool is_eos_token(const SamplingParams& params, std::int32_t token_id) {
 }
 
 std::unique_ptr<Sampler> create_sampler(const SamplingParams& params) {
-    if (params.temperature == 0.0 || params.top_p == 0.0 ||
-        (params.top_k == 1 && !top_p_enabled(params.top_p)))
+    if (params.temperature == 0.0 || params.top_p == 0.0 || params.top_k == 1)
         return std::make_unique<GreedySampler>();
-    return std::make_unique<RandomSampler>(
-        params.seed >= 0 ? static_cast<std::uint64_t>(params.seed) : 42ULL);
+    std::uint64_t seed = 0;
+    if (params.seed >= 0) {
+        seed = static_cast<std::uint64_t>(params.seed);
+    } else {
+        std::random_device rd;
+        seed = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+    }
+    return std::make_unique<RandomSampler>(seed);
 }
 
 } // namespace trtmc::dory2

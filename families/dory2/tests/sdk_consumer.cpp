@@ -56,15 +56,86 @@ trtmc::ConfigValue value(const std::string& input, trtmc::ConfigKind kind) {
     throw std::invalid_argument("unexpected Config kind");
 }
 
+void print_result_json(const trtmc::TextContinuationResult& result) {
+    std::cout << "{\"text\":";
+    json_string(result.text());
+    std::cout << ",\"token_ids\":[";
+    const auto ids = result.token_ids();
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (i)
+            std::cout << ',';
+        std::cout << ids[i];
+    }
+    std::cout << std::setprecision(std::numeric_limits<double>::max_digits10)
+              << "],\"setup_ms\":" << result.setup_ms() << ",\"prefill_ms\":" << result.prefill_ms()
+              << ",\"decode_ms\":" << result.decode_ms() << '}';
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 5) {
         std::cerr << "Usage: " << argv[0]
-                  << " BUNDLE RUNTIME_ROOT text|tokens INPUT [KEY=VALUE ...]\n";
+                  << " BUNDLE RUNTIME_ROOT text|tokens|reuse INPUT [KEY=VALUE ...]\n";
         return 2;
     }
     try {
+        if (std::string_view(argv[3]) == "reuse") {
+            trtmc::LoadOptions options;
+            options.runtime_root = argv[2];
+            auto model = trtmc::Model::load(argv[1], options);
+            auto task = model.task<trtmc::TextContinuation>();
+            const std::int64_t max_new = argc >= 6 ? std::stoll(argv[5]) : 4;
+            trtmc::TextContinuationRequest request;
+            request.prefix = std::string(argv[4]);
+
+            auto run_loops = [&](std::int64_t loops) {
+                trtmc::Config cfg;
+                cfg.add("max_new_tokens", max_new);
+                cfg.add("temperature", 0.0);
+                cfg.add("num_loops", loops);
+                return task.run(request, cfg);
+            };
+
+            const auto r4_a = run_loops(4);
+            const auto r1 = run_loops(1);
+
+            bool rejected_invalid = false;
+            try {
+                (void)run_loops(99);
+            } catch (const std::exception&) {
+                rejected_invalid = true;
+            }
+
+            bool rejected_budget = false;
+            try {
+                trtmc::TextContinuationRequest over_budget;
+                over_budget.prefix = std::vector<std::int32_t>(4096, 5);
+                trtmc::Config cfg;
+                cfg.add("max_new_tokens", max_new);
+                cfg.add("temperature", 0.0);
+                (void)task.run(over_budget, cfg);
+            } catch (const std::exception&) {
+                rejected_budget = true;
+            }
+
+            const auto r2 = run_loops(2);
+            const auto r4_b = run_loops(4);
+
+            std::cout << "{\"r4_a\":";
+            print_result_json(r4_a);
+            std::cout << ",\"r1\":";
+            print_result_json(r1);
+            std::cout << ",\"r2\":";
+            print_result_json(r2);
+            std::cout << ",\"r4_b\":";
+            print_result_json(r4_b);
+            std::cout << ",\"rejected_invalid\":" << (rejected_invalid ? "true" : "false")
+                      << ",\"rejected_budget\":" << (rejected_budget ? "true" : "false") << "}\n";
+            std::cout.flush();
+            return std::cout ? 0 : 1;
+        }
+
         trtmc::TextContinuationRequest request;
         if (std::string_view(argv[3]) == "text") {
             request.prefix = std::string(argv[4]);
@@ -81,7 +152,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("could not read token input");
             request.prefix = std::move(ids);
         } else {
-            throw std::invalid_argument("input must be text or tokens");
+            throw std::invalid_argument("input must be text, tokens, or reuse");
         }
         auto result = [&] {
             trtmc::LoadOptions options;
@@ -106,19 +177,8 @@ int main(int argc, char** argv) {
             return task.run(request, config);
         }();
         request.prefix = std::string{};
-        std::cout << "{\"text\":";
-        json_string(result.text());
-        std::cout << ",\"token_ids\":[";
-        const auto ids = result.token_ids();
-        for (std::size_t i = 0; i < ids.size(); ++i) {
-            if (i)
-                std::cout << ',';
-            std::cout << ids[i];
-        }
-        std::cout << std::setprecision(std::numeric_limits<double>::max_digits10)
-                  << "],\"setup_ms\":" << result.setup_ms()
-                  << ",\"prefill_ms\":" << result.prefill_ms()
-                  << ",\"decode_ms\":" << result.decode_ms() << "}\n";
+        print_result_json(result);
+        std::cout << '\n';
         std::cout.flush();
         return std::cout ? 0 : 1;
     } catch (const std::exception& error) {

@@ -197,6 +197,44 @@ void test_tokenizer_encode_decode() {
     const auto ff_ids = tok->encode("\xC3\xA9", 8);
     check(tok->decode({ff_ids[0]}) == "\xEF\xBF\xBD", "truncated UTF-8 decodes to U+FFFD");
 
+    // Non-special added tokens follow Hugging Face ByteLevel decoding: ByteLevel alphabet symbols
+    // map back to bytes while non-ByteLevel code points pass through verbatim.
+    {
+        auto added_root = make_tokenizer_json();
+        std::int32_t next_id = static_cast<std::int32_t>(added_root["model"]["vocab"].size());
+        auto register_added = [&](const std::string& content) {
+            std::int32_t id = 0;
+            if (added_root["model"]["vocab"].contains(content)) {
+                id = added_root["model"]["vocab"].at(content).get<std::int32_t>();
+            } else {
+                id = next_id++;
+                added_root["model"]["vocab"][content] = id;
+            }
+            added_root["added_tokens"].push_back({{"id", id},
+                                                  {"content", content},
+                                                  {"single_word", false},
+                                                  {"lstrip", false},
+                                                  {"rstrip", false},
+                                                  {"normalized", false},
+                                                  {"special", false}});
+            return id;
+        };
+        const auto id_e_acute = register_added("\xC3\xA9");   // U+00E9 -> byte 0xE9 -> U+FFFD
+        const auto id_space_sym = register_added("\xC4\xA0"); // U+0120 'Ġ' -> ' '
+        const auto id_mixed = register_added("a\xC4\xA0"
+                                             "b");                      // "aĠb" -> "a b"
+        const auto id_cjk = register_added("\xE4\xBD\xA0\xE5\xA5\xBD"); // non-ByteLevel -> verbatim
+        const auto added_tok = Tokenizer::create(added_root.dump());
+        check(added_tok->decode({id_e_acute}) == "\xEF\xBF\xBD",
+              "non-special added U+00E9 must ByteLevel-decode to U+FFFD");
+        check(added_tok->decode({id_space_sym}) == " ",
+              "non-special added U+0120 must ByteLevel-decode to space");
+        check(added_tok->decode({id_mixed}) == "a b",
+              "non-special added mixed ByteLevel token must decode");
+        check(added_tok->decode({id_cjk}) == "\xE4\xBD\xA0\xE5\xA5\xBD",
+              "non-special added non-ByteLevel CJK token must pass through");
+    }
+
     // Exceeding max_tokens must throw.
     bool budget_threw = false;
     try {
@@ -242,6 +280,58 @@ void test_sampler() {
         check(a.token_id == b.token_id && a.is_eos == b.is_eos, "seeded sampler determinism");
         check(a.token_id >= 0 && a.token_id < 4, "sampled token in range");
     }
+
+    // top_k=1 must honor top_k even when top_p is enabled (never sample non-top tokens).
+    SamplingParams topk1_topp{};
+    topk1_topp.temperature = 1.0;
+    topk1_topp.top_k = 1;
+    topk1_topp.top_p = 0.9;
+    topk1_topp.seed = 7;
+    topk1_topp.eos_token_ids = {1};
+    const float close_logits[] = {1.0F, 1.05F, 1.02F, 1.01F};
+    auto s_k1 = create_sampler(topk1_topp);
+    for (int step = 0; step < 100; ++step) {
+        const auto res = s_k1->sample(close_logits, 4, topk1_topp);
+        check(res.token_id == 1 && res.is_eos, "top_k=1 with top_p<1 must always pick argmax");
+    }
+
+    // top_k=0 selects the full vocabulary for nucleus sampling.
+    SamplingParams topk0_topp{};
+    topk0_topp.temperature = 1.0;
+    topk0_topp.top_k = 0;
+    topk0_topp.top_p = 0.95;
+    topk0_topp.seed = 123;
+    auto s_k0 = create_sampler(topk0_topp);
+    bool saw_non_argmax = false;
+    for (int step = 0; step < 100; ++step) {
+        const auto res = s_k0->sample(close_logits, 4, topk0_topp);
+        check(res.token_id >= 0 && res.token_id < 4, "top_k=0 token in range");
+        if (res.token_id != 1)
+            saw_non_argmax = true;
+    }
+    check(saw_non_argmax, "top_k=0 with top_p<1 should sample across full vocabulary");
+
+    // top_k=2 with top_p=0.99 must restrict candidates to only the top-2 tokens (1 and 2).
+    SamplingParams topk2_topp{};
+    topk2_topp.temperature = 1.0;
+    topk2_topp.top_k = 2;
+    topk2_topp.top_p = 0.99;
+    topk2_topp.seed = 99;
+    auto s_k2 = create_sampler(topk2_topp);
+    for (int step = 0; step < 100; ++step) {
+        const auto res = s_k2->sample(close_logits, 4, topk2_topp);
+        check(res.token_id == 1 || res.token_id == 2, "top_k=2 must keep only top-2 tokens");
+    }
+
+    // Negative seed uses random entropy without throwing.
+    SamplingParams entropy{};
+    entropy.temperature = 1.0;
+    entropy.top_k = 0;
+    entropy.top_p = 1.0;
+    entropy.seed = -1;
+    auto s_ent = create_sampler(entropy);
+    const auto ent_res = s_ent->sample(close_logits, 4, entropy);
+    check(ent_res.token_id >= 0 && ent_res.token_id < 4, "negative seed sample in range");
 }
 
 } // namespace

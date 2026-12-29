@@ -15,7 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 
 
 _DIR = Path(__file__).resolve().parent
@@ -224,9 +224,6 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     )
     with evidence_stage("build"):
         bundle, model_dir = request.getfixturevalue("_bundle")
-    with evidence_stage("reference"):
-        _check_real_tokenizer_parity(build_dir, model_dir, prompt)
-        reference = _reference(model_dir, feed, maximum, num_loops)
     with evidence_stage("native"):
         native_cpp = _run_json([
             str(sdk_cpp),
@@ -275,6 +272,10 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
             ])
             assert native_cli["token_ids"] == native_cpp["token_ids"]
             assert native_cli["text"] == native_cpp["text"]
+    mark_loaded()
+    with evidence_stage("reference"):
+        _check_real_tokenizer_parity(build_dir, model_dir, prompt)
+        reference = _reference(model_dir, feed, maximum, num_loops)
 
     native_ids, native_text = native_cpp["token_ids"], native_cpp["text"]
     reference_ids, reference_text = reference["token_ids"], reference["text"]

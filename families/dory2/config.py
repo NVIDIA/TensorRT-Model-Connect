@@ -216,7 +216,7 @@ class Dory2Config:
 
 
 def read_eos_token_ids(model_dir: Path, cfg: Dory2Config) -> tuple[int, ...]:
-    """Read EOS token IDs from generation_config.json when present, else config.json."""
+    """Read EOS token IDs with Hugging Face generation_config.json override precedence."""
     gen_path = model_dir / "generation_config.json"
     if not gen_path.is_file():
         return (cfg.eos_token_id,)
@@ -231,6 +231,4 @@ def read_eos_token_ids(model_dir: Path, cfg: Dory2Config) -> tuple[int, ...]:
     for token_id in ids:
         if token_id not in deduped:
             deduped.append(token_id)
-    if cfg.eos_token_id not in deduped:
-        deduped.append(cfg.eos_token_id)
     return tuple(deduped)

@@ -260,6 +260,24 @@ class Lease {
     std::atomic<bool>& active_;
 };
 
+class CudaEvent {
+  public:
+    CudaEvent() {
+        cuda_check(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming),
+                   "Dory2 event creation failed");
+    }
+    ~CudaEvent() {
+        if (event_ != nullptr)
+            cudaEventDestroy(event_);
+    }
+    CudaEvent(const CudaEvent&) = delete;
+    CudaEvent& operator=(const CudaEvent&) = delete;
+    cudaEvent_t get() const noexcept { return event_; }
+
+  private:
+    cudaEvent_t event_{nullptr};
+};
+
 double milliseconds(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
         .count();
@@ -290,8 +308,6 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         for (std::int32_t loop = 0; loop < cfg_.n_recurrent_loops; ++loop)
             recurrent_caches_.emplace_back(cfg_, rec_begin, rec_end);
         cuda_check(cudaStreamSynchronize(nullptr), "Dory2 cache allocation failed");
-        cuda_check(cudaEventCreateWithFlags(&handoff_event_, cudaEventDisableTiming),
-                   "Dory2 event creation failed");
 
         const auto tokenizer_bytes = section(context.reader, "tokenizer.json");
         tokenizer_ = Tokenizer::create({tokenizer_bytes.data(), tokenizer_bytes.size()});
@@ -334,19 +350,12 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
              "Top-k sampling; zero selects the full vocabulary"},
             {"top_p", internal::ConfigKind::F64, 1.0, "Nucleus probability"},
             {"min_p", internal::ConfigKind::F64, 0.0, "Minimum relative probability"},
-            {"seed", internal::ConfigKind::I64, std::int64_t{-1}, "Sampling seed"},
+            {"seed", internal::ConfigKind::I64, std::int64_t{-1},
+             "Sampling seed; negative uses random entropy"},
         };
     }
 
-    ~Pipeline() override {
-        for (ITrtModule* mod : {input_prefill_.get(), input_decode_.get(), rec_prefill_.get(),
-                                rec_decode_.get(), output_prefill_.get(), output_decode_.get()}) {
-            if (mod != nullptr)
-                cudaStreamSynchronize(mod->stream());
-        }
-        if (handoff_event_ != nullptr)
-            cudaEventDestroy(handoff_event_);
-    }
+    ~Pipeline() override { sync_all_stages(); }
 
     const char* task() const noexcept override { return internal::ITextContinuation::kTask.data(); }
 
@@ -485,11 +494,20 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         }
     }
 
+    void sync_all_stages() noexcept {
+        for (ITrtModule* mod : {input_prefill_.get(), input_decode_.get(), rec_prefill_.get(),
+                                rec_decode_.get(), output_prefill_.get(), output_decode_.get()}) {
+            if (mod != nullptr)
+                (void)cudaStreamSynchronize(mod->stream());
+        }
+    }
+
     void handoff_stream(cudaStream_t from_stream, cudaStream_t to_stream) {
         if (from_stream == to_stream)
             return;
-        cuda_check(cudaEventRecord(handoff_event_, from_stream), "Dory2 event record failed");
-        cuda_check(cudaStreamWaitEvent(to_stream, handoff_event_, 0), "Dory2 stream wait failed");
+        cuda_check(cudaEventRecord(handoff_event_.get(), from_stream), "Dory2 event record failed");
+        cuda_check(cudaStreamWaitEvent(to_stream, handoff_event_.get(), 0),
+                   "Dory2 stream wait failed");
     }
 
     void step_chunk(const std::int32_t* tokens, std::int32_t count, std::int32_t num_loops,
@@ -583,6 +601,14 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     TextResult generate(const std::vector<std::int32_t>& prompt, std::int32_t max_new,
                         std::int32_t num_loops, const SamplingParams& sampling) {
         auto sampler = create_sampler(sampling);
+        struct StreamDrainGuard {
+            Pipeline* self;
+            bool completed{false};
+            ~StreamDrainGuard() {
+                if (!completed)
+                    self->sync_all_stages();
+            }
+        } drain{this};
 
         const cudaStream_t reset_stream = input_decode_->stream();
         input_caches_.reset(reset_stream);
@@ -620,6 +646,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
             step_chunk(&next.token_id, 1, num_loops, logits, true);
         }
         output_decode_->sync();
+        drain.completed = true;
         return TextResult(tokenizer_->decode(generated), generated, prefill_ms,
                           milliseconds(start));
     }
@@ -630,7 +657,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     StageCaches output_caches_;
     DeviceTensor input_h_buf_;
     DeviceTensor state_buf_[2];
-    cudaEvent_t handoff_event_{nullptr};
+    CudaEvent handoff_event_;
     std::int32_t position_{0};
 
     std::unique_ptr<ITrtModule> input_prefill_;

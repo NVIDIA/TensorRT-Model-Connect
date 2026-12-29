@@ -659,16 +659,18 @@ std::string Tokenizer::decode(const std::vector<std::int32_t>& ids) const {
         if (special_[idx])
             continue;
         const auto& piece = id_to_token_[idx];
-        if (literal_added_[idx]) {
-            raw.append(piece);
-            continue;
-        }
         const auto points = decode_utf8(piece, 0, piece.size());
-        for (const auto& pt : points) {
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const auto& pt = points[i];
             const auto found = char_to_byte_.find(pt.value);
-            if (found == char_to_byte_.end())
+            if (found != char_to_byte_.end()) {
+                raw.push_back(static_cast<char>(found->second));
+            } else if (literal_added_[idx]) {
+                const auto next_byte = i + 1 < points.size() ? points[i + 1].byte : piece.size();
+                raw.append(piece, pt.byte, next_byte - pt.byte);
+            } else {
                 throw std::runtime_error("dory2 vocab token contains a non-ByteLevel symbol");
-            raw.push_back(static_cast<char>(found->second));
+            }
         }
     }
     return utf8_lossy(raw);

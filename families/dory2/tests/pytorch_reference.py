@@ -61,10 +61,11 @@ class Dory2PyTorchReference:
     """Standalone PyTorch BF16 oracle for Dory2ForCausalLM."""
 
     def __init__(self, model_dir: Path, device: str = "cuda") -> None:
+        self.model_dir = Path(model_dir)
         self.device = torch.device(device)
-        self.cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-        self.weights = _load_safetensors(model_dir, self.device)
-        self.tokenizer = HfTokenizer.from_file(str(model_dir / "tokenizer.json"))
+        self.cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
+        self.weights = _load_safetensors(self.model_dir, self.device)
+        self.tokenizer = HfTokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         self.eps = float(self.cfg["rms_norm_eps"])
         self.n_input = int(self.cfg["n_input_layers"])
         self.n_rec = int(self.cfg["n_recurrent_layers"])
@@ -347,8 +348,14 @@ class Dory2PyTorchReference:
     ) -> dict:
         loops = self.max_loops if num_loops is None else num_loops
         if eos_token_ids is None:
-            raw_eos = self.cfg.get("eos_token_id", 2)
-            eos_token_ids = tuple(raw_eos) if isinstance(raw_eos, list) else (int(raw_eos),)
+            raw_eos = None
+            gen_path = self.model_dir / "generation_config.json"
+            if gen_path.is_file():
+                raw_eos = json.loads(gen_path.read_text(encoding="utf-8")).get("eos_token_id")
+            if raw_eos is None:
+                raw_eos = self.cfg.get("eos_token_id", 2)
+            ids = raw_eos if isinstance(raw_eos, list) else [int(raw_eos)]
+            eos_token_ids = tuple(dict.fromkeys(int(x) for x in ids))
         prompt_ids = (
             self.tokenizer.encode(prompt, add_special_tokens=False).ids
             if isinstance(prompt, str)

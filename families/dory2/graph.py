@@ -355,16 +355,21 @@ def _attention_dynamic(
     safe_k = g.net.add_select(active_prefix, cache_k_out, zero_bf16).get_output(0)
     safe_v = g.net.add_select(active_prefix, cache_v_out, zero_bf16).get_output(0)
 
-    scale = g.scalar(1.0 / math.sqrt(cfg.head_dim), 4)
-    q_scaled = g.cast(g.ew(g.cast(q_4d, _F32), scale, _EW.PROD), _BF16)
-    attention = g.net.add_attention(
-        q_scaled, safe_k, safe_v, trt.AttentionNormalizationOp.SOFTMAX, False
+    # Keep score scaling, causal masking, softmax, and value weighting in FP32 so BF16 Q is not
+    # pre-quantized after scaling before the attention dot product.
+    groups = cfg.num_attention_heads // cfg.num_key_value_heads
+    q_5d = g.cast(g.reshape(q_4d, (1, cfg.num_key_value_heads, groups, -1, cfg.head_dim)), _F32)
+    k_5d = g.cast(g.reshape(safe_k, (1, cfg.num_key_value_heads, 1, -1, cfg.head_dim)), _F32)
+    v_5d = g.cast(g.reshape(safe_v, (1, cfg.num_key_value_heads, 1, -1, cfg.head_dim)), _F32)
+    scores = g.ew(
+        g.mm(q_5d, k_5d, _TRANSPOSE), g.scalar(1.0 / math.sqrt(cfg.head_dim), 5), _EW.PROD
     )
-    if attention is None:
-        raise RuntimeError("Dory2: TensorRT failed to create GQA attention layer")
-    attention.decomposable = True
-    attention.mask = attn_mask
-    mixed = g.reshape(attention.get_output(0), (-1, cfg.q_width), (0, 2, 1, 3))
+    mask_5d = g.reshape(attn_mask, (1, 1, 1, -1, cache_k_out.shape[2]))
+    masked = g.net.add_select(mask_5d, scores, g.scalar(-1.0e30, 5)).get_output(0)
+    softmax = g.net.add_softmax(masked)
+    softmax.axes = 1 << 4
+    attended = g.cast(g.mm(softmax.get_output(0), v_5d), _BF16)
+    mixed = g.reshape(attended, (-1, cfg.q_width), (0, 3, 1, 2, 4))
     return g.linear(mixed, weight("o_proj")), cache_k_out, cache_v_out
 
 
