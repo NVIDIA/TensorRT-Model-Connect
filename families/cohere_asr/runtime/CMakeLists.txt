@@ -7,6 +7,12 @@ target_link_libraries(trtmc_model_cohere_asr PRIVATE trtmc_core nlohmann_json::n
 target_compile_options(trtmc_model_cohere_asr PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(trtmc_model_cohere_asr PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 install(TARGETS trtmc_model_cohere_asr LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES
+  ${PROJECT_SOURCE_DIR}/families/cohere_asr/NOTICE
+  ${PROJECT_SOURCE_DIR}/families/cohere_asr/AUDIO_DEPENDENCIES.md
+  ${PROJECT_SOURCE_DIR}/LICENSE
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/trtmc/families/cohere_asr
+)
 if(TRTMC_BUILD_TESTS)
   add_executable(test_cohere_asr_frontend_consumer
     ${PROJECT_SOURCE_DIR}/families/cohere_asr/tests/frontend_consumer.cpp frontend.cpp)

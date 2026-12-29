@@ -13,12 +13,12 @@ diarization, timestamps and automatic language detection are not exposed.
 
 ## Build and run
 
-Use the repository's prepared development environment and install only the
-family's optional requirements. The model is gated on Hugging Face; the account
-used to download it must already have access.
+Use the repository's prepared development environment and a Hugging Face
+account with access to the gated checkpoint. See [NOTICE](NOTICE) and the
+[audio wheel inventory](AUDIO_DEPENDENCIES.md) before packaging. Distribution
+of derived bundles is pending open-source review.
 
 ```bash
-python -m pip install -r families/cohere_asr/requirements.txt
 export PYTHONPATH=core/builder:apps/benchmark:.
 python -m tensorrt_model_connect build \
   CohereLabs/cohere-transcribe-arabic-07-2026 \
@@ -64,6 +64,12 @@ this implementation.
 
 ## Validate
 
+Qualification resolves the manifest ID and full revision in the Hugging Face
+cache with network access disabled, then builds a fresh bundle from that
+snapshot. Populate the cache first with the authorized account. Local build
+directories and prebuilt bundles cannot qualify. Unset
+`TRTMC_COHERE_ASR_MODEL_DIR` and `TRTMC_COHERE_ASR_BUNDLE` before testing.
+
 The direct E2E uses `examples/sample1.wav` and `examples/sample2.wav` from the
 pinned checkpoint. These recordings remain in the downloaded checkpoint; they
 are not copied into the source repository. The oracle imports the checkpoint's
@@ -75,20 +81,18 @@ loaded Task. Frontend comparison requires relative L2 below `1e-4` and maximum
 absolute error below `1e-3`.
 
 ```bash
+python -m pip install -r families/cohere_asr/requirements.txt
+hf download CohereLabs/cohere-transcribe-arabic-07-2026 \
+  --revision c3e911b42149bf7a1e53d5cef9878aee87515a23
 export TRTMC_BINARY="$PWD/build/trtmc"
 export TRTMC_RUNTIME_ROOT="$PWD/build"
 export TRTMC_NATIVE_BUILD_DIR="$PWD/build"
-export TRTMC_COHERE_ASR_MODEL_DIR=/path/to/pinned/checkpoint
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
   families/cohere_asr/tests --e2e-model cohere_asr -q
 ctest --test-dir build -R '^cohere_asr_' --output-on-failure
 ```
 
-The checkpoint directory for E2E also needs the supplied reference `.py` files,
-`tokenizer.model`, and sample recordings. Set `TRTMC_COHERE_ASR_BUNDLE` only to
-reuse an already-built bundle during validation. Tests still execute real native
-inference and the complete reference comparison. Container users may need a
-writable `NUMBA_CACHE_DIR` for librosa and `TORCHINDUCTOR_CACHE_DIR` for PyTorch.
+Container users may need a writable `NUMBA_CACHE_DIR` for librosa and `TORCHINDUCTOR_CACHE_DIR` for PyTorch.
 These tests establish the declared Arabic samples, not dataset-level WER,
 English accuracy, performance, deployment qualification or other hardware and
 TensorRT cohorts.

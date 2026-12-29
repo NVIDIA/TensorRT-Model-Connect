@@ -24,6 +24,22 @@ def _required(name):
     return path
 
 
+def _qualification_snapshot():
+    from huggingface_hub import snapshot_download
+
+    for key in ("TRTMC_COHERE_ASR_MODEL_DIR", "TRTMC_COHERE_ASR_BUNDLE"):
+        if os.environ.get(key):
+            raise ValueError(f"Unset {key} for pinned qualification. Use the Hugging Face cache.")
+    snapshot = Path(
+        snapshot_download(
+            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    ).resolve(strict=True)
+    if not snapshot.is_dir() or snapshot.name != MANIFEST["hf_revision"]:
+        raise ValueError("Resolved Cohere ASR snapshot does not match the manifest revision")
+    return snapshot
+
+
 def _json_command(command):
     completed = subprocess.run(
         [str(x) for x in command], check=True, capture_output=True, text=True, timeout=600
@@ -44,43 +60,29 @@ def test_arabic_transcription_e2e(case_name, pytestconfig, tmp_path):
     if not set(selected) & {MANIFEST["family"], MANIFEST["name"], case_name}:
         pytest.skip("real Cohere E2E requires an explicit model or testcase selection")
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
-    )
+    model_dir = _qualification_snapshot()
+    record_evidence("checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": model_dir.name})
     record_evidence(
         "inputs", {"source_language": case["source_language"], "audio_files": case["audio_files"]}
     )
     import soundfile as sf
     from .reference import load_reference, transcribe
 
-    if os.environ.get("TRTMC_COHERE_ASR_MODEL_DIR"):
-        model_dir = _required("TRTMC_COHERE_ASR_MODEL_DIR")
-    else:
-        from huggingface_hub import snapshot_download
-
-        model_dir = Path(
-            snapshot_download(
-                MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-            )
-        )
     binary = _required("TRTMC_BINARY")
     runtime = _required("TRTMC_RUNTIME_ROOT")
     native = _required("TRTMC_NATIVE_BUILD_DIR")
-    if os.environ.get("TRTMC_COHERE_ASR_BUNDLE"):
-        bundle = _required("TRTMC_COHERE_ASR_BUNDLE")
-    else:
-        bundle = tmp_path / MANIFEST["bundle"]
-        build(
-            BuildRequest(
-                model_dir=model_dir,
-                output_path=bundle,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=int(MANIFEST["max_sequence_length"]),
-                tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
-            )
+    bundle = tmp_path / MANIFEST["bundle"]
+    build(
+        BuildRequest(
+            model_dir=model_dir,
+            output_path=bundle,
+            family=MANIFEST["family"],
+            task=MANIFEST["task"],
+            precision=MANIFEST["precision"],
+            max_sequence_length=int(MANIFEST["max_sequence_length"]),
+            tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
         )
+    )
     source_language = case["source_language"]
     assert source_language == "ar", "this case declares the Arabic reference and SDK prompts"
     model, frontend, tokenizer = load_reference(model_dir)
