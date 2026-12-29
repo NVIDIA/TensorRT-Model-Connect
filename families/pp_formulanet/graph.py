@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned FP32 graph operations for the PP-FormulaNet vision transformer."""
+"""Family-owned graph operations for the PP-FormulaNet vision transformer (fp16 or FP32)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def add_sum(network, left, right):
     return network.add_elementwise(left, right, trt.ElementWiseOperation.SUM).get_output(0)
 
 
-def add_layer_norm(network, inp, gamma, beta, eps):
+def add_layer_norm(network, inp, gamma, beta, eps, dtype=np.float32):
     """Normalize each token with FP32 statistics and a learned channel affine.
 
     Keep normalization as one semantic operation. Splitting its reductions and
@@ -29,8 +29,8 @@ def add_layer_norm(network, inp, gamma, beta, eps):
     shape = (1,) * axis + (int(inp.shape[-1]),)
     layer = network.add_normalization_v2(
         inp,
-        add_constant(network, shape, gamma),
-        add_constant(network, shape, beta),
+        add_constant(network, shape, gamma, dtype=dtype),
+        add_constant(network, shape, beta, dtype=dtype),
         1 << axis,
     )
     layer.epsilon = eps
