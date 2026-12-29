@@ -1,0 +1,37 @@
+{
+  "name": "ovis-image-7b-fp8",
+  "family": "ovis_image",
+  "task": "text_to_image",
+  "hf_id": "ATH-MaaS/Ovis-Image-7B",
+  "hf_revision": "41be1c5821a92c970d63d7eb595a2fd3fe32b22e",
+  "bundle": "ovis-image-fp8.bundle",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "ovis-image-fp8-unguided",
+      "prompt": "A red ceramic bowl on a wooden table.",
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "seed": 7,
+      "replay": false,
+      "absolute_pixel_error": 0.12,
+      "mean_absolute_error": 0.008,
+      "psnr_db": 40.0,
+      "premerge": true
+    },
+    {
+      "name": "ovis-image-fp8-guided-replay",
+      "prompt": "A quiet mountain lake at sunrise.",
+      "num_steps": 3,
+      "guidance_scale": 5.0,
+      "seed": 13,
+      "replay": true,
+      "absolute_pixel_error": 0.12,
+      "mean_absolute_error": 0.008,
+      "psnr_db": 40.0,
+      "premerge": true
+    }
+  ]
+}

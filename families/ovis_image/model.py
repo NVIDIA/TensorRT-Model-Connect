@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import tempfile
 
+from .quantization import SUPPORTED
+
 # Precision of the three engines. Engine inputs and outputs stay float32 in both, so the
 # runtime and runtime.json do not depend on the build precision.
 PRECISIONS = ("bf16", "fp32")
@@ -26,8 +28,11 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise NotImplementedError("ovis_image builds one image on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("ovis_image builds unquantized engines")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, *SUPPORTED) or request.fp32_layers:
+        raise NotImplementedError("ovis_image quantization is fp8, nvfp4 or none")
+    if quantization and precision != "bf16":
+        raise NotImplementedError("ovis_image quantizes the bf16 build")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("ovis_image accepts image generation requests")
     if request.max_sequence_length not in (None, 256):
@@ -76,6 +81,15 @@ def build(request, writer):
         raise NotImplementedError(
             "ovis_image requires the published dynamically shifted flow Euler scheduler"
         )
+    translations = None
+    if quantization:
+        from . import quantization as quantize
+
+        # The BF16 weights of the transformer blocks are quantized here; the calibrated
+        # activation scales come from the family (see quantization.py).
+        scales = quantize.load_activation_scales(quantize.scale_key(pipeline.transformer.config))
+        quantize.apply(pipeline.transformer, scales, quantization)
+        translations = quantize.onnx_translations()
     marker = "PROMPT_PLACEHOLDER"
     message = pipeline._get_messages(marker)[0]
     if message.count(marker) != 1:
@@ -108,6 +122,7 @@ def build(request, writer):
                 "prediction",
                 root / "denoiser",
                 verbose=bool(request.verbose),
+                translations=translations,
             ),
         )
         writer.add_bytes(
