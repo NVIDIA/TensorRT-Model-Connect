@@ -16,7 +16,13 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/zoedepth-nyu-kitti.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Reference model and pinned checkpoint are shared by every manifest.
+MANIFEST = MANIFESTS[0]
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +38,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"zoedepth", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"zoedepth", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -174,7 +180,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from PIL import Image
     from families.zoedepth.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
     check_stages(tmp_path)
     root, revision = checkpoint()
@@ -189,12 +195,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert (runtime / "libtrtmc_model_zoedepth.so").is_file()
     check_preprocessing(root, native_build, tmp_path)
     images = fixtures()
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(root),
-            "hf_id": MANIFEST["hf_id"] if revision else None,
+            "hf_id": manifest["hf_id"] if revision else None,
             "hf_revision": revision,
             "revision_verified": revision is not None,
         },
@@ -212,19 +218,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             "files": [str(tmp_path / f"reference-{i}.f32") for i in range(len(images))],
         },
     )
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                image_height=MANIFEST["image_height"],
-                image_width=MANIFEST["image_width"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                image_height=manifest["image_height"],
+                image_width=manifest["image_width"],
+                quantization=manifest.get("quantization"),
             )
         )
     requests = []
@@ -258,6 +265,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             np.testing.assert_allclose(
                 values, depth, atol=case["depth_atol"], rtol=case["depth_rtol"]
             )
+            if "max_mean_relative_error" in case:
+                # Per-pixel bounds of reduced precisions are loose; bound the map average too.
+                relative = float(np.mean(np.abs(values - depth) / depth))
+                assert relative <= case["max_mean_relative_error"], relative
             observed.append(values)
         np.testing.assert_array_equal(observed[0], observed[-1])
     path = tmp_path / "input.png"

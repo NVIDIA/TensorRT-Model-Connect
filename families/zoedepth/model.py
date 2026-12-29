@@ -10,11 +10,19 @@ import numpy as np
 from safetensors.numpy import load_file
 import tensorrt as trt
 
+PRECISIONS = {"fp16": np.float16, "fp32": np.float32}
+
+
+def numpy_type(x):
+    return np.float16 if x.dtype == trt.float16 else np.float32
+
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, dtype=np.float32):
         self.n = network
         self.w = weights
+        # Work type of the stage being built; new float constants take this type.
+        self.dtype = dtype
         self.storage = []
 
     def weight(self, name):
@@ -26,17 +34,21 @@ class Graph:
         self.storage.append(value)
         return value
 
-    def constant(self, value, dtype=np.float32):
-        value = np.asarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        value = np.asarray(value, dtype=self.dtype if dtype is None else dtype)
         if not value.ndim:
             value = value.reshape(1)
         value = np.ascontiguousarray(value)
         self.storage.append(value)
         return self.n.add_constant(value.shape, value).get_output(0)
 
+    def cast(self, x, dtype):
+        target = trt.float16 if dtype == np.float16 else trt.float32
+        return x if x.dtype == target else self.n.add_cast(x, target).get_output(0)
+
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32), numpy_type(x))
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -91,7 +103,8 @@ class Graph:
 
     def linear(self, x, name, *, bias=True):
         weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+        dtype = numpy_type(x)
+        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape), dtype)
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
@@ -99,25 +112,32 @@ class Graph:
             y = self.add(
                 y,
                 self.constant(
-                    self.weight(name + ".bias").reshape((1,) * (len(x.shape) - 1) + (-1,))
+                    self.weight(name + ".bias").reshape((1,) * (len(x.shape) - 1) + (-1,)), dtype
                 ),
             )
         return y
 
     def norm(self, x, name, eps):
+        # Layer norm statistics stay float32 in every precision.
         shape = (1,) * (len(x.shape) - 1) + (-1,)
         layer = self.n.add_normalization(
-            x,
-            self.constant(self.weight(name + ".weight").reshape(shape)),
-            self.constant(self.weight(name + ".bias").reshape(shape)),
+            self.cast(x, np.float32),
+            self.constant(self.weight(name + ".weight").reshape(shape), np.float32),
+            self.constant(self.weight(name + ".bias").reshape(shape), np.float32),
             1 << (len(x.shape) - 1),
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), numpy_type(x))
 
     def conv(self, x, name, stride=1, padding=0, deconv=False):
-        w = self.weight(name + ".weight")
-        bias = self.weight(name + ".bias") if name + ".bias" in self.w else trt.Weights()
+        dtype = numpy_type(x)
+        w = self.weight(name + ".weight").astype(dtype)
+        self.storage.append(w)
+        if name + ".bias" in self.w:
+            bias = self.weight(name + ".bias").astype(dtype)
+            self.storage.append(bias)
+        else:
+            bias = trt.Weights(trt.float16 if dtype == np.float16 else trt.float32)
         create = self.n.add_deconvolution_nd if deconv else self.n.add_convolution_nd
         layer = create(x, w.shape[1] if deconv else w.shape[0], w.shape[2:], w, bias)
         layer.stride_nd = (stride, stride)
@@ -196,8 +216,9 @@ def backbone(g, image, config):
     hidden, heads = c["hidden_size"], c["num_attention_heads"]
     grid = (int(image.shape[2]) // patch, int(image.shape[3]) // patch)
     length = grid[0] * grid[1]
+    # The patch embedding reads the float32 pixels in float32.
     x = g.conv(image, "backbone.embeddings.patch_embeddings.projection", patch)
-    x = g.reshape(x, (1, hidden, length), (0, 2, 1))
+    x = g.reshape(g.cast(x, g.dtype), (1, hidden, length), (0, 2, 1))
     x = g.cat([g.constant(g.weight("backbone.embeddings.cls_token")), x], 1)
     old_size = c.get("image_size", 224)
     old_size = [old_size, old_size] if isinstance(old_size, int) else old_size
@@ -345,6 +366,11 @@ def metric_branch(g, bottleneck, features, last, bin_embeddings, name, config):
 def network_outputs(g, image, config):
     taps, grid = backbone(g, image, config)
     features, bottleneck = neck(g, taps, grid, config)
+    # The domain classifier and the bin-attractor heads (softplus, log-binomial, division)
+    # always run in float32: in fp16 they produce non-finite depth on real images.
+    g.dtype = np.float32
+    features = [g.cast(x, np.float32) for x in features]
+    bottleneck = g.cast(bottleneck, np.float32)
     last = g.conv(features[-1], "relative_head.conv1", padding=1)
     last = g.resize(last, (int(last.shape[-2]) * 2, int(last.shape[-1]) * 2))
     last = g.relu(g.conv(last, "relative_head.conv2", padding=1))
@@ -372,18 +398,19 @@ def network_outputs(g, image, config):
     return outputs
 
 
-def build_engine(weights, config, height, width, *, debug=False, verbose=False):
+def build_engine(weights, config, height, width, *, debug=False, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, PRECISIONS[precision])
     image = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     outputs = network_outputs(graph, image, config)
     for name, value in outputs.items():
         if debug or name in {"predicted_depth", "domain_logits"}:
+            value = graph.cast(value, np.float32)
             value.name = name
             network.mark_output(value)
     plan = builder.build_serialized_network(network, options)
@@ -463,9 +490,9 @@ def build(request, writer):
     if (
         request.task != "monocular_depth"
         or request.backend not in {"trt", "trt_rtx"}
-        or request.precision != "fp32"
+        or request.precision not in PRECISIONS
     ):
-        raise ValueError("zoedepth supports FP32 monocular_depth on TensorRT")
+        raise ValueError("zoedepth supports fp16 or fp32 monocular_depth on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -490,7 +517,9 @@ def build(request, writer):
     processor = json.loads((root / "preprocessor_config.json").read_text())
     validate(config, processor)
     weights = load_file(root / "model.safetensors")
-    plan = build_engine(weights, config, height, width, verbose=request.verbose)
+    plan = build_engine(
+        weights, config, height, width, verbose=request.verbose, precision=request.precision
+    )
     writer.set_header(family="zoedepth", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
     writer.add_json(
