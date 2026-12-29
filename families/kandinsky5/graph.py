@@ -120,7 +120,16 @@ class DecodeGraph(torch.nn.Module):
 
 
 def export_plan(
-    module, inputs, names, output, directory: Path, *, mode, precision="fp32", verbose=False
+    module,
+    inputs,
+    names,
+    output,
+    directory: Path,
+    *,
+    mode,
+    precision="fp32",
+    fp8=None,
+    verbose=False,
 ):
     import tensorrt as trt
 
@@ -170,10 +179,18 @@ def export_plan(
         from .precision import bind_precision
 
         precision_weights = bind_precision(network, path, mode)
+    fp8_weights = None
+    if fp8:
+        from .quantization import bind_fp8
+
+        fp8_weights = bind_fp8(network, fp8)
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.max_aux_streams = 0
     config.clear_flag(trt.BuilderFlag.TF32)
+    if fp8:
+        # Keep layer and kernel names in the plan to check the FP8 GEMMs.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     if mode in ("text", "denoiser"):
         profile = builder.create_optimization_profile()
         if mode == "text":
@@ -182,7 +199,7 @@ def export_plan(
             profile.set_shape("conditioning", (1, 1, 3584), (1, 32, 3584), (1, 512, 3584))
         config.add_optimization_profile(profile)
     plan = builder.build_serialized_network(network, config)
-    del precision_weights
+    del precision_weights, fp8_weights
     if plan is None:
         raise RuntimeError("kandinsky5 TensorRT component build failed")
     return bytes(plan)

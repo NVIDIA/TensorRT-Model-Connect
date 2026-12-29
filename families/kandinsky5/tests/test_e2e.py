@@ -89,6 +89,7 @@ def bundles(checkpoint, tmp_path_factory):
                         family=manifest["family"],
                         task=manifest["task"],
                         precision=manifest["precision"],
+                        quantization=manifest.get("quantization"),
                         tensor_parallel_size=manifest["tensor_parallel_size"],
                     )
                 )
