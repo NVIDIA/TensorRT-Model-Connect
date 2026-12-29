@@ -10,6 +10,7 @@ def test_protein_generation_has_an_explicit_task():
     assert (
         support.tasks == ("protein_text_to_text",)
         and support.default_task == "protein_text_to_text"
+        and support.default_precision == "fp16"
     )
 
 

@@ -12,10 +12,18 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/evolla-10b-fp32.json").read_text())
+MANIFESTS = {
+    path.stem: json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))
+}
+CASES = {
+    case["name"]: (manifest, case)
+    for manifest in MANIFESTS.values()
+    for case in manifest["testcases"]
+}
+assert len(CASES) == sum(len(manifest["testcases"]) for manifest in MANIFESTS.values())
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     names = set()
     for option in ["--e2e-model", "--e2e-testcase"]:
         for raw in config.getoption(option) or []:
@@ -28,7 +36,7 @@ def selected(config, case):
             if x.strip() and not x.lstrip().startswith("#")
         )
     return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+        names & {manifest["family"], manifest["name"], case["name"]}
     )
 
 
@@ -39,28 +47,39 @@ def checkpoint():
         return Path(explicit)
     from huggingface_hub import snapshot_download
 
+    manifest = next(iter(MANIFESTS.values()))
     return Path(
         snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("evolla") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    """One bundle per manifest, built on first use: the manifests differ only in their precision."""
+
+    root = tmp_path_factory.mktemp("evolla")
+    built = {}
+
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            target = root / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return bundle
 
 
 @pytest.fixture(scope="module")
@@ -77,19 +96,20 @@ def reference(checkpoint):
     return model, processor
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest, case = CASES[case_name]
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
-    directory, target = request.getfixturevalue("checkpoint"), request.getfixturevalue("bundle")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    directory = request.getfixturevalue("checkpoint")
+    target = request.getfixturevalue("bundles")(manifest)
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(directory),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
         },
     )
     source, destination = tmp_path / "input.json", tmp_path / "native.json"
@@ -103,7 +123,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_evolla_sdk_cpp"),
+                str(
+                    Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
+                    / "test_evolla_sdk_cpp"
+                ),
                 str(target),
                 str(runtime),
                 str(source),
@@ -150,16 +173,24 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             model.cpu()
             torch.cuda.empty_cache()
     actual = json.loads(destination.read_text())
+    # A half-precision body follows the FP32 reference until the first near-tie of greedy decoding, so those
+    # cases compare a fixed number of leading tokens instead of the whole answer.
+    prefix = case.get("exact_prefix_tokens")
     record_evidence(
         "thresholds",
         {
-            "exact_generated_token_ids": True,
-            "exact_text": True,
+            "exact_generated_token_ids": prefix is None,
+            "exact_text": prefix is None,
+            "exact_prefix_tokens": prefix,
             "frozen_original_text": case["expected_text"],
         },
     )
     with evidence_stage("compare"):
         assert expected["text"] == case["expected_text"]
-        assert actual == expected
+        if prefix is None:
+            assert actual == expected
+        else:
+            assert len(actual["token_ids"]) == len(expected["token_ids"])
+            assert actual["token_ids"][:prefix] == expected["token_ids"][:prefix]
     record_evidence("native", {"output": str(destination)})
     record_evidence("reference", expected)
