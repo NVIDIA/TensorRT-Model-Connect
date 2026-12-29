@@ -11,8 +11,9 @@ import tempfile
 def build(request, writer):
     if request.task != "text_to_image":
         raise ValueError("cogview3_plus supports text_to_image")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("cogview3_plus builds backend=trt with precision=fp32")
+    precision = (request.precision or "").lower()
+    if request.backend != "trt" or precision not in ("bf16", "fp32"):
+        raise NotImplementedError("cogview3_plus builds backend=trt with precision bf16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("cogview3_plus does not support dynamic_kv_cache")
     if (
@@ -22,7 +23,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("cogview3_plus builds one image on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("cogview3_plus builds unquantized FP32")
+        raise NotImplementedError("cogview3_plus builds unquantized bf16 or fp32")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("cogview3_plus accepts image generation requests")
     if request.max_sequence_length not in (None, 224):
@@ -39,8 +40,12 @@ def build(request, writer):
     from diffusers import CogView3PlusPipeline, CogVideoXDDIMScheduler
     from . import graph
 
+    # bf16 builds run the T5 encoder, the transformer and the VAE in bf16; every
+    # engine input and output stays fp32, so the runtime is unchanged.
     pipeline = CogView3PlusPipeline.from_pretrained(
-        directory, local_files_only=True, torch_dtype=torch.float32
+        directory,
+        local_files_only=True,
+        torch_dtype=torch.bfloat16 if precision == "bf16" else torch.float32,
     )
     pipeline.text_encoder.eval()
     pipeline.text_encoder.set_attn_implementation("eager")
