@@ -1,0 +1,41 @@
+{
+  "name": "neomme-260m-fp8",
+  "hf_id": "Hcompany/NeoMME-260M",
+  "hf_revision": "5ba79fb246e23776d2c2fcead975eae2775ed94b",
+  "family": "neomme",
+  "task": "image_to_token_features",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "bundle": "neomme-260m-fp8.bundle",
+  "testcases": [
+    {
+      "name": "neomme-260m-fp8-image",
+      "premerge": true,
+      "mode": "image",
+      "image": "data/test_img.png",
+      "cosine_min": 0.993,
+      "max_relative_l2": 0.12,
+      "max_token_relative_l2_p90": 0.08
+    },
+    {
+      "name": "neomme-260m-fp8-text",
+      "premerge": true,
+      "mode": "text",
+      "prompt": "<doc>Multilingual encoder check: Café 123 — 東京 — Καλημέρα.",
+      "cosine_min": 0.997,
+      "max_relative_l2": 0.07,
+      "max_token_relative_l2_p90": 0.06
+    },
+    {
+      "name": "neomme-260m-fp8-mlm",
+      "premerge": true,
+      "mode": "mlm",
+      "prompt": "<doc>The capital of <mask> is London.",
+      "expected_top1_normalized": "uk",
+      "cosine_min": 0.9995,
+      "max_relative_l2": 0.11
+    }
+  ]
+}

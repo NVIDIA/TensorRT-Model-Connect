@@ -361,7 +361,7 @@ def test_build_request_validation_rejects_unsupported_options(tmp_path: Path) ->
             cfg,
         )
 
-    with pytest.raises(ValueError, match="quantization"):
+    with pytest.raises(ValueError, match="quantization fp8 or none"):
         build(
             BuildRequest(
                 model_dir=tmp_path,
@@ -369,6 +369,19 @@ def test_build_request_validation_rejects_unsupported_options(tmp_path: Path) ->
                 family="neomme",
                 task="image_to_token_features",
                 precision="bf16",
+                quantization="nvfp4",
+            ),
+            None,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValueError, match="bf16 only"):
+        build(
+            BuildRequest(
+                model_dir=tmp_path,
+                output_path=tmp_path / "out.bundle",
+                family="neomme",
+                task="image_to_token_features",
+                precision="fp16",
                 quantization="fp8",
             ),
             None,  # type: ignore[arg-type]

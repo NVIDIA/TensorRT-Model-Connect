@@ -329,6 +329,7 @@ def bundle_cache(tmp_path_factory):
                         precision=manifest["precision"],
                         max_sequence_length=manifest["max_sequence_length"],
                         tensor_parallel_size=manifest["tensor_parallel_size"],
+                        quantization=manifest.get("quantization"),
                     )
                 )
             cache[key] = (model_dir, out)
@@ -544,6 +545,21 @@ def _metrics(actual, expected) -> tuple[float, float, float]:
     return cosine, rel_l2, max_abs
 
 
+def _token_relative_l2_p90(actual, expected) -> float:
+    """90th percentile over tokens of the per-token relative L2 error.
+
+    Scales that clip activations raise the error of most tokens, while a different
+    TensorRT kernel choice on another GPU moves only a few tokens, so this percentile
+    separates the two better than the error of the whole matrix.
+    """
+    import numpy as np
+
+    a64 = np.asarray(actual, dtype=np.float64)
+    b64 = np.asarray(expected, dtype=np.float64)
+    per_token = np.linalg.norm(a64 - b64, axis=-1) / np.linalg.norm(b64, axis=-1)
+    return float(np.quantile(per_token, 0.9))
+
+
 @pytest.mark.e2e
 def test_e2e(
     case_name: str,
@@ -603,6 +619,7 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
 
     cos_min = float(case["cosine_min"])
     max_rel_l2 = float(case["max_relative_l2"])
+    max_token_p90 = case.get("max_token_relative_l2_p90")
 
     if mode == "image":
         image_path = TEST_ROOT / case["image"]
@@ -754,6 +771,7 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
                 )
 
         cosine, rel_l2, max_abs = _metrics(native_features, ref_features)
+        token_p90 = _token_relative_l2_p90(native_features, ref_features)
         flip_cos, flip_rel_l2, _ = _metrics(native_features, flip_features)
 
         native_npy = tmp_path / "native_image_features.npy"
@@ -864,6 +882,21 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
                         "expected": max_rel_l2,
                         "passed": rel_l2 <= max_rel_l2,
                     },
+                    *(
+                        [
+                            {
+                                "name": "token_relative_l2_p90",
+                                "label": "90th percentile of the per-token relative L2 error",
+                                "scope": "independent_reference",
+                                "actual": token_p90,
+                                "operator": "<=",
+                                "expected": max_token_p90,
+                                "passed": token_p90 <= max_token_p90,
+                            }
+                        ]
+                        if max_token_p90 is not None
+                        else []
+                    ),
                     {
                         "name": "flip_negative_control",
                         "label": "Horizontally flipped image rejected by feature L2 threshold",
@@ -936,6 +969,8 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
                     )
             assert cosine >= cos_min, f"cosine={cosine} < {cos_min} (max_abs={max_abs})"
             assert rel_l2 <= max_rel_l2, f"rel_l2={rel_l2} > {max_rel_l2}"
+            if max_token_p90 is not None:
+                assert token_p90 <= max_token_p90, f"token_p90={token_p90} > {max_token_p90}"
             assert flip_rel_l2 > max_rel_l2 * 2.0, (
                 f"negative control failed to separate flipped image (flip_cos={flip_cos}, "
                 f"flip_rel_l2={flip_rel_l2})"
@@ -1025,6 +1060,7 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
             a != b for a, b in zip(native_byte_offsets, expected_byte_offsets, strict=False)
         )
         cosine, rel_l2, max_abs = _metrics(native_features, ref_features)
+        token_p90 = _token_relative_l2_p90(native_features, ref_features)
         token_mismatches = abs(len(native_ids) - len(reference_ids)) + sum(
             a != b for a, b in zip(native_ids, reference_ids, strict=False)
         )
@@ -1115,6 +1151,21 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
                         "expected": max_rel_l2,
                         "passed": rel_l2 <= max_rel_l2,
                     },
+                    *(
+                        [
+                            {
+                                "name": "token_relative_l2_p90",
+                                "label": "90th percentile of the per-token relative L2 error",
+                                "scope": "independent_reference",
+                                "actual": token_p90,
+                                "operator": "<=",
+                                "expected": max_token_p90,
+                                "passed": token_p90 <= max_token_p90,
+                            }
+                        ]
+                        if max_token_p90 is not None
+                        else []
+                    ),
                 ],
             },
         )
@@ -1127,6 +1178,8 @@ def _run_selected_e2e_case(case_name: str, bundle_cache, tmp_path: Path) -> None
             assert native_features.shape == ref_features.shape
             assert cosine >= cos_min, f"cosine={cosine} < {cos_min} (max_abs={max_abs})"
             assert rel_l2 <= max_rel_l2, f"rel_l2={rel_l2} > {max_rel_l2}"
+            if max_token_p90 is not None:
+                assert token_p90 <= max_token_p90, f"token_p90={token_p90} > {max_token_p90}"
         return
 
     assert mode == "mlm", f"unknown testcase mode {mode!r}"

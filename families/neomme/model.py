@@ -130,8 +130,10 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError(
             f"neomme supports precisions {SUPPORTED_PRECISIONS}, got {request.precision!r}"
         )
-    if request.quantization is not None:
-        raise ValueError(f"neomme does not support quantization ({request.quantization!r})")
+    if request.quantization not in (None, "none", "fp8"):
+        raise ValueError(f"neomme supports quantization fp8 or none, got {request.quantization!r}")
+    if request.quantization == "fp8" and request.precision != "bf16":
+        raise ValueError(f"neomme fp8 quantization builds in bf16 only, got {request.precision!r}")
     if request.tensor_parallel_size != 1:
         raise ValueError("neomme supports tensor_parallel_size=1 only")
     if request.context_parallel_size != 1:
@@ -172,6 +174,11 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     if len(runtime_bytes) > MAX_RUNTIME_JSON_BYTES:
         raise ValueError(f"{FAMILY} runtime.json exceeds {MAX_RUNTIME_JSON_BYTES}-byte limit")
     weights = load_validated_weights(request.model_dir, cfg, request.precision)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import build_quant_context
+
+        quant_ctx = build_quant_context(weights, cfg, "fp8")
     plan = serialize_neomme_engine(
         cfg,
         weights,
@@ -179,6 +186,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         max_sequence_length=max_seq_len,
         max_patches=max_patches,
         verbose=bool(request.verbose),
+        quant_ctx=quant_ctx,
     )
     if not plan or len(plan) > MAX_ENGINE_PLAN_BYTES:
         raise ValueError(f"{FAMILY} engine.plan size must be in [1, {MAX_ENGINE_PLAN_BYTES}] bytes")

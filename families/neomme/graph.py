@@ -6,11 +6,15 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import numpy as np
 import tensorrt as trt
 
 from .config import NeoMMEModelConfig, RopeSpec
+
+if TYPE_CHECKING:
+    from .quantization import FP8Projection, NeoMMEQuantContext
 
 _TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
 _FLOAT32_MIN = float(np.finfo(np.float32).min)
@@ -19,6 +23,8 @@ _WEIGHT_DTYPES = {
     "fp16": trt.float16,
     "bf16": trt.bfloat16,
 }
+# Output type of the FP8 Dequantize layers (and so of the FP8 GEMM) in a bf16 engine.
+_FP8_GEMM_DTYPE = trt.bfloat16
 
 
 def _scale_mlp_bucket_residual(
@@ -60,11 +66,18 @@ def _quantize_weight_to_precision(values: np.ndarray, precision: str) -> np.ndar
 
 
 class _Graph:
-    def __init__(self, network: trt.INetworkDefinition, precision: str) -> None:
+    def __init__(
+        self,
+        network: trt.INetworkDefinition,
+        precision: str,
+        keep_alive: list[np.ndarray] | None = None,
+    ) -> None:
         self.net = network
         self.precision = precision
         self.weight_dtype = _WEIGHT_DTYPES[precision]
-        self._keep: list[np.ndarray] = []
+        # trt.Weights built from a raw pointer does not own its buffer: an FP8 build passes a
+        # list that lives until the engine is built.
+        self._keep: list[np.ndarray] = [] if keep_alive is None else keep_alive
 
     def const_f32(
         self, values: np.ndarray | float, *, shape: tuple[int, ...] | None = None
@@ -170,6 +183,45 @@ class _Graph:
             rhs = w_const
         out = self.net.add_matrix_multiply(
             lhs, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        out_f32 = self.cast(out, trt.float32)
+        if bias is not None:
+            b_shape = (1,) * (rank - 1) + (bias.shape[0],)
+            out_f32 = self.add(out_f32, self.const_f32(bias, shape=b_shape))
+        return out_f32
+
+    def scale_const(self, value: float, dtype: trt.DataType) -> trt.ITensor:
+        """One-element Q/DQ scale constant stored in ``dtype`` (float32 or bfloat16)."""
+        arr = np.asarray([value], dtype=np.float32)
+        if dtype == trt.bfloat16:
+            import ml_dtypes
+
+            arr = arr.astype(ml_dtypes.bfloat16).view(np.uint16)
+        self._keep.append(arr)
+        return self.net.add_constant((1,), trt.Weights(dtype, arr.ctypes.data, 1)).get_output(0)
+
+    def linear_fp8(
+        self, inp_f32: trt.ITensor, proj: FP8Projection, bias: np.ndarray | None = None
+    ) -> trt.ITensor:
+        """``inp @ W^T (+ bias)`` with an FP8 weight and a static FP8 input scale; fp32 output."""
+        rank = len(inp_f32.shape)
+        n, k = proj.packed.shape
+        self._keep.append(proj.packed)
+        w_fp8 = self.net.add_constant(
+            (1,) * (rank - 2) + (n, k),
+            trt.Weights(trt.DataType.FP8, proj.packed.ctypes.data, n * k),
+        ).get_output(0)
+        w_dq = self.net.add_dequantize(
+            w_fp8, self.scale_const(proj.weight_scale, _FP8_GEMM_DTYPE), _FP8_GEMM_DTYPE
+        ).get_output(0)
+        a_q = self.net.add_quantize(
+            inp_f32, self.scale_const(proj.input_scale, trt.float32), trt.DataType.FP8
+        ).get_output(0)
+        a_dq = self.net.add_dequantize(
+            a_q, self.scale_const(proj.input_scale, _FP8_GEMM_DTYPE), _FP8_GEMM_DTYPE
+        ).get_output(0)
+        out = self.net.add_matrix_multiply(
+            a_dq, trt.MatrixOperation.NONE, w_dq, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         out_f32 = self.cast(out, trt.float32)
         if bias is not None:
@@ -375,11 +427,14 @@ def populate_neomme_network(
     cfg: NeoMMEModelConfig,
     weights: dict[str, np.ndarray],
     precision: str,
+    quant_ctx: NeoMMEQuantContext | None = None,
 ) -> None:
     if precision not in _WEIGHT_DTYPES:
         raise ValueError(f"unsupported NeoMME precision {precision!r}")
+    if quant_ctx is not None and precision != "bf16":
+        raise ValueError(f"NeoMME FP8 builds in bf16 only, got precision {precision!r}")
 
-    g = _Graph(network, precision)
+    g = _Graph(network, precision, quant_ctx.keep_alive if quant_ctx is not None else None)
     fp32_wide = precision == "fp16"
     # fp16 keeps the projections in fp32 (fp16 range); bf16 has the fp32 exponent range, so
     # its projections run as bf16 GEMMs with fp32 accumulation.
@@ -594,13 +649,18 @@ def populate_neomme_network(
             fp32_accum=proj_f32,
         )
         if precision == "bf16":
-            # relu2 in fp32 (no overflow in the bf16 exponent range), then one bf16 GEMM; the
-            # exponent buckets below only guard the fp16 range and exact fp32.
-            down = g.linear_f32(
-                g.relu2_f32(up),
-                weights[f"{p}mlp.down_proj.weight"],
-                weights.get(f"{p}mlp.down_proj.bias"),
-            )
+            # relu2 in fp32 (no overflow in the bf16 exponent range), then one bf16 GEMM (FP8
+            # when quantized); the exponent buckets below only guard the fp16 range and exact fp32.
+            relu2 = g.relu2_f32(up)
+            down_fp8 = quant_ctx.get(f"{p}mlp.down_proj") if quant_ctx is not None else None
+            if down_fp8 is not None:
+                down = g.linear_fp8(relu2, down_fp8, weights.get(f"{p}mlp.down_proj.bias"))
+            else:
+                down = g.linear_f32(
+                    relu2,
+                    weights[f"{p}mlp.down_proj.weight"],
+                    weights.get(f"{p}mlp.down_proj.bias"),
+                )
             hidden = g.add(hidden, g.mul(res_mult, down))
             continue
         relu_raw = network.add_activation(up, trt.ActivationType.RELU).get_output(0)
@@ -691,11 +751,12 @@ def serialize_neomme_engine(
     max_sequence_length: int,
     max_patches: int,
     verbose: bool = False,
+    quant_ctx: NeoMMEQuantContext | None = None,
 ) -> bytes:
     _TRT_LOGGER.min_severity = trt.Logger.VERBOSE if verbose else trt.Logger.WARNING
     builder = trt.Builder(_TRT_LOGGER)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    populate_neomme_network(network, cfg, weights, precision)
+    populate_neomme_network(network, cfg, weights, precision, quant_ctx)
 
     opt_seq = min(max_sequence_length, max(16, max_sequence_length // 4))
     opt_patches = min(max_patches, max(4, max_patches // 4))
