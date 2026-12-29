@@ -178,3 +178,33 @@ def test_expert_weighting_rounds_products_and_uses_expert_order():
         return _weighted_experts(graph, outputs, weights, ids, 6, 2)
 
     np.testing.assert_array_equal(_execute(values, assemble), [[0.0, 1.171875]])
+
+
+def test_selected_experts_slice_the_chosen_experts_in_bf16():
+    from families.ernie4_5_vl_moe.checkpoint import ExpertBank
+    from families.ernie4_5_vl_moe.decoder import _selected_experts
+
+    rng = np.random.default_rng(3)
+    experts, width, middle = 4, 16, 8
+    gate_up = (0.25 * rng.standard_normal((experts, 2 * middle, width))).astype(ml_dtypes.bfloat16)
+    down = (0.25 * rng.standard_normal((experts, width, middle))).astype(ml_dtypes.bfloat16)
+    values = rng.standard_normal((1, 1, width)).astype(np.float32)
+
+    def assemble(graph, source):
+        ids = graph.constant(np.array([3, 1], dtype=np.int32))
+        return _selected_experts(graph, source, ids, ExpertBank(gate_up, down))
+
+    def bf16(array):
+        return np.asarray(array, dtype=np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
+
+    expected = []
+    for expert in (3, 1):
+        projected = bf16(bf16(values[0]) @ gate_up[expert].astype(np.float32).T)
+        gate, up = projected[:, :middle], projected[:, middle:]
+        silu = bf16(gate / (1 + np.exp(-gate)))
+        inner = bf16(silu * up)
+        expected.append(bf16(inner @ down[expert].astype(np.float32).T))
+    expected = np.stack(expected)
+    actual = _execute(values, assemble)
+    # BF16 rounding of the gate/up product can differ by one unit with another summation order.
+    np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=1e-2 * np.abs(expected).max())

@@ -104,14 +104,54 @@ def _route(graph, weights, config, prefix, value, bank):
         config.width,
         middle,
     )
-    gate_up = graph.gather(graph.constant(packed.gate_up), expert_ids, 0)
-    down = graph.gather(graph.constant(packed.down), expert_ids, 0)
     batch = graph.reshape(value, (1, 1, config.width))
-    projected = graph.cast(graph.projection(batch, gate_up, transpose_rhs=True), trt.bfloat16)
-    gate = graph.slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1))
-    up = graph.slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1))
-    result = graph.swi_glu_down(gate, up, down)
+    result = _selected_experts(graph, batch, expert_ids, packed)
     return _weighted_experts(graph, result, scores, expert_ids, top, config.width)
+
+
+def _selected(graph, stack, expert_ids):
+    """The selected experts ``[top, out, in]`` of a constant stack, one dynamic slice each.
+
+    The slices read only the selected experts. A Gather over the stack, then a transposed
+    FP32 copy for the matmul, moved the expert weights several times per token.
+    """
+    net = graph.network
+    zeros = graph.constant(np.zeros(2, dtype=np.int32))
+    picks = []
+    for index in range(expert_ids.shape[0]):
+        expert = graph.slice(expert_ids, (index,), (1,), (1,))
+        pick = net.add_slice(stack, (0, 0, 0), (1, *stack.shape[1:]), (1, 1, 1))
+        pick.set_input(1, graph.concat([expert, zeros], 0))
+        picks.append(pick.get_output(0))
+    return graph.concat(picks, 0)
+
+
+def _selected_experts(graph, batch, expert_ids, packed):
+    """The selected experts' SwiGLU MLPs: ``[top, 1, width]`` in BF16.
+
+    The matmuls take BF16 operands and return BF16 (FP32 accumulation), as in Transformers.
+    The SiLU and its product are evaluated in FP32 and rounded to BF16 like the reference.
+    """
+    net = graph.network
+    top = expert_ids.shape[0]
+    weight = _selected(graph, graph.constant(packed.gate_up), expert_ids)
+    projected = net.add_matrix_multiply(
+        batch, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE
+    ).get_output(0)
+    middle = weight.shape[1] // 2
+    gate = graph.cast(graph.slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1)), trt.float32)
+    up = graph.cast(
+        graph.slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1)), trt.float32
+    )
+    sigmoid = net.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
+    silu = graph.cast(graph.cast(graph.mul(gate, sigmoid), trt.bfloat16), trt.float32)
+    inner = graph.cast(graph.mul(silu, up), trt.bfloat16)
+    return net.add_matrix_multiply(
+        inner,
+        trt.MatrixOperation.NONE,
+        _selected(graph, graph.constant(packed.down), expert_ids),
+        trt.MatrixOperation.TRANSPOSE,
+    ).get_output(0)
 
 
 def _moe(graph, weights, config, prefix, value, modality):
