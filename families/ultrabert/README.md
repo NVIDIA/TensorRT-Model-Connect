@@ -80,3 +80,50 @@ three-option Vela decisions (B200 / B300):
 The few tokens below 0.99 (worst 0.66 to 0.86 between builds) are the same
 ones PyTorch fp16 moves (3 tokens, worst 0.82): they come from the model's
 16-bit sensitivity, not from the plan.
+
+## FP8 quantization
+
+`--quantization fp8` (with the fp16 default) runs the query, key, value and
+output projections of the attention and the gate, up and down projections of
+the MLP of all 24 layers as FP8 e4m3 GEMMs. No FP8 checkpoint of this model is
+published, so the build quantizes the checkpoint weights itself, with one
+per-tensor scale (`amax / 448`) per weight, and reads one static per-tensor
+input scale per projection from `fp8_activation_scales.json`. The scales were
+calibrated once with `calibrate_fp8_scales.py` (the FP32 reference encoder over
+512 WikiText-2 training paragraphs and 56 router texts of the checkpoint,
+largest input magnitude / 448). Two down projections whose input range is more
+than 20x the median of their kind (layers 0 and 14) stay fp16, so 166 of 168
+projections are FP8. The embeddings, the RMS norms, the rotary embedding,
+attention and softmax stay as in the fp16 build. A model config without
+calibrated scales, a quantized checkpoint and FP8 with `--precision fp32` are
+rejected. The default build stays unquantized.
+
+TensorRT 11.5.0.63, plan GPU time per call (median of 200 calls), one sequence:
+
+| Tokens | B200 fp16 | B200 FP8 | B300 fp16 | B300 FP8 |
+|---|---|---|---|---|
+| 192 (default maximum) | 1.25 ms | 1.16 ms (1.08x) | 1.23 ms | 1.10 ms (1.12x) |
+| 128 | 1.13 ms | 1.04 ms (1.09x) | 1.11 ms | 1.01 ms (1.10x) |
+| 32 | 0.96 ms | 0.82 ms (1.17x) | 0.85 ms | 0.81 ms (1.05x) |
+
+The plan shrinks from 725 to 421 MiB; the engine inspector shows FP8 tensors in
+188 of 361 plan layers. Quality on the same held-out texts and MNLI decisions as
+the fp16 check above (the same on B200 and B300):
+
+| Check | fp16 plan | FP8 plan |
+|---|---|---|
+| Mean per-token cosine against FP32 | 0.99999 | 0.9978 |
+| Tokens with cosine below 0.99 | 2 to 3 of 31008 | 388 of 31008 |
+| Mean relative L2 per text | 0.0027 | 0.083 |
+| MNLI decision accuracy (FP32 PyTorch 83.67%) | 83.67% to 83.83% | 83.50% |
+| Same decision as FP32 PyTorch | 99.83% to 100% | 99.0% |
+
+No output was non-finite. Keeping more projections in fp16 did not help: without
+the down projections (144 FP8) the B200 time is 1.19 ms, the relative L2 0.078
+and 99.3% of the decisions are unchanged (accuracy 83.33%); without the down and
+output projections (120 FP8) 1.19 ms, 0.073 and 99.2% (83.17%).
+
+The premerge case `vela3-fast-backbone-fp8` bounds the mean per-token cosine
+(>= 0.98) and the relative L2 (<= 0.4) per request against the FP32 reference
+(measured at least 0.9917 and at most 0.27). With every activation scale multiplied by 0.3 or
+0.1 it fails (mean cosine down to 0.85 and 0.73, relative L2 up to 0.67 and 0.93).
