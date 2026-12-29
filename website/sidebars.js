@@ -189,6 +189,7 @@ module.exports = {
             'extend/overview',
             'extend/contributing',
             'extend/add-model-family',
+            'extend/bring-your-own-model',
             'extend/family-cli',
             'extend/add-runtime-strategy',
             'extend/add-optimized-runtime',

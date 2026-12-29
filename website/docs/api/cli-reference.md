@@ -59,7 +59,7 @@ is required.
 | --- | --- |
 | `-o`, `--output PATH` | Required output bundle path. |
 | `--family NAME` | Select one compatible built-in family instead of automatic resolution. |
-| `--family-dir PATH` | Load one explicit out-of-tree family directory (`support.py` + `model.py`). Strictly local (never contacts Hugging Face Hub), mutually exclusive with `--family` and `--revision`. |
+| `--family-dir PATH` | Load one explicit out-of-tree family directory (`support.py` + `model.py`). Strictly local (never contacts Hugging Face Hub), mutually exclusive with `--family` and `--revision`. See [Bring Your Own Model](../extend/bring-your-own-model.md). |
 | `--task TASK` | Override the family-owned default with another task declared by that family. |
 | `--revision REVISION` | Hugging Face revision used for snapshot download. |
 | `--precision fp16\|bf16\|fp32` | Requested build precision; defaults to the selected family's `default_precision` (typically `fp32`). The family must support or reject it. |
