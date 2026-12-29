@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a native single-GPU Persimmon bundle."""
+"""Build a native single-GPU Persimmon bundle (BF16 or FP8 projections)."""
 
 from pathlib import Path
 
@@ -11,8 +11,9 @@ from .config import PersimmonConfig, read_json
 def build(request, writer):
     if request.task != "text_continuation" or request.backend != "trt":
         raise ValueError("Persimmon requires the TensorRT text_continuation Task")
-    if request.precision.lower() != "bf16" or request.quantization not in (None, "none"):
-        raise ValueError("Persimmon supports unquantized BF16")
+    quantization = request.quantization or "none"
+    if request.precision.lower() != "bf16" or quantization not in ("none", "fp8"):
+        raise ValueError("Persimmon supports BF16 with quantization none or fp8")
     if request.dynamic_kv_cache:
         raise NotImplementedError("persimmon does not support dynamic_kv_cache")
     for field, value, default in (
@@ -51,6 +52,11 @@ def build(request, writer):
 
     tokenizer = read_tokenizer(root / "tokenizer.model", config)
     weights = PersimmonWeights(root, config)
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(config, weights["model.final_layernorm.weight"], quantization)
     writer.set_header(family="persimmon", task=request.task, backend=request.backend)
     writer.add_bytes("tokenizer.model", tokenizer)
     writer.add_bytes(
@@ -73,5 +79,6 @@ def build(request, writer):
         },
     )
     writer.add_bytes(
-        "decoder.plan", memoryview(build_engine(config, weights, capacity, verbose=request.verbose))
+        "decoder.plan",
+        memoryview(build_engine(config, weights, capacity, verbose=request.verbose, quant=quant)),
     )
