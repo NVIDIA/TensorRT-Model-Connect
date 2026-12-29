@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a single-GPU BF16 Olmo Hybrid text continuation bundle."""
+"""Build a single-GPU BF16 Olmo Hybrid text continuation bundle (FP8 optional)."""
 
 from __future__ import annotations
 
@@ -35,8 +35,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise NotImplementedError("olmo_hybrid does not support max_prefill_tokens")
     if request.fp32_layers or request.mtp_seq_len is not None:
         raise ValueError("Olmo Hybrid does not support MTP or precision overrides")
-    if request.quantization not in (None, "none"):
-        raise ValueError("Olmo Hybrid does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"Olmo Hybrid quantization must be none or fp8, not {quantization!r}")
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames)):
         raise ValueError("Olmo Hybrid accepts text only")
     directory = Path(request.model_dir)
@@ -50,6 +51,11 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     ensure_gdn_kernels()
     weights = load_weights(directory, cfg)
     weights["lm_head.weight"] = weights["lm_head.weight"][:token_count]
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(cfg, weights["model.norm.weight"], quantization)
 
     max_prefill_chunk = min(max_cache, _MAX_PREFILL_CHUNK)
 
@@ -60,7 +66,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     config.builder_optimization_level = 3
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     config.clear_flag(trt.BuilderFlag.TF32)
-    graph = define_dynamic_network(network, cfg, weights, max_cache, max_prefill_chunk)
+    if quant is not None:
+        quant.configure(config)
+    graph = define_dynamic_network(network, cfg, weights, max_cache, max_prefill_chunk, quant)
     opt_chunk = min(128, max_prefill_chunk)
     prefill_profile = builder.create_optimization_profile()
     prefill_profile.set_shape("token_id", (1,), (opt_chunk,), (max_prefill_chunk,))
@@ -69,7 +77,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     decode_profile.set_shape("token_id", (1,), (1,), (1,))
     config.add_optimization_profile(decode_profile)
     plan = builder.build_serialized_network(network, config)
-    del graph, weights
+    del graph, weights, quant
     if plan is None:
         raise RuntimeError("TensorRT failed to build the Olmo Hybrid engine")
 

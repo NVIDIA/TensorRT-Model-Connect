@@ -24,9 +24,10 @@ _TRANSPOSE = trt.MatrixOperation.TRANSPOSE
 
 
 class Graph:
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    def __init__(self, network: trt.INetworkDefinition, quant=None) -> None:
         self.net = network
         self.constants: list[np.ndarray] = []
+        self.quant = quant
 
     def const(self, values: np.ndarray, shape: tuple[int, ...] | None = None):
         array = np.ascontiguousarray(values)
@@ -65,7 +66,10 @@ class Graph:
     def mm(self, lhs, rhs, rhs_op=_NONE):
         return self.net.add_matrix_multiply(lhs, _NONE, rhs, rhs_op).get_output(0)
 
-    def linear(self, x, weight):
+    def linear(self, x, weight, name=None):
+        """``x @ W.T``; FP8 when ``quant`` lists projection ``name`` (``layers.N.<stem>``)."""
+        if self.quant is not None and name is not None and self.quant.quantized(name):
+            return self.quant.linear(self.net, x, weight, name)
         return self.mm(x, self.const(weight), _TRANSPOSE)
 
     def reduce(self, x, op, axis, keep_dims=True):
@@ -97,10 +101,14 @@ class Graph:
         sigmoid = self.net.add_activation(x, trt.ActivationType.SIGMOID).get_output(0)
         return self.ew(x, sigmoid, _EW.PROD)
 
-    def swiglu(self, h, gate, up, down):
-        activation = self.cast(self.silu(self.linear(h, gate)), _BF16)
-        product = self.ew(self.cast(activation, _F32), self.cast(self.linear(h, up), _F32), _EW.PROD)
-        return self.linear(self.cast(product, _BF16), down)
+    def swiglu(self, h, gate, up, down, prefix=None):
+        def name(stem):
+            return None if prefix is None else f"{prefix}.mlp.{stem}_proj"
+
+        activation = self.cast(self.silu(self.linear(h, gate, name("gate"))), _BF16)
+        up_out = self.linear(h, up, name("up"))
+        product = self.ew(self.cast(activation, _F32), self.cast(up_out, _F32), _EW.PROD)
+        return self.linear(self.cast(product, _BF16), down, name("down"))
 
     def output(self, name, tensor):
         tensor.name = name
@@ -288,9 +296,17 @@ def _native_kv_attention_masks(
     return attn_mask.get_output(0), active_prefix
 
 
+def _quant_name(prefix: str, stem: str) -> str:
+    """Quantization key ``layers.N.<module>.<stem>`` of a ``model.layers.N.<module>`` projection."""
+    return f"{prefix.removeprefix('model.')}.{stem}"
+
+
 def _attention_dynamic(g, cfg, weights, prefix, hidden, cache_k, cache_v, cache_write_idx, attn_mask, active_prefix):
     def weight(name):
         return weights[f"{prefix}.{name}.weight"]
+
+    def linear(x, stem):
+        return g.linear(x, weight(stem), _quant_name(prefix, stem))
 
     def heads_4d(tensor):
         layer = g.net.add_shuffle(tensor)
@@ -298,9 +314,9 @@ def _attention_dynamic(g, cfg, weights, prefix, hidden, cache_k, cache_v, cache_
         layer.second_transpose = (0, 2, 1, 3)
         return layer.get_output(0)
 
-    q = g.rms_norm(g.linear(hidden, weight("q_proj")), weight("q_norm"), cfg.rms_norm_eps)
-    k = g.rms_norm(g.linear(hidden, weight("k_proj")), weight("k_norm"), cfg.rms_norm_eps)
-    v = g.linear(hidden, weight("v_proj"))
+    q = g.rms_norm(linear(hidden, "q_proj"), weight("q_norm"), cfg.rms_norm_eps)
+    k = g.rms_norm(linear(hidden, "k_proj"), weight("k_norm"), cfg.rms_norm_eps)
+    v = linear(hidden, "v_proj")
     q_4d = heads_4d(q)
     k_4d = heads_4d(k)
     v_4d = heads_4d(v)
@@ -326,15 +342,18 @@ def _attention_dynamic(g, cfg, weights, prefix, hidden, cache_k, cache_v, cache_
     softmax.axes = 1 << 3
     context = g.mm(softmax.get_output(0), safe_v)
     mixed = g.reshape(context, (-1, cfg.hidden_size), (0, 2, 1, 3))
-    return g.linear(mixed, weight("o_proj")), cache_k_out, cache_v_out
+    return linear(mixed, "o_proj"), cache_k_out, cache_v_out
 
 
 def _linear_attention_dynamic(g, cfg, weights, prefix, hidden, conv, state, max_chunk: int):
     def weight(name):
         return weights[f"{prefix}.{name}"]
 
-    qkv = g.concat([g.linear(hidden, weight(f"{name}_proj.weight")) for name in "qkv"], 1)
-    gate = g.linear(hidden, weight("g_proj.weight"))
+    def linear(x, stem):
+        return g.linear(x, weight(f"{stem}.weight"), _quant_name(prefix, stem))
+
+    qkv = g.concat([linear(hidden, f"{name}_proj") for name in "qkv"], 1)
+    gate = linear(hidden, "g_proj")
     a_raw = g.linear(hidden, weight("a_proj.weight"))
     b_raw = g.linear(hidden, weight("b_proj.weight"))
     conv_weight = np.concatenate([weight(f"{name}_conv1d.weight") for name in "qkv"])[:, 0, :].T
@@ -363,7 +382,7 @@ def _linear_attention_dynamic(g, cfg, weights, prefix, hidden, conv, state, max_
         max_tokens=max_chunk,
         norm_eps=1e-5,
     )
-    return g.linear(gated, weight("o_proj.weight")), conv_out, state_out
+    return linear(gated, "o_proj"), conv_out, state_out
 
 
 def define_dynamic_network(
@@ -372,8 +391,10 @@ def define_dynamic_network(
     weights: dict[str, np.ndarray],
     max_cache: int,
     max_chunk: int,
+    quant=None,
 ) -> Graph:
-    g = Graph(network)
+    """``quant`` (a ``quantization.QuantContext``) makes the projections it lists FP8."""
+    g = Graph(network, quant)
     token = network.add_input("token_id", trt.int32, (-1,))
     cache_write_idx = network.add_input("cache_write_idx", trt.int32, (1,))
     kv_len = network.add_input("kv_len", trt.int32, (1,))
@@ -404,7 +425,11 @@ def define_dynamic_network(
         feed_input = hidden
         if kind != FULL_ATTENTION:
             feed_input = g.rms_norm(hidden, weights[f"{prefix}.post_attention_layernorm.weight"], cfg.rms_norm_eps)
-        feed = g.swiglu(feed_input, *(weights[f"{prefix}.mlp.{name}_proj.weight"] for name in ("gate", "up", "down")))
+        feed = g.swiglu(
+            feed_input,
+            *(weights[f"{prefix}.mlp.{name}_proj.weight"] for name in ("gate", "up", "down")),
+            prefix=prefix.removeprefix("model."),
+        )
         if kind == FULL_ATTENTION:
             feed = g.rms_norm(feed, weights[f"{prefix}.post_feedforward_layernorm.weight"], cfg.rms_norm_eps)
         hidden = g.ew(hidden, feed, _EW.SUM)
