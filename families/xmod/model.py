@@ -85,8 +85,10 @@ PRECISIONS = {"fp16": np.float16, "fp32": np.float32}
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity, precision="fp32"):
+    def __init__(self, network, config, weights, capacity, precision="fp32", quant_ctx=None):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
+        # FP8 projections (fp16 only); None builds every projection in the work type.
+        self.quant = quant_ctx
         self.heads, self.dim = geometry(config)
         # Work type of weights, activations, attention and the residual stream.
         self.dtype = PRECISIONS[precision]
@@ -111,9 +113,17 @@ class Graph:
             layer.second_transpose = transpose
         return layer.get_output(0)
 
-    def linear(self, x, name):
-        x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
+    def quantized(self, x, modules):
+        """Shared Quantize/Dequantize of ``x`` for the FP8 ``modules``, else None."""
+        return None if self.quant is None else self.quant.quantize_input(self.n, x, modules)
+
+    def linear(self, x, name, dequantized=None):
+        module = name.removeprefix("roberta.encoder.")
+        if dequantized is not None and self.quant.should_quantize(module):
+            x = self.quant.matmul(self.n, dequantized, module)
+        else:
+            x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
+                self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
         if name + ".bias" in self.w:
             x = self.binary(x, self.constant(self.w[name + ".bias"].reshape(1, -1)))
         return x
@@ -143,8 +153,10 @@ class Graph:
         mask = self.reshape(self.cast(mask, self.dtype), (1, 1, length))
         for layer in range(self.c["num_hidden_layers"]):
             prefix = f"roberta.encoder.layer.{layer}"
+            module = f"layer.{layer}."
             normalized = x
-            query, key, value = [self.reshape(self.linear(normalized, prefix + ".attention.self." + name),
+            shared = self.quantized(x, [module + "attention.self." + name for name in ("query", "key", "value")])
+            query, key, value = [self.reshape(self.linear(normalized, prefix + ".attention.self." + name, shared),
                                 (length, self.heads, self.dim), (1, 0, 2)) for name in ("query", "key", "value")]
             scores = self.n.add_matrix_multiply(query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE).get_output(0)
             scores = self.binary(scores, self.constant([[[self.dim ** -0.5]]]), trt.ElementWiseOperation.PROD)
@@ -157,28 +169,35 @@ class Graph:
             merged.reshape_dims = (length, width)
             x = self.norm(self.binary(self.linear(merged.get_output(0), prefix + ".attention.output.dense"), x),
                           prefix + ".attention.output.LayerNorm")
-            intermediate = self.linear(x, prefix + ".intermediate.dense")
+            intermediate = self.linear(x, prefix + ".intermediate.dense",
+                                       self.quantized(x, [module + "intermediate.dense"]))
             intermediate = self.n.add_activation(intermediate, trt.ActivationType.GELU_ERF).get_output(0)
-            x = self.binary(self.linear(intermediate, prefix + ".output.dense"), x)
+            x = self.binary(self.linear(intermediate, prefix + ".output.dense",
+                                        self.quantized(intermediate, [module + "output.dense"])), x)
             # The same LayerNorm is used before the adapter and again after its residual.
             normalized = self.norm(x, prefix + ".output.LayerNorm")
-            adapter = self.linear(normalized, prefix + ".output.adapter_modules.en_XX.dense1")
+            dense1, dense2 = (module + "output.adapter_modules.en_XX." + name for name in ("dense1", "dense2"))
+            adapter = self.linear(normalized, "roberta.encoder." + dense1, self.quantized(normalized, [dense1]))
             adapter = self.n.add_activation(adapter, trt.ActivationType.GELU_ERF).get_output(0)
-            adapter = self.linear(adapter, prefix + ".output.adapter_modules.en_XX.dense2")
+            adapter = self.linear(adapter, "roberta.encoder." + dense2, self.quantized(adapter, [dense2]))
             x = self.norm(self.binary(adapter, normalized), prefix + ".output.LayerNorm")
         x = self.cast(x, np.float32)
         x.name = "hidden_states"
         self.n.mark_output(x)
 
 
-def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32", quant_ctx=None):
+    if quant_ctx is not None and precision != "fp16":
+        raise ValueError(f"xmod FP8 needs precision fp16, got {precision!r}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity, precision)
+    if quant_ctx is not None:
+        quant_ctx.configure_build(options)
+    graph = Graph(network, config, weights, capacity, precision, quant_ctx)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -202,8 +221,11 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"xmod does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("xmod does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, "fp8"):
+        raise NotImplementedError(f"xmod supports quantization fp8 or none, got {quantization!r}")
+    if quantization is not None and request.precision != "fp16":
+        raise ValueError(f"xmod FP8 needs precision fp16, got {request.precision!r}")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
@@ -230,7 +252,12 @@ def build(request, writer):
     ):
         raise ValueError("xmod requires split Metaspace with its published prefix")
     weights = load_weights(root, config)
-    plan = compile_engine(config, weights, capacity, request.verbose, request.precision)
+    quant_ctx = None
+    if quantization is not None:
+        from .quantization import build_quant_context
+
+        quant_ctx = build_quant_context(config, weights, quantization)
+    plan = compile_engine(config, weights, capacity, request.verbose, request.precision, quant_ctx)
     writer.set_header(family="xmod", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", plan)
     writer.add_bytes("tokenizer.json", json.dumps(tokenizer, ensure_ascii=False).encode("utf-8"))
