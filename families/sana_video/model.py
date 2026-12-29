@@ -25,6 +25,10 @@ INSTRUCTION = "\n".join(
 )
 
 
+# Denoiser compute precisions; the Gemma 2 encoder is BF16 and the Wan decoder FP32.
+PRECISIONS = ("bf16", "fp32")
+
+
 def _json(path):
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
@@ -283,8 +287,11 @@ def _geometry(height, width, frames):
 
 
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != ("text_to_video", "trt", "fp32"):
-        raise ValueError("SANA-Video requires text_to_video, TensorRT and fp32 denoiser precision")
+    precision = (request.precision or "bf16").lower()
+    if (request.task, request.backend) != ("text_to_video", "trt") or precision not in PRECISIONS:
+        raise ValueError(
+            "SANA-Video requires text_to_video, TensorRT and bf16 or fp32 denoiser precision"
+        )
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -340,7 +347,7 @@ def build(request, writer):
         *build_settings,
         "denoiser.plan",
         "transformer",
-        "fp32",
+        precision,
         lambda g, w: define_transformer(g, w, transformer, latent_shape, text_length),
         request.verbose,
     )

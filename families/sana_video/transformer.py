@@ -71,7 +71,9 @@ def _split_heads(g, tensor, heads):
 
 def _linear_attention(g, q, k, v, rope):
     # The denominator uses non-rotated nonnegative features. Keep the entire
-    # reduction and contraction in FP32, including the 1e-15 stabilizer.
+    # reduction and contraction in FP32, including the 1e-15 stabilizer, and
+    # round the result once to the compute type.
+    dtype = q.dtype
     q, k, v = (g.cast(entry, trt.float32) for entry in (q, k, v))
     q = g.activation(q, trt.ActivationType.RELU)
     k = g.activation(k, trt.ActivationType.RELU)
@@ -82,7 +84,7 @@ def _linear_attention(g, q, k, v, rope):
     rk = _rotate(g, k, rope)
     rk_transposed = g.transpose(rk, (0, 1, 3, 2))
     kv = _matmul(g, rk_transposed, v)
-    return g.div(_matmul(g, rq, kv), normalizer)
+    return g.cast(g.div(_matmul(g, rq, kv), normalizer), dtype)
 
 
 def _attention(g, weights, inputs, key, heads, *, rope=None, mask=None):
@@ -119,8 +121,11 @@ def _feedforward(g, weights, x, key, grid):
     return g.transpose(g.reshape(x, (1, channels, frames * height * width)), (0, 2, 1))
 
 
-def _affine(g, x, shift, scale):
-    return g.add(g.mul(x, g.add(g.scalar(1.0, scale), scale)), shift)
+def _affine(g, x, shift, scale, dtype=None):
+    """LayerNorm then FP32 ``x * (1 + scale) + shift``, rounded once to ``dtype``."""
+    x = g.layer_norm(x, None, None, 1e-6, output_dtype=trt.float32)
+    modulated = g.add(g.mul(x, g.add(g.scalar(1.0, scale), scale)), shift)
+    return g.cast(modulated, g.dtype if dtype is None else dtype)
 
 
 def _modulation(g, embedding, table):
@@ -145,15 +150,15 @@ def _block(g, weights, x, index, cond, grid, rotary, mask, config):
     key = f"transformer_blocks.{index}"
     embedded_time, context = cond
     m0, m1, m2, m3, m4, m5 = _modulation(g, embedded_time, weights[key + ".scale_shift_table"])
-    y = _affine(g, g.layer_norm(x, None, None, config["norm_eps"]), m0, m1)
+    y = _affine(g, x, m0, m1)
     y = _attention(g, weights, (y, y), key + ".attn1", config["num_attention_heads"], rope=rotary)
-    x = g.add(x, g.mul(m2, y))
+    x = g.add(x, g.mul(g.cast(m2, x.dtype), y))
     y = _attention(
         g, weights, (x, context), key + ".attn2", config["num_cross_attention_heads"], mask=mask
     )
     x = g.add(x, y)
-    y = _affine(g, g.layer_norm(x, None, None, config["norm_eps"]), m3, m4)
-    return g.add(x, g.mul(m5, _feedforward(g, weights, y, key + ".ff", grid)))
+    y = _affine(g, x, m3, m4)
+    return g.add(x, g.mul(g.cast(m5, x.dtype), _feedforward(g, weights, y, key + ".ff", grid)))
 
 
 def define_transformer(g, weights, config, latent_shape, text_length):
@@ -170,11 +175,11 @@ def define_transformer(g, weights, config, latent_shape, text_length):
     mask = net.add_input("prompt_bias", trt.float32, (1, 1, 1, text_length))
     timestep = net.add_input("timestep", trt.float32, (1, 1))
 
-    x = _conv(g, weights, x, "patch_embedding", stride=patch)
+    x = _conv(g, weights, g.cast(x, g.dtype), "patch_embedding", stride=patch)
     x = g.transpose(g.reshape(x, (1, x.shape[1], math.prod(grid))), (0, 2, 1))
     embedded_time = _time_embedding(g, weights, timestep)
     modulation = _linear(g, weights, g.silu(embedded_time), "time_embed.linear")
-    context = _linear(g, weights, context, "caption_projection.linear_1")
+    context = _linear(g, weights, g.cast(context, g.dtype), "caption_projection.linear_1")
     context = _linear(g, weights, g.gelu_tanh(context), "caption_projection.linear_2")
     context = g.rms_norm(context, weights["caption_norm.weight"], 1e-5)
     rotary = _rope(g, *grid, config["attention_head_dim"])
@@ -182,8 +187,7 @@ def define_transformer(g, weights, config, latent_shape, text_length):
         x = _block(g, weights, x, index, (modulation, context), grid, rotary, mask, config)
 
     shift, scale = _modulation(g, embedded_time, weights["scale_shift_table"])
-    x = _affine(g, g.layer_norm(x, None, None, 1e-6), shift, scale)
-    x = _linear(g, weights, x, "proj_out")
+    x = _linear(g, weights, _affine(g, x, shift, scale, trt.float32), "proj_out")
     x = g.reshape(x, (1, *grid, *patch, channels))
     x = g.reshape(g.transpose(x, (0, 7, 1, 4, 2, 5, 3, 6)), latent_shape)
     x.name = "velocity"

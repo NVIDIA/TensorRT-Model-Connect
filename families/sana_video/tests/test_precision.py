@@ -112,3 +112,39 @@ def test_layer_norm_large_constant_row_returns_affine_bias():
     bias = np.array([0.5, 1.0, -0.5, 0.0], dtype=np.float32)
     actual = _forward({"x": values}, lambda g, x: g.layer_norm(x, None, bias, 1e-6), "bf16")
     np.testing.assert_array_equal(actual, bias[None])
+
+
+def test_bf16_linear_attention_and_modulation_round_once_to_bf16():
+    import tensorrt as trt
+    import torch
+
+    from families.sana_video.transformer import _affine, _linear_attention
+
+    shape = (1, 2, 64, 4)
+    generator = torch.Generator().manual_seed(0)
+    query, key, value = (torch.rand(shape, generator=generator).bfloat16() for _ in range(3))
+
+    def attention(graph, q, k, v):
+        rope_shape = (1, 1, 64, 2)
+        rotary = tuple(
+            graph.constant(np.full(rope_shape, item), trt.float32) for item in (1.0, 0.0)
+        )
+        result = _linear_attention(graph, q, k, v, rotary)
+        assert result.dtype == trt.bfloat16
+        return result
+
+    q, k, v = (item.float().relu() for item in (query, key, value))
+    expected = (q @ (k.transpose(-1, -2) @ v)) / (q @ k.sum(2, keepdim=True).transpose(-1, -2))
+    actual = _forward({"q": query, "k": key, "v": value}, attention, "bf16")
+    np.testing.assert_allclose(actual, expected.bfloat16().float().numpy(), rtol=1e-2, atol=1e-3)
+
+    def modulate(graph, x, shift, scale):
+        result = _affine(graph, x, shift, scale)
+        assert result.dtype == trt.bfloat16
+        return result
+
+    x = torch.tensor([[[1.0, 3.0, 5.0, 7.0]]]).bfloat16()
+    shift, scale = torch.full((1, 1, 4), 0.5), torch.full((1, 1, 4), 1.0)
+    actual = _forward({"x": x, "shift": shift, "scale": scale}, modulate, "bf16")
+    normalized = (np.array([1.0, 3.0, 5.0, 7.0]) - 4.0) / np.sqrt(5.0 + 1e-6)
+    np.testing.assert_allclose(actual[0, 0], normalized * 2.0 + 0.5, rtol=1e-2)

@@ -20,6 +20,28 @@ def test_sana_video_diffusers_metadata_selects_text_to_video(tmp_path):
     assert owner == "sana_video"
     assert support.tasks == ("text_to_video",)
     assert support.default_task == "text_to_video"
+    assert support.default_precision == "bf16"
+    assert {(variant.precision, variant.quantization) for variant in support.variants} >= {
+        ("bf16", None),
+        ("fp32", None),
+    }
+
+
+@pytest.mark.parametrize("precision", ["fp16"])
+def test_sana_video_rejects_other_denoiser_precisions(tmp_path, precision):
+    from tensorrt_model_connect import BuildRequest
+
+    from families.sana_video.model import build
+
+    request = BuildRequest(
+        model_dir=tmp_path,
+        output_path=tmp_path / "out.bundle",
+        family="sana_video",
+        task="text_to_video",
+        precision=precision,
+    )
+    with pytest.raises(ValueError, match="bf16 or fp32"):
+        build(request, writer=None)
 
 
 @pytest.mark.parametrize(

@@ -15,8 +15,12 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 FAMILY = "sana_video"
-CASE = "sana-video-2b-480p"
-MANIFEST = Path(__file__).parent / "manifests" / f"{CASE}.json"
+MANIFESTS = {
+    case["name"]: path
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    for case in json.loads(path.read_text(encoding="utf-8"))["testcases"]
+}
+CASES = tuple(MANIFESTS)
 UNMATCHED = "unmatched-testcase-selection"
 
 
@@ -40,18 +44,26 @@ def pytest_generate_tests(metafunc):
         for name in argument.split(",")
         if name.strip()
     }
-    if models and not models.intersection({CASE, FAMILY}):
+    if models and not models.intersection({*CASES, FAMILY}):
         metafunc.parametrize("case_name", [])
-    elif cases and CASE not in cases:
+    elif cases and not cases.intersection(CASES):
         if models:
             raise pytest.UsageError(f"no {FAMILY} testcase matches {', '.join(sorted(cases))}")
         metafunc.parametrize("case_name", [UNMATCHED])
     elif cases or models:
-        metafunc.parametrize("case_name", [CASE])
+        selected = [
+            case
+            for case in CASES
+            if (not cases or case in cases) and (FAMILY in models or not models or case in models)
+        ]
+        metafunc.parametrize("case_name", selected)
     else:
         metafunc.parametrize(
             "case_name",
-            [pytest.param(CASE, marks=pytest.mark.skip(reason="select a GPU E2E case"))],
+            [
+                pytest.param(case, marks=pytest.mark.skip(reason="select a GPU E2E case"))
+                for case in CASES
+            ],
         )
 
 
@@ -125,17 +137,16 @@ def _animation(frames, fps, path):
     return path
 
 
-def _compare(native, reference, tmp_path, fps):
+def _compare(native, reference, tmp_path, fps, limits):
     assert native.shape == reference.shape
     assert np.isfinite(native).all() and np.isfinite(reference).all()
     mse = np.mean(np.square(native - reference, dtype=np.float64), axis=(1, 2, 3))
     snr = -10 * np.log10(np.maximum(mse, 1e-12))
     minimum = float(np.min(snr))
     mean = float(np.mean(snr))
-    # Two NVIDIA Blackwell GPU reruns of the same fixture gave 39.24/43.14 dB (min/mean).
+    # Two NVIDIA Blackwell GPU reruns of the FP32 fixture gave 39.24/43.14 dB (min/mean).
     # Swapping red and blue produced 2.09/2.16 dB, and shifting frames by
     # half their width produced 7.39/7.77 dB on the reference clip.
-    limits = {"minimum_psnr": 18.0, "mean_psnr": 20.0}
     measured = {"minimum_psnr": minimum, "mean_psnr": mean}
     if evidence_enabled():
         native_video = _animation(native, fps, tmp_path / "native.webp")
@@ -165,8 +176,9 @@ def _compare(native, reference, tmp_path, fps):
                 ],
             },
         )
-    assert minimum >= limits["minimum_psnr"], f"minimum frame PSNR: {minimum:.3f} dB"
-    assert mean >= limits["mean_psnr"], f"mean frame PSNR: {mean:.3f} dB"
+    frames = f"frame PSNR minimum={minimum:.3f} dB, mean={mean:.3f} dB"
+    assert minimum >= limits["minimum_psnr"], frames
+    assert mean >= limits["mean_psnr"], frames
 
 
 def _verify_selected_case(request):
@@ -193,7 +205,7 @@ def test_sana_video_e2e(case_name, tmp_path, request, monkeypatch):
     import torch
     from huggingface_hub import snapshot_download
 
-    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    manifest = json.loads(MANIFESTS[case_name].read_text(encoding="utf-8"))
     assert manifest["trust_remote_code"] is False
     case = next(item for item in manifest["testcases"] if item["name"] == case_name)
     model_dir = Path(
@@ -233,6 +245,7 @@ def test_sana_video_e2e(case_name, tmp_path, request, monkeypatch):
                 family=FAMILY,
                 task="text_to_video",
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=manifest["tensor_parallel_size"],
                 image_height=height,
                 image_width=width,
@@ -245,4 +258,8 @@ def test_sana_video_e2e(case_name, tmp_path, request, monkeypatch):
         monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         reference = _reference(model_dir, prompt_path, latent_path, case, shape)
-    _compare(native, reference, tmp_path, case["fps"])
+    limits = {
+        "minimum_psnr": case.get("min_frame_psnr_db", 18.0),
+        "mean_psnr": case.get("mean_frame_psnr_db", 20.0),
+    }
+    _compare(native, reference, tmp_path, case["fps"], limits)
