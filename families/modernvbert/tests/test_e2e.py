@@ -269,8 +269,8 @@ def test_e2e(case_name, checkpoint, host_check, tmp_path):
             )
         ]
     else:
-        # Native BF16 on GB300 versus FP32: cosine >= 0.99980 and
-        # relative L2 <= 0.01976 across the three document requests.
+        # Native BF16 GEMMs on B200 and B300 versus FP32: cosine >= 0.99975 and
+        # relative L2 <= 0.0231 across the three document requests.
         cosine = float(native @ reference / (np.linalg.norm(native) * np.linalg.norm(reference)))
         relative_l2 = float(np.linalg.norm(native - reference) / np.linalg.norm(reference))
         metrics = [

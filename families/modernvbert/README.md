@@ -19,8 +19,9 @@ trtmc embed v-splade.bundle --task image_text_to_embedding --image document.png 
 trtmc embed v-splade.bundle --task text_to_embedding --role query --text 'signed forms'
 ```
 
-The BF16 plans promote normalization, attention scores and softmax, and the
-sparse head reduction to FP32. The sequence profile defaults to 1,536 tokens.
+The BF16 plans run every GEMM (projections, attention products and the sparse
+head) on BF16 inputs with FP32 accumulation, and promote normalization,
+attention scores and softmax, and the sparse head reduction to FP32. The sequence profile defaults to 1,536 tokens.
 The supported Tasks accept one input at a time. Image views and their size
 follow the checkpoint's Idefics3 processor configuration.
 
