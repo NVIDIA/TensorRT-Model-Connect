@@ -25,6 +25,28 @@ def const(network, values):
     return network.add_constant(array.shape, array).get_output(0)
 
 
+# Arrays behind 16-bit constants must outlive the build; ``model`` clears this after each plan.
+_TYPED_CONSTANTS: list[np.ndarray] = []
+
+
+def typed_const(network, values, dtype):
+    """A constant stored in ``dtype`` (float32, float16 or bfloat16)."""
+    if dtype == trt.float32:
+        return const(network, values)
+    if dtype == trt.float16:
+        array = np.ascontiguousarray(np.asarray(values, dtype=np.float32).astype(np.float16))
+        weights = trt.Weights(array)
+    elif dtype == trt.bfloat16:
+        import ml_dtypes
+
+        array = np.ascontiguousarray(np.asarray(values, dtype=np.float32).astype(ml_dtypes.bfloat16))
+        weights = trt.Weights(trt.bfloat16, array.ctypes.data, array.size)
+    else:
+        raise ValueError(f"Pi 0 does not store constants as {dtype}")
+    _TYPED_CONSTANTS.append(array)
+    return network.add_constant(array.shape, weights).get_output(0)
+
+
 def const_int32(network, values):
     array = np.ascontiguousarray(np.asarray(values, dtype=np.int32))
     return network.add_constant(array.shape, array).get_output(0)
@@ -80,15 +102,20 @@ def concat(network, tensors, axis):
     return layer.get_output(0)
 
 
-def linear(network, x, weight, bias=None):
-    """``y = x @ W^T + b`` with torch.nn.Linear's ``[out, in]`` weight layout."""
+def linear(network, x, weight, bias=None, *, dtype=trt.float32):
+    """``y = x @ W^T + b`` with torch.nn.Linear's ``[out, in]`` weight layout.
+
+    The weight is stored and the product computed in ``dtype``; ``x``, ``y`` and the bias
+    stay float32.
+    """
     rank = len(x.shape)
     if weight.ndim != 2 or weight.shape[1] != x.shape[-1]:
         raise ValueError(f"Pi 0 linear weight {weight.shape} does not match input {tuple(x.shape)}")
-    kernel = const(network, weight.reshape((1,) * (rank - 2) + weight.shape))
+    kernel = typed_const(network, weight.reshape((1,) * (rank - 2) + weight.shape), dtype)
     out = network.add_matrix_multiply(
-        x, trt.MatrixOperation.NONE, kernel, trt.MatrixOperation.TRANSPOSE,
+        cast(network, x, dtype), trt.MatrixOperation.NONE, kernel, trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
+    out = cast(network, out, trt.float32)
     if bias is None:
         return out
     if bias.shape != (weight.shape[0],):
@@ -176,47 +203,69 @@ def _softmax_fp32(network, scores, axis):
     return layer.get_output(0)
 
 
-def attention_mqa(network, query, key, value, bias, *, heads, head_dim):
+def attention_mqa(network, query, key, value, bias, *, heads, head_dim, dtype=trt.float32):
     """Multi-query attention: ``heads`` query heads share one key/value head.
 
     ``query[S, heads*D]``, ``key/value[T, D]``, ``bias[S, T]`` additive (or None).
-    Folding the heads into the rows turns it into two plain matmuls.
+    Folding the heads into the rows turns it into two plain matmuls. Both run in ``dtype``
+    (the query is scaled first); the mask and the softmax stay float32.
     """
     seq = int(query.shape[0])
     keys = int(key.shape[0])
     rows = shuffle(network, query, reshape=(seq, heads, head_dim), second=(1, 0, 2))
     rows = shuffle(network, rows, reshape=(heads * seq, head_dim))
     # The legacy LeRobot eager path computes logits and softmax in float32.
-    scores = network.add_matrix_multiply(
-        rows, trt.MatrixOperation.NONE,
-        key, trt.MatrixOperation.TRANSPOSE
-    ).get_output(0)
-    scores = mul(network, scores, scalar(network, head_dim ** -0.5, 2))
+    if dtype == trt.float32:
+        scores = network.add_matrix_multiply(
+            rows, trt.MatrixOperation.NONE,
+            key, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        scores = mul(network, scores, scalar(network, head_dim ** -0.5, 2))
+    else:
+        rows = cast(network, mul(network, rows, scalar(network, head_dim ** -0.5, 2)), dtype)
+        scores = network.add_matrix_multiply(
+            rows, trt.MatrixOperation.NONE,
+            cast(network, key, dtype), trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        scores = cast(network, scores, trt.float32)
     scores = shuffle(network, scores, reshape=(heads, seq, keys))
     scores = add(network, scores, shuffle(network, bias, reshape=(1, seq, keys)))
     probs = _softmax_fp32(network, scores, 2)
-    probs = shuffle(network, probs, reshape=(heads * seq, keys))
+    probs = cast(network, shuffle(network, probs, reshape=(heads * seq, keys)), dtype)
     context = network.add_matrix_multiply(
-        probs, trt.MatrixOperation.NONE, value, trt.MatrixOperation.NONE
+        probs, trt.MatrixOperation.NONE, cast(network, value, dtype), trt.MatrixOperation.NONE
     ).get_output(0)
+    context = cast(network, context, trt.float32)
     context = shuffle(network, context, reshape=(heads, seq, head_dim), second=(1, 0, 2))
     return shuffle(network, context, reshape=(seq, heads * head_dim))
 
 
-def attention_mha(network, query, key, value, *, heads, head_dim):
-    """Bidirectional multi-head attention over ``[batch, seq, heads*D]`` without a mask."""
+def attention_mha(network, query, key, value, *, heads, head_dim, dtype=trt.float32):
+    """Bidirectional multi-head attention over ``[batch, seq, heads*D]`` without a mask.
+
+    Both matmuls run in ``dtype`` (the query is scaled first); the softmax stays float32.
+    """
     batch, seq = int(query.shape[0]), int(query.shape[1])
 
     def to_heads(tensor):
         return shuffle(network, tensor, reshape=(batch, seq, heads, head_dim), second=(0, 2, 1, 3))
 
-    scores = network.add_matrix_multiply(
-        to_heads(query), trt.MatrixOperation.NONE, to_heads(key), trt.MatrixOperation.TRANSPOSE
-    ).get_output(0)
-    scores = mul(network, scores, scalar(network, head_dim ** -0.5, 4))
-    probs = _softmax_fp32(network, scores, 3)
+    if dtype == trt.float32:
+        scores = network.add_matrix_multiply(
+            to_heads(query), trt.MatrixOperation.NONE, to_heads(key), trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        scores = mul(network, scores, scalar(network, head_dim ** -0.5, 4))
+    else:
+        scaled = cast(network, mul(network, query, scalar(network, head_dim ** -0.5, 3)), dtype)
+        scores = network.add_matrix_multiply(
+            to_heads(scaled), trt.MatrixOperation.NONE,
+            to_heads(cast(network, key, dtype)), trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        scores = cast(network, scores, trt.float32)
+    probs = cast(network, _softmax_fp32(network, scores, 3), dtype)
     context = network.add_matrix_multiply(
-        probs, trt.MatrixOperation.NONE, to_heads(value), trt.MatrixOperation.NONE
+        probs, trt.MatrixOperation.NONE, to_heads(cast(network, value, dtype)), trt.MatrixOperation.NONE
     ).get_output(0)
+    context = cast(network, context, trt.float32)
     out = shuffle(network, context, first=(0, 2, 1, 3), reshape=(batch, seq, heads * head_dim))
     return out

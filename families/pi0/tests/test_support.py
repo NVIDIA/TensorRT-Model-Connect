@@ -13,7 +13,7 @@ def test_lerobot_pi0_owns_existing_robotics_task():
     assert result is not None
     assert result.tasks == ("images_state_text_to_action_chunk",)
     assert result.default_task == "images_state_text_to_action_chunk"
-    assert result.default_precision == "fp32"
+    assert result.default_precision == "fp16"
 
 
 @pytest.mark.parametrize("config", [

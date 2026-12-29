@@ -6,14 +6,18 @@ This family runs LeRobot's original Pi 0 flow policy through the
 and uses the checkpoint's saved camera order and processor settings. The
 `lerobot/pi0` Hub URL redirects to this checkpoint.
 
-The TensorRT build uses float32 throughout.
+The default build stores the matmul weights in FP16 and runs the matmuls and
+attention products in FP16. Norms, softmax, rotary angles, the residual stream and
+every engine input and output stay float32. `--precision fp32` and `--precision bf16`
+are also accepted.
+
 One engine encodes the images and instruction into the prefix cache. A second
 engine takes the 32-wide padded state, cache, current action sample, and Euler
 step index. The runtime executes ten denoising steps.
 
 | Contract | Value |
 |---|---|
-| Target | TensorRT, one device, batch size one, FP32 profile |
+| Target | TensorRT, one device, batch size one, FP16 matmuls by default |
 | Images | One or more configured cameras, contiguous RGB, 480 × 640 |
 | State | Six finite values in checkpoint policy coordinates |
 | Instruction | Text padded or truncated to 48 tokens after adding a terminal newline |
@@ -29,10 +33,16 @@ identifies Apache-2.0. The tokenizer comes from PaliGemma and retains its
 [source terms](https://ai.google.dev/gemma/terms).
 
 ```bash
-trtmc build /path/to/checkpoint --family pi0 --precision fp32 -o pi0.bundle
+trtmc build /path/to/checkpoint --family pi0 -o pi0.bundle
 ```
 
-The family test compares the full action chunk with the independent FP32
-LeRobot reference on a recorded Koch observation, using identical starting
+With TensorRT 11.5, one request (prefix and ten denoising steps, native runtime) takes
+41 ms on B200 and 39 ms on B300 in FP16, against 144 and 132 ms in FP32. The bundle
+shrinks from 11.7 to 5.8 GiB. On the recorded Koch observation the FP16 action chunk
+has relative L2 0.013 to 0.035 and max abs 0.007 to 0.020 against the FP32 LeRobot
+reference (FP32: below 1e-5).
+
+The family test builds FP32 and FP16 bundles and compares the full action chunk with the
+independent FP32 LeRobot reference on a recorded Koch observation, using identical starting
 noise, images, state, and instruction. See [ASSET_LICENSES.md](../../ASSET_LICENSES.md)
 for frame provenance.

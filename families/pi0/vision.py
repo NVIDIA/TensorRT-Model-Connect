@@ -47,7 +47,7 @@ def _normalise_pixels(network, pixels, height, width):
     return graph.sub(network, graph.mul(network, x, graph.scalar(network, 2.0, 4)), graph.scalar(network, 1.0, 4))
 
 
-def build_vision(network, pixels, weights, *, height, width):
+def build_vision(network, pixels, weights, *, height, width, dtype=trt.float32):
     """Return image tokens ``[N, 256, 2048]`` for float32 ``pixels[N, 3, H, W]``."""
     batch = int(pixels.shape[0])
     x = _normalise_pixels(network, pixels, height, width)
@@ -66,19 +66,19 @@ def build_vision(network, pixels, weights, *, height, width):
     for index in range(DEPTH):
         p = f"{_ROOT}encoder.layers.{index}."
         norm = normed(h, p + "layer_norm1")
-        q = graph.linear(network, norm, weights[p + "self_attn.q_proj.weight"], weights[p + "self_attn.q_proj.bias"])
-        k = graph.linear(network, norm, weights[p + "self_attn.k_proj.weight"], weights[p + "self_attn.k_proj.bias"])
-        v = graph.linear(network, norm, weights[p + "self_attn.v_proj.weight"], weights[p + "self_attn.v_proj.bias"])
-        context = graph.attention_mha(network, q, k, v, heads=HEADS, head_dim=HEAD_DIM)
+        q = graph.linear(network, norm, weights[p + "self_attn.q_proj.weight"], weights[p + "self_attn.q_proj.bias"], dtype=dtype)
+        k = graph.linear(network, norm, weights[p + "self_attn.k_proj.weight"], weights[p + "self_attn.k_proj.bias"], dtype=dtype)
+        v = graph.linear(network, norm, weights[p + "self_attn.v_proj.weight"], weights[p + "self_attn.v_proj.bias"], dtype=dtype)
+        context = graph.attention_mha(network, q, k, v, heads=HEADS, head_dim=HEAD_DIM, dtype=dtype)
         h = graph.add(network, h, graph.linear(
-            network, context, weights[p + "self_attn.out_proj.weight"], weights[p + "self_attn.out_proj.bias"]))
+            network, context, weights[p + "self_attn.out_proj.weight"], weights[p + "self_attn.out_proj.bias"], dtype=dtype))
         norm = normed(h, p + "layer_norm2")
         hidden = graph.gelu_tanh(network, graph.linear(
-            network, norm, weights[p + "mlp.fc1.weight"], weights[p + "mlp.fc1.bias"]))
-        h = graph.add(network, h, graph.linear(network, hidden, weights[p + "mlp.fc2.weight"], weights[p + "mlp.fc2.bias"]))
+            network, norm, weights[p + "mlp.fc1.weight"], weights[p + "mlp.fc1.bias"], dtype=dtype))
+        h = graph.add(network, h, graph.linear(network, hidden, weights[p + "mlp.fc2.weight"], weights[p + "mlp.fc2.bias"], dtype=dtype))
 
     h = normed(h, _ROOT + "post_layernorm")
     projector = "paligemma.model.multi_modal_projector.linear."
     kernel = require(weights, projector + "weight", (PROJECTION, WIDTH))
     bias = require(weights, projector + "bias", (PROJECTION,))
-    return graph.linear(network, h, kernel, bias)
+    return graph.linear(network, h, kernel, bias, dtype=dtype)
