@@ -157,9 +157,14 @@ def build_dit_chunk(
     w_lat: int,
     max_seq_len: int,
     stream,
+    quant=None,
 ) -> int:
-    """Build a chunk of LongCatSingleStreamBlock layers with inline dual LoRA (DMD + OPSD)."""
+    """Build a chunk of LongCatSingleStreamBlock layers with inline dual LoRA (DMD + OPSD).
+
+    ``quant`` (a ``quantization.AvatarQuantContext``) makes its recipe projections FP8.
+    """
     g = Graph(dit_store, logger, workspace_bytes=6 << 30, opt_level=2)
+    g.quant = quant
     trt = g.trt
     bf16 = trt.bfloat16
     f32 = trt.float32
