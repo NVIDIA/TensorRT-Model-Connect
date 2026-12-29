@@ -1,11 +1,4 @@
 {
   "schema_version": 1,
-  "waives": [
-    {
-      "family": "vibevoice",
-      "testcase": "vibevoice-1.5b-fp8-single",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/4096",
-      "reason": "FP8 synthesis produces 65 frames vs 47 FP32 reference frames on GB300 (ratio 1.383 > 1.30 bound)."
-    }
-  ]
+  "waives": []
 }

@@ -66,10 +66,23 @@ DEFAULT_THRESHOLDS = {
     # controls: late burst 1.3226 (41 vs [31, 31]), half-cut dialogue 1.4333,
     # dropped second sentence 1.4516 (31 frames), half-cut single 1.8750 (24
     # frames), broken guidance 5.6250 (8 frames).
+    # Quantized bundles leave the official bfloat16/float32 trajectory within
+    # the first frames (checked teacher-forced instead), so their free-running
+    # length draws from the prompt's full prosodic distribution. Measured on
+    # GB300 against seed=42's [45, 47] span: 50 healthy FP8 syntheses across 5
+    # builds span 40-60 frames (ratio up to 1.2766), the healthy FP8 synthesis
+    # reported in #4096 reached 65 frames (1.3830, zero word errors, clean
+    # EOS), and across 21 seeds official float32 itself spans 42-68 frames
+    # (1.4468; official bf16 vs fp32 reaches 1.4130 on seed 16, all zero word
+    # errors). Defective FP8 controls on GB300: dropped second sentence 1.6071
+    # (28 frames), doubled speech 1.7660 (83 frames), half-cut 1.8750 (24
+    # frames), broken guidance 6.4286 (7 frames), non-stopping 8.5106 (400
+    # frames).
     "bf16_prefix_frames": 4,
     "bf16_min_prefix_snr_db": 20.0,
     "bf16_max_drift_excess_db": 6.0,
     "bf16_max_frame_count_ratio": 1.30,
+    "quantized_max_frame_count_ratio": 1.50,
     "max_asr_edit_distance": 0.2,
     "min_rms": 0.005,
 }
@@ -960,6 +973,11 @@ def _assert_contract(
         excess = _recorded_db(report["official_bf16_vs_fp32_prefix_snr_db"]) - _recorded_db(
             report["native_vs_fp32_prefix_snr_db"]
         )
+        max_frame_count_ratio = thresholds[
+            "quantized_max_frame_count_ratio"
+            if _quantized(manifest)
+            else "bf16_max_frame_count_ratio"
+        ]
         checks += [
             _check(
                 "frame_count_ratio",
@@ -967,7 +985,7 @@ def _assert_contract(
                 "independent_reference",
                 report["frame_count_ratio"],
                 "<=",
-                thresholds["bf16_max_frame_count_ratio"],
+                max_frame_count_ratio,
             ),
             _check(
                 "prefix_frames",
@@ -1067,9 +1085,7 @@ def _assert_contract(
             report
         )
     else:
-        assert report["frame_count_ratio"] <= thresholds["bf16_max_frame_count_ratio"], (
-            _report_json(report)
-        )
+        assert report["frame_count_ratio"] <= max_frame_count_ratio, _report_json(report)
         assert prefix // 3200 >= required, (
             f"{prefix // 3200} prefix frames compared, {required} required: {_report_json(report)}"
         )
@@ -1156,7 +1172,15 @@ def test_noise_injection_follows_the_family_draw_order() -> None:
         assert np.array_equal(torch.randn(2, 4)[0].numpy(), frame)
 
 
-def _contract(monkeypatch, precision: str, native: int, reference: int, fp32: int = 0):
+def _contract(
+    monkeypatch,
+    precision: str,
+    native: int,
+    reference: int,
+    fp32: int = 0,
+    *,
+    quantization: str | None = None,
+):
     """(the checks ``_assert_contract`` records, the AssertionError it raises or None) for
     synthetic audio of the given frame counts.
 
@@ -1173,13 +1197,16 @@ def _contract(monkeypatch, precision: str, native: int, reference: int, fp32: in
     references = {precision: signal[: reference * 3200]}
     if fp32:
         references["fp32"] = signal[: fp32 * 3200]
+    manifest = {"precision": precision}
+    if quantization is not None:
+        manifest["quantization"] = quantization
     error = None
     try:
         _assert_contract(
             signal[: native * 3200],
             references,
             script,
-            {"precision": precision},
+            manifest,
             dict(DEFAULT_THRESHOLDS),
             records=({"audio": Path("native.wav")}, {"audio": Path("reference.wav")}),
         )
@@ -1221,6 +1248,42 @@ def test_bf16_single_length_calibration_accepts_healthy_tail_and_rejects_defects
         assert [name for name, check in checks.items() if not check["passed"]] == [
             "frame_count_ratio"
         ], native
+
+
+def test_quantized_length_calibration_accepts_healthy_tail_and_rejects_defects(
+    monkeypatch,
+) -> None:
+    # A quantized bundle leaves the official bf16/fp32 trajectory in the first frames, so
+    # healthy syntheses draw from the prompt's full prosodic length distribution (#4096: 65
+    # frames -> 1.3830, official fp32 across 21 seeds up to 68 -> 1.4468).
+    for native in (65, 40, 60, 68):
+        checks, error = _contract(
+            monkeypatch, "bf16", native=native, reference=45, fp32=47, quantization="fp8"
+        )
+        assert error is None, native
+        assert checks["frame_count_ratio"]["expected"] == pytest.approx(1.50)
+        assert "prefix_snr_db" not in checks
+        assert "drift_excess_db" not in checks
+    # Defective controls (broken guidance 7, half-cut 24, dropped second sentence 28, below
+    # lower bound 29, above upper bound 71, doubled speech 83, runaway 400) fail only length.
+    for native in (7, 24, 28, 29, 71, 83, 400):
+        checks, error = _contract(
+            monkeypatch, "bf16", native=native, reference=45, fp32=47, quantization="fp8"
+        )
+        assert error is not None, native
+        assert [name for name, check in checks.items() if not check["passed"]] == [
+            "frame_count_ratio"
+        ], native
+    # Unquantized bf16 keeps its tighter 1.30 bound (65 frames still fails).
+    for quantization in (None, "none"):
+        checks, error = _contract(
+            monkeypatch, "bf16", native=65, reference=45, fp32=47, quantization=quantization
+        )
+        assert error is not None, quantization
+        assert checks["frame_count_ratio"]["expected"] == pytest.approx(1.30)
+        assert [name for name, check in checks.items() if not check["passed"]] == [
+            "frame_count_ratio"
+        ], quantization
 
 
 def test_bf16_failure_prints_the_complete_report_as_json(monkeypatch) -> None:
