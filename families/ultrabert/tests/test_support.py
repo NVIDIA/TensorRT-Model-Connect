@@ -10,7 +10,11 @@ def test_ultrabert_backbone_resolves_without_claiming_decision_heads():
     family, support = resolve_family(metadata)
     assert family == "ultrabert"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert {(item.precision, item.quantization) for item in support.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+    }
     assert (
         describe(ModelMetadata(dict(metadata.config, architectures=["UltrabertForMaskedLM"]), {}))
         is None
