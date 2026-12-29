@@ -37,6 +37,18 @@ EXPECTED_NEW_EXCLUSIONS = (
     "ernie-4.5-vl-28b-a3b-thinking-video",
     "hyperclovax-seed-think-14b",
     "lfm2.5-24b-a2b",
+    "deepseek-v3.2",
+    "mistral4-reap-89e-fp32",
+    "mimo-v2-flash",
+    "qwen3-next-bf16",
+    "kolibri-1-fp16",
+    "flint-bf16",
+    "hermes-4.3-36b-fp8",
+    "c4ai-command-r-v01",
+    "laguna-xs-2",
+    "glm-4.7-flash-bf16",
+    "trinity-mini",
+    "trinity-mini-fp8",
 )
 
 MUST_REMAIN_SELECTED = (
@@ -50,6 +62,8 @@ MUST_REMAIN_SELECTED = (
     "diffusiongemma-26b-a4b-fp8-512",
     "lfm2.5-24b-a2b-bf16",
     "lfm2.5-24b-a2b-fp8",
+    "aria-bf16",
+    "hyperclovax-seed-think-14b-fp8",
 )
 
 
@@ -61,6 +75,10 @@ def test_128gb_unified_memory_platform_exclusions_are_valid_and_precise() -> Non
 
     gb300 = yaml.safe_load((PLATFORMS_DIR / "gb300.yaml").read_text(encoding="utf-8"))
     assert gb300["models"]["exclude"] == []
+    gb300_selected, _ = selection.select(gb300["models"], profiles, size_gib=lambda _p: None)
+    gb300_selected_names = {p.name for p in gb300_selected}
+    for heavy in EXPECTED_NEW_EXCLUSIONS:
+        assert heavy in gb300_selected_names, f"{heavy} must remain selected on gb300.yaml"
 
     for platform_file in ("dgx-spark.yaml", "jetson-thor.yaml"):
         cfg = yaml.safe_load((PLATFORMS_DIR / platform_file).read_text(encoding="utf-8"))
@@ -73,9 +91,12 @@ def test_128gb_unified_memory_platform_exclusions_are_valid_and_precise() -> Non
 
         selected, excluded = selection.select(cfg["models"], profiles, size_gib=lambda _p: None)
         selected_names = {p.name for p in selected}
-        excluded_set = {item["profile"] for item in excluded}
+        excluded_by_name = {item["profile"]: item for item in excluded}
 
         for heavy in EXPECTED_NEW_EXCLUSIONS:
-            assert heavy in excluded_set, f"{heavy} must be excluded on {platform_file}"
+            assert heavy in excluded_by_name, f"{heavy} must be excluded on {platform_file}"
+            assert excluded_by_name[heavy]["source"] != "config/exclusions.yaml", (
+                f"{heavy} must be excluded by {platform_file}, not globally"
+            )
         for keep in MUST_REMAIN_SELECTED:
             assert keep in selected_names, f"{keep} must remain selected on {platform_file}"
