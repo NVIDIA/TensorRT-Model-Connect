@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Complete text-conditioned image oracle, including initialization and replay."""
+"""Complete text-conditioned image oracle (bf16 and fp32 builds), including initialization and replay."""
 
 import json
 import math
@@ -14,10 +14,20 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/ovis-image-7b-fp32.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+# The fp32 manifest names the checkpoint; every manifest pins the same one.
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "ovis-image-7b-fp32")
+assert all(
+    (m["hf_id"], m["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+    for m in MANIFESTS
+)
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Bounds of the fp32 build against the Diffusers fp32 pipeline; reduced-precision cases
+# carry their own in the manifest.
+BOUNDS = {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     names = set()
     for option in ("--e2e-model", "--e2e-testcase"):
         for raw in config.getoption(option) or []:
@@ -30,7 +40,7 @@ def selected(config, case):
             if line.strip() and not line.lstrip().startswith("#")
         )
     return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+        names & {manifest["family"], manifest["name"], case["name"]}
     )
 
 
@@ -60,7 +70,9 @@ def checkpoint():
     from huggingface_hub import snapshot_download
 
     pinned = Path(
-        snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True)
+        snapshot_download(
+            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
     )
     if explicit and Path(explicit).resolve() != pinned.resolve():
         raise ValueError("checkpoint override must resolve to the pinned Hugging Face snapshot")
@@ -68,20 +80,28 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("ovis_image") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("ovis_image") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                        quantization=manifest.get("quantization"),
+                    )
+                )
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return bundle
 
 
 @pytest.fixture(scope="module")
@@ -98,15 +118,16 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest, case = CASES[case_name]
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest)
     pipeline = request.getfixturevalue("reference")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    bounds = {key: case.get(key, value) for key, value in BOUNDS.items()}
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
@@ -125,7 +146,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_ovis_image_sdk_cpp"),
+                str(
+                    Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
+                    / "test_ovis_image_sdk_cpp"
+                ),
                 str(target),
                 str(runtime),
                 str(source),
@@ -158,16 +182,18 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             # consumer can load all three engines independently on this GPU.
             pipeline.to("cpu")
             torch.cuda.empty_cache()
-    record_evidence(
-        "thresholds", {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
-    )
+    record_evidence("thresholds", bounds)
     with evidence_stage("compare"):
         assert metadata == {"height": 512, "width": 512, "channels": 3}
         assert np.isfinite(actual).all() and np.isfinite(expected).all()
-        np.testing.assert_allclose(actual, expected, atol=0.002, rtol=0)
         error = actual.astype(np.float64) - expected.astype(np.float64)
-        assert np.abs(error).mean() <= 0.001
         psnr = -10 * np.log10(max(np.square(error).mean(), 1e-30))
-        assert psnr >= 45.0
+        print(
+            f"{case_name}: largest pixel error {np.abs(error).max():.4g}, "
+            f"mean {np.abs(error).mean():.4g}, PSNR {psnr:.2f} dB"
+        )
+        np.testing.assert_allclose(actual, expected, atol=bounds["absolute_pixel_error"], rtol=0)
+        assert np.abs(error).mean() <= bounds["mean_absolute_error"]
+        assert psnr >= bounds["psnr_db"]
     record_evidence("native", {"pixels": str(destination) + ".f32"})
     record_evidence("reference", {"shape": list(expected.shape), "psnr_db": float(psnr)})
