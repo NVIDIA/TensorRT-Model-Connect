@@ -39,7 +39,7 @@ def test_rotary_tables_match_upstream():
 
 def test_unsupported_profiles_fail_before_weights(tmp_path):
     request = BuildRequest(tmp_path, tmp_path / "out.bundle", "ernie4_5", "text_generation", "fp32")
-    for update in ({"precision": "bf16"}, {"task": "encoding"}, {"tensor_parallel_size": 2},
+    for update in ({"precision": "fp16"}, {"task": "encoding"}, {"tensor_parallel_size": 2},
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **update), None)
