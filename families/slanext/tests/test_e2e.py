@@ -14,12 +14,20 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((ROOT / "manifests/slanext-wired-fp32.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [
+    json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("slanext-*.json"))
+]
+MANIFEST = next(manifest for manifest in MANIFESTS if manifest["precision"] == "fp32")
+CASES = {case["name"]: case for manifest in MANIFESTS for case in manifest["testcases"]}
+CASE_MANIFESTS = {
+    case["name"]: manifest for manifest in MANIFESTS for case in manifest["testcases"]
+}
 
 
 def _selection_decision(models, testcases, name, collected, enabled):
-    identities = {MANIFEST["family"], MANIFEST["name"], MANIFEST["hf_id"]}
+    identities = {MANIFEST["family"], MANIFEST["hf_id"]} | {
+        manifest["name"] for manifest in MANIFESTS
+    }
     unknown = testcases - collected.keys()
     if unknown:
         raise ValueError(f"Uncollected E2E testcases: {sorted(unknown)}")
@@ -114,50 +122,78 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    destination = tmp_path_factory.mktemp("slanext") / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=checkpoint,
-            output_path=destination,
-            family=MANIFEST["family"],
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            destination = tmp_path_factory.mktemp("slanext") / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=checkpoint,
+                    output_path=destination,
+                    family=manifest["family"],
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    quantization=manifest.get("quantization"),
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            built[manifest["name"]] = destination
+        return built[manifest["name"]]
+
+    return bundle
+
+
+def _cases(precision):
+    return sorted(
+        name for name, manifest in CASE_MANIFESTS.items() if manifest["precision"] == precision
     )
-    return destination
 
 
 @pytest.mark.gpu
 @pytest.mark.trt
 @pytest.mark.e2e
 @covers_variant(precision="fp32")
-@pytest.mark.parametrize("case_name", sorted(CASES))
+@pytest.mark.parametrize("case_name", _cases("fp32"))
 def test_slanext_wired_e2e(case_name, tmp_path, request):
+    _check_case(case_name, tmp_path, request)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@pytest.mark.e2e
+@covers_variant(precision="fp16")
+@pytest.mark.parametrize("case_name", _cases("fp16"))
+def test_slanext_wired_fp16_e2e(case_name, tmp_path, request):
+    _check_case(case_name, tmp_path, request)
+
+
+def _check_case(case_name, tmp_path, request):
     if not _selected(request, case_name):
         pytest.skip("This SLANeXt case was not selected")
-    case = CASES[case_name]
+    case, manifest = CASES[case_name], CASE_MANIFESTS[case_name]
     image = ROOT / case["test_image"]
     assert image.is_file()
     binary = _required_path("TRTMC_BINARY")
     runtime = _required_path("TRTMC_RUNTIME_ROOT", directory=True)
     record_evidence("inputs", {"image": image, "prompt": case["prompt"]})
     record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+        "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
     )
     with evidence_stage("official_transformers"):
         reference_path = ROOT / "references" / f"{image.stem}.json"
         oracle = json.loads(reference_path.read_text())
         assert oracle["input_file"] == case["test_image"]
-        assert oracle["hf_id"] == MANIFEST["hf_id"]
-        assert oracle["hf_revision"] == MANIFEST["hf_revision"]
-        assert oracle["precision"] == MANIFEST["precision"]
+        assert oracle["hf_id"] == manifest["hf_id"]
+        assert oracle["hf_revision"] == manifest["hf_revision"]
+        # Every engine precision is checked against the FP32 Transformers reference.
+        assert oracle["precision"] == "fp32"
         record_evidence("reference", oracle)
         assert oracle["transformers_version"] == "5.16.1"
 
     with evidence_stage("public_bundle_build"):
-        native_bundle = request.getfixturevalue("bundle")
+        native_bundle = request.getfixturevalue("bundles")(manifest)
 
     with evidence_stage("native_cli"):
         native_path = tmp_path / "native.json"

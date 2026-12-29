@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 tensor operators for the SLANeXt encoder and decoder."""
+"""Tensor operators for the SLANeXt encoder (fp16 or FP32) and FP32 decoder."""
 
 import numpy as np
 import tensorrt as trt
@@ -10,8 +10,9 @@ import tensorrt as trt
 class Graph:
     """Family-owned mathematical operators and constant-buffer lifetimes."""
 
-    def __init__(self, network, weights):
-        self.net, self.weights = network, weights
+    def __init__(self, network, weights, dtype=np.float32):
+        self.net, self.weights, self.dtype = network, weights, np.dtype(dtype)
+        self.trt_dtype = trt.float16 if self.dtype == np.float16 else trt.float32
         self.buffers, self.constants = [], {}
 
     def const(self, values):
@@ -22,7 +23,7 @@ class Graph:
 
     def weight(self, name):
         if name not in self.constants:
-            self.constants[name] = self.const(np.asarray(self.weights[name], dtype=np.float32))
+            self.constants[name] = self.const(np.asarray(self.weights[name], dtype=self.dtype))
         return self.constants[name]
 
     def op(self, left, right, kind):
@@ -31,7 +32,7 @@ class Graph:
     def scalar(self, value, factor):
         return self.op(
             value,
-            self.const(np.full((1,) * len(value.shape), factor, np.float32)),
+            self.const(np.full((1,) * len(value.shape), factor, self.dtype)),
             trt.ElementWiseOperation.PROD,
         )
 
@@ -73,15 +74,20 @@ class Graph:
     def gelu(self, value):
         scaled = self.scalar(value, 2.0**-0.5)
         erf = self.net.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
-        offset = self.add(erf, self.const(np.ones((1,) * len(value.shape), np.float32)))
+        offset = self.add(erf, self.const(np.ones((1,) * len(value.shape), self.dtype)))
         return self.op(self.scalar(value, 0.5), offset, trt.ElementWiseOperation.PROD)
+
+    def cast(self, value, dtype):
+        if value.dtype == dtype:
+            return value
+        return self.net.add_cast(value, dtype).get_output(0)
 
     def mark(self, value, name):
         value.name = name
         self.net.mark_output(value)
 
 
-def build_engine(weights, define, *, verbose):
+def build_engine(weights, define, *, dtype=np.float32, verbose):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -89,7 +95,7 @@ def build_engine(weights, define, *, verbose):
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, dtype)
     define(graph)
     serialized = builder.build_serialized_network(network, settings)
     if serialized is None:

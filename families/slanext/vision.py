@@ -11,8 +11,11 @@ from .graph import build_engine
 
 
 def _conv(graph, value, name, stride=1, padding=0):
-    weights = graph.weights[name + ".weight"]
+    weights = np.ascontiguousarray(graph.weights[name + ".weight"], dtype=graph.dtype)
     bias = graph.weights.get(name + ".bias")
+    if bias is not None:
+        bias = np.ascontiguousarray(bias, dtype=graph.dtype)
+    graph.buffers += [weights, bias]
     layer = graph.net.add_convolution_nd(
         value,
         weights.shape[0],
@@ -26,7 +29,10 @@ def _conv(graph, value, name, stride=1, padding=0):
 
 
 def _norm(graph, value, name):
-    # Center before squaring, and keep both reductions in FP32.
+    # Center before squaring, and keep both reductions in FP32: in fp16 engines the
+    # normalization is an FP32 island (residual values squared can exceed the fp16 range).
+    work = value.dtype
+    value = graph.cast(value, trt.float32)
     axis = 1 << (len(value.shape) - 1)
     mean = graph.net.add_reduce(value, trt.ReduceOperation.AVG, axis, True).get_output(0)
     centered = graph.op(value, mean, trt.ElementWiseOperation.SUB)
@@ -35,6 +41,7 @@ def _norm(graph, value, name):
     eps = graph.const(np.full((1,) * len(value.shape), VISION["layer_norm_eps"], np.float32))
     deviation = graph.net.add_unary(graph.add(variance, eps), trt.UnaryOperation.SQRT).get_output(0)
     normalized = graph.op(centered, deviation, trt.ElementWiseOperation.DIV)
+    normalized = graph.cast(normalized, work)
     shape = (1,) * (len(value.shape) - 1) + (-1,)
     scaled = graph.op(
         normalized,
@@ -46,8 +53,8 @@ def _norm(graph, value, name):
 
 def _relative_scores(graph, query, name, batch, size):
     indices = np.arange(size)[:, None] - np.arange(size)[None, :] + size - 1
-    height = graph.const(graph.weights[name + ".rel_pos_h"][indices])
-    width = graph.const(graph.weights[name + ".rel_pos_w"][indices])
+    height = graph.const(graph.weights[name + ".rel_pos_h"][indices].astype(graph.dtype))
+    width = graph.const(graph.weights[name + ".rel_pos_w"][indices].astype(graph.dtype))
     query = graph.reshape(query, (batch, size, size, query.shape[-1]))
     scores_h = graph.net.add_einsum([query, height], "bhwc,hkc->bhwk").get_output(0)
     scores_w = graph.net.add_einsum([query, width], "bhwc,wkc->bhwk").get_output(0)
@@ -123,6 +130,7 @@ def _neck(graph, value):
 
 def _define_encoder(graph):
     pixels = graph.net.add_input("pixel_values", trt.float32, (1, 3, IMAGE_SIZE, IMAGE_SIZE))
+    pixels = graph.cast(pixels, graph.trt_dtype)
     value = _conv(
         graph, pixels, VISION_TOWER + "patch_embed.projection", stride=VISION["patch_size"]
     )
@@ -134,9 +142,12 @@ def _define_encoder(graph):
     value = _neck(graph, value)
     value = _conv(graph, value, "backbone.post_conv", stride=2, padding=1)
     features = graph.transpose(graph.reshape(value, (HIDDEN_SIZE, FEATURE_COUNT)), (1, 0))
-    graph.mark(features, "image_features")
-    graph.mark(graph.linear(features, ATTENTION_CELL + ".input_to_hidden"), "attention_features")
+    attention = graph.linear(features, ATTENTION_CELL + ".input_to_hidden")
+    # The decoder engine stays FP32: both outputs are FP32 in every encoder precision.
+    graph.mark(graph.cast(features, trt.float32), "image_features")
+    graph.mark(graph.cast(attention, trt.float32), "attention_features")
 
 
-def build_encoder(weights, *, verbose):
-    return build_engine(weights, _define_encoder, verbose=verbose)
+def build_encoder(weights, *, precision="fp16", verbose):
+    dtype = {"fp16": np.float16, "fp32": np.float32}[precision]
+    return build_engine(weights, _define_encoder, dtype=dtype, verbose=verbose)
