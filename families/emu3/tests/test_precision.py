@@ -48,10 +48,6 @@ def tiny():
 
     for i, layer in enumerate(model.model.text_model.layers):
         for stem, module in (
-            ("w_q", layer.self_attn.q_proj),
-            ("w_k", layer.self_attn.k_proj),
-            ("w_v", layer.self_attn.v_proj),
-            ("w_o", layer.self_attn.o_proj),
             ("w_gate", layer.mlp.gate_proj),
             ("w_up", layer.mlp.up_proj),
             ("w_down", layer.mlp.down_proj),
@@ -101,3 +97,25 @@ def test_tiny_bf16_text_engine(tiny):
     logits, _ = run_variant(tiny, "bf16")
     assert torch.isfinite(logits).all()
     assert cosine(logits, tiny["logits"]) > 0.999
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16", quantization="fp8")
+def test_tiny_fp8_text_engine(tiny):
+    import json
+
+    import tensorrt as trt
+    import torch
+
+    from families.emu3.quantization import FP8_E4M3_MAX, QuantContext
+
+    scales = {name: value / FP8_E4M3_MAX for name, value in tiny["amax"].items()}
+    assert len(scales) == 6
+    logits, plan = run_variant(tiny, "bf16", quant=QuantContext(scales))
+    assert torch.isfinite(logits).all()
+    assert cosine(logits, tiny["logits"]) > 0.99
+    engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
+    layers = json.loads(
+        engine.create_engine_inspector().get_engine_information(trt.LayerInformationFormat.JSON)
+    )["Layers"]
+    assert any("fp8" in json.dumps(layer).lower() for layer in layers)

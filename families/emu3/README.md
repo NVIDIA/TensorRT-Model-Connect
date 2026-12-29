@@ -20,8 +20,8 @@ The fixed sequence capacity is 4,480 tokens, including 4,160 image placeholders,
 chat framing, prompt and up to 128 new tokens. Generation is greedy, with the
 published EOS token. The native decoder recomputes the causal prefix; it does
 not retain a KV cache. Unsupported sampling, multiple images, image generation,
-video, distributed execution, quantization and profile overrides are rejected.
-See Precision below.
+video, distributed execution, quantization other than FP8 and profile overrides
+are rejected. See Precision and Quantization below.
 
 ```bash
 python -m tensorrt_model_connect build /path/to/Emu3-Chat-hf -o emu3.bundle --family emu3 \
@@ -38,7 +38,9 @@ Task and CLI generated tokens and text exactly for the FP32 bundle. The bf16
 case (`manifests/emu3-chat-hf-bf16.json`) keeps the exact image codes and instead
 requires every native token to be within 1.0 of the FP32 model's largest logit
 given the bundle's own earlier tokens and a teacher-forced KL divergence below
-0.002 on the FP32 greedy tokens. Repeated requests and recovery after invalid
+0.002 on the FP32 greedy tokens. The FP8 case
+(`manifests/emu3-chat-hf-fp8.json`) uses the same checks with bounds 0.5 and
+0.006 (see Quantization). Repeated requests and recovery after invalid
 requests exercise the native lifecycle.
 
 ```bash
@@ -76,3 +78,57 @@ agreement; the first 16 free-running greedy tokens equal the FP32 model's in
 23 / 24 (B200) and 22 / 24 (B300) requests; no logit is non-finite. In the bf16
 E2E case the largest greedy logit gap is 0.003 and the teacher-forced KL
 3.5e-5 (B200) / 3.0e-5 (B300).
+
+## Quantization
+
+```bash
+python -m tensorrt_model_connect build /path/to/Emu3-Chat-hf -o emu3-fp8.bundle --family emu3 \
+  --task images_text_to_text --precision bf16 --quantization fp8 \
+  --max-sequence-length 4480 --image-height 512 --image-width 512
+```
+
+No FP8 or NVFP4 checkpoint of Emu3-Chat exists, so `--quantization fp8`
+quantizes the original checkpoint while it builds the text engine
+(`quantization.py`); FP8 weights are never stored. The default stays `none`.
+The recipe follows the VLM guidelines of ModelOpt (language model only, static
+per-tensor scales, max calibration), narrowed by measurement:
+
+| Part | Precision |
+|---|---|
+| gate, up and down projections of the 32 text decoder layers | FP8 W8A8: weight scale `amax / 448`, static input scale |
+| q, k and v projections (FP8 there gave KL 0.0093 instead of 0.0052 for about 7% of the text step) | bf16 |
+| attention output projection (TensorRT 11.5 cannot build an FP8 Quantize after its attention layer) | bf16 |
+| VQ image encoder, token embedding, language-model head, norms | as in the bf16 build |
+
+The input scales in `fp8_activation_scales.json` are the largest absolute
+projection inputs (the ModelOpt `FP8_DEFAULT_CFG` max statistic) over 256 COCO
+images with questions and teacher-forced answer text, each cut to the 4480-token
+profile, divided by 448 (`calibrate_scales.py`, a developer tool). No input is
+more than 20 times the median of its kind, so every MLP projection is quantized.
+Another checkpoint or model config raises and asks for calibration. The
+Dequantize writes bf16 like the unquantized GEMMs.
+
+TensorRT 11.5, 4480-token profile, GPU time (a request is the vision engine plus
+8 text steps):
+
+| GPU | Text step bf16 / FP8 | Request bf16 / FP8 | Text plan bf16 / FP8 |
+|---|---|---|---|
+| B200 | 59.1 / 40.4 ms (1.46x) | 536 / 386 ms (1.39x) | 17.2 / 12.0 GiB |
+| B300 | 53.6 / 36.5 ms (1.47x) | 489 / 352 ms (1.39x) | 17.2 / 12.0 GiB |
+
+On the 24 held-out requests above, the FP8 build has a mean KL divergence of
+0.0052 (B200 and B300) from the FP32 Transformers model (bf16: 1.6e-4 /
+1.5e-4) and 96.6% top-1 agreement (bf16: 99.5% / 99.3%); the first 16
+free-running greedy tokens equal the FP32 model's in 18 / 24 (B200) and 16 / 24
+(B300) requests; no logit is non-finite. The plan has 96 (B200) / 128 (B300)
+FP8 layers. In the FP8 E2E case the largest greedy logit gap is
+0.003 (B200) / 0.042 (B300) and the teacher-forced KL 0.0012 / 0.0015;
+activation scales times 0.3 (gap 0.53 to 0.73, KL 0.015) and 0.1 (gap 2.1 to
+3.2, KL 0.42) fail it.
+
+NVFP4 (block 16, `add_dynamic_quantize`, input scale = FP8 input scale / 6) was
+measured and is not offered: with the gate, up and down projections in NVFP4 and
+q, k and v in FP8, the text step is 30.3 ms (B200) / 29.9 ms (B300), 1.22x
+faster than the same layout in FP8 (37.0 ms, B200; text plan 8.9 GiB), but the
+KL divergence is 0.062 (6.6x that layout's 0.0093, 12x the FP8 recipe above) and
+top-1 agreement 88.9%.
