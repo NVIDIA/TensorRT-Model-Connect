@@ -47,6 +47,49 @@ trtmc generate-video longcat_avatar.bundle \
 
 Companion base components (`tokenizer/`, `text_encoder/`, `vae/`) from `meituan-longcat/LongCat-Video` are resolved automatically from `model_dir`, `../LongCat-Video`, or the pinned Hugging Face revision (`hf_dependencies`).
 
+## Quantization
+
+`--quantization fp8` quantizes the DiT at build time from the BF16 checkpoint (no FP8
+checkpoint of this model is published); the default stays `none`. Only the DiT chunk plans
+change; the text encoder, audio encoder, VAE, conditioning, input and output plans stay as
+they are, and so do the runtime and `runtime.json`.
+
+- FP8 (W8A8) in each of the 48 blocks: `attn.qkv`, `cross_attn.q_linear`,
+  `audio_cross_attn.q_linear`, `ffn.w1`, `ffn.w3`. Weight scale `max(abs(w)) / 448` per
+  tensor, computed at build time; static per-tensor input scales `max(abs(x)) / 448` from
+  `fp8_activation_scales.json`. Only the base weight is FP8: the `loraA` / `loraB` branches
+  stay BF16 on the unquantized input.
+- Kept BF16: `ffn.w2` (its input is heavy-tailed, block maxima from about 1e3 to 1.4e6;
+  quantizing it gave 3x the loss for 3% more DiT speed), the attention output projections,
+  the text and audio key/value projections (512 and 32 rows), AdaLN, embedders and the
+  final layer.
+- Scales: `calibrate_fp8_scales.py` (developer tool) runs the PyTorch reference of the E2E
+  test on 6 portrait / speech cases (480x832, 93 frames, 8 steps, both LoRA phases) and
+  records the input maximum of each projection. Other model configs raise and point to it.
+
+Measured with TensorRT 11.5.0.63, 480x832, 93 frames, 8 steps, native runtime
+(`trtmc generate-video`, request time):
+
+| GPU | Build | Bundle | DiT chunk (8 blocks) | Request | Speedup | PSNR / LPIPS vs BF16 build |
+|---|---|---|---|---|---|---|
+| B200 | `none` | 47.4 GiB | 344.6 ms | 139.9 s | 1.00x | – |
+| B200 | `fp8` | 39.7 GiB | 304.4 ms | 133.8 s | 1.05x | 39.1 dB / 0.004 |
+| B300 | `none` | 47.4 GiB | 304.0 ms | 218.8 s | 1.00x | – |
+| B300 | `fp8` | 39.7 GiB | 271.0 ms | 211.4 s | 1.03x | 37.3 dB / 0.006 |
+
+The DiT is only about 7 to 12% of the request time (48 chunk calls per request), so the
+1.12x to 1.13x DiT gain gives 1.03x to 1.05x per request; the bundle is 16% smaller. The B300
+requests were timed alternately (BF16, FP8, BF16, FP8) on a node shared with other jobs,
+which made its host-side work slower than on B200. The quality columns are the mean over
+held-out cases (3 on B200, 6 on B300) against the BF16 build on the same GPU; for scale, the
+BF16 build is 26.8 dB / LPIPS 0.051 from the PyTorch reference (6 cases, B200). No output
+was non-finite.
+
+NVFP4 was measured and is not shipped: NVFP4 W4A4 on the same projections (self-quantized,
+E2M1 with e4m3 block-16 scales) gave a 36.3 GiB bundle and 1.02x the FP8 request speed on
+B200 (266.5 ms vs 271.0 ms per DiT chunk on B300), but LPIPS 0.022 against the BF16 build,
+6x the FP8 loss (the limit is about 2x).
+
 ## Security and Trust Model
 
 Built `.bundle` files embed serialized TensorRT execution plans, which TensorRT treats as executable artifacts (see the [NVIDIA TensorRT Security Guide](https://docs.nvidia.com/deeplearning/tensorrt/11.5.0/reference/security.html)). Only load bundles produced by trusted local builds or obtained through authenticated distribution channels.

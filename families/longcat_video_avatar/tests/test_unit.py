@@ -2449,6 +2449,7 @@ def test_snapshot_validation_and_graph_helper_regressions(
     class _SimGraph(trt_graph.Graph):
         def __init__(self, store: checkpoint.SafetensorsStore) -> None:
             self.store = store
+            self.quant = None
             self.trt = SimpleNamespace(bfloat16="bf16", float32="f32")
 
         def cast(self, x: _SimTensor, dt: str) -> _SimTensor:

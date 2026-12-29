@@ -58,6 +58,8 @@ class Graph:
         self.workspace_bytes = workspace_bytes
         self.opt_level = opt_level
         self._pinned_arrays: list[np.ndarray] = []
+        # Optional quantization.AvatarQuantContext: routes its projections through FP8.
+        self.quant = None
 
     def add_input(self, name: str, dtype: trt.DataType, shape: tuple[int, ...]) -> trt.ITensor:
         return self.net.add_input(name, dtype, shape)
@@ -296,6 +298,12 @@ class Graph:
         xc = self.cast(x, dt)
         src = self.store if store is None else store
         assert src is not None
+        if self.quant is not None and self.quant.should_quantize(prefix):
+            y = self.quant.linear(self, xc, src.read_f32(f"{prefix}.weight"), prefix)
+            if bias and src.has(f"{prefix}.bias"):
+                b = self.weight(f"{prefix}.bias", dt, store=src)
+                y = self.add(y, self.reshape(b, (1,) * (len(y.shape) - 1) + (int(b.shape[-1]),)))
+            return y
         w = self.weight(f"{prefix}.weight", dt, store=src)
         b = (
             self.weight(f"{prefix}.bias", dt, store=src)
@@ -606,6 +614,9 @@ class Graph:
         config = self.builder.create_builder_config()
         config.builder_optimization_level = self.opt_level
         config.clear_flag(self.trt.BuilderFlag.TF32)
+        if self.quant is not None:
+            # Keep layer names in quantized plans so the FP8 kernels can be inspected.
+            config.profiling_verbosity = self.trt.ProfilingVerbosity.DETAILED
         if self.workspace_bytes is not None and self.workspace_bytes > 0:
             config.set_memory_pool_limit(
                 self.trt.MemoryPoolType.WORKSPACE, int(self.workspace_bytes)

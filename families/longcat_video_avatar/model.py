@@ -26,6 +26,7 @@ from .checkpoint import (
     compute_mel_filterbank_slaney,
     load_and_validate_checkpoint,
 )
+from .quantization import SUPPORTED_QUANTIZATIONS, make_quant_context
 
 SUPPORTED_TASKS = frozenset({"audio_image_text_to_video"})
 
@@ -249,9 +250,11 @@ def build(request, writer) -> None:
         raise NotImplementedError(
             f"longcat_video_avatar supports only precision='bf16', got {request.precision!r}"
         )
-    if request.quantization not in (None, "none"):
+    quantization = "none" if request.quantization is None else request.quantization
+    if quantization not in ("none", *SUPPORTED_QUANTIZATIONS):
         raise NotImplementedError(
-            f"longcat_video_avatar does not support quantization={request.quantization!r}"
+            f"longcat_video_avatar does not support quantization={request.quantization!r}; "
+            f"supported: none, {', '.join(SUPPORTED_QUANTIZATIONS)}"
         )
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise NotImplementedError(
@@ -337,6 +340,17 @@ def build(request, writer) -> None:
                 "which exceeds the native loader limit of 64 sections"
             )
         vae_cache_count = vae_builder.count_vae_decoder_caches(ckpt.vae)
+        quant = None
+        if quantization != "none":
+            dit_store = stores["dit"]
+            ffn_dim = int(dit_store.meta("blocks.0.ffn.w1.weight")[1][0])
+            quant = make_quant_context(
+                quantization,
+                hidden_size=ckpt.dit.hidden_size,
+                depth=ckpt.dit.depth,
+                ffn_dim=ffn_dim,
+                has_weight=dit_store.has,
+            )
 
         import tensorrt as trt
 
@@ -512,6 +526,7 @@ def build(request, writer) -> None:
                     w_lat=w_lat,
                     max_seq_len=max_seq_len,
                     stream=stream,
+                    quant=quant,
                 )
             budget.record(sec_name, nbytes, is_plan=True)
             gc.collect()

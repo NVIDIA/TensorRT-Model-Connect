@@ -832,6 +832,7 @@ def _get_or_build_bundle(
         family=FAMILY,
         task=manifest["task"],
         precision=manifest["precision"],
+        quantization=manifest.get("quantization"),
         image_height=int(manifest["image_height"]),
         image_width=int(manifest["image_width"]),
         video_num_frames=int(manifest["video_num_frames"]),
