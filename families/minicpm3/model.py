@@ -112,10 +112,10 @@ class Graph:
     """The decoder network. With a 16-bit ``dtype`` the projection, embedding and head weights
     and their GEMMs use that dtype; the residual stream, norms, attention and cache stay float32."""
 
-    def __init__(self, network, config, weights, capacity, dtype=trt.float32):
+    def __init__(self, network, config, weights, capacity, dtype=trt.float32, quant=None):
         self.n, self.c, self.w, self.capacity = network, canonical_config(config), weights, capacity
         self.key_width, self.value_width = geometry(config)
-        self.dtype = dtype
+        self.dtype, self.quant = dtype, quant
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
@@ -137,6 +137,11 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
+        if self.quant is not None and self.quant.quantized(name):
+            if name + ".bias" in self.w:
+                raise ValueError(f"minicpm3 quantized projection {name} must be unbiased")
+            # FP8 GEMMs dequantize to float32: a float16 Dequantize gives nonfinite logits.
+            return self.quant.matmul(self, x, self.w[name + ".weight"], name)
         weight = self.constant(self.w[name + ".weight"].T, _NUMPY[self.dtype])
         x = self.n.add_matrix_multiply(self.cast(x, self.dtype), trt.MatrixOperation.NONE,
             weight, trt.MatrixOperation.NONE).get_output(0)
@@ -240,14 +245,16 @@ class Graph:
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False, dtype=trt.float32):
+def compile_engine(config, weights, capacity, verbose=False, dtype=trt.float32, quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity, dtype)
+    if quant is not None:
+        quant.configure(options)
+    graph = Graph(network, config, weights, capacity, dtype, quant)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -271,8 +278,11 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"minicpm3 does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("minicpm3 does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"minicpm3 quantization must be none or fp8, not {quantization!r}")
+    if quantization != "none" and request.precision != "fp16":
+        raise ValueError("minicpm3 FP8 quantization requires fp16 precision")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     key_width, value_width = geometry(config)
@@ -280,8 +290,13 @@ def build(request, writer):
     if capacity > config["max_position_embeddings"]:
         raise ValueError("minicpm3 sequence capacity exceeds checkpoint positions")
     weights = load_weights(root, config)
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(config, weights["model.norm.weight"], quantization)
     writer.set_header(family="minicpm3", task=request.task, backend=request.backend)
-    plan = compile_engine(config, weights, capacity, request.verbose, DTYPES[request.precision])
+    plan = compile_engine(config, weights, capacity, request.verbose, DTYPES[request.precision], quant)
     writer.add_bytes("decoder.plan", memoryview(plan))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],

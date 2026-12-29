@@ -167,7 +167,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         build(BuildRequest(reference_work / "checkpoint", bundle, MANIFEST["family"], MANIFEST["task"],
                            case.get("precision", MANIFEST["precision"]),
                            max_sequence_length=MANIFEST["max_sequence_length"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+                           tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                           quantization=case.get("quantization")))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]}
                                    for text in prompts]))
