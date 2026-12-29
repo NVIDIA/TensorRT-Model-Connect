@@ -12,4 +12,4 @@ def test_flex_olmo_checkpoint_owns_text_continuation():
     assert family == "flex_olmo"
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"

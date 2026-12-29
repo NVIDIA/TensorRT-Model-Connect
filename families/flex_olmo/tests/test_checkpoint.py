@@ -148,14 +148,14 @@ def test_rejects_duplicate_json_keys(tmp_path):
         read_object(path)
 
 
-@pytest.mark.parametrize("precision", ["fp16", "bf16"])
-def test_native_fp32_builder_rejects_narrowed_precision(precision, tmp_path):
+@pytest.mark.parametrize("precision", ["fp16"])
+def test_builder_accepts_only_bf16_or_fp32(precision, tmp_path):
     from tensorrt_model_connect import BuildRequest
 
     from families.flex_olmo.model import build
 
     request = BuildRequest(tmp_path, tmp_path / "out.bundle", "flex_olmo", "text_continuation", precision)
-    with pytest.raises(ValueError, match="FP32"):
+    with pytest.raises(ValueError, match="BF16 or FP32"):
         build(request, None)
 
 
@@ -193,8 +193,9 @@ def test_builder_stages_native_weights_one_block_at_a_time(metadata, tmp_path, m
     seen = []
     block_weights = [f"model.layers.{index}.self_attn.q_proj.weight" for index in range(2)]
 
-    def compile_plan(trt, writer, name, config, weights, capacity, verbose, block_index=None, *, tables=None):
-        seen.append((name, block_index, capacity))
+    def compile_plan(trt, writer, name, config, weights, capacity, verbose, block_index=None, *, tables=None,
+                     precision):
+        seen.append((name, block_index, capacity, precision))
         if block_index is None:
             assert materialized_tensors == ["model.embed_tokens.weight", *block_weights]
             assert weights["lm_head.weight"].dtype == np.float32
@@ -208,7 +209,7 @@ def test_builder_stages_native_weights_one_block_at_a_time(metadata, tmp_path, m
     destination = tmp_path / "out.bundle"
     build(BuildRequest(tmp_path, destination, "flex_olmo", "text_continuation", "fp32"))
     assert destination.is_file()
-    assert seen == [("block_0.plan", 0, 32), ("block_1.plan", 1, 32), ("head.plan", None, 32)]
+    assert seen == [("block_0.plan", 0, 32, "fp32"), ("block_1.plan", 1, 32, "fp32"), ("head.plan", None, 32, "fp32")]
     assert materialized_tensors == ["model.embed_tokens.weight", *block_weights, "lm_head.weight"]
 
 

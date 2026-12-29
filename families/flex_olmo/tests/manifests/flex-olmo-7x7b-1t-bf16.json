@@ -1,0 +1,32 @@
+{
+  "name": "flex-olmo-7x7b-1t-bf16",
+  "hf_id": "allenai/FlexOlmo-7x7B-1T",
+  "hf_revision": "0dabfa2e5fd7d8c4bec7e3d3b1a05608255fb096",
+  "bundle": "flex-olmo-7x7b-1t-bf16.bundle",
+  "family": "flex_olmo",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "flex-olmo-7x7b-1t-bf16-teacher-forced",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 48,
+      "prompts": [
+        "The capital city of France is",
+        "Madrid es la capital de"
+      ],
+      "teacher_forced_prompts": [
+        "The largest planet in the Solar System is",
+        "def fibonacci(n):\n    ",
+        "The main causes of the First World War were",
+        "Water boils at a temperature of",
+        "Photosynthesis is the process by which"
+      ],
+      "teacher_forced_top1_min": 0.95,
+      "teacher_forced_kl_mean": 0.005
+    }
+  ]
+}
