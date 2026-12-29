@@ -2,8 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "atomic_output.h"
 #include "cli/cli.h"
-#include "cli/codec_output.h"
 #include "cli/io.h"
 #include "task_runtime.h"
 
@@ -68,7 +68,7 @@ void check_atomic_output(const std::filesystem::path& root) {
     }
     const auto detached = root / "detached-staging";
     fs::path replacement;
-    trtmc::cli::detail::write_codec_output(output.string(), [&](std::ostream& stream) {
+    trtmc::app::write_atomic_output(output.string(), "codec output", [&](std::ostream& stream) {
         for (const auto& entry : fs::directory_iterator(root)) {
             if (entry.path().filename().string().find("atomic.json.tmp.") == 0) {
                 replacement = entry.path();
@@ -98,7 +98,7 @@ void check_atomic_output(const std::filesystem::path& root) {
     check(setrlimit(RLIMIT_FSIZE, &limited) == 0, "cannot set file size limit");
     bool rejected = false;
     try {
-        trtmc::cli::detail::write_codec_output(output.string(), [](std::ostream& stream) {
+        trtmc::app::write_atomic_output(output.string(), "codec output", [](std::ostream& stream) {
             stream << "cannot finish writing this payload";
         });
     } catch (const std::runtime_error&) {

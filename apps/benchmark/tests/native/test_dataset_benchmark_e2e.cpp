@@ -282,6 +282,32 @@ int main(int argc, char** argv) {
         check(invoke({"--max-new-tokens", "8", "--top-k", "1"}) != 0,
               "explicit unsupported benchmark option fails even at a default value");
 
+        // Row one succeeds. A seed overflow on row two must not publish a partial report.
+        {
+            std::ofstream file(dataset);
+            file << Json{{"prompt", "First"}} << '\n'
+                 << Json{{"prompt", "Second"}, {"seed_index", 9223372036854775807LL}} << '\n';
+        }
+        for (const auto* mode : {"text_continuation", "text_generation"}) {
+            bundle(model, mode);
+            const auto previous = root / "previous.jsonl";
+            std::ofstream(output) << "previous report\n";
+            std::filesystem::create_hard_link(output, previous);
+            check(invoke({"--seed", "1"}) != 0 &&
+                      error_contains(root / "stderr.txt", "per-sample seed exceeds int64"),
+                  "second sample fails during seed computation");
+            check(std::filesystem::equivalent(output, previous) &&
+                      error_contains(output, "previous report"),
+                  "late failure preserves the existing report");
+            check(invoke({}) == 0 && !std::filesystem::equivalent(output, previous) &&
+                      results(output).size() == 2 && error_contains(previous, "previous report"),
+                  "success replaces the report instead of overwriting its contents in place");
+            std::filesystem::remove(previous);
+            std::filesystem::remove(output);
+            check(invoke({"--seed", "1"}) != 0 && !std::filesystem::exists(output),
+                  "late failure leaves an absent destination absent");
+        }
+
         const auto prompts = root / "prompts.txt";
         {
             std::ofstream file(prompts);

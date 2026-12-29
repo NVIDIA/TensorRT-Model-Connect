@@ -282,6 +282,40 @@ def _check_sdk_consumers(bundle, runtime_root, model_dir, prompt, case, native):
                     assert result["prefill_ms"] == result["decode_ms"] == 0
 
 
+def _check_dataset_report(bundle, runtime_root, prompt, case, native, tmp_path):
+    benchmark = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "trtmc_dataset_benchmark"
+    dataset = tmp_path / "samples.jsonl"
+    dataset.write_text(json.dumps({"sample_id": "one", "prompt": prompt}) + "\n", encoding="utf-8")
+    report = tmp_path / "report.jsonl"
+    previous = b'{"sample_id":"previous"}\n'
+    report.write_bytes(previous)
+
+    def run(*options):
+        result = subprocess.run(
+            [str(benchmark), str(bundle), str(dataset), str(report), "--runtime-root", str(runtime_root), *options],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        record_evidence("commands", {"argv": result.args})
+        return result
+
+    for flag, value, field in (
+        ("--stop-check-interval", "0", "stop_check_interval"),
+        ("--max-new-tokens", "-1", "max_new_tokens"),
+    ):
+        result = run(flag, value)
+        assert result.returncode == 1 and field in result.stderr, result.stderr
+        assert report.read_bytes() == previous, flag
+
+    result = run("--max-new-tokens", str(case["max_new_tokens"]))
+    assert result.returncode == 0, result.stderr
+    row = json.loads(report.read_text(encoding="utf-8"))
+    assert row["sample_id"] == "one"
+    assert row["generated_token_ids"] == native["token_ids"]
+    assert row["text"] == native["text"]
+
+
 def _render_prompt(tokenizer, prompt: str, case: dict):
     if not case.get("use_chat_template", False):
         return tokenizer(prompt, return_tensors="pt")
@@ -576,3 +610,5 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     if tp_size == 1:
         with evidence_stage("sdk"):
             _check_sdk_consumers(bundle, runtime_root, model_dir, prompt, case, payload)
+        with evidence_stage("native"):
+            _check_dataset_report(bundle, runtime_root, prompt, case, payload, tmp_path)

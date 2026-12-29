@@ -5,8 +5,8 @@
 
 #include "cli/cli.h"
 
+#include "atomic_output.h"
 #include "bundle_provenance.h"
-#include "cli/codec_output.h"
 #include "cli/family_cli.h"
 #include "cli/io.h"
 #include "cli/sdk_dispatch.h"
@@ -1465,7 +1465,8 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                                {"channels", tokens.channels},
                                {"codec_id", tokens.codec_id}};
         const auto path = require_option(command, "--output");
-        write_codec_output(path, [&](std::ostream& file) { file << encoded.dump() << '\n'; });
+        app::write_atomic_output(path, "codec output",
+                                 [&](std::ostream& file) { file << encoded.dump() << '\n'; });
         write_json(output,
                    {{"output", path}, {"codebooks", tokens.codebooks}, {"frames", tokens.frames}});
         return EXIT_SUCCESS;
@@ -1508,7 +1509,8 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             tokens.codes.push_back(integer32(code));
         const auto audio = codec.decode(tokens);
         const auto path = require_option(command, "--output");
-        write_codec_output(path, [&](std::ostream& file) { io::write_wav(audio, file); });
+        app::write_atomic_output(path, "codec output",
+                                 [&](std::ostream& file) { io::write_wav(audio, file); });
         write_json(output, {{"output", path},
                             {"sample_rate", audio.sample_rate},
                             {"channels", audio.num_channels},

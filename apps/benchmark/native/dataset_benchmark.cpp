@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "atomic_output.h"
 #include "config.h"
 #include "dataset_answer.h"
 #include "task_runtime.h"
@@ -191,6 +192,8 @@ std::vector<Sample> load_samples(const std::string& path) {
         }
         samples.push_back(std::move(sample));
     }
+    if (input.bad())
+        throw std::runtime_error("cannot read dataset " + path);
     if (samples.empty())
         throw std::runtime_error("dataset contains no samples");
     return samples;
@@ -362,21 +365,15 @@ std::string dataset_task(const trtmc::Model& model, const Options& options) {
     return selected;
 }
 
-} // namespace
-
-int main(int argc, char** argv) {
-    try {
-        const Options options = parse_options(argc, argv);
-        const auto primary = trtmc::Bundle::open(options.bundle).info().task;
-        const auto samples = load_samples(options.dataset);
+void run_dataset(const Options& options) {
+    const auto primary = trtmc::Bundle::open(options.bundle).info().task;
+    const auto samples = load_samples(options.dataset);
+    auto write_samples = [&](std::ostream& output) {
         if (!trtmc::app::uses_existing_task_runtime(primary)) {
             trtmc::LoadOptions load;
             load.runtime_root = options.runtime_root;
             const auto model = trtmc::Model::load(options.bundle, load);
             const auto selected = dataset_task(model, options);
-            std::ofstream output(options.output);
-            if (!output)
-                throw std::runtime_error("cannot write " + options.output);
             if (selected == trtmc::TextContinuation::kTask)
                 run_sdk(
                     model.task<trtmc::TextContinuation>(),
@@ -413,7 +410,7 @@ int main(int argc, char** argv) {
             else
                 throw std::invalid_argument("dataset prompt is not a complete input for Task '" +
                                             selected + "'");
-            return 0;
+            return;
         }
         if (options.runtime_root.empty())
             throw std::invalid_argument("--runtime-root is required for an existing bundle mode");
@@ -425,10 +422,6 @@ int main(int argc, char** argv) {
         auto* text = dynamic_cast<trtmc::ITextGeneration*>(task.get());
         if (text == nullptr)
             throw std::runtime_error("bundle task does not implement ITextGeneration");
-
-        std::ofstream output(options.output);
-        if (!output)
-            throw std::runtime_error("cannot write " + options.output);
 
         trtmc::TextGenerationConfig config;
         config.max_new_tokens = legacy_integer(options.max_new_tokens);
@@ -461,6 +454,15 @@ int main(int argc, char** argv) {
                          {result.token_ids.data(), result.token_ids.size()}, result.setup_ms,
                          result.prefill_ms, result.decode_ms, wall_ms);
         }
+    };
+    trtmc::app::write_atomic_output(options.output, "dataset report", write_samples);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        run_dataset(parse_options(argc, argv));
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "trtmc_dataset_benchmark: " << error.what() << '\n';

@@ -63,6 +63,8 @@ if(TRTMC_BUILD_TESTS)
     )
   endforeach()
   target_link_libraries(test_rwkv_sdk_cpp PRIVATE nlohmann_json::nlohmann_json)
+  # The single-rank SDK E2E also runs the dataset tool in tests-only builds.
+  add_dependencies(test_rwkv_sdk_cpp trtmc_dataset_benchmark)
 
   set(test_name test_rwkv_recurrent_output_initializers)
   add_executable(${test_name}

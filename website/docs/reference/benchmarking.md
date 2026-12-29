@@ -247,6 +247,11 @@ application workload choices, not shared runtime or QuickStart defaults.
 bundles, using the same text parser as the CLI. Each successful sample records
 the exact `submitted_config`; absent, family-computed values are not fabricated.
 
+The dataset benchmark stages the JSONL report beside the destination and
+atomically replaces it only after every sample succeeds and the file closes.
+A failed run leaves any previous report intact. Use a regular file path in
+a writable directory. Symlinks and special files are rejected.
+
 Use `--task TASK_ID` to select a bound prompt-only Task, including a secondary
 text capability of a multimodal bundle. Without it, the dataset benchmark uses
 a prompt-compatible primary Task, or the sole bound prompt-compatible Task.
