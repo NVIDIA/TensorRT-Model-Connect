@@ -62,7 +62,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("Cosmos Transfer2.5 requires batch size one")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise ValueError("Cosmos Transfer2.5 supports one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
+    if request.quantization not in (None, "none", "fp8"):
+        raise ValueError("Cosmos Transfer2.5 quantization must be none or fp8")
+    if request.fp32_layers:
         raise ValueError("Cosmos Transfer2.5 uses the checkpoint's fixed precision")
     if request.dynamic_kv_cache:
         raise NotImplementedError("cosmos2_5 does not support dynamic_kv_cache")
@@ -79,6 +81,12 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     model_height, model_width = (
         (704, 960) if (frames, height, width) == (9, 256, 448) else (height, width)
     )
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and (height, width) != (model_height, model_width):
+        raise ValueError(
+            "Cosmos Transfer2.5 quantization requires the BF16 profile (request dimensions "
+            "equal to the model dimensions)"
+        )
     layout = latent_layout(frames, model_height, model_width)
     model_dir = request.model_dir
     vae_dir = model_dir / "vae"
@@ -114,7 +122,12 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     writer.add_bytes(
         "velocity.plan",
         build_denoiser(
-            transformer, controlnet, layout, verbose=request.verbose, fp32_compute=fp32_compute
+            transformer,
+            controlnet,
+            layout,
+            verbose=request.verbose,
+            fp32_compute=fp32_compute,
+            quantization=quantization,
         ),
     )
     for role, encode in (("encode", True), ("decode", False)):
