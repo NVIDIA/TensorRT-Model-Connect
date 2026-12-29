@@ -16,6 +16,10 @@ trtmc run persimmon.bundle --runtime-root /opt/trtmc/lib \
   --prompt "The capital of France is" --max-new-tokens 2
 ```
 
+The decoder projections run as BF16 GEMMs. The norms, RoPE, attention scores and
+probabilities, the squared ReLU, the residual sum and the output head run in FP32;
+the FP32 head keeps near-tied logits in order for the greedy argmax.
+
 The builder requires PyTorch 2.6 or newer with restricted weights-only loading and the
 SentencePiece 0.2.1 Python package. The runtime links the system SentencePiece 0.2.0
 library. The native loader supports the published checkpoint's identity normalization
