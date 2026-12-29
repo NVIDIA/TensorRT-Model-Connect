@@ -28,7 +28,7 @@ VOCAB = 257152
 _ROOT = "paligemma.model.language_model."
 
 
-def build_prefix(network, weights, cfg):
+def build_prefix(network, weights, cfg, dtype=trt.float32):
     """Declare the prefix engine's inputs and outputs on ``network``.
 
     Inputs: ``pixel_values[slots,3,H,W]`` in [0,1], ``token_ids[T]``,
@@ -45,19 +45,20 @@ def build_prefix(network, weights, cfg):
     bias = network.add_input("attention_bias", trt.float32, (prefix, prefix))
 
     images = vision.build_vision(
-        network, pixels, weights, height=cfg.camera_height, width=cfg.camera_width)
+        network, pixels, weights, height=cfg.camera_height, width=cfg.camera_width, dtype=dtype)
     images = graph.shuffle(network, images, reshape=(slots * vision.TOKENS, WIDTH))
 
     table = require(weights, embedding_key(weights), (VOCAB, WIDTH))
     # Match the scalar in GemmaTextScaledWordEmbedding.
-    lookup = network.add_gather(graph.const(network, table), token_ids, 0).get_output(0)
+    lookup = network.add_gather(graph.typed_const(network, table, dtype), token_ids, 0).get_output(0)
+    lookup = graph.cast(network, lookup, trt.float32)
     language = graph.mul(network, lookup, graph.scalar(network, math.sqrt(WIDTH), 2))
     h = graph.concat(network, [images, language], 0)
 
     cos, sin = graph.rope_tables(network, positions, HEAD_DIM, ROPE_THETA)
 
     def project(x, name):
-        return graph.linear(network, x, weights[name + ".weight"])
+        return graph.linear(network, x, weights[name + ".weight"], dtype=dtype)
 
     keys, values = [], []
     for index in range(DEPTH):
@@ -70,7 +71,8 @@ def build_prefix(network, weights, cfg):
         if index == DEPTH - 1:
             break
         q = graph.apply_rope(network, project(norm, p + "self_attn.q_proj"), cos, sin, HEADS, HEAD_DIM)
-        context = graph.attention_mqa(network, q, k, v, bias, heads=HEADS, head_dim=HEAD_DIM)
+        context = graph.attention_mqa(
+            network, q, k, v, bias, heads=HEADS, head_dim=HEAD_DIM, dtype=dtype)
         h = graph.add(network, h, project(context, p + "self_attn.o_proj"))
         norm = graph.gemma_rms_norm(network, h, weights[p + "post_attention_layernorm.weight"], RMS_EPS)
         gate = graph.gelu_tanh(network, project(norm, p + "mlp.gate_proj"))

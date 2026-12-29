@@ -12,13 +12,20 @@ from .tokenizer import check_vocabulary, load_tokenizer_model
 from .tokenizer_export import convert_paligemma_tokenizer_model
 
 
+# Build precision -> TensorRT type of the stored matmul weights and the matmuls. Norms, softmax,
+# rotary angles, the residual stream and every engine input and output stay float32.
+_PRECISIONS = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
+
+
 if TYPE_CHECKING:
     from tensorrt_model_connect.bundle_writer import BundleWriter
     from tensorrt_model_connect.build import BuildRequest
 
 
-def _serialize(config, weights, declare, verbose):
+def _serialize(config, weights, declare, verbose, dtype):
     import tensorrt as trt
+
+    from . import graph
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -27,16 +34,19 @@ def _serialize(config, weights, declare, verbose):
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 << 30)
-    declare(network, weights, config)
-    plan = builder.build_serialized_network(network, settings)
+    try:
+        declare(network, weights, config, dtype)
+        plan = builder.build_serialized_network(network, settings)
+    finally:
+        graph._TYPED_CONSTANTS.clear()
     if plan is None:
         raise RuntimeError(f"Pi 0 TensorRT build failed for {declare.__name__}")
     return bytes(plan)
 
 
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
-    if request.task != TASK or request.backend != "trt" or request.precision != "fp32":
-        raise ValueError(f"Pi 0 supports task={TASK}, backend=trt, precision=fp32")
+    if request.task != TASK or request.backend != "trt" or request.precision not in _PRECISIONS:
+        raise ValueError(f"Pi 0 supports task={TASK}, backend=trt, precision fp32, fp16 or bf16")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("Pi 0 supports batch size one and a single device")
     if request.dynamic_kv_cache:
@@ -63,10 +73,13 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     from .denoise import build_denoise
     from .prefix import build_prefix
 
+    import tensorrt as trt
+
+    dtype = getattr(trt, _PRECISIONS[request.precision])
     weights = load_checkpoint(model_dir)
     writer.set_header(family="pi0", task=request.task, backend=request.backend)
-    writer.add_bytes("prefix.plan", _serialize(config, weights, build_prefix, request.verbose))
-    writer.add_bytes("denoise.plan", _serialize(config, weights, build_denoise, request.verbose))
+    writer.add_bytes("prefix.plan", _serialize(config, weights, build_prefix, request.verbose, dtype))
+    writer.add_bytes("denoise.plan", _serialize(config, weights, build_denoise, request.verbose, dtype))
     writer.add_bytes("tokenizer.bpe", tokenizer)
     writer.add_json("runtime.json", {
         "cameras": list(config.cameras),

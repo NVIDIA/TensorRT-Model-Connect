@@ -17,8 +17,10 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((ROOT / "manifests/pi0-old-koch-fp32.json").read_text(encoding="utf-8"))
-CASE = MANIFEST["testcases"][0]
+MANIFESTS = {
+    manifest["testcases"][0]["name"]: manifest
+    for manifest in (json.loads(path.read_text(encoding="utf-8")) for path in sorted((ROOT / "manifests").glob("*.json")))
+}
 _REFERENCE_SOURCE = "LeRobot 7e241bd630a3719a56157a497ce5d08f244784f1 (PyTorch FP32)"
 _SHAPE = (50, 6)
 
@@ -37,25 +39,30 @@ def pytest_generate_tests(metafunc):
     if models_file := config.getoption("--e2e-models-file"):
         models.update(line.strip() for line in Path(models_file).read_text(encoding="utf-8").splitlines()
                       if line.strip() and not line.lstrip().startswith("#"))
-    model_matches = not models or bool(models & {"pi0", MANIFEST["name"], CASE["name"]})
-    case_matches = not cases or CASE["name"] in cases
-    if (models or cases) and model_matches and case_matches:
-        args = [CASE["name"]]
-    else:
+    selected = [
+        name for name, manifest in MANIFESTS.items()
+        if (not models or bool(models & {"pi0", manifest["name"], name})) and (not cases or name in cases)
+    ]
+    if models or cases:
         explicit_file = any(Path(arg.split("::", 1)[0]).resolve() == Path(__file__).resolve() for arg in config.args)
-        if (models and model_matches and not case_matches) or (explicit_file and (models or cases)):
-            raise pytest.UsageError(f"The specified selectors do not select Pi 0 testcase {CASE['name']}")
-        args = [pytest.param(CASE["name"], marks=pytest.mark.skip(reason="Pi 0 E2E was not selected"))]
-    metafunc.parametrize("case_name", args, ids=[CASE["name"]])
+        family_named = not models or bool(models & ({"pi0"} | {m["name"] for m in MANIFESTS.values()} | set(MANIFESTS)))
+        if not selected and (explicit_file or (models and family_named)):
+            raise pytest.UsageError("The specified selectors do not select a Pi 0 testcase")
+    args = [
+        name if (models or cases) and name in selected
+        else pytest.param(name, marks=pytest.mark.skip(reason="Pi 0 E2E was not selected"))
+        for name in MANIFESTS
+    ]
+    metafunc.parametrize("case_name", args, ids=list(MANIFESTS))
 
 
-def _staged_model(tmp_path):
+def _staged_model(manifest, tmp_path):
     from huggingface_hub import snapshot_download
 
     snapshot = Path(snapshot_download(
-        repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True,
+        repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True,
     ))
-    tokenizer_file = next(asset["path"] for asset in MANIFEST["external_files"] if asset["path"] == "tokenizer.model")
+    tokenizer_file = next(asset["path"] for asset in manifest["external_files"] if asset["path"] == "tokenizer.model")
     if (snapshot / tokenizer_file).is_file():
         return snapshot
     asset_root = os.environ.get("TRTMC_PI0_MODEL_DIR")
@@ -78,7 +85,8 @@ def _preview(array):
 
 @pytest.mark.gpu
 def test_pi0_action_chunk_e2e(case_name, tmp_path):
-    inputs = CASE["inputs"]
+    manifest = MANIFESTS[case_name]
+    inputs = manifest["testcases"][0]["inputs"]
     observation_path = ROOT / inputs["observation"]
     observation = json.loads(observation_path.read_text(encoding="utf-8"))
     prompt = observation["task"]
@@ -95,12 +103,12 @@ def test_pi0_action_chunk_e2e(case_name, tmp_path):
         "dataset": observation["dataset"],
     })
 
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(
-            model_dir=_staged_model(tmp_path), output_path=bundle, family="pi0",
-            task=MANIFEST["task"], precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            model_dir=_staged_model(manifest, tmp_path), output_path=bundle, family="pi0",
+            task=manifest["task"], precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         ))
 
     build_dir = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
@@ -145,8 +153,9 @@ def test_pi0_action_chunk_e2e(case_name, tmp_path):
     metrics = {"max_abs": float(delta.max()), "mean_abs": float(delta.mean()),
                "relative_l2": float(np.linalg.norm(delta) / scale)}
     # Calibration on this 300-value observation: the FP32 proof gave relative L2
-    # 1.28e-5 and max abs 7.15e-6. Skipping the final Euler update in the
-    # independent FP32 reference gave relative L2 0.412 and max abs 0.311.
+    # 1.28e-5 and max abs 7.15e-6. FP16 builds on B200 and B300 gave relative L2
+    # 0.013 to 0.035 and max abs 0.007 to 0.020. Skipping the final Euler update in
+    # the independent FP32 reference gave relative L2 0.412 and max abs 0.311.
     limits = json.loads((ROOT / f"thresholds/{case_name}.json").read_text(encoding="utf-8"))[
         "threshold_overrides"
     ]
@@ -180,7 +189,7 @@ def test_pi0_action_chunk_e2e(case_name, tmp_path):
 
     malformed = tmp_path / "malformed-runtime.bundle"
     writer = BundleWriter(malformed)
-    writer.set_header(family="pi0", task=MANIFEST["task"], backend="trt")
+    writer.set_header(family="pi0", task=manifest["task"], backend="trt")
     writer.add_bytes("runtime.json", b"{}\0unexpected")
     writer.finish()
     invalid_command = command.copy()

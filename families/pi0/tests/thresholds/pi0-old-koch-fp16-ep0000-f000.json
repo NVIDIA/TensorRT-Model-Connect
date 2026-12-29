@@ -1,0 +1,7 @@
+{
+  "threshold_overrides": {
+    "max_abs": 0.05,
+    "mean_abs": 0.015,
+    "relative_l2": 0.08
+  }
+}

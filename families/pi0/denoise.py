@@ -37,7 +37,7 @@ def _suffix_bias(network, prefix_bias, prefix_len, steps):
     return graph.concat(network, [shared, graph.const(network, suffix)], 1)
 
 
-def build_denoise(network, weights, cfg):
+def build_denoise(network, weights, cfg, dtype=trt.float32):
     prefix_len = cfg.prefix_tokens
     steps = cfg.chunk_size
     action_dim = cfg.max_action_dim
@@ -51,7 +51,8 @@ def build_denoise(network, weights, cfg):
     v_cache = network.add_input("v_cache", trt.float32, (DEPTH, prefix_len, HEAD_DIM))
 
     def project(x, name, *, bias=False):
-        return graph.linear(network, x, weights[name + ".weight"], weights[name + ".bias"] if bias else None)
+        return graph.linear(
+            network, x, weights[name + ".weight"], weights[name + ".bias"] if bias else None, dtype=dtype)
 
     time_rows = graph.const(network, _time_table(cfg.num_inference_steps))
     time = network.add_gather(time_rows, index, 0).get_output(0)
@@ -81,7 +82,8 @@ def build_denoise(network, weights, cfg):
         prefix_v = graph.shuffle(network, graph.slice_static(network, v_cache, start, shape), reshape=shape[1:])
         keys = graph.concat(network, [prefix_k, k], 0)
         values = graph.concat(network, [prefix_v, v], 0)
-        context = graph.attention_mqa(network, q, keys, values, bias, heads=HEADS, head_dim=HEAD_DIM)
+        context = graph.attention_mqa(
+            network, q, keys, values, bias, heads=HEADS, head_dim=HEAD_DIM, dtype=dtype)
         out = project(context, p + "self_attn.o_proj")
         h = graph.add(network, h, out)
         norm = graph.gemma_rms_norm(network, h, weights[p + "post_attention_layernorm.weight"], RMS_EPS)
