@@ -194,7 +194,7 @@ def test_builder_stages_native_weights_one_block_at_a_time(metadata, tmp_path, m
     block_weights = [f"model.layers.{index}.self_attn.q_proj.weight" for index in range(2)]
 
     def compile_plan(trt, writer, name, config, weights, capacity, verbose, block_index=None, *, tables=None,
-                     precision):
+                     precision, quant=None):
         seen.append((name, block_index, capacity, precision))
         if block_index is None:
             assert materialized_tensors == ["model.embed_tokens.weight", *block_weights]

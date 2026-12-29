@@ -138,3 +138,45 @@ def test_tiny_engine_matches_transformers(checkpoint, precision):
     size = sum(len(sections[name]) for name in sections if name.endswith(".plan"))
     params = 2 * (4 * 256 * 256 + 3 * 3 * 256 * 512) + 512 * 256
     assert size < (2.6 if precision == "bf16" else 4.6) * params
+
+
+def test_tiny_fp8_engine_runs_fp8_gemms(checkpoint):
+    if not torch.cuda.is_available():
+        pytest.skip("the engine test needs a CUDA GPU")
+    from transformers import FlexOlmoForCausalLM
+
+    from families.flex_olmo import calibrate_scales, quantization
+
+    config = Config.from_metadata(read_object(checkpoint / "config.json"))
+    rng = np.random.default_rng(2)
+    calibration = [rng.integers(0, 512, 32).tolist() for _ in range(4)]
+    hf = FlexOlmoForCausalLM.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="eager", experts_implementation="eager"
+    ).eval()
+    scales = calibrate_scales.scales_from_amax(
+        config, calibrate_scales.record_amax(hf, calibration)
+    )
+    quant = quantization.QuantContext(
+        {name: value for name, value in scales.items() if value is not None}
+    )
+    tokens = rng.integers(0, 512, LENGTH).tolist()
+    expected = reference_logits(checkpoint, tokens)
+    sections = plans(checkpoint, "bf16", quant)
+    inspector = (
+        trt.Runtime(trt.Logger(trt.Logger.ERROR))
+        .deserialize_cuda_engine(sections["block_0.plan"])
+        .create_engine_inspector()
+    )
+    layers = inspector.get_engine_information(trt.LayerInformationFormat.JSON)
+    assert "FP8" in layers or "Float8" in layers or "e4m3" in layers.lower()
+    head = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(sections["head.plan"])
+    assert (
+        "e4m3"
+        not in head.create_engine_inspector()
+        .get_engine_information(trt.LayerInformationFormat.JSON)
+        .lower()
+    )
+    logits = decode(sections, tokens)
+    assert torch.isfinite(logits).all()
+    cosine = torch.nn.functional.cosine_similarity(logits, expected, dim=-1)
+    assert float(cosine.mean()) > 0.98
