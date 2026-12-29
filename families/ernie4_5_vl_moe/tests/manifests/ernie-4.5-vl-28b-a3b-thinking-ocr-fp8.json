@@ -1,0 +1,32 @@
+{
+  "name": "ernie-4.5-vl-28b-a3b-thinking-ocr-fp8",
+  "hf_id": "baidu/ERNIE-4.5-VL-28B-A3B-Thinking",
+  "hf_revision": "e7487b6ff5e726e21bb8bcf9af83b34a82fcdaae",
+  "bundle": "ernie-vl-image-fp8.bundle",
+  "family": "ernie4_5_vl_moe",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [{
+    "name": "ernie-4.5-vl-28b-a3b-thinking-ocr-fp8",
+    "premerge": true,
+    "prompt": "What single word is printed on the sign? Answer with only that word.",
+    "expected_answer": "open",
+    "max_new_tokens": 8,
+    "reference_backend": "hf_transformers",
+    "reference_precision": "bf16",
+    "oracle": "teacher_forced",
+    "teacher_forced_tokens": 48,
+    "teacher_forced_prompts": [
+      "Explain why the sky is blue in three sentences.",
+      "Write a short Python function that checks whether a number is prime.",
+      "请用中文介绍一下长城的历史。",
+      "What are the main differences between TCP and UDP?",
+      "Describe the water cycle for a ten-year-old."
+    ],
+    "teacher_forced_top1_min": 0.92,
+    "teacher_forced_kl_mean": 0.0055
+  }]
+}

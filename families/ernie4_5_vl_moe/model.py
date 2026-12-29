@@ -18,8 +18,9 @@ _MAX_VIDEO_FRAMES = 32
 def build(request, writer):
     if request.backend != "trt" or request.task not in _TASKS:
         raise ValueError("ERNIE VL requires an image/video text task and the TensorRT backend")
-    if request.precision.lower() != "bf16" or request.quantization not in (None, "none"):
-        raise ValueError("ERNIE VL supports unquantized BF16 weights only")
+    quantization = request.quantization or "none"
+    if request.precision.lower() != "bf16" or quantization not in ("none", "fp8"):
+        raise ValueError("ERNIE VL supports BF16 weights, unquantized or with FP8 experts")
     if request.dynamic_kv_cache:
         raise NotImplementedError("ernie4_5_vl_moe does not support dynamic_kv_cache")
     for name, value, default in (
@@ -48,8 +49,13 @@ def build(request, writer):
 
     writer.set_header(family="ernie4_5_vl_moe", task=request.task, backend=request.backend)
     with CheckpointWeights(directory, expected_tensors(config)) as weights:
+        quant = None
+        if quantization == "fp8":
+            from .quantization import quantize_ernie4_5_vl_moe_fp8
+
+            quant = quantize_ernie4_5_vl_moe_fp8(weights, config.text)
         write_vision(writer, weights, config, _MAX_PATCHES, verbose=request.verbose)
-        write_decoder(writer, weights, config.text, context, verbose=request.verbose)
+        write_decoder(writer, weights, config.text, context, verbose=request.verbose, quant=quant)
         with writer.open_section("embeddings.bf16") as section:
             page = weights["model.embed_tokens.weight"]
             section.write(memoryview(page.view("<u2")).cast("B"))

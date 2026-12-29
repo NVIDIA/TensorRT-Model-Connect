@@ -181,7 +181,6 @@ def test_expert_weighting_rounds_products_and_uses_expert_order():
 
 
 def test_selected_experts_slice_the_chosen_experts_in_bf16():
-    from families.ernie4_5_vl_moe.checkpoint import ExpertBank
     from families.ernie4_5_vl_moe.decoder import _selected_experts
 
     rng = np.random.default_rng(3)
@@ -192,7 +191,8 @@ def test_selected_experts_slice_the_chosen_experts_in_bf16():
 
     def assemble(graph, source):
         ids = graph.constant(np.array([3, 1], dtype=np.int32))
-        return _selected_experts(graph, source, ids, ExpertBank(gate_up, down))
+        bf16_experts = {"gate_up": None, "gate_up_bf16": gate_up, "down": None, "down_bf16": down}
+        return _selected_experts(graph, source, ids, bf16_experts, None)
 
     def bf16(array):
         return np.asarray(array, dtype=np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
