@@ -52,7 +52,7 @@ def _checkpoint():
     return snapshot, Path(override) if override else snapshot
 
 
-def _reference(model_dir, prompts, max_new_tokens):
+def _reference(model_dir, prompts, max_new_tokens, logits_path=None):
     import torch
     from transformers import AutoTokenizer
     from families.minicpm3.tests.reference import reference_model
@@ -73,6 +73,17 @@ def _reference(model_dir, prompts, max_new_tokens):
         results.append({"source_ids": inputs.input_ids[0].tolist(), "token_ids": ids,
                         "text": tokenizer.decode(ids, skip_special_tokens=True,
                                                  clean_up_tokenization_spaces=False)})
+    if logits_path is not None:
+        # Float32 logits that predict each reference token, for the teacher-forced comparison.
+        rows = []
+        for result in results:
+            source, tokens = result["source_ids"], result["token_ids"]
+            with torch.inference_mode():
+                logits = model(torch.tensor([source + tokens[:-1]], device="cuda")).logits[0]
+            rows.append(logits[len(source) - 1:].float().cpu().numpy())
+        import numpy as np
+
+        np.savez(logits_path, *rows)
     return results
 
 
@@ -121,6 +132,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
+    exact = case.get("exact_tokens", True)
     snapshot, model_dir = _checkpoint()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
@@ -153,7 +165,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(reference_work / "checkpoint", bundle, MANIFEST["family"], MANIFEST["task"],
-                           MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
+                           case.get("precision", MANIFEST["precision"]),
+                           max_sequence_length=MANIFEST["max_sequence_length"],
                            tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]}
@@ -168,14 +181,39 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert len(actual) == len(expected)
         for native, reference in zip(actual, expected):
             assert reference["token_ids"] and reference["text"].strip()
-            assert native == reference
+            if exact:
+                assert native == reference
+            else:
+                assert native["source_ids"] == reference["source_ids"]
+                assert native["token_ids"] and native["text"].strip()
         assert actual[0] == actual[-1]
+    if not exact:
+        # Float16 and FP8 decoders may pick another greedy token: gate them on the logits of
+        # the reference tokens instead.
+        import numpy as np
+
+        from families.minicpm3.tests.teacher_forced import compare, decoder_logits, read_section
+
+        with evidence_stage("teacher_forced"):
+            plan = read_section(bundle, "decoder.plan")
+            references = np.load(reference_work / "reference_logits.npz")
+            scores = []
+            for index, reference in enumerate(expected):
+                ids = reference["source_ids"] + reference["token_ids"][:-1]
+                logits = decoder_logits(plan, ids)[len(reference["source_ids"]) - 1:]
+                scores.append(compare(references[f"arr_{index}"], logits))
+            kl = float(np.mean([score["kl_mean"] for score in scores]))
+            top1 = float(np.mean([score["top1"] for score in scores]))
+            record_evidence("teacher_forced", {"scores": scores, "kl_mean": kl, "top1": top1})
+        assert kl <= case["teacher_forced_kl_mean"], {"teacher_forced_kl_mean": kl}
+        assert top1 >= case["teacher_forced_top1_min"], {"teacher_forced_top1": top1}
     # Also exercise application dispatch through the ordinary native CLI.
     command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
                "--prompt", prompts[0], "--max-new-tokens", str(case["max_new_tokens"])]
     result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=180)
     record_evidence("commands", {"argv": command})
-    assert json.loads(result.stdout.strip().splitlines()[-1])["token_ids"] == expected[0]["token_ids"]
+    target = expected[0] if exact else actual[0]
+    assert json.loads(result.stdout.strip().splitlines()[-1])["token_ids"] == target["token_ids"]
 
 
 
@@ -195,7 +233,8 @@ if __name__ == "__main__":
     check_cached_decoder(model_dir)
     _check_native_tokenizer(model_dir, native_build, work)
     prompts = [*case["prompts"], case["prompts"][0]]
-    expected = _reference(model_dir, prompts, case["max_new_tokens"])
+    logits_path = None if case.get("exact_tokens", True) else work / "reference_logits.npz"
+    expected = _reference(model_dir, prompts, case["max_new_tokens"], logits_path)
     (work / "reference.json").write_text(json.dumps(expected))
     (work / "environment.json").write_text(
         json.dumps({"python": sys.executable, "transformers": transformers.__version__})
