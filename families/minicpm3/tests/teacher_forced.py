@@ -3,7 +3,7 @@
 
 """Teacher-forced comparison of a bundle decoder with the float32 reference logits.
 
-A float16 decoder need not reproduce the float32 greedy tokens exactly, so its E2E case
+A float16 or FP8 decoder need not reproduce the float32 greedy tokens exactly, so its E2E case
 feeds the reference prompt and greedy tokens one at a time, as the native loop does, and
 compares the logits that predict each generated token.
 """
