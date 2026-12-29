@@ -1733,6 +1733,17 @@
         "MiniMaxM3SparseForConditionalGeneration"
       ],
       "architecture_source": "config.architectures"
+    },
+    {
+      "hf_id": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+      "revision": "9707c00c3ead134b9aa301a8ee568b03607e25a3",
+      "revision_source": "declared",
+      "metadata_file": "config.json",
+      "model_type": "dory2",
+      "architectures": [
+        "Dory2ForCausalLM"
+      ],
+      "architecture_source": "config.architectures"
     }
   ]
 }
