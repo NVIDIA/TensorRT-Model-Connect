@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import ml_dtypes  # noqa: F401 -- registers NumPy BF16 checkpoint storage
+import ml_dtypes
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
@@ -46,10 +46,30 @@ def rotary_tables(length, dim, theta):
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
 
 
-def load_weights(root, config):
+PRECISIONS = ("bf16", "fp32")
+# Weights kept as bf16 in a bf16 build; the norms stay fp32.
+_BF16_SUFFIXES = (
+    ".self_attn.q_proj.weight", ".self_attn.k_proj.weight", ".self_attn.v_proj.weight",
+    ".self_attn.o_proj.weight", ".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight",
+)
+_TRT_TYPES = {np.dtype(np.float32): trt.float32, np.dtype(np.float16): trt.float16,
+              np.dtype(ml_dtypes.bfloat16): trt.bfloat16, np.dtype(np.int32): trt.int32}
+
+
+def _is_bf16_weight(name):
+    return name in ("model.embed_tokens.weight", "lm_head.weight") or name.endswith(_BF16_SUFFIXES)
+
+
+def load_weights(root, config, precision="fp32"):
+    """Checkpoint tensors by name: bf16 projections, embedding and head in a bf16 build, else fp32."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"ernie4_5 precision must be one of {PRECISIONS}, not {precision!r}")
     query_width, kv_width = geometry(config)
     with safe_open(str(root / "model.safetensors"), framework="numpy") as source:
-        weights = {name: source.get_tensor(name).astype(np.float32) for name in source.keys()}
+        weights = {}
+        for name in source.keys():
+            sixteen = precision == "bf16" and _is_bf16_weight(name)
+            weights[name] = source.get_tensor(name).astype(ml_dtypes.bfloat16 if sixteen else np.float32)
     embedding = weights["model.embed_tokens.weight"]
     if embedding.shape != (config["vocab_size"], config["hidden_size"]):
         raise ValueError("ernie4_5 embedding shape disagrees with config")
@@ -71,11 +91,25 @@ class Graph:
     def __init__(self, network, config, weights, capacity):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.constants = []
+        self.shared = {}
 
     def constant(self, value, dtype=np.float32):
-        value = np.ascontiguousarray(value, dtype=dtype)
+        if not (isinstance(value, np.ndarray) and value.dtype in _TRT_TYPES):
+            value = np.asarray(value, dtype=dtype)
+        value = np.ascontiguousarray(value)
         self.constants.append(value)
-        return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+        weights = trt.Weights(_TRT_TYPES[value.dtype], value.ctypes.data, value.size)
+        return self.n.add_constant(value.shape, weights).get_output(0)
+
+    def weight(self, name):
+        """One constant per checkpoint array; a tied embedding and head share it."""
+        value = self.w[name]
+        if id(value) not in self.shared:
+            self.shared[id(value)] = self.constant(value)
+        return self.shared[id(value)]
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -88,8 +122,11 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        return self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"].T), trt.MatrixOperation.NONE).get_output(0)
+        """``x @ weight.T`` in the weight's type (fp32 or bf16), returned as fp32."""
+        weight = self.weight(name + ".weight")
+        product = self.n.add_matrix_multiply(self.cast(x, weight.dtype), trt.MatrixOperation.NONE,
+                                             weight, trt.MatrixOperation.TRANSPOSE).get_output(0)
+        return self.cast(product, trt.float32)
 
     def norm(self, x, name):
         square = self.binary(x, x, trt.ElementWiseOperation.PROD)
@@ -130,8 +167,8 @@ class Graph:
         groups, kv_width = heads // kv, kv * dim
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
-        embedding = self.constant(self.w["model.embed_tokens.weight"])
-        x = self.n.add_gather(embedding, ids, 0).get_output(0)
+        embedding = self.weight("model.embed_tokens.weight")
+        x = self.cast(self.n.add_gather(embedding, ids, 0).get_output(0), trt.float32)
         tables = rotary_tables(self.capacity, dim, self.c["rope_theta"])
         cos, sin = [self.reshape(self.n.add_gather(self.constant(table), position, 0).get_output(0),
                                  (1, 1, dim)) for table in tables]
@@ -181,6 +218,9 @@ class Graph:
 
 
 def compile_engine(config, weights, capacity, verbose=False):
+    """One-token decode engine. The weights' types (``load_weights``) pick fp32 or bf16 GEMMs;
+    norms, rotary positions, attention, the residual stream, the KV cache and the logits stay fp32.
+    """
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -200,8 +240,8 @@ def build(request, writer):
         raise NotImplementedError("ernie4_5 does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("ernie4_5 does not support max_prefill_tokens")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("ernie4_5 requires text_generation, precision=fp32, backend=trt")
+    if request.task != "text_generation" or request.precision not in PRECISIONS or request.backend != "trt":
+        raise ValueError("ernie4_5 requires text_generation, precision bf16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -219,7 +259,7 @@ def build(request, writer):
     capacity = request.max_sequence_length or 256
     if capacity > config["max_position_embeddings"]:
         raise ValueError("ernie4_5 sequence capacity exceeds checkpoint positions")
-    weights = load_weights(root, config)
+    weights = load_weights(root, config, request.precision)
     writer.set_header(family="ernie4_5", task=request.task, backend=request.backend)
     writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
