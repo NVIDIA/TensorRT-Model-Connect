@@ -13,7 +13,9 @@ custom voices, Unicode text normalization, quantization, and reduced precision
 are not implemented. Unsupported build options and languages are rejected.
 Supply spelled-out numbers and normalized punctuation when needed. Input
 whitespace is collapsed, its first character capitalized, and a missing final
-period appended to text ending in an alphanumeric character.
+period appended to text ending in an alphanumeric character. Unigram encoding
+honors the tokenizer's byte fallback for supported ASCII characters missing
+from ordinary vocabulary pieces; unsupported text is still rejected.
 
 ## Build and run
 
@@ -91,8 +93,14 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m tools.model_ci validate
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
   families/phonon/tests --e2e-model phonon -q
 ctest --test-dir build -R '^test_phonon_tokenizer$' --output-on-failure
+python3 families/phonon/tests/tokenizer_parity.py --binary build/test_phonon_tokenizer
 git diff --check
 ```
+
+The CPU-only tokenizer parity command uses synthetic Unigram fixtures and
+Python `tokenizers` as its independent oracle. Add
+`--tokenizer-json "$TRTMC_PHONON_MODEL_DIR/tokenizer.json"` to compare the
+checkpoint tokenizer as well.
 
 Without `TRTMC_PHONON_MODEL_DIR`, tests require the exact revision in the local
 Hugging Face cache. Without a separate reference interpreter, prepare the
