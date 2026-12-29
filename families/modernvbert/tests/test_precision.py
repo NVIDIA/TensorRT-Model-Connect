@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise the production graph's small-value pooling and promoted dot product."""
+"""Exercise the production graph's small-value pooling and BF16 dot product."""
 
 import importlib.util
 import sys
@@ -64,28 +64,32 @@ def test_positive_terms_survive_log1p_at_float32_rounding_boundary(graph_module)
     assert np.count_nonzero(weights) == 2
 
 
-def test_dot_product_remains_float32_before_rounding(graph_module):
+def test_dot_product_runs_bf16_inputs_and_returns_float32(graph_module):
     import torch
+
+    casts = []
 
     class Network:
         @staticmethod
         def add_cast(value, dtype):
-            assert dtype == np.float32
-            return _Layer(value.float())
+            casts.append(dtype)
+            return _Layer(value.to(torch.bfloat16) if dtype == "bf16" else value.float())
 
         @staticmethod
         def add_matrix_multiply(left, left_transpose, right, right_transpose):
             assert not left_transpose
+            assert left.dtype == right.dtype == torch.bfloat16
             return _Layer(left @ (right.T if right_transpose else right))
 
-    lhs = torch.tensor([[1.0, 1.0]], dtype=torch.bfloat16)
-    rhs = torch.tensor([[1.0, 1 / 512]], dtype=torch.bfloat16)
-    assert (lhs @ rhs.T).item() == 1.0
+    lhs = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
+    rhs = torch.tensor([[1.0, 1 / 512]], dtype=torch.float32)
     # Bypass TensorRT itself but execute the production cast/transpose/multiply sequence.
     graph = graph_module.Graph(Network(), {})
     result = graph.matmul(lhs, rhs, transpose=True)
+    assert casts[-1] == np.float32
     assert result.dtype == torch.float32
-    assert result.item() == 1.0 + 1 / 512
+    # The product is rounded once to BF16 before the FP32 promotion.
+    assert result.item() == 1.0
 
 
 def test_sliding_attention_includes_both_boundary_tokens(graph_module):

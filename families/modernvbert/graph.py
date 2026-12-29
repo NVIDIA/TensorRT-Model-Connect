@@ -63,11 +63,16 @@ class Graph:
         return self.network.add_reduce(value, op, 1 << axis, keep_dims).get_output(0)
 
     def matmul(self, left, right, transpose=False):
-        # Promote the inputs before the multiply so scores and dot products accumulate in FP32.
+        # BF16 GEMM inputs; the kernel accumulates in FP32, and the BF16 product is promoted
+        # to FP32 for the bias, scale, mask and softmax that follow.
         op = trt.MatrixOperation.TRANSPOSE if transpose else trt.MatrixOperation.NONE
-        return self.network.add_matrix_multiply(
-            self.cast(left), trt.MatrixOperation.NONE, self.cast(right), op
+        product = self.network.add_matrix_multiply(
+            self.cast(left, trt.bfloat16),
+            trt.MatrixOperation.NONE,
+            self.cast(right, trt.bfloat16),
+            op,
         ).get_output(0)
+        return self.cast(product)
 
     def linear(self, value, prefix, output_dtype=trt.bfloat16, *, weight=None):
         if weight is None:
