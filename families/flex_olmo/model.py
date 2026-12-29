@@ -1,13 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build one strongly typed FP32 plan per decoder block."""
+"""Build one strongly typed plan per decoder block (BF16 projections by default, or FP32)."""
 
 from pathlib import Path
 
 import numpy as np
 
 from .checkpoint import Config, Weights, read_object, read_tokenizer
+
+
+def bf16_bits(value):
+    """Round FP32 values to the nearest bfloat16 (ties to even); return the raw 16-bit patterns."""
+    bits = np.ascontiguousarray(value, dtype=np.float32).view(np.uint32)
+    return ((bits + np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
 
 
 def rotary_tables(length, dimension, theta):
@@ -22,18 +28,30 @@ def rotary_tables(length, dimension, theta):
 
 
 class Decoder:
-    def __init__(self, trt, network, config, weights, capacity):
+    """The projections run in ``precision``; the router, norms, residual, attention and cache in FP32."""
+
+    def __init__(self, trt, network, config, weights, capacity, precision="fp32"):
         self.trt = trt
         self.network = network
         self.config = config
         self.weights = weights
         self.capacity = capacity
+        self.narrow = {"fp32": None, "bf16": trt.bfloat16}[precision]
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
         array = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(array)
         return self.network.add_constant(array.shape, self.trt.Weights(array)).get_output(0)
+
+    def bf16_constant(self, value):
+        bits = bf16_bits(value)
+        self.constants.append(bits)
+        weights = self.trt.Weights(self.trt.bfloat16, bits.ctypes.data, bits.size)
+        return self.network.add_constant(bits.shape, weights).get_output(0)
+
+    def cast(self, tensor, dtype):
+        return self.network.add_cast(tensor, dtype).get_output(0)
 
     def binary(self, left, right, operation):
         return self.network.add_elementwise(left, right, operation).get_output(0)
@@ -57,8 +75,15 @@ class Decoder:
             left, operation.NONE, right, operation.TRANSPOSE if transpose_right else operation.NONE
         ).get_output(0)
 
-    def linear(self, tensor, name):
+    def dense(self, tensor, name):
         return self.matmul(tensor, self.constant(self.weights[name + ".weight"]), transpose_right=True)
+
+    def linear(self, tensor, name):
+        if self.narrow is None:
+            return self.dense(tensor, name)
+        weight = self.bf16_constant(self.weights[name + ".weight"])
+        product = self.matmul(self.cast(tensor, self.narrow), weight, transpose_right=True)
+        return self.cast(product, self.trt.float32)
 
     def norm(self, tensor, name):
         squared = self.product(tensor, tensor)
@@ -89,7 +114,7 @@ class Decoder:
     def experts(self, hidden, prefix):
         # Every expert is selected. Keep the reference accumulation order and
         # avoid materializing gathered copies of the bank for every token.
-        probabilities = self.softmax(self.linear(hidden, prefix + ".gate"), 1)
+        probabilities = self.softmax(self.dense(hidden, prefix + ".gate"), 1)
         value = self.constant(np.zeros((1, self.config.width), dtype=np.float32))
         for expert in range(self.config.experts):
             name = prefix + f".experts.{expert}."
@@ -154,7 +179,9 @@ class Decoder:
         self.output("logits", self.linear(self.norm(hidden, "model.norm"), "lm_head"))
 
 
-def _build_plan(trt, writer, name, config, weights, capacity, verbose, block_index=None, *, tables=None):
+def _build_plan(
+    trt, writer, name, config, weights, capacity, verbose, block_index=None, *, tables=None, precision="fp32"
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -162,7 +189,7 @@ def _build_plan(trt, writer, name, config, weights, capacity, verbose, block_ind
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
-    graph = Decoder(trt, network, config, weights, capacity)
+    graph = Decoder(trt, network, config, weights, capacity, precision)
     if block_index is None:
         graph.head()
     else:
@@ -177,8 +204,8 @@ def _build_plan(trt, writer, name, config, weights, capacity, verbose, block_ind
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("flex_olmo does not support dynamic_kv_cache")
-    if (request.task, request.precision, request.backend) != ("text_continuation", "fp32", "trt"):
-        raise ValueError("FlexOlmo requires text_continuation with FP32 TensorRT")
+    if (request.task, request.backend) != ("text_continuation", "trt") or request.precision not in ("fp32", "bf16"):
+        raise ValueError("FlexOlmo requires text_continuation with BF16 or FP32 TensorRT")
     for field, value, supported in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -216,9 +243,10 @@ def build(request, writer):
         del embedding
         for index in range(config.layers):
             _build_plan(
-                trt, writer, f"block_{index}.plan", config, weights, capacity, request.verbose, index, tables=tables
+                trt, writer, f"block_{index}.plan", config, weights, capacity, request.verbose, index,
+                tables=tables, precision=request.precision,
             )
-        _build_plan(trt, writer, "head.plan", config, weights, capacity, request.verbose)
+        _build_plan(trt, writer, "head.plan", config, weights, capacity, request.verbose, precision=request.precision)
         writer.add_json(
             "runtime.json",
             {
