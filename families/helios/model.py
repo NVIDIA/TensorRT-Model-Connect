@@ -19,7 +19,13 @@ from .schedule import build_schedule
 from .support import describe
 
 
-def _compile(module, args, inputs, outputs, section, output_dir, verbose, writer):
+# quantization.SUPPORTED; kept here so a build request is checked without importing torch.
+QUANTIZATIONS = ("fp8", "nvfp4")
+
+
+def _compile(
+    module, args, inputs, outputs, section, output_dir, verbose, writer, translations=None
+):
     import torch
 
     # Large weight tensors stay external to the ONNX protobuf. Store them beside
@@ -36,11 +42,12 @@ def _compile(module, args, inputs, outputs, section, output_dir, verbose, writer
                 opset_version=23,
                 dynamo=True,
                 external_data=True,
+                custom_translation_table=translations,
             )
-        _serialize(path, section, verbose, writer)
+        _serialize(path, section, verbose, writer, detailed=translations is not None)
 
 
-def _serialize(path, section, verbose, writer):
+def _serialize(path, section, verbose, writer, detailed=False):
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -55,6 +62,8 @@ def _serialize(path, section, verbose, writer):
         config = builder.create_builder_config()
         config.builder_optimization_level = 3
         config.clear_flag(trt.BuilderFlag.TF32)
+        if detailed:
+            config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
         workspace_gib = {
             "text.plan": 8,
             "video_encoder.plan": 24,
@@ -218,7 +227,7 @@ def build(request, writer):
         request.task != TASK
         or request.backend != "trt"
         or request.precision != "bf16"
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", *QUANTIZATIONS)
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
@@ -226,6 +235,7 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("Helios supports BF16 continuation on one TensorRT device, batch one")
+    quantization = None if request.quantization in (None, "none") else request.quantization
     if request.video_num_frames not in (None, FRAME_COUNT):
         raise ValueError("Helios builds exactly 33 future frames")
     profile = Profile(
@@ -299,6 +309,18 @@ def build(request, writer):
     transformer = HeliosTransformer3DModel.from_pretrained(
         root / "transformer", torch_dtype=torch.bfloat16, local_files_only=True
     )
+    translations = None
+    if quantization is not None:
+        from .quantization import apply, load_activation_scales, onnx_translations, scale_key
+
+        # The BF16 weights of the transformer blocks are quantized here; the calibrated
+        # activation scales come from the family (see quantization.py).
+        apply(
+            transformer.blocks,
+            load_activation_scales(scale_key(transformer.config)),
+            quantization,
+        )
+        translations = onnx_translations()
     batch, channels, _, height, width = profile.latent_shape
     _compile(
         DenoiserGraph(transformer),
@@ -316,6 +338,7 @@ def build(request, writer):
         output_dir,
         verbose,
         writer,
+        translations,
     )
     writer.add_bytes("spiece.model", token_bytes)
     writer.add_json(

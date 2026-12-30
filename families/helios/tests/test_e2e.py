@@ -18,10 +18,12 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from .official_reference import generate
 
 
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests" / "helios-base.json").read_text(encoding="utf-8")
-)
-CASE = MANIFEST["testcases"][0]
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+assert len(CASES) == sum(len(manifest["testcases"]) for manifest in MANIFESTS)
 
 
 def pytest_generate_tests(metafunc):
@@ -44,21 +46,25 @@ def pytest_generate_tests(metafunc):
         if part.strip()
     }
     active = models or cases
-    family_selected = bool(
-        models.intersection({MANIFEST["name"], MANIFEST["family"], CASE["name"]})
-    )
     family_root = Path(__file__).resolve().parents[1]
     family_only = bool(config.args) and all(
         Path(argument.split("::", 1)[0]).resolve().is_relative_to(family_root)
         for argument in config.args
     )
-    if (family_selected or family_only) and cases and CASE["name"] not in cases:
+    names = {MANIFESTS[0]["family"], *CASES}
+    names.update(manifest["name"] for manifest in MANIFESTS)
+    family_selected = bool(models.intersection(names))
+    if (family_selected or family_only) and cases and not cases.intersection(CASES):
         raise pytest.UsageError("no Helios testcase matches the explicit selection")
-    wanted = (not models or family_selected) and (not cases or CASE["name"] in cases)
-    if active and not wanted:
-        return metafunc.parametrize("case_name", [])
-    marks = [] if active else [pytest.mark.skip(reason="requires explicit E2E selection")]
-    metafunc.parametrize("case_name", [pytest.param(CASE["name"], marks=marks)])
+    selected = []
+    for name, (manifest, _) in CASES.items():
+        chosen = bool(models.intersection({manifest["name"], manifest["family"], name}))
+        if (not models or chosen) and (not cases or name in cases):
+            selected.append(name)
+    if active:
+        return metafunc.parametrize("case_name", selected)
+    marks = [pytest.mark.skip(reason="requires explicit E2E selection")]
+    metafunc.parametrize("case_name", [pytest.param(name, marks=marks) for name in selected])
 
 
 def save_animation(frames, path):
@@ -114,26 +120,25 @@ def test_e2e(case_name, tmp_path):
     from huggingface_hub import snapshot_download
     from PIL import Image
 
-    assert case_name == CASE["name"]
-    case = CASE
+    manifest, case = CASES[case_name]
     assert torch.cuda.is_available(), "Helios E2E requires CUDA"
     checkpoint = Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    bundle = tmp_path / MANIFEST["bundle"]
-    width, height = MANIFEST["image_width"], MANIFEST["image_height"]
+    bundle = tmp_path / manifest["bundle"]
+    width, height = manifest["image_width"], manifest["image_height"]
     source_path = tmp_path / "source.gif"
     frames = source_frames(source_path, width, height)
-    assert len(frames) == MANIFEST["video_num_frames"]
+    assert len(frames) == manifest["video_num_frames"]
     pixels = tmp_path / "source.rgb"
     history = np.asarray([np.asarray(frame) for frame in frames], dtype=np.uint8)
     history.tofile(pixels)
     record_evidence(
-        "checkpoint", {"repo_id": MANIFEST["hf_id"], "revision": MANIFEST["hf_revision"]}
+        "checkpoint", {"repo_id": manifest["hf_id"], "revision": manifest["hf_revision"]}
     )
     record_evidence(
         "inputs",
@@ -153,14 +158,15 @@ def test_e2e(case_name, tmp_path):
             BuildRequest(
                 model_dir=checkpoint,
                 output_path=bundle,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                family=manifest["family"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
+                tensor_parallel_size=manifest["tensor_parallel_size"],
                 image_width=width,
                 image_height=height,
-                video_num_frames=MANIFEST["video_num_frames"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
+                video_num_frames=manifest["video_num_frames"],
+                max_sequence_length=manifest["max_sequence_length"],
             )
         )
     native_raw = tmp_path / "future.f32"
@@ -183,7 +189,7 @@ def test_e2e(case_name, tmp_path):
         )
     actual = np.fromfile(native_raw, dtype=np.float32).reshape(33, height, width, 3)
     with evidence_stage("reference"):
-        expected = generate(checkpoint, frames, case, MANIFEST["max_sequence_length"])
+        expected = generate(checkpoint, frames, case, manifest["max_sequence_length"])
     assert actual.shape == expected.shape
     assert np.isfinite(actual).all() and np.isfinite(expected).all()
     native_path, reference_path = tmp_path / "native.gif", tmp_path / "reference.gif"
@@ -198,6 +204,8 @@ def test_e2e(case_name, tmp_path):
     psnr = video_psnr(actual, expected)
     # A B300 TensorRT 11.5 calibration gave 34.81 dB for one healthy run.
     # The four incorrect continuations scored 19.07–20.00 dB on the retained media.
+    # The FP8 case (28 dB) gave 31.7 dB on B200 and 32.2 dB on B300; scaling its
+    # activation scales by 0.3 dropped it to 19.0-19.2 dB.
     limit = case["minimum_psnr_db"]
     control_limit = math.nextafter(float(limit), -math.inf)
     controls = {
