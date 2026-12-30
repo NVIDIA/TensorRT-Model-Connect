@@ -12,12 +12,14 @@ BF16 = np.dtype(ml_dtypes.bfloat16)
 class Graph:
     """Graph primitives. With ``dtype`` BF16 the projections run as BF16 GEMMs between FP32
     activations; BF16 keeps the FP32 exponent range, so no projection input or output can
-    overflow. Attention, norms, residuals and the language-model head stay FP32."""
+    overflow. Attention, norms, residuals and the language-model head stay FP32. With
+    ``quant_ctx`` the decoder projections it lists run as FP8 GEMMs."""
 
-    def __init__(self, network, weights, dtype=trt.float32):
+    def __init__(self, network, weights, dtype=trt.float32, quant_ctx=None):
         self.n = network
         self.w = weights
         self.dtype = dtype
+        self.quant_ctx = quant_ctx
         self.storage = []
 
     def weight(self, name):
@@ -87,7 +89,9 @@ class Graph:
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
     def linear(self, x, name, bias=True):
-        if self.dtype == trt.float32:
+        if self.quant_ctx is not None and self.quant_ctx.quantized(name):
+            y = self.quant_ctx.linear(self.n, x, self.weight(name + ".weight"), name)
+        elif self.dtype == trt.float32:
             weight = self.weight(name + ".weight")
             w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
             y = self.n.add_matrix_multiply(

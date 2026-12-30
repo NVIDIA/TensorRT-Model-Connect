@@ -5,14 +5,15 @@ This family owns `ibm-granite/granite-vision-4.1-4b`, revision
 
 The profile uses one 384×384 RGB image. The default `--precision bf16` runs every projection as a BF16 GEMM
 between FP32 activations; attention, norms, residuals and the language-model head stay FP32. `--precision fp32`
-keeps every GEMM in FP32. The encoded prefix
+keeps every GEMM in FP32. `--precision bf16 --quantization fp8` runs the language decoder projections as FP8
+GEMMs (see Quantization). The encoded prefix
 (including image and chat-template tokens) and requested greedy output share a
 512-token capacity. The family applies the published one-turn chat template and its default system
 message to the supplied prompt. The published processor produces two identical
 views at this size. All four layerwise and four spatial Q-Former projectors,
 image newline packing, eight deepstack injections and scaled Granite decoder
 run through TensorRT. CPU image conversion and byte BPE are family owned.
-The existing template and thinking flags always leave the published one-turn format in place. Custom system messages, tag expansion, larger or nonsquare images, sampling, sharding and quantization
+The existing template and thinking flags always leave the published one-turn format in place. Custom system messages, tag expansion, larger or nonsquare images, sampling, sharding and other quantization formats
 are outside this profile. Native execution requires no Python or PyTorch.
 
 Install the family requirements and test requirements and cache the pinned
@@ -32,7 +33,7 @@ The selected checkpoint test checks every loaded parameter, native preprocessing
 and tokenization against Transformers, all eight routes with small deterministic
 models, generated tokens and text on real and synthetic images, repeated
 requests, rejected requests and CLI behavior. The FP32 case must reproduce the
-Transformers FP32 tokens exactly; the BF16 case must give the same answer through
+Transformers FP32 tokens exactly; the BF16 and FP8 cases must give the same answer through
 every native entry point and stay within a teacher-forced KL and top-1 bound
 against Transformers FP32 (`tests/thresholds`). The JPEG fixture is a family-local copy of the repository image
 used by the existing CLIP tests.
@@ -54,3 +55,28 @@ answer (32 tokens), against Transformers FP32:
 
 BF16 is 7.4x faster on B200 and 7.3x on B300; it keeps the FP32 exponent range, so no projection input or output
 can overflow, and no logit was non-finite.
+
+## Quantization
+
+No FP8 checkpoint is published, so `--quantization fp8` quantizes the BF16 checkpoint while the engine is built
+(`quantization.py`). Recipe: W8A8 FP8 with per-tensor scales on the q, k, v, o, gate, up and down projections of
+the 40 decoder layers. The SigLIP tower, the Q-Former projectors, the embeddings, the norms and the language-model
+head stay unquantized. Static activation scales come from ModelOpt `FP8_DEFAULT_CFG` (max) on 128 photos with
+32 generated tokens each (`calibrate_scales.py`, developer only) and are stored in `fp8_activation_scales.json`.
+The inputs of `layers.6.mlp.down_proj` and `layers.39.mlp.down_proj` are more than 20 times the median of their
+kind, so those two stay BF16 (278 of 280 projections quantized). The file stores the first final-norm values of
+this checkpoint, and other checkpoints are refused.
+
+Same measurement as Precision:
+
+| Build | GPU | Text ms per token | 32-token request ms | Text plan GiB | KL | Top-1 |
+|---|---|---|---|---|---|---|
+| BF16 (default) | B200 | 9.98 | 326 | 6.8 | 1.1e-4 | 99.5% |
+| FP8 | B200 | 8.31 | 272 | 3.9 | 0.0094 | 96.1% |
+| BF16 (default) | B300 | 9.20 | 301 | 6.8 | 1.1e-4 | 99.7% |
+| FP8 | B300 | 8.10 | 265 | 3.9 | 0.0094 | 96.1% |
+
+FP8 makes the 32-token request 1.20x faster on B200 and 1.13x on B300; no logit was non-finite.
+
+NVFP4 is not offered. NVFP4 gate, up and down projections (q, k, v and o in FP8) give KL 0.069 (top-1 89.5%), 7.3
+times the FP8 loss, and only 1.07x (B200) and 1.05x (B300) the FP8 speed; NVFP4 on every projection gives KL 0.096.
