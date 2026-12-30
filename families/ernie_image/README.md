@@ -30,3 +30,13 @@ Set `TRTMC_NATIVE_BUILD_DIR` to the configured CMake build tree when the runtime
 libraries are installed in a separate directory.
 FP16, quantization, sharding, dynamic KV caching, and other component profiles
 are rejected.
+
+## FP8 quantization (not shipped)
+
+`--quantization` accepts only `none`, and FP8 was not measured. The supported
+checkpoint is a tiny test pipeline (about 22,000 parameters, with a zero
+denoiser output head): every GEMM is a few rows and columns wide, so the
+engine time is launch overhead, and FP8 speed or quality numbers on this
+checkpoint would say nothing about a full-size ERNIE Image model. No FP8 or
+NVFP4 checkpoint of this pipeline is published. FP8 should be studied together
+with support for a full-size checkpoint.
