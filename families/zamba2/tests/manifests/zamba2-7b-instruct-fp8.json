@@ -1,0 +1,24 @@
+{
+  "name": "zamba2-7b-instruct-fp8",
+  "hf_id": "Zyphra/Zamba2-7B-Instruct",
+  "hf_revision": "3146688c5286a3d1ac54ac287bc276b6803e193e",
+  "trust_remote_code": false,
+  "family": "zamba2",
+  "task": "text_continuation",
+  "bundle": "zamba2-7b-instruct-fp8.bundle",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "zamba2-7b-instruct-fp8",
+      "premerge": true,
+      "input_fixture": "zamba2-7b-instruct.json",
+      "max_new_tokens": 16,
+      "expected_answer": "the capital city of france is paris",
+      "teacher_forced_tokens": 96,
+      "teacher_forced_prompt": "The history of astronomy is one of the oldest of the natural sciences. Early civilizations"
+    }
+  ]
+}
