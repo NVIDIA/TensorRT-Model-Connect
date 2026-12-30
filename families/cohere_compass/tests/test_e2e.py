@@ -16,8 +16,14 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((ROOT / "manifests/north-micro-vision-instruct.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    path.stem: json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))
+}
+# Every manifest builds the same pinned checkpoint, with its own quantization.
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS.values()}) == 1
+MANIFEST = MANIFESTS["north-micro-vision-instruct"]
+OWNER = {case["name"]: m for m in MANIFESTS.values() for case in m["testcases"]}
+CASES = {case["name"]: case for m in MANIFESTS.values() for case in m["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -44,13 +50,13 @@ def pytest_generate_tests(metafunc):
 
 
 def _selected_cases(models, testcases):
-    common = {MANIFEST["family"], MANIFEST["name"], MANIFEST["hf_id"]}
+    common = {MANIFEST["family"], MANIFEST["hf_id"]}
     names = set(CASES)
-    own = common | names
+    own = common | names | {m["name"] for m in MANIFESTS.values()}
     selected = [
         name
         for name in CASES
-        if (not models or models.intersection(common | {name}))
+        if (not models or models.intersection(common | {OWNER[name]["name"], name}))
         and (not testcases or name in testcases)
     ]
     if not selected and (models & own or testcases & names):
@@ -90,9 +96,13 @@ def _reference(case, image):
     reference = json.loads((ROOT / "data/reference.json").read_text())
     assert reference["revision"] == MANIFEST["hf_revision"]
     assert case["reference_backend"] == "golden_snapshot"
-    assert reference["precision"] == case["reference_precision"] == MANIFEST["precision"]
+    assert reference["precision"] == case["reference_precision"] == OWNER[case["name"]]["precision"]
     assert reference["transformers"] == "5.16.0"
-    matches = [row for row in reference["cases"] if row["image"] == image.name]
+    matches = [
+        row
+        for row in reference["cases"]
+        if row["image"] == image.name and row["prompt"] == case["prompt"]
+    ]
     assert len(matches) == 1
     expected = matches[0]
     assert expected["image_crc32"] == zlib.crc32(image.read_bytes()), (
@@ -100,7 +110,9 @@ def _reference(case, image):
     )
     assert expected["prompt"] == case["prompt"]
     assert expected["max_new_tokens"] == case["max_new_tokens"]
-    assert len(expected["ids"]) > 1 and expected["ids"][-1] == 255001 and expected["text"]
+    assert len(expected["ids"]) > 1 and expected["text"]
+    # A reference ends at EOS or, for a long answer, at the case's token budget.
+    assert expected["ids"][-1] == 255001 or len(expected["ids"]) == case["max_new_tokens"]
     return expected
 
 
@@ -174,28 +186,37 @@ def test_testcase_only_selection_rejects_unknown_cases(monkeypatch):
 
 
 @pytest.fixture(scope="module")
-def original_bundle(tmp_path_factory):
-    from huggingface_hub import snapshot_download
+def bundles(tmp_path_factory):
+    """Build each manifest's bundle once, when its first case runs."""
+    built = {}
 
-    root = tmp_path_factory.mktemp("cohere-compass-bundle")
-    checkpoint = Path(
-        snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
-    bundle = root / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=checkpoint,
-            output_path=bundle,
-            family=MANIFEST["family"],
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
-        )
-    )
-    return bundle
+    def bundle_for(manifest):
+        from huggingface_hub import snapshot_download
+
+        if manifest["name"] not in built:
+            root = tmp_path_factory.mktemp("cohere-compass-bundle")
+            checkpoint = Path(
+                snapshot_download(
+                    manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
+                )
+            )
+            bundle = root / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=checkpoint,
+                    output_path=bundle,
+                    family=manifest["family"],
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                    max_sequence_length=manifest["max_sequence_length"],
+                    quantization=manifest.get("quantization"),
+                )
+            )
+            built[manifest["name"]] = bundle
+        return built[manifest["name"]]
+
+    return bundle_for
 
 
 def _required_path(name, *, directory=False):
@@ -239,7 +260,7 @@ def test_checkpoint_generation_e2e(case_name, request, tmp_path):
         },
     )
     with evidence_stage("build"):
-        bundle = request.getfixturevalue("original_bundle")
+        bundle = request.getfixturevalue("bundles")(OWNER[case_name])
     with evidence_stage("native"):
         output = _run_json(
             [

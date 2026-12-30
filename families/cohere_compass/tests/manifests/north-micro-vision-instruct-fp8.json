@@ -1,0 +1,50 @@
+{
+  "name": "north-micro-vision-instruct-fp8",
+  "family": "cohere_compass",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "hf_id": "CohereLabs/North-Micro-Vision-Instruct",
+  "hf_revision": "fa548d9aa62c1220bfd21fc6cfc465f1bd2a1a40",
+  "bundle": "north-micro-vision-instruct-fp8.bundle",
+  "testcases": [
+    {
+      "name": "north-micro-vision-instruct-fp8-ocr",
+      "premerge": true,
+      "reference_backend": "golden_snapshot",
+      "reference_precision": "bf16",
+      "test_image": "data/blue-moon.png",
+      "prompt": "Read the words in this image. Output only the words.",
+      "max_new_tokens": 12
+    },
+    {
+      "name": "north-micro-vision-instruct-fp8-color",
+      "premerge": true,
+      "reference_backend": "golden_snapshot",
+      "reference_precision": "bf16",
+      "test_image": "data/red-circle.png",
+      "prompt": "What color is the circle? Answer in one word.",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "north-micro-vision-instruct-fp8-describe-moon",
+      "premerge": true,
+      "reference_backend": "golden_snapshot",
+      "reference_precision": "bf16",
+      "test_image": "data/blue-moon.png",
+      "prompt": "Describe this image in detail.",
+      "max_new_tokens": 16
+    },
+    {
+      "name": "north-micro-vision-instruct-fp8-describe-circle",
+      "premerge": true,
+      "reference_backend": "golden_snapshot",
+      "reference_precision": "bf16",
+      "test_image": "data/red-circle.png",
+      "prompt": "Describe this image in detail.",
+      "max_new_tokens": 16
+    }
+  ]
+}
