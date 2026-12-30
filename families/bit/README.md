@@ -28,3 +28,17 @@ HF_HUB_OFFLINE=1 PYTHONPATH=core/builder:. \
 The test image is listed in [ASSET_LICENSES.md](../../ASSET_LICENSES.md).
 
 See [NOTICE](NOTICE) for the origin and license of the resize implementation.
+
+## FP8 quantization (not shipped)
+
+`--quantization` accepts only `none`, and FP8 was not measured, because the
+FP8 recipe used by other families (FP8 Quantize and Dequantize in front of the
+linear-layer GEMMs) does not reach the compute of this model. BiT-50 has about
+25.5M parameters; almost all of its compute is convolution with per-output
+weight standardization and group normalization, and the only matrix multiply
+is the 1,000-class head (2.0M parameters, one row per image). No FP8 or NVFP4
+checkpoint of BiT-50 is published.
+
+The family builds FP32 only. A 16-bit build is the first step to a faster
+engine; FP8 convolution would then need its own speed and accuracy study
+against the FP32 top-1 and logit checks of the E2E case.
