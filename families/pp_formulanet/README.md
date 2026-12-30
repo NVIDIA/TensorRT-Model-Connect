@@ -38,6 +38,29 @@ Measured with TensorRT 11.5 on one 768x768 image (median of 300 runs, CUDA graph
 Quality set: 48 formulas rendered with matplotlib mathtext and the two random-pixel
 E2E images; no non-finite feature in either precision.
 
+
+## FP8 study (not shipped)
+
+No FP8 or NVFP4 checkpoint of PP-FormulaNet is published, so FP8 was studied by
+quantizing the original checkpoint while building the fp16 engine (code kept outside
+the repository). Recipe (public ViT recipe of ModelOpt): per-tensor weight scale
+`amax / 448` at build time and a static per-tensor input scale (max of
+`abs(input)` / 448 over 160 rendered formulas) for the query/key/value, attention output
+and both MLP projections of the 12 encoder blocks; fp16 Dequantize. The plan inspector
+shows 48 FP8 GEMMs. TensorRT 11.5, one 768x768 image, CUDA graph, compared with the
+fp16 default on the quality set above:
+
+| Build | B200 | B300 | Plan | Feature error (relative L2, mean / largest) | Greedy decode equal to FP32 (token edit rate) |
+|---|---|---|---|---|---|
+| fp16 (default) | 2.65 ms | 2.76 ms | 195 MiB | 0.003 / 0.010 | 47 / 48 (0.03%) |
+| FP8, all four projections | 2.57 ms (1.03x) | 2.46 ms (1.12x) | 116 MiB | 0.054 / 0.120 | 25 / 48 (3.4%) |
+| FP8, MLP projections only | 2.60 ms (1.02x) | 2.49 ms (1.11x) | 143 MiB | 0.042 / 0.103 | 24 to 27 / 48 (3.4% to 3.6%) |
+
+No non-finite feature. Not shipped: FP8 changes the decoded LaTeX of about half the
+formulas (one token in 30 differs) for a 3% to 12% faster encoder; the error is the
+same with the attention projections left in fp16, so it is not one sensitive projection.
+NVFP4 was not tried (it is lossier than FP8).
+
 The direct test compares two supported images with the independent
 Transformers 5.16.1 `PPFormulaNetForConditionalGeneration.model.encoder`
 projector output and complete published image processor: FP32 at
