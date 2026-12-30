@@ -17,3 +17,16 @@ SDK against Transformers 5.20.2. Gates require the same detection count and
 class IDs, IoU at least 0.99, box error at most one pixel and score error at most
 0.005. Native tests pin normalization, flattened focal ranking, repeated-query
 labels and threshold equality.
+
+## FP8 quantization (not shipped)
+
+`--quantization` accepts only `none`, and FP8 was not measured. The detector
+has 51M parameters: a DINOv3 ViT-S/16 backbone (12 layers, width 384, 1,600
+patch tokens at 640x640), one encoder layer and six deformable decoder layers
+over 300 queries. Its GEMMs are narrow (width 384 to 1,536, at most 1,600
+rows), and deformable attention runs as grid sampling, not as GEMMs, so FP8
+GEMMs would cover a small part of an already short engine time. The E2E gates
+(IoU at least 0.99, box error at most one pixel, score error at most 0.005)
+also leave little room for 8-bit rounding. No FP8 or NVFP4 checkpoint of this
+model is published. The family builds FP32 only; a 16-bit build would be the
+first step to a faster engine.
