@@ -5,7 +5,7 @@
   "bundle": "bitnet-2b-4t.bundle",
   "family": "bitnet",
   "task": "text_generation",
-  "precision": "fp32",
+  "precision": "bf16",
   "tensor_parallel_size": 1,
   "reference_environment": "isolated",
   "max_sequence_length": 128,

@@ -3,8 +3,11 @@
 
 """BitNet's packed ternary matrices, per-token activation quantization, and SubLN.
 
-Arithmetic and cache storage use FP32 while preserving the checkpoint's native
-W1.58A8 quantization semantics. TensorRT owns all graph lowering.
+The default BF16 build stores the ternary weights and the tied embedding in
+BF16 and multiplies them with the integer activation codes, which BF16 holds
+exactly; norms, attention, cache storage and the per-token rescale stay FP32.
+The FP32 build keeps all arithmetic in FP32. Both preserve the checkpoint's
+native W1.58A8 quantization semantics. TensorRT owns all graph lowering.
 """
 
 from __future__ import annotations
@@ -12,7 +15,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import ml_dtypes  # noqa: F401 -- registers NumPy BF16 checkpoint storage
+import ml_dtypes
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
@@ -96,16 +99,34 @@ def load_weights(root, config):
     return weights
 
 
+PRECISIONS = ("bf16", "fp32")
+
+
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    def __init__(self, network, config, weights, capacity, precision="fp32"):
+        if precision not in PRECISIONS:
+            raise ValueError(f"bitnet precision must be one of {PRECISIONS}")
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.constants = []
         self.dim, _ = geometry(config)
+        self.precision = precision
+        self.embedding = None
+        # q/k/v and gate/up read one normalized input: quantize it once.
+        self.codes = {}
 
     def constant(self, value, dtype=np.float32):
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def typed_constant(self, value, dtype):
+        value = np.ascontiguousarray(value, dtype={trt.bfloat16: ml_dtypes.bfloat16}[dtype])
+        self.constants.append(value)
+        weights = trt.Weights(dtype, value.ctypes.data, value.size)
+        return self.n.add_constant(value.shape, weights).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -117,7 +138,13 @@ class Graph:
             layer.second_transpose = transpose
         return layer.get_output(0)
 
-    def activation_quant(self, x):
+    def activation_codes(self, x):
+        """Per-token integer codes in [-128, 127] and the scale that maps them back."""
+        if x.name not in self.codes:
+            self.codes[x.name] = self.integer_codes(x)
+        return self.codes[x.name]
+
+    def integer_codes(self, x):
         absolute = self.n.add_unary(x, trt.UnaryOperation.ABS).get_output(0)
         maximum = self.n.add_reduce(absolute, trt.ReduceOperation.MAX, 1 << 1, True).get_output(0)
         maximum = self.binary(maximum, self.constant([[1e-5]]), trt.ElementWiseOperation.MAX)
@@ -126,9 +153,15 @@ class Graph:
         rounded = self.n.add_unary(scaled, trt.UnaryOperation.ROUND).get_output(0)
         rounded = self.binary(rounded, self.constant([[-128.0]]), trt.ElementWiseOperation.MAX)
         rounded = self.binary(rounded, self.constant([[127.0]]), trt.ElementWiseOperation.MIN)
+        return rounded, scale
+
+    def activation_quant(self, x):
+        rounded, scale = self.activation_codes(x)
         return self.binary(rounded, scale, trt.ElementWiseOperation.DIV)
 
     def linear(self, x, name):
+        if self.precision == "bf16":
+            return self.bf16_linear(x, name)
         if name + ".weight_scale" in self.w:
             x = self.activation_quant(x)
         x = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
@@ -136,6 +169,21 @@ class Graph:
         if name + ".weight_scale" in self.w:
             x = self.binary(x, self.constant(self.w[name + ".weight_scale"].reshape(1, 1)), trt.ElementWiseOperation.PROD)
         return x
+
+    def bf16_linear(self, x, name):
+        """BF16 GEMM on exact integer codes and ternary weights; only its output is rounded."""
+        if name == "lm_head":
+            # The tied BF16 table serves both the embedding gather and the head.
+            logits = self.n.add_matrix_multiply(self.cast(x, trt.bfloat16), trt.MatrixOperation.NONE,
+                self.embedding, trt.MatrixOperation.TRANSPOSE).get_output(0)
+            return self.cast(logits, trt.float32)
+        codes, scale = self.activation_codes(x)
+        weight_scale = self.w[name + ".weight_scale"].reshape(1, 1)
+        codes, weight = self.cast(codes, trt.bfloat16), self.typed_constant(self.w[name + ".weight"], trt.bfloat16)
+        out = self.n.add_matrix_multiply(codes, trt.MatrixOperation.NONE, weight,
+                                         trt.MatrixOperation.TRANSPOSE).get_output(0)
+        out = self.binary(self.cast(out, trt.float32), self.constant(weight_scale), trt.ElementWiseOperation.PROD)
+        return self.binary(out, scale, trt.ElementWiseOperation.DIV)
 
     def norm(self, x, name):
         square = self.binary(x, x, trt.ElementWiseOperation.PROD)
@@ -162,8 +210,12 @@ class Graph:
         groups, kv_width = heads // kv, kv * dim
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
-        embedding = self.constant(self.w["model.embed_tokens.weight"])
-        x = self.n.add_gather(embedding, ids, 0).get_output(0)
+        if self.precision == "bf16":
+            # The checkpoint stores the tied table in BF16, so this is exact.
+            embedding = self.embedding = self.typed_constant(self.w["model.embed_tokens.weight"], trt.bfloat16)
+        else:
+            embedding = self.constant(self.w["model.embed_tokens.weight"])
+        x = self.cast(self.n.add_gather(embedding, ids, 0).get_output(0), trt.float32)
         tables = rotary_tables(self.capacity, dim, (self.c.get("rope_parameters") or {}).get("rope_theta", self.c.get("rope_theta", 10000.0)))
         cos, sin = [self.reshape(self.n.add_gather(self.constant(table), position, 0).get_output(0),
                                  (1, 1, dim)) for table in tables]
@@ -212,14 +264,14 @@ class Graph:
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    graph = Graph(network, config, weights, capacity, precision)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -232,8 +284,8 @@ def build(request, writer):
         raise NotImplementedError("bitnet does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("bitnet does not support max_prefill_tokens")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("bitnet requires text_generation, precision=fp32, backend=trt")
+    if request.task != "text_generation" or request.precision not in PRECISIONS or request.backend != "trt":
+        raise ValueError("bitnet requires text_generation, precision=bf16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
@@ -261,7 +313,7 @@ def build(request, writer):
         raise ValueError("bitnet requires a valid BOS label")
     weights = load_weights(root, config)
     writer.set_header(family="bitnet", task=request.task, backend=request.backend)
-    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose))
+    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose, request.precision))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "num_layers": config["num_hidden_layers"], "key_width": kv_width, "value_width": kv_width, "max_sequence_length": capacity,
