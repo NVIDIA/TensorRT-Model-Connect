@@ -7,7 +7,7 @@ from .core_builder import build_sam3_core_engine
 from .weights import _load_sam3_vision_weights, _load_sam3_core_weights
 
 
-def compile_vision(root, c, verbose=False):
+def compile_vision(root, c, verbose=False, precision="fp32"):
     v = c["vision_config"]
     b = v["backbone_config"]
     weights = _load_sam3_vision_weights(str(root), {"vision_num_layers": b["num_hidden_layers"]})
@@ -28,11 +28,12 @@ def compile_vision(root, c, verbose=False):
         ],
         eps=b["layer_norm_eps"],
         hidden_act=b["hidden_act"],
+        precision=precision,
         verbose=verbose,
     )
 
 
-def compile_core(root, c, verbose=False, text_length=32):
+def compile_core(root, c, verbose=False, text_length=32, precision="fp32"):
     v = c["vision_config"]
     encoder = c["detr_encoder_config"]
     decoder = c["detr_decoder_config"]
@@ -61,5 +62,6 @@ def compile_core(root, c, verbose=False, text_length=32):
         mask_num_upsampling_stages=mask["num_upsampling_stages"],
         encoder_hidden_act=encoder["hidden_act"],
         decoder_hidden_act=decoder["hidden_act"],
+        precision=precision,
         verbose=verbose,
     )

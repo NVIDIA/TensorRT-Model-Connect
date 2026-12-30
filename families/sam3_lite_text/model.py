@@ -16,10 +16,12 @@ def build(request, writer):
         raise NotImplementedError("sam3_lite_text does not support max_prefill_tokens")
     if (
         request.task != "text_prompted_segmentation"
-        or request.precision != "fp32"
+        or request.precision not in ("fp16", "fp32")
         or request.backend != "trt"
     ):
-        raise ValueError("sam3_lite_text requires text_prompted_segmentation, FP32 and backend=trt")
+        raise ValueError(
+            "sam3_lite_text requires text_prompted_segmentation, FP16 or FP32 and backend=trt"
+        )
     for name, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -62,9 +64,13 @@ def build(request, writer):
         raise ValueError("sam3_lite_text unsupported image normalization")
     weights = load_file(str(root / "model.safetensors"))
     writer.set_header(family="sam3_lite_text", task=request.task, backend=request.backend)
-    writer.add_bytes("vision.plan", compile_vision(root, c, request.verbose))
+    writer.add_bytes(
+        "vision.plan", compile_vision(root, c, request.verbose, precision=request.precision)
+    )
     writer.add_bytes("text.plan", compile_text(weights, c, request.verbose))
-    writer.add_bytes("core.plan", compile_core(root, c, request.verbose))
+    writer.add_bytes(
+        "core.plan", compile_core(root, c, request.verbose, precision=request.precision)
+    )
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json(
         "runtime.json",

@@ -59,10 +59,18 @@ def _sam3_mlp(
     hidden_size: int,
     intermediate_size: int,
     hidden_act: str,
+    *,
+    fp16_island: bool = False,
 ):
+    residual_dtype = inp.dtype
+    if fp16_island:
+        inp = network.add_cast(inp, _trt().float16).get_output(0)
     out = _linear(network, inp, weights, f"{prefix}.fc1", hidden_size, intermediate_size)
     out = _graph_ops().add_activation(network, out, hidden_act)
-    return _linear(network, out, weights, f"{prefix}.fc2", intermediate_size, hidden_size)
+    out = _linear(network, out, weights, f"{prefix}.fc2", intermediate_size, hidden_size)
+    if fp16_island:
+        out = network.add_cast(out, residual_dtype).get_output(0)
+    return out
 
 
 def _decoder_mlp(network, inp, weights: WeightDict, prefix: str, layer_dims: tuple[int, ...]):
@@ -88,12 +96,18 @@ def _attention(
     q_seq: int,
     kv_seq: int,
     mask=None,
+    fp16_island: bool = False,
 ):
     graph_ops = _graph_ops()
     head_dim = hidden_size // num_heads
     q = _linear(network, query, weights, f"{prefix}.q_proj", hidden_size, hidden_size)
     k = _linear(network, key, weights, f"{prefix}.k_proj", hidden_size, hidden_size)
     v = _linear(network, value, weights, f"{prefix}.v_proj", hidden_size, hidden_size)
+    if fp16_island:
+        # FP16 attention core; the projections and the residual stream stay FP32.
+        q, k, v = (network.add_cast(t, _trt().float16).get_output(0) for t in (q, k, v))
+        if mask is not None:
+            mask = network.add_cast(mask, _trt().float16).get_output(0)
     ctx = graph_ops.add_attention_from_rows(
         network,
         q,
@@ -105,6 +119,7 @@ def _attention(
         kv_seq=kv_seq,
         mask=mask,
     )
+    ctx = network.add_cast(ctx, query.dtype).get_output(0)
     return _linear(network, ctx, weights, f"{prefix}.o_proj", hidden_size, hidden_size)
 
 
@@ -375,9 +390,19 @@ def build_sam3_core_engine(
     mask_num_upsampling_stages: int,
     encoder_hidden_act: str = "relu",
     decoder_hidden_act: str = "relu",
+    precision: str = "fp32",
     verbose: bool = False,
 ) -> bytes:
-    """Build the SAM3 text-prompt core engine with TensorRT APIs."""
+    """Build the SAM3 text-prompt core engine with TensorRT APIs.
+
+    The plan inputs, outputs and residual streams are FP32 for both
+    precisions.  ``fp32`` disables TF32.  ``fp16`` runs every attention core
+    and the DETR encoder MLP in FP16 islands and lets the remaining FP32 GEMMs
+    use TF32.
+    """
+    if precision not in ("fp16", "fp32"):
+        raise ValueError(f"The SAM3 core plan supports fp16 or fp32, got {precision!r}")
+    fp16_island = precision == "fp16"
     if hidden_size != fpn_hidden_size:
         raise ValueError(
             f"SAM3 core builder expects DETR and FPN hidden sizes to match; got hidden={hidden_size}, fpn={fpn_hidden_size}"
@@ -390,7 +415,8 @@ def build_sam3_core_engine(
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
-    config.clear_flag(trt.BuilderFlag.TF32)
+    if not fp16_island:
+        config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 6 << 30)
     text_features_in = network.add_input(
         "sam3_text_features", trt.float32, (1, text_seq_len, hidden_size)
@@ -436,6 +462,7 @@ def build_sam3_core_engine(
             num_heads=detr_encoder_heads,
             q_seq=seq_len,
             kv_seq=seq_len,
+            fp16_island=fp16_island,
         )
         encoder_hidden = network.add_elementwise(
             residual, attn, trt.ElementWiseOperation.SUM
@@ -456,6 +483,7 @@ def build_sam3_core_engine(
             q_seq=seq_len,
             kv_seq=text_seq_len,
             mask=text_mask,
+            fp16_island=fp16_island,
         )
         encoder_hidden = network.add_elementwise(
             residual, cross, trt.ElementWiseOperation.SUM
@@ -472,6 +500,7 @@ def build_sam3_core_engine(
             hidden_size,
             detr_encoder_intermediate_size,
             encoder_hidden_act,
+            fp16_island=fp16_island,
         )
         encoder_hidden = network.add_elementwise(
             residual, mlp, trt.ElementWiseOperation.SUM
@@ -526,6 +555,7 @@ def build_sam3_core_engine(
             num_heads=detr_decoder_heads,
             q_seq=num_queries + 1,
             kv_seq=num_queries + 1,
+            fp16_island=fp16_island,
         )
         decoder_hidden = network.add_elementwise(
             residual, attn, trt.ElementWiseOperation.SUM
@@ -553,6 +583,7 @@ def build_sam3_core_engine(
             q_seq=num_queries + 1,
             kv_seq=text_seq_len,
             mask=text_mask,
+            fp16_island=fp16_island,
         )
         decoder_hidden = network.add_elementwise(
             residual, attn, trt.ElementWiseOperation.SUM
@@ -594,6 +625,7 @@ def build_sam3_core_engine(
             q_seq=num_queries + 1,
             kv_seq=seq_len,
             mask=rpb,
+            fp16_island=fp16_island,
         )
         decoder_hidden = network.add_elementwise(
             residual, attn, trt.ElementWiseOperation.SUM
@@ -745,6 +777,7 @@ def build_sam3_core_engine(
         q_seq=seq_len,
         kv_seq=text_seq_len,
         mask=text_mask,
+        fp16_island=fp16_island,
     )
     encoder_for_masks = network.add_elementwise(
         encoder_hidden, prompt_attn, trt.ElementWiseOperation.SUM

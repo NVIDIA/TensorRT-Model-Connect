@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("Sam3LiteTextModel",),
     tasks=("text_prompted_segmentation",),
     default_task="text_prompted_segmentation",
-    default_precision="fp32",
+    default_precision="fp16",
 )

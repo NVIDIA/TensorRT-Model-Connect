@@ -8,7 +8,7 @@ from families.sam3_lite_text.text_graph import Graph
 
 def test_unsupported_profiles(tmp_path):
     for extra, message in (
-        ({"precision": "fp16"}, "FP32"),
+        ({"precision": "bf16"}, "FP16 or FP32"),
         ({"image_width": 224}, "1008x1008"),
         ({"max_sequence_length": 64}, "32-token"),
     ):
