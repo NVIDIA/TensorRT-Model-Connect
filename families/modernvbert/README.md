@@ -31,3 +31,28 @@ checkpoint, covering image, joint, text document and query requests.
 Image inputs are limited to 32 Mi pixels before tiling. Text requests, including
 image captions, are limited to 1 MiB of UTF-8 before tokenization. Both limits
 apply to native Task calls.
+
+## FP8 quantization study (not shipped)
+
+Measured with TensorRT 11.5 against the BF16 default build, on one 17-tile page
+(17 vision calls and a 1152-token document) and on 100 held-out DocVQA pages
+(`vidore/docvqa_test_subsampled`) scored with their questions against the FP32
+PyTorch reference. The FP8 build quantized every SigLIP q/k/v/out, fc1 and fc2
+and every ModernBERT Wqkv, Wo, Wi and MLP Wo projection (156 of 160; 4 outlier
+inputs stayed BF16) with per-tensor weight scales from the BF16 weights and
+static activation scales calibrated (max) on 100 other DocVQA pages and their
+questions. The patch convolution, connector, attention products and sparse
+head stayed as in the default build.
+
+| Build | Page B200 | Page B300 | Plans | Document cosine mean / min | nDCG@5 | Top-1 agreement |
+|---|---|---|---|---|---|---|
+| BF16 (default) | 17.7 ms | 16.1 ms | 552 MiB | 0.9992 / 0.993 | 0.582 | 0.96 |
+| FP8 | 16.9 ms (1.05x) | 15.1 ms (1.07x) | 374 MiB | 0.973 / 0.909 | 0.591 | 0.81 |
+
+The reference scores nDCG@5 0.586. Subsets on B200 (page time, mean cosine):
+ModernBERT only 1.00x, 0.987; SigLIP only 1.04x, 0.984; without the MLP down
+projections 1.02x, 0.978; inputs above 4x the median of their kind kept BF16
+1.04x, 0.975. FP8 is not shipped: it is at most 7% faster, while the sparse
+document vectors move by 18 to 23% relative L2 (BF16: 4%) and the top-ranked
+page of the reference changes for 5 to 19% of the questions; nDCG@5 on 100
+questions stays within its noise.
