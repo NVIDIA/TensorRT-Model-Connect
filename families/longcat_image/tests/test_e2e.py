@@ -154,7 +154,6 @@ def test_e2e(case_name, request, tmp_path):
     assert _pixels(source).shape == (h, w, 3)
     bundle = tmp_path / manifest["bundle"]
     quantization = manifest.get("quantization")
-    _build(model, bundle, manifest, quantization)
     generator = torch.Generator("cpu").manual_seed(case["seed"])
     # Identical packed replay values reach the TensorRT Task and Diffusers.
     noise = torch.randn((1, (h // 16) * (w // 16), 64), generator=generator, dtype=torch.bfloat16).float().numpy()
@@ -167,17 +166,18 @@ def test_e2e(case_name, request, tmp_path):
         "guidance_scale": case["guidance_scale"], "steps": case["num_inference_steps"],
     })
 
-    native = tmp_path / "native.png"
-    _generate(binary, runtime, bundle, source, case, replay, native)
     unquantized = None
     if quantization is not None:
         # The quantization error alone: the same replay through the unquantized build on this GPU.
-        bundle.unlink()
+        # Built and removed first: one bundle at a time on disk, and the case's bundle stays.
         baseline = tmp_path / "unquantized.bundle"
         _build(model, baseline, manifest, None)
         unquantized = tmp_path / "unquantized.png"
         _generate(binary, runtime, baseline, source, case, replay, unquantized)
         baseline.unlink()
+    _build(model, bundle, manifest, quantization)
+    native = tmp_path / "native.png"
+    _generate(binary, runtime, bundle, source, case, replay, native)
     reference = tmp_path / "reference.png"
     _reference(model, source, case, reference, noise)
     native_rgb, reference_rgb = _pixels(native), _pixels(reference)
