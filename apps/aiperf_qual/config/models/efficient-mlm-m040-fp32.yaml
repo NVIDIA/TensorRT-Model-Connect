@@ -1,0 +1,15 @@
+reference:
+  adapter: families/roberta_prelayernorm/reference/adapter.py
+  requirements: families/roberta_prelayernorm/requirements.txt
+  precision: fp32
+benchmarks:
+  token_score_parity:
+    suite: efficient-mlm-m040-masked-token-parity
+    truncate_tokens: null
+    suite_definition:
+      suite: efficient-mlm-m040-masked-token-parity
+      version: 1
+      source: {kind: catalog_testcase, profile: efficient-mlm-m040-fp32, all_testcases: true}
+      selection: {method: first, count: 2}
+performance:
+  suite: {from_benchmark: efficient-mlm-m040-masked-token-parity}
