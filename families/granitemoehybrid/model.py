@@ -44,7 +44,6 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("granitemoehybrid does not support dynamic_kv_cache")
     if (
         request.fp32_layers
-        or request.quantization not in (None, "none")
         or request.mtp_seq_len is not None
         or request.image_height is not None
         or request.image_width is not None
@@ -56,6 +55,13 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     if precision not in ("bf16", "fp32"):
         raise ValueError("Granite 4.0 Hybrid supports only bf16 and fp32")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(
+            f"Granite 4.0 Hybrid quantization must be none or fp8, not {quantization!r}"
+        )
+    if quantization == "fp8" and precision != "bf16":
+        raise ValueError("Granite 4.0 Hybrid FP8 quantization requires precision bf16")
 
     model_dir = Path(request.model_dir)
     cfg = load_config(model_dir)
@@ -67,6 +73,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     stop_ids = _stop_ids(model_dir, cfg)
     tokenizer = load_tokenizer(model_dir / "tokenizer.json", cfg)
     weights = load_weights(model_dir, cfg)
+    quant_ctx = None
+    if quantization == "fp8":
+        from .quantization import decoder_quantization
+
+        quant_ctx = decoder_quantization(cfg, weights["model.norm.weight"], quantization)
 
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -75,7 +86,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     options.builder_optimization_level = 1
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = define_network(network, cfg, weights, capacity, precision)
+    if quant_ctx is not None:
+        quant_ctx.configure(options)
+    graph = define_network(network, cfg, weights, capacity, precision, quant_ctx)
     plan = builder.build_serialized_network(network, options)
     del graph
     if plan is None:

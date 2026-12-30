@@ -1,11 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline Granite 4.0 Hybrid CLI continuations against the pinned Transformers checkpoint."""
+"""Offline Granite 4.0 Hybrid CLI continuations against the pinned Transformers checkpoint.
+
+Unquantized cases must reproduce the Transformers greedy tokens exactly. A quantized case must
+give the expected answer, and the bundle's engine, fed the case's ``kl_text`` one token at a
+time like the native pipeline, must stay within ``thresholds/<case>.json``: the mean next-token
+KL to Transformers FP32 and the top-1 agreement.
+"""
 
 import json
 import os
 import re
+import struct
 import subprocess
 from pathlib import Path
 from functools import cache
@@ -119,6 +126,7 @@ def _bundle(bundles: dict, manifest: dict, model_dir: Path) -> Path:
                 precision=manifest["precision"],
                 max_sequence_length=manifest["max_sequence_length"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization", "none"),
             )
         )
     assert path.is_file() and path.stat().st_size > 0, path
@@ -254,6 +262,111 @@ def _reference(model_dir, prompt, max_new_tokens, precision):
     )
 
 
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as source:
+        assert source.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", source.read(8))[0]
+        header = json.loads(source.read(header_size))
+        section = header["sections"][name]
+        source.seek(16 + header_size + section["offset"])
+        return source.read(section["length"])
+
+
+def _engine_log_probs(bundle: Path, ids: list[int]):
+    """Next-token log-probabilities of the bundle's engine along ``ids``, one token per step.
+
+    Like the native pipeline, each step appends the attention keys and values at the current
+    position, carries the convolution and SSM state and opens the mask to the filled rows.
+    """
+    import tensorrt as trt
+    import torch
+
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    engine = runtime.deserialize_cuda_engine(_read_section(bundle, "engine.plan"))
+    context = engine.create_execution_context()
+    dtypes = {trt.int32: torch.int32, trt.float32: torch.float32, trt.bfloat16: torch.bfloat16}
+    tensors = {}
+    for index in range(engine.num_io_tensors):
+        name = engine.get_tensor_name(index)
+        tensors[name] = torch.zeros(
+            tuple(engine.get_tensor_shape(name)),
+            dtype=dtypes[engine.get_tensor_dtype(name)],
+            device="cuda",
+        )
+        assert context.set_tensor_address(name, tensors[name].data_ptr())
+    mask = tensors["attention_mask"]
+    assert len(ids) < mask.shape[0]
+    mask[-1] = 1
+    carried = [
+        (tensors[name], tensors[name.replace("_in_", "_out_")])
+        for name in tensors
+        if name.startswith(("conv_in_", "ssm_in_"))
+    ]
+    appended = [
+        (tensors[name], tensors[name.replace("cache_", "present_")])
+        for name in tensors
+        if name.startswith("cache_")
+    ]
+    stream = torch.cuda.current_stream()
+    rows = []
+    for position, token in enumerate(ids):
+        tensors["token_id"].fill_(token)
+        assert context.execute_async_v3(stream.cuda_stream)
+        rows.append(torch.log_softmax(tensors["logits"][0].double(), -1))
+        for previous, present in carried:
+            previous.copy_(present)
+        for history, present in appended:
+            history[position].copy_(present[0])
+        mask[position] = 1
+    return torch.stack(rows)
+
+
+def _reference_log_probs(model_dir: Path, ids: list[int]):
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    model = (
+        AutoModelForCausalLM.from_pretrained(
+            model_dir, local_files_only=True, dtype=torch.float32, attn_implementation="eager"
+        )
+        .eval()
+        .to("cuda")
+    )
+    matmul_precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        with torch.inference_mode():
+            logits = model(torch.tensor([ids], device="cuda"), use_cache=False).logits[0]
+    finally:
+        torch.set_float32_matmul_precision(matmul_precision)
+    return torch.log_softmax(logits.double(), -1)
+
+
+def _check_quantized(case_name, case, model_dir, bundle):
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    ids = tokenizer(case["kl_text"], add_special_tokens=False).input_ids
+    expected = _reference_log_probs(model_dir, ids)
+    actual = _engine_log_probs(bundle, ids)
+    assert bool(actual.isfinite().all()), "the quantized engine returned non-finite logits"
+    kl = float((expected.exp() * (expected - actual)).sum(-1).mean())
+    top1 = float((expected.argmax(-1) == actual.argmax(-1)).double().mean())
+    thresholds = json.loads((_TEST_DIR / "thresholds" / f"{case_name}.json").read_text())
+    thresholds = thresholds["threshold_overrides"]
+    record_evidence(
+        "compare",
+        {
+            "tokens": len(ids),
+            "teacher_forced_kl_mean": kl,
+            "top1_agreement": top1,
+            "thresholds": thresholds,
+        },
+    )
+    assert kl <= thresholds["teacher_forced_kl_mean"], (kl, thresholds)
+    assert top1 >= thresholds["top1_agreement"], (top1, thresholds)
+
+
 @pytest.mark.parametrize("case_name", sorted(_CASES))
 def test_e2e(case_name, request, _bundles, tmp_path):
     manifest, case = _CASES[case_name]
@@ -295,17 +408,22 @@ def test_e2e(case_name, request, _bundles, tmp_path):
 
     assert native_prompt_ids == prompt_ids
     assert len(prompt_ids) >= 2
+    # A quantized bundle need not repeat the FP32 greedy tokens: its SDK runs must repeat the CLI.
+    quantized = manifest.get("quantization", "none") != "none"
     _check_sdk(
         Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]),
         runtime_root,
         bundle,
         prompt,
         prompt_ids,
-        reference_text,
-        reference_ids,
+        native_text if quantized else reference_text,
+        native_ids if quantized else reference_ids,
         tmp_path,
     )
     assert len(native_ids) >= 2, "the case must exercise decoding beyond prefill"
-    assert native_ids == reference_ids
-    assert native_text == reference_text
+    if quantized:
+        _check_quantized(case_name, case, model_dir, bundle)
+    else:
+        assert native_ids == reference_ids
+        assert native_text == reference_text
     assert re.search(rf"\b{case['answer_pattern']}\b", native_text.casefold())
