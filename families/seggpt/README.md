@@ -36,5 +36,36 @@ relative L2 error, the foreground IoU against the reference segmentation is
 0.993 to 0.997 (pairs where the reference foreground covers at least 1 % of the
 image), and the IoU against the dataset masks is unchanged (0.284).
 
+## FP8 quantization study (not shipped)
+
+FP8 was measured on top of the fp16 default and is not offered. Recipe:
+self-quantized W8A8 of the fused query/key/value, the attention output and
+both MLP projections of all 24 encoder layers (per-tensor weight scale
+amax/448 computed at build time, static per-tensor activation scales from
+ModelOpt `FP8_DEFAULT_CFG` max calibration on 128 FoodSeg103 training pairs,
+no scale above 3.7x the median of its kind); the patch embedding, the tables,
+the norms, the attention matmuls and the decoder stay fp16. TensorRT 11.5, 48
+FoodSeg103 validation pairs; foreground IoU against the reference counts the
+23 pairs whose reference foreground covers at least 1 % of the image:
+
+| Build | B200 | B300 | Plan | Output rel. error | Foreground IoU vs reference | IoU vs dataset masks |
+|---|---|---|---|---|---|---|
+| fp16 (default) | 10.5 to 10.8 ms | 10.6 ms | 731 MiB | 0.3 to 0.4 % | 0.993 to 0.997 | 0.284 |
+| FP8, 96 projections | 9.7 to 10.4 ms (1.04x to 1.08x) | 9.9 ms (1.07x) | 449 MiB | 5.2 to 5.8 % | 0.89 to 0.91 | 0.287 to 0.291 |
+| FP8 without the MLP output projections | 10.0 ms | not run | 543 MiB | 5.4 % | 0.919 | 0.292 |
+| FP8 without layers 0 and 1 | 10.3 ms | not run | 473 MiB | 5.8 % | 0.904 | 0.286 |
+| FP8, first MLP projection only | 10.6 ms | not run | 637 MiB | 4.5 % | 0.940 | 0.287 |
+
+Why it is not shipped: the segmentation moves away from the reference (the
+foreground IoU falls from 0.99 to 0.89 to 0.94) for at most 1.08x. The IoU
+against the dataset masks does not drop, but SegGPT reaches only 0.28 on these
+pairs, so it cannot show a loss of this size. The speedup is small because
+about half of the fp16 time is the unfused attention (relative-position add
+and softmax over 1568 x 1568 scores per head), which FP8 projections do not
+touch. The loss comes from per-tensor FP8 itself, not from TensorRT: ModelOpt
+fake quantization of the same 96 projections in PyTorch gives the same error
+(5.6 %, foreground IoU 0.887). No output was non-finite; the FP8 GEMM kernels
+were in the plans.
+
 Use `trtmc::ImageMaskExemplarToSemanticSegmentation` from `trtmc/perception.hpp`
 to run the bundle. The family test includes a standalone SDK consumer.
