@@ -15,7 +15,11 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/sam3-litetext-s0.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -31,8 +35,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"sam3_lite_text", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"sam3_lite_text", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -41,13 +45,13 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def checkpoint():
+def checkpoint(manifest):
     if path := os.environ.get("TRTMC_SAM3_LITE_TEXT_MODEL_DIR"):
         root = Path(path)
         return root, {"model_dir": str(root), "source": "local_override"}
     from huggingface_hub import snapshot_download
 
-    repo_id, revision = MANIFEST["hf_id"], MANIFEST["hf_revision"]
+    repo_id, revision = manifest["hf_id"], manifest["hf_revision"]
     root = Path(snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True))
     return root, {
         "model_dir": str(root),
@@ -98,7 +102,7 @@ def check_inputs(root, native_build, tmp_path, processor):
         assert ids == processor.tokenizer(text, add_special_tokens=True).input_ids
 
 
-def reference(root, processor, images, case, tmp_path):
+def reference(root, processor, images, manifest, case, tmp_path):
     import torch
     from PIL import Image
     from safetensors.numpy import load_file
@@ -113,7 +117,7 @@ def reference(root, processor, images, case, tmp_path):
         root,
         dtype=torch.float32,
         attn_implementation="eager",
-        trust_remote_code=MANIFEST["trust_remote_code"],
+        trust_remote_code=manifest["trust_remote_code"],
         output_loading_info=True,
     )
     assert (
@@ -214,9 +218,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from transformers import Sam3Processor
     from families.sam3_lite_text.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
-    root, checkpoint_evidence = checkpoint()
+    root, checkpoint_evidence = checkpoint(manifest)
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     cli = Path(os.environ["TRTMC_BINARY"])
@@ -237,10 +241,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     processor = Sam3Processor.from_pretrained(root, local_files_only=True, trust_remote_code=False)
     check_inputs(root, native_build, tmp_path, processor)
     images = fixtures()
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case))
+    record_evidence("inputs", dict(manifest=manifest, case=case))
     record_evidence("checkpoint", checkpoint_evidence)
     with evidence_stage("reference"):
-        expected = reference(root, processor, images, case, tmp_path)
+        expected = reference(root, processor, images, manifest, case, tmp_path)
     assert (
         expected[0]["num_masks"] > 0
         and expected[0]["boxes"] == expected[-1]["boxes"]
@@ -248,19 +252,19 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     )
     assert np.array_equal(np.load(expected[0]["mask_file"]), np.load(expected[-1]["mask_file"]))
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                image_height=MANIFEST["image_height"],
-                image_width=MANIFEST["image_width"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                image_height=manifest["image_height"],
+                image_width=manifest["image_width"],
             )
         )
     requests = []

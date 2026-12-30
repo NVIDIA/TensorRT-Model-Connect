@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Family-owned FP32 SAM3 LiteText vision backbone and image pyramid."""
+"""Family-owned SAM3 LiteText vision backbone and image pyramid (FP16 or FP32)."""
 
 from __future__ import annotations
 import sys
@@ -8,7 +8,7 @@ import numpy as np
 from .checkpoint_mapper import WeightDict
 
 _VISION_PROJECTIONS = frozenset({"qkv", "o_proj", "fc2"})
-_VISION_PRECISIONS = frozenset({"fp32"})
+_VISION_PRECISIONS = frozenset({"fp16", "fp32"})
 
 
 def _add_exact_batch1_profile(builder, config, *, image_size: int) -> None:
@@ -30,9 +30,15 @@ def _graph_ops():
     return graph_ops
 
 
-def _add_fp32_projection(network, inp, input_width, output_width, weight):
+def _np_dtype_of(tensor):
+    """NumPy constant dtype that matches a FP16 or FP32 activation."""
+    return np.float16 if tensor.dtype == _trt().float16 else np.float32
+
+
+def _add_projection(network, inp, input_width, output_width, weight):
+    """GEMM in the activation dtype: FP16 blocks use FP16 weights, FP32 blocks FP32."""
     return _graph_ops().add_matmul_rhs_constant(
-        network, inp, input_width, output_width, weight, dtype=np.float32
+        network, inp, input_width, output_width, weight, dtype=_np_dtype_of(inp)
     )
 
 
@@ -212,7 +218,7 @@ def _add_attention_with_rope_batched(
     residual_dtype = hidden.dtype
     projections = []
     for name in ("q", "k", "v"):
-        projected = _add_fp32_projection(
+        projected = _add_projection(
             network,
             hidden,
             hidden_size,
@@ -251,9 +257,10 @@ def _add_attention_with_rope_batched(
         sin=sin,
         position_ids=position_ids,
     )
-    q = network.add_cast(q, trt.float32).get_output(0)
-    k = network.add_cast(k, trt.float32).get_output(0)
-    v = network.add_cast(v, trt.float32).get_output(0)
+    attention_dtype = trt.float16 if dtype == np.float16 else trt.float32
+    q = network.add_cast(q, attention_dtype).get_output(0)
+    k = network.add_cast(k, attention_dtype).get_output(0)
+    v = network.add_cast(v, attention_dtype).get_output(0)
     if num_windows is None:
         q_heads = _reshape_batched_rows_to_heads_4d(
             network, q, seq_len=seq_len, num_heads=num_heads, head_dim=head_dim
@@ -283,7 +290,7 @@ def _add_attention_with_rope_batched(
             network, context, hidden_size=hidden_size, **window_args
         )
     context = network.add_cast(context, residual_dtype).get_output(0)
-    out = _add_fp32_projection(
+    out = _add_projection(
         network, context, hidden_size, hidden_size, weights[f"{prefix}.attention.o_proj.weight"]
     )
     return graph_ops.add_bias_sum(
@@ -386,23 +393,24 @@ def _add_sam3_vision_mlp(
     network, normed, weights, prefix, hidden_size, intermediate_size, hidden_act
 ):
     ops = _graph_ops()
+    dtype = _np_dtype_of(normed)
     x = ops.add_matmul_rhs_constant(
         network,
         normed,
         hidden_size,
         intermediate_size,
         weights[f"{prefix}.mlp.fc1.weight"],
-        dtype=np.float32,
+        dtype=dtype,
     )
     x = ops.add_bias_sum(network, x, intermediate_size, weights[f"{prefix}.mlp.fc1.bias"])
-    x = _add_sam3_vision_activation(network, x, hidden_act, dtype=np.float32)
+    x = _add_sam3_vision_activation(network, x, hidden_act, dtype=dtype)
     x = ops.add_matmul_rhs_constant(
         network,
         x,
         intermediate_size,
         hidden_size,
         weights[f"{prefix}.mlp.fc2.weight"],
-        dtype=np.float32,
+        dtype=dtype,
     )
     return ops.add_bias_sum(network, x, hidden_size, weights[f"{prefix}.mlp.fc2.bias"])
 
@@ -428,11 +436,13 @@ def build_sam3_vision_encoder_engine(
 ) -> bytes:
     """Build the exact-B1 SAM3 ViT+FPN vision plan with TensorRT APIs.
 
-    All projections, attention, activations, normalization and pyramid outputs
-    remain FP32.
+    ``fp32`` runs every projection, attention, activation, normalization and
+    the pyramid in FP32 (TF32 off).  ``fp16`` runs the ViT blocks and the
+    pyramid in FP16; the patch embedding, position embedding, pre-norm and the
+    plan outputs stay FP32.
     """
     if precision not in _VISION_PRECISIONS:
-        raise ValueError(f"The SAM3 vision plan supports fp32, got {precision!r}")
+        raise ValueError(f"The SAM3 vision plan supports fp16 or fp32, got {precision!r}")
     trt = _trt()
     graph_ops = _graph_ops()
     grid_size = image_size // patch_size
@@ -444,7 +454,7 @@ def build_sam3_vision_encoder_engine(
     num_windows = seq_len // window_seq
     global_layers = set(global_attn_indexes)
     work_np_dtype = np.float32
-    block_np_dtype = np.float32
+    block_np_dtype = np.float16 if precision == "fp16" else np.float32
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -489,6 +499,8 @@ def build_sam3_vision_encoder_engine(
         weights["vision.pre_layer_norm.bias"],
         eps,
     )
+    if precision == "fp16":
+        hidden = network.add_cast(hidden, trt.float16).get_output(0)
     gather_window = graph_ops.add_constant(network, (seq_len,), window_order, dtype=np.int32)
     gather_inverse = graph_ops.add_constant(
         network, (seq_len,), inverse_window_order, dtype=np.int32
@@ -584,7 +596,7 @@ def build_sam3_vision_encoder_engine(
     has_tracker_neck = False
     if verbose:
         print(
-            f"[sam3-vision-builder] Building TRT engine (image={image_size}, hidden={hidden_size}, layers={num_layers}, grid={grid_size}, fpn={fpn_hidden_size}, tracker={has_tracker_neck}, batch_profile=1, fp32_projections={','.join(sorted(_VISION_PROJECTIONS))}) ...",
+            f"[sam3-vision-builder] Building TRT engine (image={image_size}, hidden={hidden_size}, layers={num_layers}, grid={grid_size}, fpn={fpn_hidden_size}, tracker={has_tracker_neck}, batch_profile=1, precision={precision}, projections={','.join(sorted(_VISION_PROJECTIONS))}) ...",
             file=sys.stderr,
         )
     plan = builder.build_serialized_network(network, config)
