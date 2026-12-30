@@ -5,6 +5,7 @@
 import json
 from pathlib import Path
 from safetensors.numpy import load_file
+from . import quantization as quant
 from .engines import compile_vision, compile_core
 from .text_encoder import compile_text
 
@@ -36,8 +37,11 @@ def build(request, writer):
         raise ValueError("sam3_lite_text requires 32-token text inputs")
     if request.image_height not in (None, 1008) or request.image_width not in (None, 1008):
         raise ValueError("sam3_lite_text requires 1008x1008 RGB images")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("sam3_lite_text does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in quant.SUPPORTED:
+        raise NotImplementedError(
+            f"sam3_lite_text supports quantization {quant.SUPPORTED}, got {quantization!r}"
+        )
     from transformers import Sam3LiteTextConfig
 
     root = Path(request.model_dir)
@@ -63,11 +67,18 @@ def build(request, writer):
     ):
         raise ValueError("sam3_lite_text unsupported image normalization")
     weights = load_file(str(root / "model.safetensors"))
+    quant_ctx = (
+        None
+        if quantization is None
+        else quant.calibrate(c["text_config"], weights, quantization)
+    )
     writer.set_header(family="sam3_lite_text", task=request.task, backend=request.backend)
     writer.add_bytes(
         "vision.plan", compile_vision(root, c, request.verbose, precision=request.precision)
     )
-    writer.add_bytes("text.plan", compile_text(weights, c, request.verbose))
+    writer.add_bytes(
+        "text.plan", compile_text(weights, c, request.verbose, quant_ctx=quant_ctx)
+    )
     writer.add_bytes(
         "core.plan", compile_core(root, c, request.verbose, precision=request.precision)
     )

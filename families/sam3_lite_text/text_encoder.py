@@ -4,10 +4,11 @@
 
 import numpy as np
 import tensorrt as trt
+from .quantization import configure_fp8_build
 from .text_graph import Graph
 
 
-def compile_text(weights, config, verbose=False, debug=False, length=32):
+def compile_text(weights, config, verbose=False, debug=False, length=32, quant_ctx=None):
     c = config["text_config"]
     hidden = c["hidden_size"]
     p = "text_encoder"
@@ -17,6 +18,7 @@ def compile_text(weights, config, verbose=False, debug=False, length=32):
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    configure_fp8_build(options, quant_ctx)
     g = Graph(n, weights)
     ids = n.add_input("input_ids", trt.int32, (1, length))
     mask = n.add_input("attention_mask", trt.int32, (1, length))
@@ -71,8 +73,12 @@ def compile_text(weights, config, verbose=False, debug=False, length=32):
             x = g.transpose(g.reshape(x, (1, hidden, length)), (0, 2, 1))
         else:
             y = g.norm(x, b + ".layer_norm1", c["layer_norm_eps"])
+            # q, k and v read one layer-norm output: in FP8 they share one Quantize and one
+            # input scale (module ``self_attn.qkv``), each with its own weight scale.
+            qkv = b + ".self_attn.qkv"
             q, k, v = [
-                g.linear(y, b + ".self_attn." + name) for name in ("q_proj", "k_proj", "v_proj")
+                g.linear(y, f"{b}.self_attn.{name}", quant=quant_ctx, module=qkv, part=part)
+                for part, name in enumerate(("q_proj", "k_proj", "v_proj"))
             ]
             y = g.attention(
                 q,
@@ -83,9 +89,10 @@ def compile_text(weights, config, verbose=False, debug=False, length=32):
                 hidden // c["num_attention_heads"],
                 additive,
             )
-            x = g.add(x, g.linear(y, b + ".self_attn.out_proj"))
+            x = g.add(x, g.linear(y, b + ".self_attn.out_proj", quant=quant_ctx))
             y = g.norm(x, b + ".layer_norm2", c["layer_norm_eps"])
-            x = g.add(x, g.linear(g.gelu(g.linear(y, b + ".mlp.fc1")), b + ".mlp.fc2"))
+            inner = g.gelu(g.linear(y, b + ".mlp.fc1", quant=quant_ctx))
+            x = g.add(x, g.linear(inner, b + ".mlp.fc2", quant=quant_ctx))
         if debug:
             g.output(x, f"text_layer_{i}")
     x = g.norm(x, p + ".final_layer_norm", c["layer_norm_eps"])
