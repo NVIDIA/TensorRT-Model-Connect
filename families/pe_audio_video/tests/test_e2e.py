@@ -310,6 +310,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 image_height=manifest["image_height"],
                 image_width=manifest["image_width"],
                 video_num_frames=manifest["video_num_frames"],
+                quantization=manifest.get("quantization"),
             )
         )
     requests = []

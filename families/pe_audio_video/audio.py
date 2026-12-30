@@ -13,8 +13,11 @@ class AudioGraph:
     FP16 or TF32 inputs they change the features of a pure tone by about 20%); the
     transformer runs in ``dtype``."""
 
-    def __init__(self, network, config, weights, samples=96000, debug=False, dtype=trt.float32):
+    def __init__(
+        self, network, config, weights, samples=96000, debug=False, dtype=trt.float32, quant=None
+    ):
         self.n, self.c, self.w, self.samples, self.debug = network, config, weights, samples, debug
+        self.quant = quant
         self.a = config["audio_config"]
         self.storage = []
         self.dtype = dtype
@@ -94,12 +97,14 @@ class AudioGraph:
         return self.mul(x, self.n.add_activation(x, trt.ActivationType.SIGMOID).get_output(0))
 
     def linear(self, x, name):
-        w = self.weight(name + ".weight")
         rank = len(x.shape)
-        rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape), like=x.dtype)
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
-        ).get_output(0)
+        y = self.quant.matmul(self.n, x, name) if self.quant is not None else None
+        if y is None:
+            w = self.weight(name + ".weight")
+            rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape), like=x.dtype)
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
+            ).get_output(0)
         if name + ".bias" in self.w:
             y = self.add(
                 y,
