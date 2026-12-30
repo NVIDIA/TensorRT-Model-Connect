@@ -17,8 +17,8 @@ FP32_PROJECTIONS = frozenset({"lm_head"})
 class Graph:
     """Family-owned mathematical operators and constant-buffer lifetimes."""
 
-    def __init__(self, network, weights):
-        self.net, self.weights = network, weights
+    def __init__(self, network, weights, quant_ctx=None):
+        self.net, self.weights, self.quant_ctx = network, weights, quant_ctx
         self.buffers, self.constants = [], {}
 
     def const(self, values):
@@ -84,12 +84,15 @@ class Graph:
     def linear(self, value, name, *, bias=False):
         dtype = trt.float32 if name in FP32_PROJECTIONS else trt.bfloat16
         operand = value if dtype == trt.float32 else self.net.add_cast(value, dtype).get_output(0)
-        weight = self.weight(name + ".weight", dtype)
-        for _ in range(len(value.shape) - 2):
-            weight = self.unsqueeze_front(weight)
-        projected = self.net.add_matrix_multiply(
-            operand, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
+        if self.quant_ctx is not None and self.quant_ctx.quantized(name):
+            projected = self.quant_ctx.linear(self.net, operand, self.weights[name + ".weight"], name)
+        else:
+            weight = self.weight(name + ".weight", dtype)
+            for _ in range(len(value.shape) - 2):
+                weight = self.unsqueeze_front(weight)
+            projected = self.net.add_matrix_multiply(
+                operand, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
         if projected.dtype != trt.float32:
             projected = self.net.add_cast(projected, trt.float32).get_output(0)
         if bias:
@@ -212,11 +215,16 @@ def _decoder_layer(graph, hidden, positions, mask, past_key, past_value, config,
     return graph.add(hidden, graph.mlp(normalized, prefix + ".mlp")), key, value
 
 
-def build_decoder_engine(config, weights, capacity=4096, *, verbose=False):
-    """All decoder layers with compact, explicit request-owned K/V tensors."""
+def build_decoder_engine(config, weights, capacity=4096, *, verbose=False, quant_ctx=None):
+    """All decoder layers with compact, explicit request-owned K/V tensors.
+
+    With ``quant_ctx`` the projections it lists run as FP8 GEMMs.
+    """
     text = config.text
     logger, builder, network, settings = create_network(verbose)
-    graph = Graph(network, weights)
+    if quant_ctx is not None:
+        quant_ctx.configure(settings)
+    graph = Graph(network, weights, quant_ctx)
     hidden = network.add_input("inputs_embeds", trt.float32, (-1, text["hidden_size"]))
     positions = network.add_input("position_ids", trt.int32, (-1,))
     mask = network.add_input("attention_mask", trt.float32, (-1, -1))

@@ -124,7 +124,7 @@ def test_contradictory_e2e_selection_fails():
     from types import SimpleNamespace
     from .test_e2e import CASES, _require_selected
 
-    first, second = CASES
+    first, second, *_ = CASES
     options = {"--e2e-model": [first], "--e2e-testcase": [second]}
     config = SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
     items = [SimpleNamespace(originalname="test_e2e", callspec=SimpleNamespace(params={"case_name": name})) for name in CASES]

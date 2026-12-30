@@ -95,3 +95,35 @@ def generate(checkpoint, processor, image, prompt, max_new_tokens, device):
     ids = output[0, inputs.input_ids.shape[1]:].tolist()
     text = processor.tokenizer.decode(ids, skip_special_tokens=True)
     return ids, text
+
+
+def teacher_forced(checkpoint, processor, image, prompt, tokens, device):
+    """The FP32 greedy continuation of ``tokens`` tokens and its log-probabilities.
+
+    The continuation never stops early, so every case scores the same number
+    of positions. Returns the prompt ids, the pixel values, the tokens and
+    their log-probabilities (``[tokens, vocab]``, CPU).
+    """
+    import torch
+    from transformers import DeepseekVLForConditionalGeneration
+
+    inputs = reference_request(processor, image, prompt).to(device)
+    model = DeepseekVLForConditionalGeneration.from_pretrained(
+        checkpoint, local_files_only=True, dtype=torch.float32, attn_implementation="eager",
+    ).to(device).eval()
+    with full_precision(torch), torch.inference_mode():
+        output = model.generate(
+            **inputs, do_sample=False, max_new_tokens=tokens, min_new_tokens=tokens,
+            eos_token_id=processor.tokenizer.eos_token_id, pad_token_id=processor.tokenizer.pad_token_id,
+        )
+        continuation = output[0, inputs.input_ids.shape[1]:].tolist()
+        sequence = output[:, :inputs.input_ids.shape[1] + len(continuation)]
+        logits = model(input_ids=sequence, pixel_values=inputs.pixel_values,
+                       attention_mask=torch.ones_like(sequence)).logits[0]
+    start = inputs.input_ids.shape[1] - 1
+    return {
+        "prompt_ids": inputs.input_ids[0].tolist(),
+        "pixel_values": inputs.pixel_values.float().cpu(),
+        "tokens": continuation,
+        "log_probs": torch.log_softmax(logits[start:start + len(continuation)].float(), -1).cpu(),
+    }

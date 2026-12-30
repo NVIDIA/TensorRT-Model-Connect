@@ -68,8 +68,11 @@ def build(request, writer):
         raise NotImplementedError("deepseek_vl does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("deepseek_vl does not support max_prefill_tokens")
-    if request.fp32_layers or request.quantization not in {None, "none"}:
-        raise ValueError("DeepSeek-VL requires its unquantized precision and cache policy")
+    if request.fp32_layers:
+        raise ValueError("DeepSeek-VL requires its precision and cache policy")
+    quantization = request.quantization or "none"
+    if quantization not in {"none", "fp8"}:
+        raise ValueError(f"DeepSeek-VL quantization must be none or fp8, not {quantization!r}")
     if any(value is not None for value in (
         request.image_height, request.image_width, request.video_num_frames,
         request.mtp_seq_len, request.graph_transform,
@@ -91,5 +94,11 @@ def build(request, writer):
     writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
     writer.add_bytes("embedding.bin", checkpoint.embedding().tobytes())
     writer.add_bytes("vision.plan", build_vision_engine(config, checkpoint.vision(), verbose=request.verbose))
-    writer.add_bytes("decoder.plan", build_decoder_engine(config, checkpoint.decoder(), capacity,
-                                                          verbose=request.verbose))
+    decoder = checkpoint.decoder()
+    quant_ctx = None
+    if quantization == "fp8":
+        from .quantization import decoder_quantization
+
+        quant_ctx = decoder_quantization(config.text, decoder["norm.weight"], quantization)
+    writer.add_bytes("decoder.plan", build_decoder_engine(config, decoder, capacity,
+                                                          verbose=request.verbose, quant_ctx=quant_ctx))

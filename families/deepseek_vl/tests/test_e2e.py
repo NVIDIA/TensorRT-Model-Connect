@@ -1,11 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact-checkpoint native image-to-text verification through the public CLI."""
+"""Exact-checkpoint native image-to-text verification through the public CLI.
+
+Unquantized cases must match the Transformers FP32 tokens exactly. FP8 cases
+must give the expected word and stay within ``teacher_forced_kl_mean``
+(``thresholds/<case>.json``): the KL of the bundle's engines to Transformers
+FP32 along a teacher-forced greedy continuation of the same image.
+"""
 
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
@@ -13,11 +20,12 @@ import pytest
 
 from tools.e2e_evidence import record_evidence
 
-from .reference import compare_inputs, generate
+from .reference import compare_inputs, generate, teacher_forced
 
 TESTS = Path(__file__).resolve().parent
-MANIFEST = json.loads((TESTS / "manifests" / "deepseek-vl-1.3b-chat.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((TESTS / "manifests").glob("*.json"))]
+MANIFEST_OF = {case["name"]: manifest for manifest in MANIFESTS for case in manifest["testcases"]}
+CASES = {case["name"]: case for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _selection(config, name):
@@ -31,7 +39,8 @@ def _selection(config, name):
 def _require_selected(request, case):
     models = _selection(request.config, "--e2e-model")
     tests = _selection(request.config, "--e2e-testcase")
-    family_names = {"deepseek_vl", MANIFEST["name"], MANIFEST["hf_id"]}
+    whole_family = {"deepseek_vl", *(manifest["hf_id"] for manifest in MANIFESTS)}
+    family_names = whole_family | {manifest["name"] for manifest in MANIFESTS}
     file = request.config.getoption("--e2e-models-file", default=None)
     if file:
         models.update(line for raw in Path(file).read_text().splitlines()
@@ -42,7 +51,9 @@ def _require_selected(request, case):
     unknown_models = {name for name in models - local_models if name.startswith(local_prefixes)}
     if unknown_models:
         pytest.fail(f"Unknown DeepSeek-VL E2E model selection: {sorted(unknown_models)}")
-    selected_models = CASES.keys() if not models or models.intersection(family_names) else CASES.keys() & models
+    selected_models = CASES.keys() if not models or models.intersection(whole_family) else {
+        name for name in CASES if name in models or MANIFEST_OF[name]["name"] in models
+    }
     selected_cases = selected_models & tests if tests else selected_models
     if tests and not selected_cases:
         collected = {
@@ -67,22 +78,100 @@ def _path(env, directory=False):
 
 
 @pytest.fixture(scope="module")
-def bundle(tmp_path_factory):
+def bundles(tmp_path_factory):
+    """One bundle per manifest, built on first use."""
     from huggingface_hub import hf_hub_download
 
-    config = hf_hub_download(
-        MANIFEST["hf_id"], filename="config.json", revision=MANIFEST["hf_revision"], local_files_only=True,
-    )
-    checkpoint = Path(config).parent
-    target = tmp_path_factory.mktemp("deepseek-vl-build") / MANIFEST["bundle"]
-    command = [
-        sys.executable, "-m", "tensorrt_model_connect", "build", checkpoint,
-        "--precision", MANIFEST["precision"], "--max-sequence-length", str(MANIFEST["max_sequence_length"]),
-        "--tensor-parallel-size", str(MANIFEST["tensor_parallel_size"]), "--output", target,
-    ]
-    with target.with_suffix(".log").open("w") as log:
-        assert subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=10800).returncode == 0, log.name
-    return checkpoint, target
+    built = {}
+
+    def bundle(manifest):
+        if manifest["name"] in built:
+            return built[manifest["name"]]
+        config = hf_hub_download(
+            manifest["hf_id"], filename="config.json", revision=manifest["hf_revision"], local_files_only=True,
+        )
+        checkpoint = Path(config).parent
+        target = tmp_path_factory.mktemp("deepseek-vl-build") / manifest["bundle"]
+        command = [
+            sys.executable, "-m", "tensorrt_model_connect", "build", checkpoint,
+            "--precision", manifest["precision"], "--max-sequence-length", str(manifest["max_sequence_length"]),
+            "--tensor-parallel-size", str(manifest["tensor_parallel_size"]), "--output", target,
+        ]
+        if manifest.get("quantization"):
+            command += ["--quantization", manifest["quantization"]]
+        with target.with_suffix(".log").open("w") as log:
+            assert subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=10800).returncode == 0, log.name
+        built[manifest["name"]] = checkpoint, target
+        return built[manifest["name"]]
+
+    return bundle
+
+
+def _read_section(bundle, name):
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_log_probs(bundle, forced):
+    """Log-probabilities of the bundle's engines along ``forced``, run like the native pipeline.
+
+    The vision engine encodes the image, its features replace the image tokens
+    of the prompt, the decoder prefills the prompt in one call and then takes
+    the forced tokens one at a time with the returned K/V as the next past.
+    """
+    import numpy as np
+    import tensorrt as trt
+    import torch
+
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    engines = {name: runtime.deserialize_cuda_engine(_read_section(bundle, name))
+               for name in ("vision.plan", "decoder.plan")}
+    contexts = {name: engine.create_execution_context() for name, engine in engines.items()}
+    table = np.frombuffer(_read_section(bundle, "embedding.bin"), dtype="<f2").reshape(-1, 2048)
+    table = torch.from_numpy(table.copy()).cuda()
+
+    # An empty past (prefill) still needs a valid address, like the native pipeline's.
+    placeholder = torch.zeros(1, device="cuda")
+
+    def run(name, inputs):
+        engine, context = engines[name], contexts[name]
+        for key, tensor in inputs.items():
+            context.set_input_shape(key, tuple(tensor.shape))
+            context.set_tensor_address(key, tensor.data_ptr() if tensor.numel() else placeholder.data_ptr())
+        outputs = {}
+        for index in range(engine.num_io_tensors):
+            key = engine.get_tensor_name(index)
+            if engine.get_tensor_mode(key) == trt.TensorIOMode.OUTPUT:
+                outputs[key] = torch.empty(tuple(context.get_tensor_shape(key)), device="cuda")
+                context.set_tensor_address(key, outputs[key].data_ptr())
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        return outputs
+
+    ids = torch.tensor(forced["prompt_ids"], device="cuda")
+    features = run("vision.plan", {"pixel_values": forced["pixel_values"].cuda()})["image_features"]
+    embeddings = table[ids].float()
+    embeddings[ids == 100015] = features
+    past = torch.zeros(24, 16, 0, 128, device="cuda")
+    keys, values, length = past, past.clone(), 0
+    log_probs = []
+    for rows in [embeddings] + [table[token:token + 1].float() for token in forced["tokens"][:-1]]:
+        count = rows.shape[0]
+        mask = torch.zeros(count, length + count, device="cuda")
+        mask[:, length:] = torch.triu(torch.full((count, count), -1.0e30, device="cuda"), 1)
+        outputs = run("decoder.plan", {
+            "inputs_embeds": rows.contiguous(),
+            "position_ids": torch.arange(length, length + count, dtype=torch.int32, device="cuda"),
+            "attention_mask": mask, "past_key": keys, "past_value": values,
+        })
+        keys, values, length = outputs["present_key"], outputs["present_value"], length + count
+        log_probs.append(torch.log_softmax(outputs["logits"].reshape(-1), -1))
+    return torch.stack(log_probs)
 
 
 def _record_comparison(label, native, reference, matches, contracts=None):
@@ -116,7 +205,9 @@ def test_e2e(request, case_name, tmp_path):
     from PIL import Image
     from transformers import AutoProcessor
 
-    checkpoint, model_bundle = request.getfixturevalue("bundle")
+    manifest = MANIFEST_OF[case_name]
+    quantized = manifest.get("quantization") not in (None, "none")
+    checkpoint, model_bundle = request.getfixturevalue("bundles")(manifest)
     binary = _path("TRTMC_BINARY")
     runtime = _path("TRTMC_RUNTIME_ROOT", directory=True)
     native_build = _path("TRTMC_NATIVE_BUILD_DIR", directory=True)
@@ -132,6 +223,9 @@ def test_e2e(request, case_name, tmp_path):
         ):
             _record_comparison(*comparison)
         reference_ids, reference_text = generate(checkpoint, processor, pixels, prompt, case["max_new_tokens"], "cuda")
+        torch.cuda.empty_cache()
+        forced = teacher_forced(checkpoint, processor, pixels, case["teacher_forced_prompt"],
+                                case["teacher_forced_tokens"], "cuda") if quantized else None
     torch.cuda.empty_cache()
     command = [
         binary, "run", model_bundle, "--runtime-root", runtime, "--image", image, "--prompt", prompt,
@@ -148,10 +242,20 @@ def test_e2e(request, case_name, tmp_path):
     record_evidence("reference", reference)
     record_evidence("thresholds", {"expected_word": case["expected_word"]})
 
-    matches = {
-        "cli_tokens": native_ids == reference_ids,
-        "cli_text": native_text == reference_text,
-    }
+    if quantized:
+        thresholds = json.loads((TESTS / "thresholds" / f"{case_name}.json").read_text())["threshold_overrides"]
+        actual_log_probs = _engine_log_probs(model_bundle, forced)
+        expected_log_probs = forced["log_probs"].cuda()
+        finite = bool(torch.isfinite(actual_log_probs).all())
+        kl = float((expected_log_probs.exp() * (expected_log_probs - actual_log_probs)).sum(-1).mean())
+        record_evidence("teacher_forced", {"kl_mean": kl, "tokens": len(forced["tokens"]),
+                                           "threshold": thresholds["teacher_forced_kl_mean"]})
+        matches = {"engine_logits_finite": finite, "teacher_forced_kl": kl <= thresholds["teacher_forced_kl_mean"]}
+    else:
+        matches = {
+            "cli_tokens": native_ids == reference_ids,
+            "cli_text": native_text == reference_text,
+        }
     contracts = {
         "native_expected_word": native_text.strip().casefold().removesuffix(".") == case["expected_word"],
         "reference_expected_word": reference_text.strip().casefold().removesuffix(".") == case["expected_word"],
@@ -163,8 +267,9 @@ def test_e2e(request, case_name, tmp_path):
                         str(case["max_new_tokens"]), result_file], check=True, timeout=1800)
         sdk = json.loads(result_file.read_bytes())
         record_evidence(f"sdk_{language}", result_file)
-        matches[f"sdk_{language}_tokens"] = sdk["token_ids"] == reference_ids
-        matches[f"sdk_{language}_text"] = sdk["text"] == reference_text
+        expected_ids, expected_text = (native_ids, native_text) if quantized else (reference_ids, reference_text)
+        matches[f"sdk_{language}_tokens"] = sdk["token_ids"] == expected_ids
+        matches[f"sdk_{language}_text"] = sdk["text"] == expected_text
         contracts[f"sdk_{language}_result_retained"] = sdk["result_retained_after_model_release"] is True
         if language == "cpp":
             contracts["sdk_cpp_repeat_matches"] = sdk["repeat_matches"] is True
