@@ -13,8 +13,8 @@ L2 normalization and does not claim a text-aligned embedding space.
 
 Preprocessing matches the checkpoint's CLIP processor: RGB, bicubic shortest
 edge 336, center crop 336×336, 1/255 rescale, and the checkpoint mean/std.
-Only the native image resolution and one GPU are supported. Quantization,
-batching, and language/video options are rejected.
+Only the native image resolution and one GPU are supported. Batching and
+language/video options are rejected; FP8 is described under FP8 quantization.
 
 Both safetensors shards and their index are required for the pinned checkpoint.
 The loader verifies that tensor names match the index and that all indexed
@@ -57,3 +57,36 @@ features have mean cosine 0.99999 and mean relative L2 error 0.2% (B200) to 0.4%
 is 89.83% (B200) and 89.80% (B300), against 89.83% for the reference. The fp16
 E2E case gates cosine >= 0.9998 and relative L2 <= 0.02 (measured 0.2% to
 0.5%); the fp32 case keeps its tighter gate.
+
+## FP8 quantization
+
+`--quantization fp8` (with `--precision fp16`) quantizes the original
+checkpoint at build time; no ModelOpt FP8 checkpoint exists for MLCD. The
+query, key, value and output projections of the attention and `mlp.fc1` and
+`mlp.fc2` of all 48 blocks get per-tensor FP8 weights (amax / 448) and static
+per-tensor activation scales from `fp8_activation_scales.json` (ModelOpt
+`FP8_DEFAULT_CFG`, max calibration over 512 COCO val2017 images;
+`calibrate_fp8_scales.py` regenerates it). The patch convolution, the class
+embedding, the norms, the rotary embedding, the GELU and the attention matmuls
+stay fp16 or float32 as above. The default build stays unquantized.
+
+TensorRT 11.5, batch 1, CUDA graph, 336 × 336; quality against the float32
+Transformers reference on 128 COCO val2017 images that calibration did not see:
+
+| Build | B200 | B300 | Plan | Cosine, mean / min | Relative L2, mean / max |
+|---|---|---|---|---|---|
+| fp16 (default) | 4.10 ms | 5.24 ms | 3530 MiB | 0.99999 / 0.99998 | 0.2% to 0.4% / 0.7% |
+| FP8 | 3.10 ms (1.33x) | 2.89 ms (1.81x) | 1778 MiB | 0.9987 / 0.9980 | 5.0% / 6.3% |
+
+Leave-one-out 20-NN top-1 on 2,999 ImageNet validation images (the first 60
+classes) with the pooled features is 89.76% on both GPUs for FP8, against 89.83%
+for the reference; 97% of the 10 nearest neighbours of each image stay the same.
+No non-finite output. The plan inspector shows 336 FP8 layers. Leaving the first
+two and the last four blocks unquantized lowers the error to 3.3% but gives up
+12% of the speed gain (3.18 against 2.89 ms on B300), so every block is
+quantized.
+
+The FP8 E2E case gates cosine >= 0.995 and relative L2 <= 0.12 on its two
+images (measured cosine 0.9987 and relative L2 5.1% on both GPUs); builds with
+every activation scale multiplied by 0.1 or 0.3 fail it on both GPUs (cosine
+0.04 and 0.82). NVFP4 was not built.

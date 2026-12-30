@@ -76,6 +76,12 @@ def test_official_checkpoint_fp16_e2e(pytestconfig, tmp_path, case_name):
     _check_case(pytestconfig, tmp_path, case_name)
 
 
+@covers_variant(precision="fp16", quantization="fp8")
+@pytest.mark.parametrize("case_name", _cases("fp16", "fp8"))
+def test_official_checkpoint_fp8_e2e(pytestconfig, tmp_path, case_name):
+    _check_case(pytestconfig, tmp_path, case_name)
+
+
 def _check_case(pytestconfig, tmp_path, case_name):
     manifest, case = _find_case(case_name)
     if not _selected(pytestconfig, manifest, case_name):
