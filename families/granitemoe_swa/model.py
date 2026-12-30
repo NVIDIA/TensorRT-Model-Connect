@@ -96,10 +96,11 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
     """Serialized engine. A bf16 build keeps the residual stream, the RMS-norm statistics, the
     rotary products, the attention scores, Softmax and sink terms, the router, the expert mix
-    and the output in FP32."""
+    and the output in FP32. ``quant`` (a ``quantization.QuantContext``) makes its products FP8
+    GEMMs."""
     work = WORK_TYPES[precision]
     # TensorRT borrows the bf16 constant buffers until serialization returns.
     keep_alive = []
@@ -109,6 +110,8 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(settings)
     maximum, width, heads, kv_heads = (
         cfg["max_sequence_length"],
         cfg["hidden_size"],
@@ -148,7 +151,7 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         return network.add_constant(array.shape, weights_view).get_output(0)
 
     def linear(source, prefix):
-        return matrix(source, weights[prefix + ".weight"])
+        return matrix(source, weights[prefix + ".weight"], name=prefix)
 
     def residual(hidden, update):
         scale = g.add_constant(network, (1, 1, 1), np.asarray(cfg["residual_multiplier"]))
@@ -230,8 +233,11 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         )
         return cast(rotated, work)
 
-    def matrix(source, weight, exact=False):
-        """``source @ weight.T``; ``exact`` keeps FP32 in a bf16 build."""
+    def matrix(source, weight, exact=False, name=None):
+        """``source @ weight.T``; ``exact`` keeps FP32 in a bf16 build. ``name`` is the
+        product's input in the FP8 recipe."""
+        if quant is not None and quant.quantized(name):
+            return quant.matmul(network, source, weight, name, work)
         weight = np.ascontiguousarray(weight, dtype=np.float32)
         if weight.ndim == 2:
             weight = weight[None]
@@ -244,10 +250,11 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
             source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
 
-    def swiglu(source, gate, up, down):
-        gated = matrix(source, gate)
+    def swiglu(source, gate, up, down, inputs=(None, None)):
+        gated = matrix(source, gate, name=inputs[0])
         sigmoid = network.add_activation(gated, trt.ActivationType.SIGMOID).get_output(0)
-        return matrix(multiply(multiply(gated, sigmoid), matrix(source, up)), down)
+        inner = multiply(multiply(gated, sigmoid), matrix(source, up, name=inputs[0]))
+        return matrix(inner, down, name=inputs[1])
 
     def mixture(source, prefix):
         experts, inner, selected = (
@@ -282,7 +289,16 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         routing_layout.first_transpose = (2, 1, 0)
         # Expert-batched matrix products preserve each expert's mathematical
         # branch; the exact top-k weights select the contribution per token.
-        expert_values = swiglu(source, gate_up[:, :inner], gate_up[:, inner:], down)
+        expert_values = swiglu(
+            source,
+            gate_up[:, :inner],
+            gate_up[:, inner:],
+            down,
+            (
+                prefix + ".block_sparse_moe.experts.gate_up_proj",
+                prefix + ".block_sparse_moe.experts.down_proj",
+            ),
+        )
         mixed = network.add_reduce(
             multiply(cast(expert_values, trt.float32), routing_layout.get_output(0)),
             trt.ReduceOperation.SUM,
@@ -296,7 +312,11 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
             if gate_up.shape != (2 * shared_size, width) or down.shape != (width, shared_size):
                 raise ValueError("granitemoe_swa shared MLP dimensions disagree with metadata")
             shared = swiglu(
-                source, gate_up[None, :shared_size], gate_up[None, shared_size:], down[None]
+                source,
+                gate_up[None, :shared_size],
+                gate_up[None, shared_size:],
+                down[None],
+                (prefix + ".shared_mlp.input_linear", prefix + ".shared_mlp.output_linear"),
             )
             mixed = g.add_sum(network, mixed, cast(shared, trt.float32))
         return mixed
@@ -382,8 +402,11 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("granitemoe_swa supports text_to_token_features on TensorRT")
-    if request.precision not in WORK_TYPES or request.quantization not in (None, "none"):
-        raise NotImplementedError("granitemoe_swa supports unquantized bf16 and fp32")
+    quantization = request.quantization or "none"
+    if request.precision not in WORK_TYPES or quantization not in ("none", "fp8"):
+        raise NotImplementedError("granitemoe_swa supports bf16 and fp32, unquantized or fp8")
+    if quantization != "none" and request.precision != "bf16":
+        raise NotImplementedError("granitemoe_swa FP8 quantization requires bf16 precision")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -409,17 +432,31 @@ def build(request, writer):
     cfg = resolve(request.model_dir, request.max_sequence_length)
     from safetensors.torch import load_file
 
+    tensors = load_file(str(Path(request.model_dir) / "model.safetensors"), device="cpu")
+    if quantization != "none":
+        from .quantization import backbone_quantization, quantized_tensors
+
+        found = quantized_tensors(tensors)
+        if found:
+            raise ValueError(
+                "granitemoe_swa checkpoint is already quantized; FP8 self-quantization needs "
+                f"the original BF16 checkpoint (found {found[0]})"
+            )
     weights = {
         key.removeprefix("model."): value.float().numpy()
-        for key, value in load_file(
-            str(Path(request.model_dir) / "model.safetensors"), device="cpu"
-        ).items()
+        for key, value in tensors.items()
         if key.startswith("model.")
     }
+    del tensors
+    quant = None
+    if quantization != "none":
+        quant = backbone_quantization(cfg, weights["norm.weight"], quantization)
     writer.set_header(family="granitemoe_swa", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",
-        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+        build_engine(
+            weights, cfg, verbose=request.verbose, precision=request.precision, quant=quant
+        ),
     )
     writer.add_json(
         "runtime.json",
