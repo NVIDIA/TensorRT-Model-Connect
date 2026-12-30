@@ -1,11 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the original checkpoint and compare every greedy continuation token."""
+"""Run the original checkpoint and compare every greedy continuation token.
+
+Unquantized cases must match the Transformers FP32 tokens exactly. FP8 cases
+must give the expected answer and stay within ``teacher_forced_kl_mean``
+(``thresholds/<case>.json``): the KL of the bundle's engines to Transformers
+FP32 along a teacher-forced greedy continuation of the same image.
+"""
 
 import gc
 import json
 import os
+import struct
 import subprocess
 from pathlib import Path
 
@@ -15,24 +22,40 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
-from families.deepseek_vl_hybrid.checkpoint import IMAGE_TOKENS, VOCAB
+from families.deepseek_vl_hybrid.checkpoint import (
+    HEAD_DIM,
+    HEADS,
+    HIDDEN,
+    IMAGE_TOKENS,
+    LAYERS,
+    VOCAB,
+)
 from families.deepseek_vl_hybrid.config import BOS, IMAGE_TOKEN_ID, PROMPT_PREFIX, PROMPT_SUFFIX
-from families.deepseek_vl_hybrid.tests.reference import generate, prepare
+from families.deepseek_vl_hybrid.tests.reference import generate, prepare, teacher_forced
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = json.loads((ROOT / "manifests/deepseek-vl-7b-chat.json").read_text())
+FP8_MANIFEST = json.loads((ROOT / "manifests/deepseek-vl-7b-chat-fp8.json").read_text())
+MANIFEST_OF = {
+    case["name"]: manifest
+    for manifest in (MANIFEST, FP8_MANIFEST)
+    for case in manifest["testcases"]
+}
 CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+FP8_CASES = {case["name"]: case for case in FP8_MANIFEST["testcases"]}
 
 
 def _names(values):
     return {item.strip() for value in values for item in str(value).split(",") if item.strip()}
 
 
+def _local_names(case):
+    return {MANIFEST["family"], MANIFEST["hf_id"], MANIFEST_OF[case]["name"], case}
+
+
 def _selection_decision(models, testcases, case, collected, enabled):
-    family_names = {MANIFEST["family"], MANIFEST["hf_id"], MANIFEST["name"]}
-    local = family_names | {case}
-    owns_model = bool(models & family_names)
-    selected_cases = set(CASES) if owns_model else models & CASES.keys()
+    local = _local_names(case)
+    selected_cases = {name for name in MANIFEST_OF if models & _local_names(name)}
     if selected_cases and testcases and selected_cases.isdisjoint(testcases):
         raise ValueError("DeepSeek-VL Hybrid model and testcase filters select no common case")
     if testcases - collected:
@@ -309,3 +332,247 @@ def test_deepseek_vl_hybrid_e2e(case_name, tmp_path, tmp_path_factory, request):
             assert actual["result_retained_after_model_release"] is True
             if api == "cpp":
                 assert actual["repeat_matches"] is True and actual["rejection_recovery"] is True
+
+
+def _read_section(bundle, name):
+    with bundle.open("rb") as source:
+        assert source.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", source.read(8))[0]
+        header = json.loads(source.read(header_size))
+        section = header["sections"][name]
+        source.seek(16 + header_size + section["offset"])
+        return source.read(section["length"])
+
+
+def _engine_log_probs(bundle, forced):
+    """Log-probabilities of the bundle's engines along ``forced``, run like the native pipeline.
+
+    The vision engine encodes both resolutions, its rows replace the image
+    tokens of the prompt, the decoder prefills the prompt in one call and then
+    takes the forced tokens one at a time with the returned K/V as the next past.
+    """
+    import numpy as np
+    import tensorrt as trt
+    import torch
+
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    engines = {
+        name: runtime.deserialize_cuda_engine(_read_section(bundle, name))
+        for name in ("vision.plan", "decoder.plan")
+    }
+    contexts = {name: engine.create_execution_context() for name, engine in engines.items()}
+    table = np.frombuffer(_read_section(bundle, "embedding.bin"), dtype="<f4").reshape(-1, HIDDEN)
+    table = torch.from_numpy(table.copy()).cuda()
+    # An empty past (prefill) still needs a valid address, like the native pipeline's.
+    placeholder = torch.zeros(1, device="cuda")
+
+    def run(name, inputs):
+        engine, context = engines[name], contexts[name]
+        for key, tensor in inputs.items():
+            context.set_input_shape(key, tuple(tensor.shape))
+            address = tensor.data_ptr() if tensor.numel() else placeholder.data_ptr()
+            context.set_tensor_address(key, address)
+        outputs = {}
+        for index in range(engine.num_io_tensors):
+            key = engine.get_tensor_name(index)
+            if engine.get_tensor_mode(key) == trt.TensorIOMode.OUTPUT:
+                shape = tuple(context.get_tensor_shape(key))
+                outputs[key] = torch.empty(shape, device="cuda")
+                context.set_tensor_address(key, outputs[key].data_ptr())
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        return outputs
+
+    ids = torch.tensor(forced["prompt_ids"], device="cuda")
+    pixels = {
+        "pixel_values": forced["pixel_values"].cuda(),
+        "high_res_pixel_values": forced["high_res_pixel_values"].cuda(),
+    }
+    embeddings = table[ids].clone()
+    embeddings[ids == IMAGE_TOKEN_ID] = run("vision.plan", pixels)["image_features"]
+    keys = torch.zeros(LAYERS, HEADS, 0, HEAD_DIM, device="cuda")
+    values, length, log_probs = keys.clone(), 0, []
+    steps = [embeddings] + [table[token : token + 1] for token in forced["tokens"][:-1]]
+    for rows in steps:
+        count = rows.shape[0]
+        mask = torch.zeros(count, length + count, device="cuda")
+        mask[:, length:] = torch.triu(torch.full((count, count), -1.0e30, device="cuda"), 1)
+        outputs = run(
+            "decoder.plan",
+            {
+                "inputs_embeds": rows.contiguous(),
+                "position_ids": torch.arange(
+                    length, length + count, dtype=torch.int32, device="cuda"
+                ),
+                "attention_mask": mask,
+                "past_key": keys,
+                "past_value": values,
+            },
+        )
+        keys, values = outputs["present_key"], outputs["present_value"]
+        length += count
+        log_probs.append(torch.log_softmax(outputs["logits"].reshape(-1), -1))
+    return torch.stack(log_probs)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@pytest.mark.e2e
+@covers_variant(precision="fp16", quantization="fp8")
+@pytest.mark.parametrize("case_name", sorted(FP8_CASES))
+def test_deepseek_vl_hybrid_fp8_e2e(case_name, tmp_path, tmp_path_factory, request):
+    _require_selected(request, case_name)
+    import torch
+    from huggingface_hub import snapshot_download
+
+    case = FP8_CASES[case_name]
+    checkpoint = Path(
+        snapshot_download(
+            FP8_MANIFEST["hf_id"], revision=FP8_MANIFEST["hf_revision"], local_files_only=True
+        )
+    )
+    image = ROOT / case["test_image"]
+    binary = _required_path("TRTMC_BINARY")
+    runtime_root = _required_path("TRTMC_RUNTIME_ROOT", directory=True)
+    native_build = _required_path("TRTMC_NATIVE_BUILD_DIR", directory=True)
+    assert image.is_file()
+    threshold = json.loads((ROOT / "thresholds" / f"{case_name}.json").read_text())[
+        "threshold_overrides"
+    ]["teacher_forced_kl_mean"]
+    record_evidence("inputs", {"image": image, "prompt": case["prompt"]})
+    record_evidence(
+        "checkpoint",
+        {"hf_id": FP8_MANIFEST["hf_id"], "hf_revision": FP8_MANIFEST["hf_revision"]},
+    )
+    with evidence_stage("official_transformers"):
+        processor, inputs = prepare(checkpoint, image, case["teacher_forced_prompt"])
+        forced = teacher_forced(
+            checkpoint, processor, inputs, case["teacher_forced_tokens"], "cuda"
+        )
+        record_evidence(
+            "reference",
+            {"teacher_forced_tokens": forced["tokens"], "expected_text": case["expected_text"]},
+        )
+        del inputs
+        gc.collect()
+        torch.cuda.empty_cache()
+    with evidence_stage("public_bundle_build"):
+        bundle = tmp_path_factory.getbasetemp() / FP8_MANIFEST["bundle"]
+        if not bundle.is_file():
+            build(
+                BuildRequest(
+                    model_dir=checkpoint,
+                    output_path=bundle,
+                    family=FP8_MANIFEST["family"],
+                    task=FP8_MANIFEST["task"],
+                    precision=FP8_MANIFEST["precision"],
+                    quantization=FP8_MANIFEST["quantization"],
+                    max_sequence_length=FP8_MANIFEST["max_sequence_length"],
+                    tensor_parallel_size=FP8_MANIFEST["tensor_parallel_size"],
+                )
+            )
+    with evidence_stage("native_cli_and_sdk"):
+        native_path = tmp_path / "cli-output.json"
+        native = _run_json(
+            [
+                binary,
+                "run",
+                bundle,
+                "--runtime-root",
+                runtime_root,
+                "--image",
+                image,
+                "--prompt",
+                case["prompt"],
+                "--max-new-tokens",
+                case["max_new_tokens"],
+            ],
+            native_path,
+        )
+        record_evidence("native", native)
+        sdk = {}
+        for api in ("c", "cpp"):
+            executable = native_build / f"test_deepseek_vl_hybrid_sdk_{api}"
+            assert executable.is_file()
+            output = tmp_path / f"sdk-{api}-output.json"
+            sdk[api] = _run_json(
+                [
+                    executable,
+                    bundle,
+                    runtime_root,
+                    image,
+                    case["max_new_tokens"],
+                    case["prompt"],
+                    output,
+                ],
+                output,
+                separate_output=True,
+            )
+            record_evidence(f"sdk_{api}", sdk[api])
+    with evidence_stage("teacher_forced"):
+        actual = _engine_log_probs(bundle, forced)
+        expected = forced["log_probs"].cuda()
+        finite = bool(torch.isfinite(actual).all())
+        kl = float((expected.exp() * (expected - actual)).sum(-1).mean())
+        record_evidence(
+            "teacher_forced",
+            {"kl_mean": kl, "tokens": len(forced["tokens"]), "threshold": threshold},
+        )
+    answer = _normalize_transcript(native["text"]) == _normalize_transcript(case["expected_text"])
+    checks = [
+        {
+            "name": "native_answer",
+            "label": "Native answer matches the visible image content",
+            "scope": "contract",
+            "actual": native["text"],
+            "operator": "==",
+            "expected": case["expected_text"],
+            "passed": answer,
+        },
+        {
+            "name": "engine_logits_finite",
+            "label": "Every teacher-forced logit is finite",
+            "scope": "independent_reference",
+            "actual": finite,
+            "operator": "==",
+            "expected": True,
+            "passed": finite,
+        },
+        {
+            "name": "teacher_forced_kl_mean",
+            "label": "Mean KL of the FP8 engines to Transformers FP32",
+            "scope": "independent_reference",
+            "actual": kl,
+            "operator": "<=",
+            "expected": threshold,
+            "passed": kl <= threshold,
+        },
+    ]
+    for api, result in sdk.items():
+        same = result["token_ids"] == native["token_ids"] and result["text"] == native["text"]
+        checks.append(
+            {
+                "name": f"sdk_{api}_matches_cli",
+                "label": f"SDK {api} tokens and text match the CLI",
+                "scope": "contract",
+                "actual": same,
+                "operator": "==",
+                "expected": True,
+                "passed": same and result["result_retained_after_model_release"] is True,
+            }
+        )
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "FP8 answer and teacher-forced description against the FP32 model",
+            "scope": "independent_reference",
+            "enforced": True,
+            "checks": checks,
+        },
+    )
+    print(
+        f"deepseek_vl_hybrid {case_name}: answer {native['text']!r}, teacher-forced KL {kl:.5f} "
+        f"over {len(forced['tokens'])} tokens (threshold {threshold})"
+    )
+    failed = [check for check in checks if not check["passed"]]
+    assert not failed, failed

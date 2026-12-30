@@ -19,8 +19,8 @@ FP32_PROJECTIONS = frozenset({LOGITS.removesuffix(".weight")})
 class Graph:
     """Family-owned mathematical operators and constant-buffer lifetimes."""
 
-    def __init__(self, network, weights):
-        self.net, self.weights = network, weights
+    def __init__(self, network, weights, quant_ctx=None):
+        self.net, self.weights, self.quant_ctx = network, weights, quant_ctx
         self.buffers, self.constants = [], {}
 
     def const(self, values):
@@ -102,10 +102,13 @@ class Graph:
         dtype = trt.float32 if name in FP32_PROJECTIONS else trt.bfloat16
         if value.dtype != dtype:
             value = self.net.add_cast(value, dtype).get_output(0)
-        weight = self.weight(name + ".weight", dtype)
         rank = len(value.shape)
-        weight = self.reshape(weight, (1,) * (rank - 2) + tuple(weight.shape))
-        result = self.matmul(value, weight, transpose_right=True)
+        if self.quant_ctx is not None and self.quant_ctx.quantized(name):
+            result = self.quant_ctx.linear(self.net, value, self.weights[name + ".weight"], name)
+        else:
+            weight = self.weight(name + ".weight", dtype)
+            weight = self.reshape(weight, (1,) * (rank - 2) + tuple(weight.shape))
+            result = self.matmul(value, weight, transpose_right=True)
         if result.dtype != trt.float32:
             result = self.net.add_cast(result, trt.float32).get_output(0)
         if bias:
@@ -230,10 +233,15 @@ def _decoder_layer(graph, hidden, positions, mask, past_key, past_value, index, 
     return graph.add(hidden, graph.mlp(normalized, prefix + ".mlp")), key, value
 
 
-def build_decoder_engine(weights, capacity, max_prefill, *, verbose=False):
-    """All decoder layers with compact, explicit request-owned K/V tensors."""
+def build_decoder_engine(weights, capacity, max_prefill, *, verbose=False, quant_ctx=None):
+    """All decoder layers with compact, explicit request-owned K/V tensors.
+
+    With ``quant_ctx`` the projections it lists run as FP8 GEMMs.
+    """
     logger, builder, network, settings = create_network(verbose)
-    graph = Graph(network, weights)
+    if quant_ctx is not None:
+        quant_ctx.configure(settings)
+    graph = Graph(network, weights, quant_ctx)
     hidden = network.add_input("inputs_embeds", trt.float32, (-1, HIDDEN))
     positions = network.add_input("position_ids", trt.int32, (-1,))
     mask = network.add_input("attention_mask", trt.float32, (-1, -1))

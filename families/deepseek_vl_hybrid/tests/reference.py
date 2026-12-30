@@ -81,3 +81,48 @@ def generate(checkpoint, processor, batch, maximum, device):
         "transformers_version": transformers.__version__,
         "precision": "fp32",
     }
+
+
+def teacher_forced(checkpoint, processor, batch, tokens, device):
+    """The FP32 greedy continuation of ``tokens`` tokens and its log-probabilities.
+
+    The continuation never stops early, so every case scores the same number
+    of positions. Returns the prompt ids, both pixel resolutions, the tokens
+    and their log-probabilities (``[tokens, vocab]``, CPU).
+    """
+    import torch
+
+    from transformers import DeepseekVLHybridForConditionalGeneration
+
+    with without_tf32():
+        model = DeepseekVLHybridForConditionalGeneration.from_pretrained(
+            checkpoint, local_files_only=True, dtype=torch.float32, attn_implementation="eager"
+        )
+        model = model.to(device).eval()
+        batch = batch.to(device)
+        with torch.inference_mode():
+            output = model.generate(
+                **batch,
+                do_sample=False,
+                max_new_tokens=tokens,
+                min_new_tokens=tokens,
+                eos_token_id=processor.tokenizer.eos_token_id,
+            )
+            start = batch.input_ids.shape[1]
+            continuation = output[0, start:].tolist()
+            sequence = output[:, : start + len(continuation)]
+            logits = model(
+                input_ids=sequence,
+                pixel_values=batch.pixel_values,
+                high_res_pixel_values=batch.high_res_pixel_values,
+                attention_mask=torch.ones_like(sequence),
+            ).logits[0]
+    return {
+        "prompt_ids": batch.input_ids[0].tolist(),
+        "pixel_values": batch.pixel_values.float().cpu(),
+        "high_res_pixel_values": batch.high_res_pixel_values.float().cpu(),
+        "tokens": continuation,
+        "log_probs": torch.log_softmax(
+            logits[start - 1 : start - 1 + len(continuation)].float(), -1
+        ).cpu(),
+    }
