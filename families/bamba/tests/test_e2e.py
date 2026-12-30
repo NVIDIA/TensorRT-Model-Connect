@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact token IDs -> bundle -> native dynamic encoder -> reference features."""
+"""Exact token IDs -> bundle -> native dynamic encoder -> reference features.
+
+The FP32 case must match the FP64 Transformers features within ``atol=0.001``.
+The FP8 case encodes a short English passage and must stay within
+``thresholds/<case>.json``: the mean per-token cosine to the FP64 features and
+the mean KL of the next-token distributions that the checkpoint's language-model
+head gives for both feature sets.
+"""
 
 import json
 import os
@@ -15,7 +22,10 @@ from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "bamba"
 TASKS = frozenset({"text_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/bamba-9b.json").read_text())
+TESTS = Path(__file__).parent
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((TESTS / "manifests").glob("*.json"))]
+MANIFEST = next(manifest for manifest in MANIFESTS if manifest.get("quantization") in (None, "none"))
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 # Each CLI process reads and deserializes the full 9B FP32 engine before inference.
 CLI_TIMEOUT_SECONDS = 300
 
@@ -36,7 +46,7 @@ def _selected(config, case_name):
         cases.update(item.strip() for item in value.split(",") if item.strip())
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, case_name, CASES[case_name][0]["name"]}))
         and (not cases or case_name in cases)
     )
 
@@ -118,7 +128,20 @@ def test_checkpoint_evidence_uses_matching_staged_revision(monkeypatch, tmp_path
     assert evidence["revision_verified"] is True
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def _next_token_kl(model_dir, native, expected):
+    """Mean KL(FP64 || engine) of the language-model head's next-token distributions."""
+    import torch
+    from safetensors import safe_open
+
+    index = json.loads((Path(model_dir) / "model.safetensors.index.json").read_text())["weight_map"]
+    with safe_open(str(Path(model_dir) / index["lm_head.weight"]), framework="pt") as stream:
+        head = stream.get_tensor("lm_head.weight").double()
+    reference = torch.log_softmax(torch.from_numpy(expected).double() @ head.T, -1)
+    actual = torch.log_softmax(torch.from_numpy(native).double() @ head.T, -1)
+    return float((reference.exp() * (reference - actual)).sum(-1).mean())
+
+
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select bamba with an explicit E2E selector")
@@ -134,11 +157,13 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         model_dir = snapshot_download(
             MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
+    manifest, case = CASES[case_name]
+    quantization = manifest.get("quantization") or "none"
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_bamba.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
-    record_evidence("inputs", {"case_name": case_name, "task": MANIFEST["task"]})
+    bundle = tmp_path / manifest["bundle"]
+    record_evidence("inputs", {"case_name": case_name, "task": manifest["task"]})
     record_evidence("checkpoint", _checkpoint_evidence(Path(model_dir)))
     with evidence_stage("build"):
         build(
@@ -146,10 +171,11 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 Path(model_dir),
                 bundle,
                 FAMILY,
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                quantization=quantization,
             )
         )
     torch.set_num_threads(4)
@@ -165,11 +191,23 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         reference.eval()
 
         vocab_size = reference.config.vocab_size
-        with torch.inference_mode():
+        if quantization == "none":
+            token_lists = []
             for length in (1, 5, 13, 32, 64, 5):
                 ids = [(index * 71 + 2) % vocab_size for index in range(length)]
                 if length > 1:
                     ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+                token_lists.append(ids)
+        else:
+            from transformers import AutoTokenizer
+
+            passage = AutoTokenizer.from_pretrained(model_dir).encode(case["text"])
+            assert len(passage) >= manifest["max_sequence_length"]
+            passage = passage[: manifest["max_sequence_length"]]
+            token_lists = [passage, passage[:13]]
+        with torch.inference_mode():
+            for ids in token_lists:
+                length = len(ids)
                 inputs = torch.tensor([ids])
                 expected = reference(
                     input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
@@ -186,7 +224,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 requests.append((ids, expected))
     record_evidence(
         "inputs",
-        {"token_ids": [ids for ids, _ in requests], "task": MANIFEST["task"]},
+        {"token_ids": [ids for ids, _ in requests], "task": manifest["task"]},
     )
     # Release the FP64 weights before the CLI loads the full engine.
     del reference
@@ -199,7 +237,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
@@ -227,13 +265,31 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             },
         )
         with evidence_stage("compare"):
-            np.testing.assert_allclose(
-                native,
-                expected,
-                atol=0.001,
-                rtol=0.0001,
-                err_msg=f"Bamba sequence length {length}",
-            )
+            if quantization == "none":
+                np.testing.assert_allclose(
+                    native,
+                    expected,
+                    atol=0.001,
+                    rtol=0.0001,
+                    err_msg=f"Bamba sequence length {length}",
+                )
+            else:
+                thresholds = json.loads(
+                    (TESTS / "thresholds" / f"{case_name}.json").read_text()
+                )["threshold_overrides"]
+                cosine = float(
+                    np.mean(
+                        np.sum(native * expected, -1)
+                        / (np.linalg.norm(native, axis=-1) * np.linalg.norm(expected, axis=-1))
+                    )
+                )
+                kl = _next_token_kl(model_dir, native, expected)
+                record_evidence(
+                    "compare",
+                    {"sequence_length": length, "feature_cosine_mean": cosine, "next_token_kl_mean": kl},
+                )
+                assert cosine >= thresholds["feature_cosine_mean"], (length, cosine)
+                assert kl <= thresholds["next_token_kl_mean"], (length, kl)
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(

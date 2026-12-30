@@ -88,13 +88,16 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, quant_ctx=None):
+    """The FP32 hybrid decoder; with ``quant_ctx`` its listed projections run as FP8 GEMMs."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        quant_ctx.configure(settings)
     maximum, width, heads, kv_heads, head_dim, rotary_dim = (
         cfg[k]
         for k in (
@@ -139,6 +142,10 @@ def build_engine(weights, cfg, *, verbose=False):
 
     def linear(source, prefix, *, block_size=None):
         weight = weights[prefix + ".weight"]
+        if quant_ctx is not None and quant_ctx.quantized(prefix):
+            if prefix + ".bias" in weights:
+                raise NotImplementedError(f"bamba FP8 projection {prefix} has an unexpected bias")
+            return quant_ctx.linear(network, source, weight, prefix)
         rank = len(source.shape)
         output_features, input_features = weight.shape
         blocked = (
@@ -379,8 +386,9 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("bamba supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("bamba supports unquantized fp32")
+    quantization = request.quantization or "none"
+    if request.precision != "fp32" or quantization not in ("none", "fp8"):
+        raise NotImplementedError("bamba supports fp32, unquantized or with fp8 projections")
     if request.dynamic_kv_cache:
         raise NotImplementedError("bamba does not support dynamic_kv_cache")
     if (
@@ -424,7 +432,14 @@ def build(request, writer):
                 if name.startswith("model."):
                     weights[name.removeprefix("model.")] = stream.get_tensor(name).float().numpy()
     writer.set_header(family="bamba", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    quant_ctx = None
+    if quantization == "fp8":
+        from .quantization import decoder_quantization
+
+        quant_ctx = decoder_quantization(cfg, weights["final_layernorm.weight"], quantization)
+    writer.add_bytes(
+        "model.plan", build_engine(weights, cfg, verbose=request.verbose, quant_ctx=quant_ctx)
+    )
     writer.add_json(
         "runtime.json", {k: cfg[k] for k in ("hidden_size", "vocab_size", "max_sequence_length")}
     )

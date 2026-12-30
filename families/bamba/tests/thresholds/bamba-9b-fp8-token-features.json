@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "feature_cosine_mean": 0.985,
+    "next_token_kl_mean": 0.04
+  }
+}

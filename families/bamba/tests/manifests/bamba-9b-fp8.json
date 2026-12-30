@@ -1,0 +1,19 @@
+{
+  "name": "bamba-9b-fp8-token-features",
+  "hf_id": "ibm-ai-platform/Bamba-9B-v1",
+  "hf_revision": "50ec8766310eae056e05e42ba70df45645912e1e",
+  "family": "bamba",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "bamba-9b-fp8-token-features.bundle",
+  "testcases": [
+    {
+      "name": "bamba-9b-fp8-token-features",
+      "premerge": true,
+      "text": "A small town library opened a new reading room last spring. Volunteers painted the walls, built wooden shelves and sorted thousands of donated books by subject. On weekday afternoons, students come to study, retired teachers help with homework, and a local baker brings bread for the evening book club. The librarian says the room is full almost every day."
+    }
+  ]
+}

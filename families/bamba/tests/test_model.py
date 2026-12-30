@@ -90,7 +90,7 @@ def test_profile_is_bounded_by_checkpoint_positions(tmp_path, length):
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
         {"task": "text_generation"},
-        {"quantization": "fp8"},
+        {"quantization": "nvfp4"},
         {"image_height": 512},
     ],
 )
