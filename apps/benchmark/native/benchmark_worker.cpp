@@ -64,10 +64,80 @@ struct Arguments {
     bool serve{false};
 };
 
+// Process start: a time budget counts engine load too, because the caller's
+// timeout covers the whole worker process.
+const Clock::time_point kProcessStart = Clock::now();
+
+// The warm-up and timed calls a run made. A time budget can end both loops early.
+struct CallCounts {
+    int warmup{0};
+    int iterations{0};
+    bool time_limited{false};
+    std::optional<Clock::time_point> call_started;
+    double last_call_ms{0.0};
+};
+
 struct Timing {
     int warmup{0};
     int iterations{1};
     bool asset_loading_included{false};
+    // Zero: no budget. Otherwise the worker starts no call that the previous
+    // call's duration says would end after kProcessStart + time_budget_ms.
+    double time_budget_ms{0.0};
+    std::shared_ptr<CallCounts> counts{std::make_shared<CallCounts>()};
+
+    // Loop conditions: `for (int i = 0; timing.warmup_call(i); ++i)`. Each check
+    // also ends the previous call's clock, so a call's duration includes its
+    // observation, which keeps the estimate on the safe side.
+    bool warmup_call(int index) const {
+        end_previous_call();
+        if (index >= warmup)
+            return false;
+        // Always run the first warm-up call. Run another one only if the time
+        // left still covers it and every timed call at the last call's duration.
+        if (index > 0 && !fits(warmup - index + iterations)) {
+            counts->time_limited = true;
+            return false;
+        }
+        start_call();
+        ++counts->warmup;
+        return true;
+    }
+
+    bool timed_call(int index) const {
+        end_previous_call();
+        if (index >= iterations)
+            return false;
+        // Always run the first timed call: a result needs one sample.
+        if (index > 0 && !fits(1)) {
+            counts->time_limited = true;
+            return false;
+        }
+        start_call();
+        ++counts->iterations;
+        return true;
+    }
+
+  private:
+    bool fits(int calls) const {
+        if (time_budget_ms <= 0.0)
+            return true;
+        const double left_ms = time_budget_ms - elapsed_since(kProcessStart);
+        return counts->last_call_ms * calls <= left_ms;
+    }
+
+    void start_call() const { counts->call_started = Clock::now(); }
+
+    void end_previous_call() const {
+        if (counts->call_started) {
+            counts->last_call_ms = elapsed_since(*counts->call_started);
+            counts->call_started.reset();
+        }
+    }
+
+    static double elapsed_since(Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    }
 };
 
 using Image = trtmc::cli::io::LoadedImage;
@@ -162,8 +232,11 @@ Timing parse_timing(const Json& value) {
     result.warmup = value.at("warmup").get<int>();
     result.iterations = value.at("iterations").get<int>();
     result.asset_loading_included = optional_value<bool>(value, "asset_loading_included", false);
+    result.time_budget_ms = 1000.0 * optional_value<double>(value, "time_budget_s", 0.0);
     if (result.warmup < 0 || result.iterations < 1)
         throw std::invalid_argument("warmup must be non-negative and iterations positive");
+    if (!std::isfinite(result.time_budget_ms) || result.time_budget_ms < 0.0)
+        throw std::invalid_argument("time_budget_s must be a non-negative number");
     if (optional_value<std::string>(value, "timing_scope", "public_task_call_wall") !=
         "public_task_call_wall") {
         throw std::invalid_argument("only public_task_call_wall is supported");
@@ -231,11 +304,11 @@ template <typename Invoke, typename Observe>
 Json measure(const Timing& timing, Invoke&& invoke, Observe&& observe) {
     using Result = decltype(invoke());
     std::optional<Result> last;
-    for (int index = 0; index < timing.warmup; ++index)
+    for (int index = 0; timing.warmup_call(index); ++index)
         last = invoke();
     Json observations = Json::array();
     Json summary = Json::object();
-    for (int index = 0; index < timing.iterations; ++index) {
+    for (int index = 0; timing.timed_call(index); ++index) {
         last.reset(); // Previous-result destruction is not part of this call.
         const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
@@ -618,10 +691,10 @@ Json run_geometry(trtmc::ITask& task, const Json& request, const Timing& timing)
         return interface.estimate_geometry(image.pixels.data(), image.height, image.width);
     };
     std::optional<trtmc::GeometryResult> last;
-    for (int index = 0; index < timing.warmup; ++index)
+    for (int index = 0; timing.warmup_call(index); ++index)
         last = invoke();
     Json observations = Json::array();
-    for (int index = 0; index < timing.iterations; ++index) {
+    for (int index = 0; timing.timed_call(index); ++index) {
         last.reset();
         const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
@@ -787,10 +860,10 @@ Json run_disparity(trtmc::ITask& task, const Json& request, const Timing& timing
                                             left.width);
     };
     trtmc::StereoDisparityResult last;
-    for (int index = 0; index < timing.warmup; ++index)
+    for (int index = 0; timing.warmup_call(index); ++index)
         last = invoke();
     Json observations = Json::array();
-    for (int index = 0; index < timing.iterations; ++index) {
+    for (int index = 0; timing.timed_call(index); ++index) {
         last = {};
         const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
@@ -2234,11 +2307,11 @@ Json run_document_layout_tokens(const trtmc::Model& model, const Json& request,
         sdk_config(request, task.config_fields(),
                    {"token_ids", "boxes", "attention_mask", "token_type_ids", "_artifact_prefix"});
     const auto input = trtmc::app::document_tokens(request);
-    for (int i = 0; i < timing.warmup; ++i)
+    for (int i = 0; timing.warmup_call(i); ++i)
         (void)task.run(input.view(), config);
     std::optional<trtmc::DocumentTokenAndPooledFeaturesResult> last;
     Json observations = Json::array();
-    for (int i = 0; i < timing.iterations; ++i) {
+    for (int i = 0; timing.timed_call(i); ++i) {
         last.reset();
         const auto started = Clock::now();
         last.emplace(task.run(input.view(), config));
@@ -2346,11 +2419,11 @@ Json run_encode_video(const trtmc::Model& model, const Json& request, const Timi
             video.frames.push_back(sdk_image_view(frame));
         return task.run({std::move(video)}, config);
     };
-    for (int i = 0; i < timing.warmup; ++i)
+    for (int i = 0; timing.warmup_call(i); ++i)
         invoke();
     std::optional<trtmc::VideoTokenFeaturesResult> last;
     Json observations = Json::array();
-    for (int i = 0; i < timing.iterations; ++i) {
+    for (int i = 0; timing.timed_call(i); ++i) {
         last.reset();
         const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
@@ -3818,9 +3891,24 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
         return output;
     };
     if (primary == trtmc::TextToImage::kTask) {
+        // A Task that declares no height or width config makes the image size its
+        // bundle was built for (Krea 2). A stated size must then be that size.
         const auto task = task_for_operation<trtmc::TextToImage>(model, task_id);
+        const auto fields = task.config_fields();
+        const auto declares = [&](std::string_view name) {
+            return std::any_of(fields.begin(), fields.end(),
+                               [&](const auto& field) { return field.name == name; });
+        };
+        Json inputs = request;
+        std::vector<std::pair<std::string, std::int64_t>> expected;
+        if (!declares("height") && !declares("width"))
+            for (const char* name : {"height", "width"})
+                if (inputs.contains(name)) {
+                    expected.emplace_back(name, inputs.at(name).get<std::int64_t>());
+                    inputs.erase(name);
+                }
         const auto config = sdk_config(
-            request, task.config_fields(),
+            inputs, fields,
             {"prompt", "batch_size", "media_type", "initial_latents_path", "_artifact_prefix"});
         return run(
             task, config,
@@ -3828,7 +3916,14 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
                 return trtmc::TextToImageRequest{prompt,
                                                  {assets.second.data(), assets.second.size()}};
             },
-            observe_image);
+            [&](const trtmc::ImageGenerationResult& result) {
+                auto output = observe_image(result);
+                for (const auto& [name, value] : expected)
+                    if (value > 0 && output.at(name).get<std::int64_t>() != value)
+                        throw std::runtime_error("generated image does not have the stated " +
+                                                 name);
+                return output;
+            });
     }
     if (edit) {
         const auto task = task_for_operation<trtmc::ImagesTextToImageEdit>(model, task_id);
@@ -4064,12 +4159,12 @@ Json run_relative_depth(const trtmc::Model& model, const Json& request, const Ti
             loaded = read_image(path);
         return task.run({sdk_image_view(cached ? *cached : *loaded)}, config);
     };
-    for (int i = 0; i < timing.warmup; ++i)
+    for (int i = 0; timing.warmup_call(i); ++i)
         (void)invoke();
 
     std::optional<trtmc::RelativeDepthResult> last;
     Json observations = Json::array();
-    for (int i = 0; i < timing.iterations; ++i) {
+    for (int i = 0; timing.timed_call(i); ++i) {
         last.reset();
         const auto started = Clock::now();
         auto result = invoke();
@@ -4117,10 +4212,10 @@ Json run_disparity(const trtmc::Model& model, const Json& request, const Timing&
     };
     using Result = decltype(invoke());
     std::optional<Result> last;
-    for (int i = 0; i < timing.warmup; ++i)
+    for (int i = 0; timing.warmup_call(i); ++i)
         last = invoke();
     Json observations = Json::array();
-    for (int i = 0; i < timing.iterations; ++i) {
+    for (int i = 0; timing.timed_call(i); ++i) {
         last.reset();
         const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
@@ -4643,10 +4738,10 @@ Json run_geometry(const trtmc::Model& model, const Json& request, const Timing& 
         return task.run({sdk_image_view(cached ? *cached : *loaded)}, config);
     };
     std::optional<trtmc::MetricGeometryResult> last;
-    for (int i = 0; i < timing.warmup; ++i)
+    for (int i = 0; timing.warmup_call(i); ++i)
         last = invoke();
     Json observations = Json::array();
-    for (int i = 0; i < timing.iterations; ++i) {
+    for (int i = 0; timing.timed_call(i); ++i) {
         last.reset();
         const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
@@ -4929,10 +5024,10 @@ Json run_structure(const trtmc::Model& model, const Json& request, const Timing&
         return task.run(input_view(document), config);
     };
     std::optional<trtmc::MolecularStructureResult> last;
-    for (int i = 0; i < timing.warmup; ++i)
+    for (int i = 0; timing.warmup_call(i); ++i)
         last = invoke();
     Json observations = Json::array();
-    for (int i = 0; i < timing.iterations; ++i) {
+    for (int i = 0; timing.timed_call(i); ++i) {
         last.reset();
         const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
@@ -6016,6 +6111,7 @@ Json execute(const Json& request, const std::string& output_path) {
     inject_artifact_paths(session.operation, operation_request, output_path);
     const Timing timing = parse_timing(request.at("measurement"));
     Json measured = dispatch(session, operation_request, timing);
+    const auto observed = measured.at("observations").size();
     return {
         {"schema_version", "trtmc.benchmark-worker-result/v2"},
         {"status", "completed"},
@@ -6027,8 +6123,10 @@ Json execute(const Json& request, const std::string& output_path) {
         {"observation_serialization_included", false},
         {"asset_loading_included", timing.asset_loading_included},
         {"load_ms", session.load_ms},
-        {"warmup", timing.warmup},
-        {"iterations", timing.iterations},
+        // The calls made: fewer than requested when the time budget ended the loops.
+        {"warmup", timing.counts->iterations > 0 ? timing.counts->warmup : timing.warmup},
+        {"iterations", observed},
+        {"time_limited", timing.counts->time_limited},
         {"observations", std::move(measured.at("observations"))},
         {"output_summary", std::move(measured.at("output_summary"))},
     };

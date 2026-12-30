@@ -105,6 +105,10 @@ class BenchmarkService:
                 ],
                 "output_summary": worker_result.get("output_summary", {}),
                 "load_ms": worker_result.get("load_ms"),
+                # The calls made; time_limited: the worker timeout allowed fewer than requested.
+                "warmup": worker_result.get("warmup"),
+                "iterations": len(worker_result["observations"]),
+                "time_limited": worker_result.get("time_limited") is True,
                 "timing_scope": worker_result.get("timing_scope"),
                 "asset_loading_included": worker_result.get("asset_loading_included"),
             }

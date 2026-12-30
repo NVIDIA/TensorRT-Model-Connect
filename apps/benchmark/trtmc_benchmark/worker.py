@@ -11,7 +11,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .media import prepare_initial_image
 from .types import BenchmarkError, ResolvedCase
+
+# Share of the worker timeout that warm-up and timed calls may use; the rest
+# covers result writing and process teardown.
+_TIME_BUDGET_SHARE = 0.85
 
 
 def find_worker(explicit: Path | None = None) -> Path:
@@ -35,10 +40,14 @@ def run_worker(case: ResolvedCase, case_dir: Path, worker: Path) -> dict[str, An
     request_path = case_dir / "worker-request.json"
     result_path = case_dir / "worker-result.json"
     log_path = case_dir / "worker.log"
-    request_path.write_text(
-        json.dumps(case.worker_request(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
     timeout = int(os.environ.get("TRTMC_BENCH_WORKER_TIMEOUT_S", "7200"))
+    request = case.worker_request()
+    prepare_initial_image(case, request["request"], case_dir)
+    # A slow model (a long video, a large fp32 model) may not fit every requested
+    # call in the timeout. The worker then skips extra warm-up calls and ends the
+    # timed calls early instead of being killed with no result.
+    request["measurement"]["time_budget_s"] = timeout * _TIME_BUDGET_SHARE
+    request_path.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     with log_path.open("w", encoding="utf-8") as log:
         try:
             completed = subprocess.run(
@@ -75,7 +84,14 @@ def run_worker(case: ResolvedCase, case_dir: Path, worker: Path) -> dict[str, An
     if result.get("asset_loading_included") is not case.measurement.asset_loading_included:
         raise BenchmarkError("worker result asset-loading policy does not match the request")
     observations = result.get("observations")
-    if not isinstance(observations, list) or len(observations) != case.measurement.iterations:
+    if not isinstance(observations, list) or result.get("iterations", len(observations)) != len(
+        observations
+    ):
+        raise BenchmarkError("worker observation count does not match its reported iterations")
+    if result.get("time_limited") is True:
+        if not 1 <= len(observations) <= case.measurement.iterations:
+            raise BenchmarkError("time-limited worker returned an invalid observation count")
+    elif len(observations) != case.measurement.iterations:
         raise BenchmarkError("worker observation count does not match measurement.iterations")
     return result
 

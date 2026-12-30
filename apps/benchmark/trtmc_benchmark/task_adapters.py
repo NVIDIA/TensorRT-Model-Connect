@@ -267,7 +267,11 @@ def resolve_task_case(
     )
     request = _request(request_task, testcase, model_root)
     text_source = _operand_source(testcase, None, *_PROMPT_SOURCES, "token_ids")
-    if _explicit(text_source, "token_ids") is not _MISSING and "token_ids" not in request:
+    if (
+        _explicit(text_source, "token_ids") is not _MISSING
+        and "token_ids" not in request
+        and not (text_source is testcase and testcase.get("input") == "text")
+    ):
         raise BenchmarkError(f"token_ids is not accepted by {request_task}")
     if (
         task == "image_points_to_masks"
@@ -565,6 +569,9 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             "queries": list(queries),
         }
     if task == "masked_text_to_token_scores":
+        if _explicit(case, "token_ids") is not _MISSING:
+            # A checkpoint tokenizer's IDs (FlauBERT), for runtimes without a tokenizer.
+            return _text_source_request(case, root)
         prompt = _explicit(case, "prompt", "text")  # ESM-2 cases name a prompt, MobileBERT's a text
         if not isinstance(prompt, str) or not prompt:
             raise BenchmarkError("masked token scores require a prompt or text")
@@ -770,6 +777,15 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             **_text_controls(case, include_defaults=False),
         }
         _copy_explicit(request, case, "source_language", "target_language")
+        # An E2E batch of {text, source, target} pairs: the first pair's languages
+        # go with its text, which _semantic_prompt timed.
+        items = case.get("inputs")
+        if isinstance(items, list) and items and isinstance(items[0], Mapping):
+            first = items[0]
+            if first.get("text") == request["source_text"]:
+                for name, target in (("source", "source_language"), ("target", "target_language")):
+                    if isinstance(first.get(name), str) and first[name]:
+                        request.setdefault(target, first[name])
         return request
     if task in _BATCH_FORECAST:
         inputs = _inputs(case)
@@ -986,6 +1002,12 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             if isinstance(frequency, bool) or not isinstance(frequency, int):
                 raise BenchmarkError("forecast frequency must be an integer")
             request["frequency"] = frequency
+        if task != "time_series_forecast":
+            # Other inputs are per-series Task Config, such as Autoformer's series_id,
+            # last_month and series_age; the native Task rejects undeclared fields.
+            for name, value in _inputs(case).items():
+                if name not in {"past_values", "observed_mask", "frequency"}:
+                    request.setdefault(name, deepcopy(value))
         return request
     if task == "robot_control":
         return {
@@ -1223,9 +1245,12 @@ def _e2e_manifest_text(case: Mapping[str, Any], root: Path) -> str | None:
 def _text_source_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     source = _operand_source(case, "prompt", "token_ids", *_PROMPT_SOURCES)
     token_ids = _explicit(source, "token_ids")
-    if token_ids is _MISSING:
+    # An E2E testcase may keep its text next to the token IDs it sends, and state
+    # which one it sends in "input" (CTRL, GPT-BigCode; runtimes without a tokenizer).
+    selected = case.get("input") if source is case else None
+    if token_ids is _MISSING or selected == "text":
         return {"prompt": _semantic_prompt(case, root)}
-    if any(
+    if selected != "token_ids" and any(
         _explicit(source, name) is not _MISSING
         for name in (
             "prompt",
@@ -2102,6 +2127,12 @@ def _recorded_frame_request(case: Mapping[str, Any], root: Path) -> dict[str, An
         raise BenchmarkError(f"recorded frame {frame} has no observation.json")
     observation = json.loads((frame / "observation.json").read_text(encoding="utf-8"))
     named = _input_value(case, "cameras", target="images")
+    listed = case.get("cameras")
+    if named is None and isinstance(listed, list) and listed:
+        # A testcase camera list: each named camera reads <camera>.png of the frame.
+        if not all(isinstance(name, str) and name for name in listed):
+            raise BenchmarkError("cameras must be a list of camera names")
+        named = {name: f"{name}.png" for name in listed}
     if named is None:
         named = {
             f"observation.images.{path.stem}": path.name
