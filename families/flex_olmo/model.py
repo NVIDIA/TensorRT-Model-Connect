@@ -30,13 +30,14 @@ def rotary_tables(length, dimension, theta):
 class Decoder:
     """The projections run in ``precision``; the router, norms, residual, attention and cache in FP32."""
 
-    def __init__(self, trt, network, config, weights, capacity, precision="fp32"):
+    def __init__(self, trt, network, config, weights, capacity, precision="fp32", quant=None):
         self.trt = trt
         self.network = network
         self.config = config
         self.weights = weights
         self.capacity = capacity
         self.narrow = {"fp32": None, "bf16": trt.bfloat16}[precision]
+        self.quant = quant
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
@@ -79,6 +80,10 @@ class Decoder:
         return self.matmul(tensor, self.constant(self.weights[name + ".weight"]), transpose_right=True)
 
     def linear(self, tensor, name):
+        if self.quant is not None:
+            quantized = self.quant.linear(self, tensor, name)
+            if quantized is not None:
+                return quantized
         if self.narrow is None:
             return self.dense(tensor, name)
         weight = self.bf16_constant(self.weights[name + ".weight"])
@@ -180,7 +185,8 @@ class Decoder:
 
 
 def _build_plan(
-    trt, writer, name, config, weights, capacity, verbose, block_index=None, *, tables=None, precision="fp32"
+    trt, writer, name, config, weights, capacity, verbose, block_index=None, *, tables=None, precision="fp32",
+    quant=None,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -189,7 +195,9 @@ def _build_plan(
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
-    graph = Decoder(trt, network, config, weights, capacity, precision)
+    if quant is not None:
+        quant.configure(options)
+    graph = Decoder(trt, network, config, weights, capacity, precision, quant)
     if block_index is None:
         graph.head()
     else:
@@ -219,11 +227,17 @@ def build(request, writer):
     ):
         if value != supported:
             raise ValueError(f"FlexOlmo does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise ValueError("FlexOlmo does not support weight quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"FlexOlmo quantization must be none or fp8, not {quantization!r}")
+    if quantization != "none" and request.precision != "bf16":
+        raise ValueError("FlexOlmo FP8 quantization requires precision bf16")
 
     root = Path(request.model_dir)
-    config = Config.from_metadata(read_object(root / "config.json"))
+    metadata = read_object(root / "config.json")
+    if "quantization_config" in metadata:
+        raise ValueError("FlexOlmo builds from the original FP32 checkpoint; this checkpoint is already quantized")
+    config = Config.from_metadata(metadata)
     capacity = request.max_sequence_length
     if capacity is None:
         capacity = min(256, config.max_positions)
@@ -235,6 +249,11 @@ def build(request, writer):
     import tensorrt as trt
 
     with Weights(root, config) as weights:
+        quant = None
+        if quantization != "none":
+            from .quantization import decoder_quantization
+
+            quant = decoder_quantization(config, weights["model.norm.weight"], quantization)
         writer.set_header(family="flex_olmo", task=request.task, backend=request.backend)
         writer.add_bytes("tokenizer.json", tokenizer)
         embedding = weights["model.embed_tokens.weight"]
@@ -244,7 +263,7 @@ def build(request, writer):
         for index in range(config.layers):
             _build_plan(
                 trt, writer, f"block_{index}.plan", config, weights, capacity, request.verbose, index,
-                tables=tables, precision=request.precision,
+                tables=tables, precision=request.precision, quant=quant,
             )
         _build_plan(trt, writer, "head.plan", config, weights, capacity, request.verbose, precision=request.precision)
         writer.add_json(

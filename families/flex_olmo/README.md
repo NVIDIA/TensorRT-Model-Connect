@@ -51,6 +51,41 @@ Quality is from B200; B300 bf16 gives KL 0.00012 (p99 0.00079), top-1 98.9%.
 - NaN scan: no non-finite logit in the held-out runs or in a 256-step run
   (random tokens, then greedy to the end of the cache).
 
+## Quantization
+
+`quantization="fp8"` (with `precision="bf16"`) builds FP8 W8A8 engines from the
+FP32 checkpoint. The default stays `quantization="none"`. No ModelOpt FP8 or
+NVFP4 checkpoint of FlexOlmo-7x7B-1T is published, so the weights are quantized
+while the engines are built; FP8 weights are not stored.
+
+| Part | FP8 build |
+|---|---|
+| q, k, v and output projections, gate, up and down projections of all seven experts (all 32 layers) | FP8 weights (per-tensor scale `amax / 448`) and FP8 inputs (static per-tensor scale), bf16 GEMM output, FP32 after the GEMM |
+| Router, `lm_head`, norms, RoPE, attention, residual stream, KV cache, embedding table | same as bf16 |
+
+Activation scales are in `fp8_activation_scales.json` (320 scales: q/k/v share
+one input scale, the gate and up projections of all experts share one). They
+were calibrated once with `calibrate_scales.py` (max calibration, 192 texts,
+94003 tokens: 96 WikiText-2 train and 96 cnn_dailymail train texts, up to 512
+tokens each) on the Transformers FP32 model. The file is keyed by the model
+config and the final norm weights; a different checkpoint is refused. A
+checkpoint that already carries a `quantization_config` is refused too.
+
+Results: same setup as above (TensorRT 11.5, `max_sequence_length` 256, 4064
+held-out tokens, which are not in the calibration set).
+
+| Engine | Decode B200 | Decode B300 | Plans | KL mean / p99 | Top-1 | Perplexity |
+|---|---|---|---|---|---|---|
+| bf16 (default) | 13.9 ms | 13.3 ms | 61.2 GiB | 0.00011 / 0.00073 | 99.1% | 21.787 |
+| FP8 | 8.3 ms (1.67x) | 8.4 ms (1.59x) | 31.1 GiB | 0.015 / 0.11 | 94.6% | 21.809 |
+| NVFP4 experts, FP8 attention (not shipped) | 7.6 ms | 7.4 ms | 18.7 GiB | 0.065 / 0.79 | 87.7% | 22.306 |
+| NVFP4 all projections (not shipped) | 7.4 ms | 7.4 ms | 17.8 GiB | 0.084 / 0.92 | 86.2% | 22.765 |
+
+NVFP4 (block 16, FP8 block scales, dynamic activation quantization) is not
+shipped: it is only 1.10x faster than FP8 while its KL is 4.2x (experts only)
+or 5.5x (all projections) the FP8 KL. FP8 gives no non-finite logit in the
+held-out runs or the 256-step NaN scan on either GPU.
+
 ## Tests
 
 `tests/manifests/flex-olmo-7x7b-1t.json` (fp32) exercises the native Task and
@@ -60,4 +95,6 @@ teacher-forced: the bundle's block engines are fed the FP32 Transformers
 greedy tokens of 7 prompts (48 tokens each) and must pick the FP32 token on at
 least 95% of the steps with a mean KL(FP32 || engine) of at most 0.005; the
 native runtime must pick the engine's token while its greedy text follows
-FP32.
+FP32. `tests/manifests/flex-olmo-7x7b-1t-fp8.json` (FP8, premerge) is the same
+check with at least 93% top-1 and a mean KL of at most 0.02; it fails when the
+activation scales are multiplied by 0.1 or 0.3.
