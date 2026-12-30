@@ -98,7 +98,20 @@ class EmbeddingGraph(torch.nn.Module):
         return torch.nn.functional.normalize(features, p=2, dim=-1)
 
 
-def export_plan(module, inputs, names, output, directory: Path, *, max_length=None, verbose=False):
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
+
+
+def export_plan(
+    module,
+    inputs,
+    names,
+    output,
+    directory: Path,
+    *,
+    max_length=None,
+    verbose=False,
+    detailed=False,
+):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "graph.onnx"
     axes = None if max_length is None else {"input_ids": {1: "length"}, output: {1: "length"}}
@@ -132,6 +145,12 @@ def export_plan(module, inputs, names, output, directory: Path, *, max_length=No
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if detailed:
+        # Keep layer names so the plan inspector shows which kernels run.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if _DUAL_GEMM_KNOB in getattr(config, "all_build_routes", ""):
+            # The fused dual-GEMM kernel does not take scalar-scale FP8 inputs.
+            config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     if max_length is not None:
         profile = builder.create_optimization_profile()
         profile.set_shape("input_ids", (1, 1), (1, 32), (1, max_length))

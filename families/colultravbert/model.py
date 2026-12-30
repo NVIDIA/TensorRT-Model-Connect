@@ -11,6 +11,19 @@ import tempfile
 _WORK_TYPES = {"fp16": "float16", "fp32": "float32"}
 
 
+def document_prompt():
+    """The fixed document prompt: 25 local tiles, one global tile, 64 image tokens each."""
+    tiles = ""
+    for row in range(5):
+        for col in range(5):
+            tiles += "<fake_token_around_image>" + f"<row_{row + 1}_col_{col + 1}>" + "<image>" * 64
+        tiles += "\n"
+    tiles += (
+        "\n<fake_token_around_image><global-img>" + "<image>" * 64 + "<fake_token_around_image>"
+    )
+    return "User:" + tiles + "Describe the image.<end_of_utterance>\nAssistant:"
+
+
 def build(request, writer):
     if request.task != "text_image_to_relevance":
         raise ValueError("colultravbert supports text_image_to_relevance")
@@ -26,8 +39,12 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise NotImplementedError("colultravbert builds one document on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("colultravbert builds unquantized plans")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("colultravbert supports quantization fp8 or none")
+    if request.fp32_layers:
+        raise NotImplementedError("colultravbert does not support mixed-precision layers")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("colultravbert FP8 builds with precision fp16")
     if (
         request.video_num_frames is not None
         or request.mtp_seq_len is not None
@@ -75,18 +92,15 @@ def build(request, writer):
     model, projection = graph.load_checkpoint(directory, config)
     work_type = getattr(torch, _WORK_TYPES[request.precision])
     model, projection = model.to(work_type), projection.to(work_type)
+    quantized = request.quantization == "fp8"
+    if quantized:
+        from .quantization import quantize_model
+
+        # The projections are quantized from the original checkpoint with the stored
+        # activation scales; FP8 weights are never stored.
+        quantize_model(model, config)
     tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
-    tiles = ""
-    for row in range(5):
-        for col in range(5):
-            tiles += "<fake_token_around_image>" + f"<row_{row + 1}_col_{col + 1}>" + "<image>" * 64
-        tiles += "\n"
-    tiles += (
-        "\n<fake_token_around_image><global-img>" + "<image>" * 64 + "<fake_token_around_image>"
-    )
-    document_ids = tokenizer.encode(
-        "User:" + tiles + "Describe the image.<end_of_utterance>\nAssistant:"
-    ).ids
+    document_ids = tokenizer.encode(document_prompt()).ids
     if len(document_ids) != 1734 or document_ids.count(49191) != 1664:
         raise ValueError("colultravbert document tokenizer geometry disagrees with the checkpoint")
     writer.set_header(family="colultravbert", task=request.task, backend=request.backend)
@@ -101,6 +115,7 @@ def build(request, writer):
                 "image_features",
                 root / "vision",
                 verbose=bool(request.verbose),
+                detailed=quantized,
             ),
         )
         writer.add_bytes(
@@ -113,6 +128,7 @@ def build(request, writer):
                 root / "embedding",
                 max_length=len(document_ids),
                 verbose=bool(request.verbose),
+                detailed=quantized,
             ),
         )
     writer.add_bytes("tokenizer.json", tokenizer.to_str().encode())
