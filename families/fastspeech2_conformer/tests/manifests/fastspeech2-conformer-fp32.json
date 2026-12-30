@@ -12,11 +12,13 @@
   "testcases": [
     {
       "name": "fastspeech2-conformer-hello",
+      "inputs": {"prompt": "Hello, my dog is cute."},
       "text": "Hello, my dog is cute.",
       "premerge": true
     },
     {
       "name": "fastspeech2-conformer-sun",
+      "inputs": {"prompt": "The sun is warm today."},
       "text": "The sun is warm today.",
       "premerge": true
     }

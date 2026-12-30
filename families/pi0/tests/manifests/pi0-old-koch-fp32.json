@@ -18,6 +18,7 @@
       "name": "pi0-old-koch-fp32-ep0000-f000",
       "premerge": true,
       "inputs": {
+        "frame": "data/koch",
         "observation": "data/koch/observation.json",
         "noise": "data/koch/noise.f32",
         "reference": "data/koch/reference.f32"

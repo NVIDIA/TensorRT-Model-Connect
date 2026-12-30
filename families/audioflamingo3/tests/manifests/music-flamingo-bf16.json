@@ -14,6 +14,7 @@
       "premerge": true,
       "audio": "synthetic_song",
       "audio_seconds": 12,
+      "inputs": {"audio_path": "../../dac/tests/data/speech_16k_mono.wav"},
       "prompt": "Describe this track in full detail - tell me the genre, tempo, and key, then dive into the instruments, production style, and overall mood it creates.",
       "max_new_tokens": 160,
       "oracle": "teacher_forced_near_tie"
@@ -23,6 +24,7 @@
       "premerge": true,
       "audio": "synthetic_song",
       "audio_seconds": 40,
+      "inputs": {"audio_path": "../../whisper/tests/data/librispeech-test-clean-6930-75918-0003.wav"},
       "prompt": "What is the tempo of this song in BPM, and what key is it in?",
       "max_new_tokens": 64,
       "oracle": "teacher_forced_near_tie"

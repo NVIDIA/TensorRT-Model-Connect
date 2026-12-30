@@ -9,6 +9,6 @@
   "tensor_parallel_size": 1,
   "bundle": "data2vec-vision-base-fp8.bundle",
   "testcases": [
-    {"name": "data2vec-vision-base-fp8", "premerge": true, "max_abs_error": 1.0, "min_token_cosine": 0.98}
+    {"name": "data2vec-vision-base-fp8", "premerge": true, "max_abs_error": 1.0, "min_token_cosine": 0.98, "inputs": {"image_path": "../../timm_regnet/tests/data/stop.png"}}
   ]
 }

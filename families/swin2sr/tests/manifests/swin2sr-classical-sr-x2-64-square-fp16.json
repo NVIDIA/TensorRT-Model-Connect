@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "swin2sr-classical-sr-x2-64-square-fp16",
+      "inputs": {"prompt": ""},
       "premerge": true,
       "test_image": "data/square.png",
       "max_sample_error": 4,

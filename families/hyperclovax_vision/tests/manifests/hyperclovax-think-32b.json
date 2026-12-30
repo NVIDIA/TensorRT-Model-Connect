@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "hyperclovax-think-32b-vision-features",
+      "inputs": {"image_path": "../../llama4/tests/data/stop.png"},
       "premerge": true
     }
   ]

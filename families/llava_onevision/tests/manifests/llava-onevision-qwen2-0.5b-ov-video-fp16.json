@@ -10,6 +10,7 @@
   "max_sequence_length": 1024,
   "testcases": [{
     "name": "llava-onevision-qwen2-0.5b-ov-video-fp16",
+    "inputs": {"image_path": "data/test_img.jpeg"},
     "premerge": true,
     "prompt": "What color is the moving square? Answer with one word.",
     "expected_answer": "red",

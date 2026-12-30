@@ -21,6 +21,7 @@
   "testcases": [
     {
       "name": "vibevoice-1.5b-single",
+      "prompt": "Hello! This is a short test of a new speech model. The weather today is sunny and warm.",
       "premerge": true,
       "text": "Hello! This is a short test of a new speech model. The weather today is sunny and warm.",
       "seed": 42,
@@ -28,6 +29,7 @@
     },
     {
       "name": "vibevoice-1.5b-dialogue",
+      "prompt": "Speaker 1: Welcome back to the show. Today we are talking about the weather.\nSpeaker 2: Thanks for having me. It has been raining all week here.",
       "text": "Speaker 1: Welcome back to the show. Today we are talking about the weather.\nSpeaker 2: Thanks for having me. It has been raining all week here.",
       "seed": 7,
       "max_new_tokens": 700,
@@ -44,6 +46,7 @@
     },
     {
       "name": "vibevoice-1.5b-voice-clone",
+      "prompt": "Speaker 1: Now I am speaking with the same voice as before. Can you hear it?",
       "voice_text": "Speaker 1: This is the voice I would like you to use for the next sentence.",
       "voice_seed": 3,
       "text": "Speaker 1: Now I am speaking with the same voice as before. Can you hear it?",

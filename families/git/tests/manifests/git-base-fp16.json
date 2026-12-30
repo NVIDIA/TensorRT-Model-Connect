@@ -11,6 +11,8 @@
   "testcases": [
     {
       "name": "git-base-fp16-greedy-caption",
+      "prompt": "an image of",
+      "inputs": {"image_path": "../../llava_next/tests/data/stop.png"},
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 32,

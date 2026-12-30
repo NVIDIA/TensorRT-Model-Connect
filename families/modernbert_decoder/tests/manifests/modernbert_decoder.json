@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "ettin-decoder-150m",
+      "inputs": {"prompt": "The quick brown fox jumps over the lazy dog."},
       "premerge": true
     }
   ]

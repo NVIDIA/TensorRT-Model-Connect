@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "sam-hq-base-image-features",
+      "inputs": {"image_path": "../../superglue/tests/data/astronaut.png"},
       "premerge": true
     }
   ]

@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "ettin-decoder-150m-fp16",
+      "inputs": {"prompt": "The quick brown fox jumps over the lazy dog."},
       "premerge": true,
       "max_abs": 0.5,
       "min_cosine": 0.999

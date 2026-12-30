@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "mlcd-bigg-336",
+      "inputs": {"image_path": "../../dinov3/tests/data/test_img.jpeg"},
       "premerge": true
     }
   ]

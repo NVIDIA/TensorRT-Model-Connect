@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "prompt-depth-anything-vits-no-prompt-fp8",
+      "inputs": {"image_path": "../../superglue/tests/data/astronaut.png"},
       "premerge": true,
       "min_correlation": 0.97,
       "max_normalized_rmse": 0.07

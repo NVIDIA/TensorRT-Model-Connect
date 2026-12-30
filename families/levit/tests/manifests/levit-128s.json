@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "levit-128s",
+      "inputs": {"image_path": "../../dinov3/tests/data/test_img.jpeg"},
       "premerge": true
     }
   ]

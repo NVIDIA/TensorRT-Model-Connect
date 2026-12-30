@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "timesformer-base-finetuned-k400-fp32",
+      "inputs": {"frame_paths": ["data/poi-01.png", "data/poi-02.png", "data/poi-03.png", "data/poi-04.png", "data/poi-05.png", "data/poi-06.png", "data/poi-07.png", "data/poi-08.png"]},
       "reference_precision": "fp32",
       "premerge": true,
       "max_logits_abs_error": 0.0005,

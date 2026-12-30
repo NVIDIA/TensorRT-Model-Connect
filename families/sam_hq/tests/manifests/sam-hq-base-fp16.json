@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "sam-hq-base-image-features-fp16",
+      "inputs": {"image_path": "../../superglue/tests/data/astronaut.png"},
       "premerge": true,
       "max_relative_error": 0.01,
       "min_cosine": 0.9999

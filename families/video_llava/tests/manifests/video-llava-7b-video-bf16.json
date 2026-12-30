@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "video-llava-7b-video-bf16",
+      "inputs": {"image_path": "data/test_img.jpeg"},
       "premerge": true,
       "num_frames": 8,
       "prompt": "What color is the moving square? Answer with one word.",

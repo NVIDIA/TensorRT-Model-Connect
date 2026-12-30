@@ -9,8 +9,8 @@
   "bundle": "pp-ocrv6-medium-det-fp16.bundle",
   "reference_environment": "isolated",
   "testcases": [
-    {"name": "pp-ocrv6-medium-det-fp16-landscape", "premerge": true},
-    {"name": "pp-ocrv6-medium-det-fp16-portrait", "premerge": true},
-    {"name": "pp-ocrv6-medium-det-fp16-strip", "premerge": true}
+    {"name": "pp-ocrv6-medium-det-fp16-landscape", "inputs": {"image_path": "../../glm_ocr/tests/data/orc_test_img.jpeg"}, "premerge": true},
+    {"name": "pp-ocrv6-medium-det-fp16-portrait", "inputs": {"image_path": "../../beit/tests/data/invoice.png"}, "premerge": true},
+    {"name": "pp-ocrv6-medium-det-fp16-strip", "inputs": {"image_path": "../../glm_ocr/tests/data/orc_test_img_line.png"}, "premerge": true}
   ]
 }

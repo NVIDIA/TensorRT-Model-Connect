@@ -11,12 +11,14 @@
   "testcases": [
     {
       "name": "blenderbot-small-90m-fp16-books",
+      "prompt": "I like to read science fiction. What kinds of books do you like?\n",
       "premerge": true,
       "input_file": "data/books.txt",
       "max_new_tokens": 48
     },
     {
       "name": "blenderbot-small-90m-fp16-pets",
+      "prompt": "My dog loves going to the park. Do you have any pets?\n",
       "premerge": true,
       "input_file": "data/pets.txt",
       "max_new_tokens": 48

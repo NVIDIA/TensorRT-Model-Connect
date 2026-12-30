@@ -11,12 +11,14 @@
   "testcases": [
     {
       "name": "granite-4.0-1b-speech-fp8",
+      "inputs": {"audio_path": "../../dac/tests/data/speech_16k_mono.wav"},
       "premerge": true,
       "checkpoint_audio": "multilingual_sample.wav",
       "max_new_tokens": 200
     },
     {
       "name": "granite-4.0-1b-speech-fp8-twice",
+      "inputs": {"audio_path": "../../dac/tests/data/speech_16k_mono.wav"},
       "premerge": true,
       "checkpoint_audio": "multilingual_sample.wav",
       "repeat": 2,

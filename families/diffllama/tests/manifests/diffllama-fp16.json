@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "diffllama-handcut-token-features-fp16",
+      "inputs": {"prompt": "The quick brown fox jumps over the lazy dog."},
       "premerge": true,
       "max_relative_error": 0.02,
       "max_logit_kl": 0.0002

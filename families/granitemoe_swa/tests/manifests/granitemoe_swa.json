@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "granite-swash-moe-3b-features",
+      "inputs": {"token_ids": [2, 100351, 100256, 215, 286]},
       "premerge": true
     }
   ]

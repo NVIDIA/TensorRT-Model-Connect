@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "medasr-bf16-medical",
+      "audio": "data/librispeech-test-clean-6930-75918-0003.wav",
       "premerge": true,
       "checkpoint_audio": "test_audio.wav"
     }

@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "vip-llava-7b-image-features-fp16",
+      "inputs": {"image_path": "../../llava_next_video/tests/data/checker.png"},
       "premerge": true
     }
   ]

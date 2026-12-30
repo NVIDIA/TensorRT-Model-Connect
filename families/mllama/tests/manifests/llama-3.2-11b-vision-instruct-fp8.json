@@ -14,6 +14,9 @@
   "testcases": [
     {
       "name": "llama-3.2-11b-vision-instruct-fp8",
+      "prompt": "What color is the car? Answer with one word.",
+      "inputs": {"image_path": "data/test_img.jpeg"},
+      "max_new_tokens": 8,
       "premerge": true,
       "reference_precision": "fp32",
       "reference_backend": "hf_transformers",

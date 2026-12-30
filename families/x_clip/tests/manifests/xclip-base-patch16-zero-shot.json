@@ -10,12 +10,14 @@
   "testcases": [
     {
       "name": "xclip-base-patch16-zero-shot-car-pan",
+      "inputs": {"image_path": "data/test_img.jpeg"},
       "premerge": true,
       "candidates": ["a bicycle", "a parked white car", "a kitchen", "a parked white car"],
       "expected_top": [1, 3]
     },
     {
       "name": "xclip-base-patch16-zero-shot-coast-pan",
+      "inputs": {"image_path": "data/test_img.jpeg"},
       "premerge": true,
       "candidates": ["a rocky coastline with mountains", "a train station", "a kitchen"],
       "expected_top": [0],

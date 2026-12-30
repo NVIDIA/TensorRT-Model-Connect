@@ -12,6 +12,7 @@
   "testcases": [
     {
       "name": "florence-2-base-caption",
+      "prompt": "<CAPTION>",
       "premerge": true,
       "test_images": ["data/street.jpeg", "data/person.jpg"],
       "expected_text": {

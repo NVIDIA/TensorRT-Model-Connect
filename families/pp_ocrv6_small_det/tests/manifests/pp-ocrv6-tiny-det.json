@@ -9,8 +9,8 @@
   "bundle": "pp-ocrv6-tiny-det.bundle",
   "reference_environment": "isolated",
   "testcases": [
-    {"name": "pp-ocrv6-tiny-det-landscape", "premerge": true},
-    {"name": "pp-ocrv6-tiny-det-portrait", "premerge": true},
-    {"name": "pp-ocrv6-tiny-det-strip", "premerge": true}
+    {"name": "pp-ocrv6-tiny-det-landscape", "premerge": true, "inputs": {"image_path": "../../qianfan_ocr/tests/data/total.png"}},
+    {"name": "pp-ocrv6-tiny-det-portrait", "premerge": true, "inputs": {"image_path": "../../trocr/tests/data/printed_tall.png"}},
+    {"name": "pp-ocrv6-tiny-det-strip", "premerge": true, "inputs": {"image_path": "../../trocr/tests/data/printed_receipt.png"}}
   ]
 }

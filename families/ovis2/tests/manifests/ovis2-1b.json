@@ -10,7 +10,8 @@
   "testcases": [
     {
       "name": "ovis2-1b-image-features",
-      "premerge": true
+      "premerge": true,
+      "inputs": {"image_path": "../../colpali/tests/fixtures/map.png"}
     }
   ]
 }

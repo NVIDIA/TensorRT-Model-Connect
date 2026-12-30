@@ -12,6 +12,7 @@
   "testcases": [
     {
       "name": "omnigen-v1-edit-apple",
+      "inputs": {"image_path": "../../emu3/tests/data/checker.png"},
       "premerge": true,
       "prompt": "Change the red apple in <img><|image_1|></img> into a green apple. Keep the plate and background.",
       "num_inference_steps": 50,

@@ -15,6 +15,7 @@
       "premerge": true,
       "reference_precision": "fp32",
       "feature_capacity": 67,
+      "inputs": {"audio_path": "../../longcat_video_avatar/tests/data/speech_sample.wav"},
       "max_new_tokens": 32,
       "frontend_atol": 0.0005,
       "logit_margin": 2.0,

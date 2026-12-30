@@ -11,6 +11,10 @@
   "testcases": [
     {
       "name": "bigbird-roberta-base-fp16-short",
+      "token_ids": [65, 415, 1026, 17242, 430, 8174, 114, 66, 415, 2188, 67, 391, 13486, 385, 363, 17242, 114, 66, 0, 0, 0],
+      "attention_mask": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
+      "segment_ids": [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
+      "prediction_positions": [10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10],
       "premerge": true,
       "prompt": "I added [MASK] and pepper to the soup.",
       "logit_atol": 0.25

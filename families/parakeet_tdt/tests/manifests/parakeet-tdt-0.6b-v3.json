@@ -14,36 +14,43 @@
     },
     {
       "name": "parakeet-tdt-0.6b-v3-asr-probe01",
+      "inputs": {"audio_path": "../../canary/tests/data/asr_probes/probe_01_clean_48k_stereo_baseline.wav"},
       "max_new_tokens": 50,
       "test_input_audio": "data/asr_probes/probe_01_clean_48k_stereo_baseline.wav"
     },
     {
       "name": "parakeet-tdt-0.6b-v3-asr-probe02",
+      "inputs": {"audio_path": "../../canary/tests/data/asr_probes/probe_02_clean_16k_mono_no_resample.wav"},
       "max_new_tokens": 50,
       "test_input_audio": "data/asr_probes/probe_02_clean_16k_mono_no_resample.wav"
     },
     {
       "name": "parakeet-tdt-0.6b-v3-asr-probe03",
+      "inputs": {"audio_path": "../../canary/tests/data/asr_probes/probe_03_clean_48k_mono_resample.wav"},
       "max_new_tokens": 50,
       "test_input_audio": "data/asr_probes/probe_03_clean_48k_mono_resample.wav"
     },
     {
       "name": "parakeet-tdt-0.6b-v3-asr-probe04",
+      "inputs": {"audio_path": "../../canary/tests/data/asr_probes/probe_04_clean_48k_stereo_gain_skew.wav"},
       "max_new_tokens": 50,
       "test_input_audio": "data/asr_probes/probe_04_clean_48k_stereo_gain_skew.wav"
     },
     {
       "name": "parakeet-tdt-0.6b-v3-asr-probe05",
+      "inputs": {"audio_path": "../../canary/tests/data/asr_probes/probe_05_low_volume_48k_stereo.wav"},
       "max_new_tokens": 50,
       "test_input_audio": "data/asr_probes/probe_05_low_volume_48k_stereo.wav"
     },
     {
       "name": "parakeet-tdt-0.6b-v3-asr-probe06",
+      "inputs": {"audio_path": "../../canary/tests/data/asr_probes/probe_06_leading_trailing_silence_48k_stereo.wav"},
       "max_new_tokens": 50,
       "test_input_audio": "data/asr_probes/probe_06_leading_trailing_silence_48k_stereo.wav"
     },
     {
       "name": "parakeet-tdt-0.6b-v3-asr-probe08",
+      "inputs": {"audio_path": "../../canary/tests/data/asr_probes/probe_08_noisy_48k_stereo_snr20.wav"},
       "max_new_tokens": 50,
       "test_input_audio": "data/asr_probes/probe_08_noisy_48k_stereo_snr20.wav"
     }

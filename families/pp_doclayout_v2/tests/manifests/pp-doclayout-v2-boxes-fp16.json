@@ -11,10 +11,12 @@
   "testcases": [
     {
       "name": "pp-doclayout-v2-boxes-fp16-single-column",
+      "inputs": {"image_path": "../../nougat/tests/data/measurement-note.png"},
       "premerge": true
     },
     {
       "name": "pp-doclayout-v2-boxes-fp16-two-column",
+      "inputs": {"image_path": "../../nougat/tests/data/measurement-note.png"},
       "premerge": true
     }
   ]

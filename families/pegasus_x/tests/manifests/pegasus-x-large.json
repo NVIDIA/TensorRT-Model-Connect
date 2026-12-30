@@ -14,6 +14,7 @@
       "premerge": true,
       "reference_precision": "fp32",
       "input": "riverside-library.txt",
+      "inputs": {"prompt_file": "data/riverside-library.txt"},
       "max_new_tokens": 32
     }
   ]

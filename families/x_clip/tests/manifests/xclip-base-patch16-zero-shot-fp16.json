@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "xclip-base-patch16-zero-shot-fp16-car-pan",
+      "inputs": {"image_path": "data/test_img.jpeg"},
       "premerge": true,
       "candidates": [
         "a bicycle",
@@ -25,6 +26,7 @@
     },
     {
       "name": "xclip-base-patch16-zero-shot-fp16-coast-pan",
+      "inputs": {"image_path": "data/test_img.jpeg"},
       "premerge": true,
       "candidates": [
         "a rocky coastline with mountains",

@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "granite-4.0-1b-speech-ctx1024",
+      "inputs": {"audio_path": "../../dac/tests/data/speech_16k_mono.wav"},
       "checkpoint_audio": "multilingual_sample.wav",
       "max_new_tokens": 200
     }

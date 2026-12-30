@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "textnet-base-fp16",
+      "inputs": {"image_path": "../../dinov3/tests/data/test_img.jpeg"},
       "premerge": true,
       "max_relative_l2": 0.03,
       "min_cosine": 0.9995

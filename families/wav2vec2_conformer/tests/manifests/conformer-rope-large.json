@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "conformer-rope-large-ctc",
+      "inputs": {"audio_path": "speech.flac"},
       "premerge": true,
       "reference_precision": "fp32",
       "max_output_tokens": 1024

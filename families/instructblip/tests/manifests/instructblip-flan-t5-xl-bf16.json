@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "instructblip-flan-t5-xl-bf16",
+      "inputs": {"image_path": "../../cohere_compass/tests/data/red-circle.png"},
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 8,

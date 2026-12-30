@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "hiera-tiny-224",
+      "inputs": {"image_path": "../../dinov3/tests/data/test_img.jpeg"},
       "premerge": true
     }
   ]

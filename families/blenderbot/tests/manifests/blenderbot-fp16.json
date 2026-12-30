@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "blenderbot-400m-distill-fp16",
+      "inputs": {"prompt": "The quick brown fox jumps over the lazy dog."},
       "premerge": true,
       "feature_cosine_min": 0.9999,
       "feature_relative_error_max": 0.02

@@ -13,6 +13,9 @@
   "testcases": [
     {
       "name": "paligemma-3b-pt-224-fp8",
+      "prompt": "caption en",
+      "inputs": {"image_path": "data/test_img.jpeg"},
+      "max_new_tokens": 32,
       "premerge": true,
       "reference_precision": "fp32",
       "reference_backend": "hf_transformers",

@@ -5,7 +5,9 @@
   "testcases": [
     {
       "name": "cwm-reduced-greedy",
-      "premerge": true
+      "premerge": true,
+      "token_ids": [1, 4, 7, 11, 15],
+      "max_new_tokens": 3
     }
   ],
   "bundle": "cwm-reduced-greedy.bundle",

@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "upernet-swin-small-fp16",
+      "inputs": {"image_path": "../../clip/tests/data/test_img.jpeg"},
       "premerge": true,
       "reference_precision": "fp32",
       "image_sizes": [[373, 621], [773, 315]],
