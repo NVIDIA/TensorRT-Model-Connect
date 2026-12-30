@@ -46,3 +46,17 @@ The family test builds FP32 and FP16 bundles and compares the full action chunk 
 independent FP32 LeRobot reference on a recorded Koch observation, using identical starting
 noise, images, state, and instruction. See [ASSET_LICENSES.md](../../ASSET_LICENSES.md)
 for frame provenance.
+
+## Quantization
+
+Only unquantized builds are supported. FP8 is not added: a speed probe with TensorRT 11.5
+that ran every projection of the Gemma decoder and the action expert as an FP8 W8A8 GEMM
+(the SigLIP tower stayed fp16), with one placeholder activation scale, made one request
+only 1.06x faster on B300 (38.7 -> 36.6 ms) and about 1.1x on B200, although the engines
+themselves ran 1.15x (B300) to 1.2x (B200) faster: prefix 5.3 -> 4.3 ms and one denoising
+step 1.04 -> 0.93 ms on B300. Most of a request is spent outside the two engines. The
+bundle would shrink from 5.8 to 3.8 GiB. A usable recipe needs activation
+scales calibrated on many robot observations, and the family has one recorded
+observation; with the placeholder scale the action chunk is far from the reference
+(relative L2 0.36 to 0.41), so the probe gives no quality estimate. No FP8 or NVFP4
+checkpoint of `lerobot/pi0_old` is published. NVFP4 was not tried.
