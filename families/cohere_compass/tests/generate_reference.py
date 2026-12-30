@@ -18,6 +18,9 @@ REVISION = "fa548d9aa62c1220bfd21fc6cfc465f1bd2a1a40"
 CASES = (
     ("blue-moon.png", "Read the words in this image. Output only the words.", 12),
     ("red-circle.png", "What color is the circle? Answer in one word.", 8),
+    # The first 16 tokens of a long answer, for the FP8 cases.
+    ("blue-moon.png", "Describe this image in detail.", 16),
+    ("red-circle.png", "Describe this image in detail.", 16),
 )
 
 

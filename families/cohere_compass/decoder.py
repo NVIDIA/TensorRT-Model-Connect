@@ -40,8 +40,8 @@ def _layer(g, x, cfg, layer, mask, rope):
     return g.bf16(g.add(g.fp32(residual), g.fp32(down)))
 
 
-def define_decoder(network, profile, cfg, weights, max_tokens, deepstack_count):
-    g = Graph(network, weights)
+def define_decoder(network, profile, cfg, weights, max_tokens, deepstack_count, quant=None):
+    g = Graph(network, weights, quant)
     ids = network.add_input("token_ids", trt.int32, (-1,))
     last = network.add_input("last_token", trt.int32, (1,))
     image_rows = network.add_input("image_mask", trt.int32, (-1, 1))

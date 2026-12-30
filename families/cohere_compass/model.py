@@ -46,7 +46,7 @@ def _image_profile(raw, cfg):
     return lo, maximum, limit
 
 
-def _serialize(writer, name, define, verbose):
+def _serialize(writer, name, define, verbose, quant=None):
     import tensorrt as trt
 
     from .plan_stream import StreamWriter
@@ -60,6 +60,10 @@ def _serialize(writer, name, define, verbose):
     options.builder_optimization_level = 1
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if quant is not None:
+        from .quantization import configure_fp8_build
+
+        configure_fp8_build(options)
     if options.add_optimization_profile(profile) < 0:
         raise RuntimeError(f"could not add shape profile for {name}")
     with writer.open_section(name) as section:
@@ -87,9 +91,13 @@ def build(request, writer):
         1,
     ):
         raise ValueError("Cohere Compass requires one GPU and batch size one")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(
+            f"cohere_compass supports quantization none or fp8, not {quantization}"
+        )
     if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
+        request.fp32_layers
         or request.graph_transform is not None
         or any(
             value is not None
@@ -119,6 +127,11 @@ def build(request, writer):
         raise ValueError("generation_config.json must agree with the model EOS token")
     tokenizer = load_tokenizer(directory / "tokenizer.json", cfg)
     weights = Checkpoint(directory, cfg)
+    quant = None
+    if quantization == "fp8":
+        from .quantization import make_quant_context
+
+        quant = make_quant_context(weights, cfg)
 
     from .decoder import define_decoder
     from .vision import define_vision
@@ -127,15 +140,19 @@ def build(request, writer):
     _serialize(
         writer,
         "vision.plan",
-        lambda net, profile: define_vision(net, profile, cfg.vision, weights, max_patches),
+        lambda net, profile: define_vision(net, profile, cfg.vision, weights, max_patches, quant),
         request.verbose,
+        quant,
     )
     deepstack = len(cfg.vision.deepstack_layers)
     _serialize(
         writer,
         "decoder.plan",
-        lambda net, profile: define_decoder(net, profile, cfg.text, weights, tokens, deepstack),
+        lambda net, profile: define_decoder(
+            net, profile, cfg.text, weights, tokens, deepstack, quant
+        ),
         request.verbose,
+        quant,
     )
     writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json(

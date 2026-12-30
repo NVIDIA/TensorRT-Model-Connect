@@ -40,8 +40,8 @@ def _block(g, x, cfg, name, cos, sin):
     return g.bf16(g.add(g.fp32(x), g.fp32(feed_forward)))
 
 
-def define_vision(network, profile, cfg, weights, max_patches):
-    g = Graph(network, weights)
+def define_vision(network, profile, cfg, weights, max_patches, quant=None):
+    g = Graph(network, weights, quant)
     patch_width = 3 * cfg.temporal_patch_size * cfg.patch_size**2
     dim = cfg.width // cfg.heads
     patches = network.add_input("patches", trt.float32, (-1, patch_width))

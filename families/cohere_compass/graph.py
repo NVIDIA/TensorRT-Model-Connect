@@ -16,9 +16,10 @@ MM = trt.MatrixOperation
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, quant=None):
         self.net = network
         self.weights = weights
+        self.quant = quant
         self._constants = []
 
     def constant(self, values):
@@ -81,7 +82,10 @@ class Graph:
         weight = self.weights(name + ".weight")
         if flatten:
             weight = weight.reshape(weight.shape[0], -1)
-        result = self.matmul(x, self.constant(weight), transpose=True)
+        if self.quant is not None and self.quant.should_quantize(name):
+            result = self.quant.matmul(self.net, self.bf16(x), name, weight)
+        else:
+            result = self.matmul(x, self.constant(weight), transpose=True)
         if bias:
             b = self.weights(name + ".bias")
             result = self.add(self.fp32(result), self.fp32(self.constant(b.reshape(1, -1))))
