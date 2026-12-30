@@ -47,6 +47,35 @@ agreement 99.7% / 99.6% and no non-finite logit; 44 / 43 of the 48
 free-running captions are identical and 96.6% / 94.9% of the FP32 grounding
 boxes are reproduced (same phrase, IoU >= 0.5).
 
+## FP8 quantization study (not shipped)
+
+FP8 was measured with TensorRT 11.5 against the fp16 default and is not
+offered. There is no official FP8 checkpoint. Recipe, for the language model
+only: W8A8 text-decoder projections with FP8 e4m3 weights (one scale per
+tensor, `amax / 448`) and static per-tensor input scales
+(`max(abs(input)) / 448` over 96 ImageNet calibration photos with
+grounding, detailed-caption and caption prompts and 64 greedy tokens); the vision encoder, image-to-text
+projection, embedding and tied language head stay fp16. Same 48 held-out
+photos as above (GPU time, B200 / B300):
+
+| Text projections in FP8 | Step ms | 32-token request ms | KL | Top-1 | Same caption | FP32 boxes kept |
+|---|---|---|---|---|---|---|
+| none (fp16 default) | 1.98 / 2.24 | 64 / 73 | 6.3e-5 / 8.0e-5 | 99.7% / 99.6% | 44 / 43 of 48 | 96.6% / 94.9% |
+| all 144 (`q`, `k`, `v`, `out`, `fc1`, `fc2`) | - / 1.47 | - / 48 | - / 1.7e-2 | - / 91.1% | - / 11 | - / 42.7% |
+| `q_proj` and `k_proj` only | - / 2.29 | - / 74 | - / 1.3e-2 | - / 91.5% | - / 12 | - / 53.0% |
+| `fc1`, `fc2` (48) | 1.71 / 1.65 | 56 / 54 | 1.9e-3 / 1.9e-3 | 97.1% / 96.7% | 23 / 19 | 82.1% / 76.1% |
+| `fc1`, `fc2` of layers 2 to 21 (40) | 1.78 / 1.81 | 58 / 59 | 1.2e-3 / 1.4e-3 | 97.9% / 97.9% | 30 / 32 | 85.5% / 88.0% |
+
+No variant produced a non-finite logit. The attention query and key
+projections cannot be quantized (halving the `q`, `k`, `v` input scales
+makes it worse: KL 0.16), and every other projection adds loss on its own
+(`v_proj` 4.5e-4, `out_proj` 3.2e-4, `fc1` 1.5e-3, `fc2` 6.4e-4 on B300).
+The best subset makes a request only 1.11x / 1.23x faster than fp16 while
+the free-running output moves much further from the FP32 model than fp16
+does (identical captions 30 / 32 of 48 instead of 44 / 43, FP32 grounding
+boxes kept 86% / 88% instead of 97% / 95%), so fp16 stays the default and
+FP8 is not offered.
+
 ## Validation
 
 Tests use the unmodified Transformers 5.3.0 FP32 eager model. Small model
