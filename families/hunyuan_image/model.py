@@ -186,9 +186,10 @@ def build(request, writer) -> None:
         or request.mtp_seq_len is not None
         or request.graph_transform is not None
         or request.fp32_layers
-        or request.quantization not in (None, "none")
+        or (request.quantization or "none").lower() not in ("none", "fp8")
     ):
         raise ValueError("unsupported HunyuanImage build option")
+    quantization = (request.quantization or "none").lower()
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("hunyuan_image does not support dynamic_kv_cache")
@@ -259,6 +260,7 @@ def build(request, writer) -> None:
             text_tokens=text_tokens,
             glyph_tokens=_GLYPH_TOKENS,
             verbose=request.verbose,
+            quantization=quantization,
         )
     with writer.open_section("vae.plan") as section:
         build_vae(root / "vae", section, height=latent_h, width=latent_w, verbose=request.verbose)
