@@ -44,9 +44,9 @@ def relative_buckets(query_length, key_length, bidirectional, count, maximum):
 
 
 class Graph:
-    def __init__(self, network, config, weights, work=trt.float32):
+    def __init__(self, network, config, weights, work=trt.float32, quant=None):
         self.n, self.c, self.w = network, config, weights
-        self.work = work
+        self.work, self.quant = work, quant
         self.constants, self.cached = [], {}
 
     def constant(self, value, dtype=np.float32):
@@ -106,12 +106,15 @@ class Graph:
         self.n.mark_output(x)
 
     def linear(self, x, name):
-        result = self.n.add_matrix_multiply(
-            x,
-            trt.MatrixOperation.NONE,
-            self.weight(name + ".weight", x.dtype),
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
+        if self.quant is not None and self.quant.should_quantize(name):
+            result = self.quant.matmul(self.n, x, name, self.w[name + ".weight"])
+        else:
+            result = self.n.add_matrix_multiply(
+                x,
+                trt.MatrixOperation.NONE,
+                self.weight(name + ".weight", x.dtype),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
         if name + ".bias" in self.w:
             bias = self.weight(name + ".bias", x.dtype)
             result = self.binary(result, self.reshape(bias, (1, -1)))
@@ -302,6 +305,7 @@ def compile_engine(
     verbose=False,
     debug=False,
     precision="fp32",
+    quant=None,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -309,7 +313,11 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, WORK_TYPES[precision])
+    if quant is not None:
+        from families.deplot.quantization import configure_fp8_build
+
+        configure_fp8_build(options)
+    graph = Graph(network, config, weights, WORK_TYPES[precision], quant)
     if mode == "encoder":
         graph.encoder(patches, debug)
     elif mode == "decoder":
@@ -468,8 +476,11 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"deplot does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("deplot does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(f"deplot supports quantization none or fp8, not {quantization}")
+    if quantization == "fp8" and precision != "bf16":
+        raise ValueError("deplot FP8 needs precision bf16")
     root = Path(request.model_dir)
     config = resolve_config(json.loads((root / "config.json").read_text()))
     processor = json.loads((root / "preprocessor_config.json").read_text())
@@ -486,6 +497,11 @@ def build(request, writer):
         raise ValueError("deplot patch capacity exceeds checkpoint position embeddings")
     capacity = request.max_sequence_length or 256
     weights = load_weights(root, config)
+    quant = None
+    if quantization == "fp8":
+        from families.deplot.quantization import make_quant_context
+
+        quant = make_quant_context(weights, config)
     header = header_image()
     writer.set_header(family="deplot", task=request.task, backend=request.backend)
     for mode in ("encoder", "decoder"):
@@ -499,6 +515,7 @@ def build(request, writer):
                 mode,
                 request.verbose,
                 precision=precision,
+                quant=quant,
             ),
         )
     writer.add_bytes("tokenizer.json", tokenizer_bytes(root))
