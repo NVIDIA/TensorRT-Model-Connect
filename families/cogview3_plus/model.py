@@ -22,8 +22,11 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise NotImplementedError("cogview3_plus builds one image on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("cogview3_plus builds unquantized bf16 or fp32")
+    quantization = (request.quantization or "none").lower()
+    if quantization not in ("none", "fp8") or request.fp32_layers:
+        raise NotImplementedError("cogview3_plus supports quantization none or fp8")
+    if quantization == "fp8" and precision != "bf16":
+        raise NotImplementedError("cogview3_plus FP8 builds need precision bf16")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("cogview3_plus accepts image generation requests")
     if request.max_sequence_length not in (None, 224):
@@ -69,6 +72,11 @@ def build(request, writer):
         raise NotImplementedError(
             "cogview3_plus requires the published deterministic velocity DDIM scheduler"
         )
+    rewrite = None
+    if quantization == "fp8":
+        from .quantization import Fp8Rewrite
+
+        rewrite = Fp8Rewrite(pipeline.transformer)
     schedules = graph.compile_schedules(scheduler)
     writer.set_header(family="cogview3_plus", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="cogview3-plus-") as temporary:
@@ -97,6 +105,7 @@ def build(request, writer):
                 "prediction",
                 root / "denoiser",
                 verbose=bool(request.verbose),
+                rewrite=rewrite,
             ),
         )
         writer.add_bytes(
