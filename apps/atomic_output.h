@@ -16,12 +16,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace trtmc::cli::detail {
+namespace trtmc::app {
+namespace detail {
 
 // Unbuffered writes retain the descriptor created exclusively for this output.
-class CodecOutputBuffer final : public std::streambuf {
+class AtomicOutputBuffer final : public std::streambuf {
   public:
-    explicit CodecOutputBuffer(int fd) : fd_(fd) {}
+    explicit AtomicOutputBuffer(int fd) : fd_(fd) {}
 
   protected:
     std::streamsize xsputn(const char* data, std::streamsize count) override {
@@ -48,19 +49,24 @@ class CodecOutputBuffer final : public std::streambuf {
     int fd_;
 };
 
+} // namespace detail
+
+// Publish only after the writer returns and the staged file closes successfully.
 template <typename Writer>
-void write_codec_output(const std::string& path, const Writer& write) {
+void write_atomic_output(const std::string& path, const std::string& description,
+                         const Writer& write) {
     namespace fs = std::filesystem;
     std::error_code error;
     const auto status = fs::symlink_status(path, error);
-    const auto message = "unable to write codec output: " + path;
+    const auto message = "unable to write " + description + ": " + path;
     if ((error && error != std::errc::no_such_file_or_directory) ||
         (fs::exists(status) && !fs::is_regular_file(status)))
         throw std::runtime_error(message);
     const fs::path destination(path);
     const auto parent = destination.has_parent_path() ? destination.parent_path() : fs::path(".");
     const auto filename = destination.filename().string();
-    std::string temporary = path + ".tmp.XXXXXX";
+    // A valid destination may already use the full NAME_MAX.
+    std::string temporary = (parent / ".trtmc-XXXXXX").string();
     std::string temporary_name;
     const int parent_fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (parent_fd < 0)
@@ -91,7 +97,7 @@ void write_codec_output(const std::string& path, const Writer& write) {
                     S_IRUSR | S_IWUSR);
         if (fd < 0)
             throw std::runtime_error(message);
-        CodecOutputBuffer buffer(fd);
+        detail::AtomicOutputBuffer buffer(fd);
         std::ostream output(&buffer);
         write(output);
         output.flush();
@@ -109,4 +115,4 @@ void write_codec_output(const std::string& path, const Writer& write) {
     }
     cleanup();
 }
-} // namespace trtmc::cli::detail
+} // namespace trtmc::app

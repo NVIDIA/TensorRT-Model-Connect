@@ -5,8 +5,6 @@
 
 #include "families/rwkv/runtime/pipeline.h"
 
-#include "families/rwkv/runtime/chat_templates.h"
-
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -33,6 +31,8 @@ RecurrentPipeline::RecurrentPipeline(std::unique_ptr<ITrtModule> decoder,
     : decoder_(std::move(decoder)), state_(std::move(state)), prefill_(std::move(prefill)),
       config_(config), stream_(stream), name_(name), tokenizer_(std::move(tokenizer)),
       model_id_(std::move(model_id_str)) {
+    if (!tokenizer_)
+        throw std::invalid_argument("RWKV requires a tokenizer");
     if (!decoder_ || !decoder_->ok())
         throw std::runtime_error(std::string(name_) + ": invalid decoder module");
     if (prefill_) {
@@ -46,62 +46,17 @@ RecurrentPipeline::RecurrentPipeline(std::unique_ptr<ITrtModule> decoder,
     }
 }
 
-static std::vector<int32_t> encode_prompt(const ITokenizer& tokenizer,
-                                          const RecurrentGenConfig& config,
-                                          const std::string& prompt,
-                                          const TextGenerationConfig& cfg) {
-    std::string effective = prompt;
-    bool templated = false;
-    if (cfg.use_chat_template && !config.chat_template_format.empty()) {
-        effective =
-            rwkv_apply_chat_template(config.chat_template_format, prompt, cfg.enable_thinking);
-        templated = true;
-    }
+TextResult RecurrentPipeline::run(const internal::TextContinuationRequest& request,
+                                  internal::ConfigView supplied) {
+    const auto setup_start = SteadyClock::now();
+    const auto cfg = rwkv::continuation_config(supplied, config_.vocab_size);
+    const auto input_ids = rwkv::prefix_ids(request, cfg, config_, *tokenizer_);
+    if (cfg.max_new_tokens == 0 || input_ids.empty())
+        return {};
 
-    auto ids = tokenizer.encode(effective);
-    if (templated && ids.size() >= 2 && config.id_bos >= 0 && ids[0] == config.id_bos &&
-        ids[1] == config.id_bos) {
-        ids.erase(ids.begin());
-    }
-    return ids;
-}
-
-TextResult RecurrentPipeline::generate(const std::string& prompt, const TextGenerationConfig& cfg) {
-    if (!tokenizer_)
-        throw std::runtime_error(std::string(name_) + ": no tokenizer configured");
-
-    auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
-    int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
-    int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
-
-    auto sp = rwkv_sampling_params_from_config(cfg, eos);
-    auto output_ids = generate_from_ids(input_ids, max_new, sp);
-
-    std::vector<int32_t> new_tokens(
-        output_ids.begin() + static_cast<std::ptrdiff_t>(input_ids.size()), output_ids.end());
-    std::string text = tokenizer_->decode(new_tokens);
-
-    return TextResult{std::move(text), std::move(new_tokens)};
-}
-
-RecurrentPipeline::GenerationResult
-RecurrentPipeline::generate_ids(const std::vector<int32_t>& input_ids,
-                                const TextGenerationConfig& cfg) {
-    int32_t max_new = cfg.max_new_tokens;
-    int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
-    auto sp = rwkv_sampling_params_from_config(cfg, eos);
-    return GenerationResult{generate_from_ids(input_ids, max_new, sp)};
-}
-
-std::vector<int32_t> RecurrentPipeline::generate_from_ids(const std::vector<int32_t>& input_ids,
-                                                          int32_t max_new_tokens,
-                                                          const RwkvSamplingParams& params) {
-    if (max_new_tokens == 0 || input_ids.empty())
-        return input_ids;
-
-    auto local_sampler = create_rwkv_sampler(params);
-    auto* active_sampler = local_sampler.get();
-    active_sampler->reset();
+    const auto params = rwkv_sampling_params_from_config(cfg, config_.id_eos);
+    auto sampler = create_rwkv_sampler(params);
+    sampler->reset();
 
     state_->reset();
     state_->bind_to(*decoder_);
@@ -122,36 +77,32 @@ std::vector<int32_t> RecurrentPipeline::generate_from_ids(const std::vector<int3
     auto t_prefill_end = SteadyClock::now();
 
     // ── Decode phase ──
-    std::vector<int32_t> output = input_ids;
+    TextResult result;
     const int32_t vocab_size = static_cast<int32_t>(logits.size());
     int32_t decode_steps = 0;
 
     auto t_decode_start = SteadyClock::now();
-    for (int32_t step = 0; step < max_new_tokens; ++step) {
-        RwkvSampleResult result = active_sampler->sample(logits.data(), vocab_size, params);
-        output.push_back(result.token_id);
-        if (result.is_eos)
+    for (int32_t step = 0; step < cfg.max_new_tokens; ++step) {
+        const auto sample = sampler->sample(logits.data(), vocab_size, params);
+        result.token_ids.push_back(sample.token_id);
+        if (sample.is_eos)
             break;
-        run_step(result.token_id, logits);
+        run_step(sample.token_id, logits);
         ++decode_steps;
     }
     auto t_decode_end = SteadyClock::now();
 
-    report_timing(t_prefill_start, t_prefill_end, t_decode_start, t_decode_end,
+    result.setup_ms = elapsed_ms(setup_start, t_prefill_start);
+    result.prefill_ms = elapsed_ms(t_prefill_start, t_prefill_end);
+    result.decode_ms = elapsed_ms(t_decode_start, t_decode_end);
+    report_timing(result.prefill_ms, result.decode_ms, elapsed_ms(t_prefill_start, t_decode_end),
                   static_cast<int>(input_ids.size()), decode_steps);
-
-    return output;
+    result.text = tokenizer_->decode(result.token_ids);
+    return result;
 }
 
-void RecurrentPipeline::report_timing(SteadyClock::time_point t_prefill_start,
-                                      SteadyClock::time_point t_prefill_end,
-                                      SteadyClock::time_point t_decode_start,
-                                      SteadyClock::time_point t_decode_end, int prefill_tokens,
-                                      int decode_steps) {
-    double prefill_ms = elapsed_ms(t_prefill_start, t_prefill_end);
-    double decode_ms = elapsed_ms(t_decode_start, t_decode_end);
-    double total_ms = elapsed_ms(t_prefill_start, t_decode_end);
-
+void RecurrentPipeline::report_timing(double prefill_ms, double decode_ms, double total_ms,
+                                      int prefill_tokens, int decode_steps) {
     std::cerr << std::fixed << std::setprecision(1);
     std::cerr << "[trtmc-perf] Prefill: " << prefill_tokens << " tokens, " << prefill_ms << " ms";
     if (prefill_tokens > 0)
@@ -199,7 +150,7 @@ void RecurrentPipeline::run_prefill_chunks(const std::vector<int32_t>& input_ids
     // The prefill engine reads and writes the same recurrent state buffers.
     state_->bind_to(*prefill_);
     const auto total = static_cast<int32_t>(input_ids.size());
-    for (int32_t start = 0; start < total; start += prefill_rows_) {
+    for (int32_t start = 0; start < total;) {
         const int32_t rows = std::min(prefill_rows_, total - start);
         TensorMap inputs;
         inputs["token_id"] =
@@ -207,6 +158,7 @@ void RecurrentPipeline::run_prefill_chunks(const std::vector<int32_t>& input_ids
         state_->prepare_step(inputs, rows);
         prefill_->forward_async(inputs);
         state_->advance(rows);
+        start += rows;
     }
     prefill_->sync();
     const auto* device_logits = prefill_->device_ptr("logits");

@@ -474,8 +474,13 @@ if(TRTMC_BUILD_EXAMPLES)
     BUILD_RPATH "\$ORIGIN"
     INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
   )
+endif()
 
+if(TRTMC_BUILD_EXAMPLES OR TRTMC_BUILD_TESTS)
   add_executable(trtmc_dataset_benchmark apps/benchmark/native/dataset_benchmark.cpp)
+  if(NOT TRTMC_BUILD_EXAMPLES)
+    set_target_properties(trtmc_dataset_benchmark PROPERTIES EXCLUDE_FROM_ALL TRUE)
+  endif()
   target_include_directories(trtmc_dataset_benchmark PRIVATE
     ${PROJECT_SOURCE_DIR}/apps
     ${PROJECT_SOURCE_DIR}/core/runtime/include

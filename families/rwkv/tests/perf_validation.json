@@ -3,7 +3,7 @@
     {
       "model": "RWKV/rwkv-4-169m-pile",
       "family": "rwkv",
-      "task": "text_generation",
+      "task": "text_continuation",
       "label": "A6-rwkv",
       "benchmark": {
         "label": "CPU argmax",

@@ -21,14 +21,11 @@
 // Tests the RecurrentPipeline with mock engines and recurrent state.
 // =============================================================================
 
+#include "core/runtime/primitives/trt_common.h"
+#include "core/runtime/tensorrt/trt_module_impl.h"
 #include "families/rwkv/runtime/pipeline.h"
 #include "families/rwkv/runtime/recurrent_state.h"
 #include "trtmc/runtime/trt_module.h"
-// pipeline_interface.h was removed; GenerateConfig is in trtmc/pipeline.h
-// (already included transitively via recurrent_pipeline.h)
-
-#include "core/runtime/primitives/trt_common.h"
-#include "core/runtime/tensorrt/trt_module_impl.h"
 
 #include <NvInfer.h>
 #include <cstdint>
@@ -143,16 +140,12 @@ static void test_mamba_pipeline() {
     cfg.id_eos = 2; // argmax=2=eos
 
     trtmc::RecurrentPipeline pipeline(std::move(module), std::move(rs), cfg, stream,
-                                      "MambaPipeline");
-    check(std::string(pipeline.task()) == trtmc::ITextGeneration::kTask, "mamba pipeline task");
-
-    trtmc::TextGenerationConfig gen_cfg;
-    gen_cfg.max_new_tokens = 5;
-    auto result = pipeline.generate_ids({1}, gen_cfg);
-
-    // argmax=2=eos → stops after 1 generated token
-    check(result.token_ids.size() == 2, "mamba: input + 1 generated");
-    check(result.token_ids[1] == 2, "mamba: generated token = 2 (eos)");
+                                      "MambaPipeline", std::make_shared<RecordingTokenizer>());
+    const int32_t prefix[] = {1};
+    const trtmc::internal::ConfigEntry options[] = {{"max_new_tokens", std::int64_t{5}}};
+    const auto result = pipeline.run({trtmc::Span<const int32_t>{prefix}}, options);
+    check(result.token_ids == std::vector<int32_t>{2} && result.text == "Paris",
+          "stop after the generated EOS, excluding the prefix");
 
     cudaStreamDestroy(stream);
 }
@@ -181,17 +174,24 @@ static void test_rwkv_pipeline() {
     cfg.vocab_size = 4;
     cfg.id_eos = 99; // never hit
 
-    trtmc::RecurrentPipeline pipeline(std::move(module), std::move(rs), cfg, stream,
-                                      "RwkvPipeline");
-    check(std::string(pipeline.task()) == trtmc::ITextGeneration::kTask, "rwkv pipeline task");
+    trtmc::RecurrentPipeline pipeline(std::move(module), std::move(rs), cfg, stream, "RwkvPipeline",
+                                      std::make_shared<RecordingTokenizer>());
+    const auto bindings = pipeline.task_bindings();
+    check(pipeline.task() == trtmc::internal::ITextContinuation::kTask && bindings.size() == 1 &&
+              bindings[0].key.id == pipeline.task() &&
+              bindings[0].implementation ==
+                  static_cast<trtmc::internal::ITextContinuation*>(&pipeline),
+          "RWKV exposes its continuation interface");
 
-    trtmc::TextGenerationConfig gen_cfg;
-    gen_cfg.max_new_tokens = 3;
-    auto result = pipeline.generate_ids({0}, gen_cfg);
-
-    check(result.token_ids.size() == 4, "rwkv: input + 3 generated");
-    check(result.token_ids[1] == 2, "rwkv: all gen tokens = 2");
-    check(result.token_ids[3] == 2, "rwkv: last gen = 2");
+    const int32_t prefix[] = {0};
+    const trtmc::internal::ConfigEntry options[] = {{"max_new_tokens", std::int64_t{3}}};
+    const auto result = pipeline.run({trtmc::Span<const int32_t>{prefix}}, options);
+    check(result.token_ids == std::vector<int32_t>({2, 2, 2}) && result.text == "ParisParisParis",
+          "all three continuation tokens and no input token");
+    check(result.prefill_ms > 0 && result.decode_ms > 0, "continuation timings");
+    const trtmc::internal::ConfigEntry stop[] = {{"eos_token_id", std::int64_t{2}}};
+    const auto second = pipeline.run({std::string_view{"test"}}, stop);
+    check(second.token_ids == std::vector<int32_t>{2}, "per-request EOS override");
 
     cudaStreamDestroy(stream);
 }
@@ -224,11 +224,10 @@ static void test_generate_applies_chat_template() {
     trtmc::RecurrentPipeline pipeline(std::move(module), std::move(rs), cfg, stream,
                                       "MambaPipeline", tokenizer);
 
-    trtmc::TextGenerationConfig gen_cfg;
-    gen_cfg.max_new_tokens = 1;
-    gen_cfg.use_chat_template = true;
-    gen_cfg.enable_thinking = false;
-    auto result = pipeline.generate("What is the capital of France?", gen_cfg);
+    const trtmc::internal::ConfigEntry options[] = {{"max_new_tokens", std::int64_t{1}},
+                                                    {"use_chat_template", true},
+                                                    {"enable_thinking", false}};
+    const auto result = pipeline.run({std::string_view{"What is the capital of France?"}}, options);
 
     check(result.text == "Paris", "chat template: generated text decodes");
     check(tokenizer->last_text.find("<|im_start|>user\n") != std::string::npos,

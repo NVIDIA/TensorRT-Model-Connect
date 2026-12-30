@@ -2,8 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "atomic_output.h"
 #include "cli/cli.h"
-#include "cli/codec_output.h"
 #include "cli/io.h"
 #include "task_runtime.h"
 
@@ -68,9 +68,9 @@ void check_atomic_output(const std::filesystem::path& root) {
     }
     const auto detached = root / "detached-staging";
     fs::path replacement;
-    trtmc::cli::detail::write_codec_output(output.string(), [&](std::ostream& stream) {
+    trtmc::app::write_atomic_output(output.string(), "codec output", [&](std::ostream& stream) {
         for (const auto& entry : fs::directory_iterator(root)) {
-            if (entry.path().filename().string().find("atomic.json.tmp.") == 0) {
+            if (entry.path().filename().string().find(".trtmc-") == 0) {
                 replacement = entry.path();
                 fs::rename(replacement, detached);
                 fs::create_directory(replacement);
@@ -98,7 +98,7 @@ void check_atomic_output(const std::filesystem::path& root) {
     check(setrlimit(RLIMIT_FSIZE, &limited) == 0, "cannot set file size limit");
     bool rejected = false;
     try {
-        trtmc::cli::detail::write_codec_output(output.string(), [](std::ostream& stream) {
+        trtmc::app::write_atomic_output(output.string(), "codec output", [](std::ostream& stream) {
             stream << "cannot finish writing this payload";
         });
     } catch (const std::runtime_error&) {
@@ -109,7 +109,7 @@ void check_atomic_output(const std::filesystem::path& root) {
     check(restored == 0, "cannot restore file size limit");
     check(rejected && contents(output) == "replacement", "failed write replaced the old output");
     for (const auto& entry : fs::directory_iterator(root))
-        check(entry.path().filename().string().find("atomic.json.tmp.") != 0,
+        check(entry.path().filename().string().find(".trtmc-") != 0,
               "failed codec write leaked its staging directory");
 }
 } // namespace
