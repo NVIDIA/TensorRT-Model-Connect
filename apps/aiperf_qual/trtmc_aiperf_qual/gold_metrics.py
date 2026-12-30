@@ -328,7 +328,7 @@ def depth_parity(candidate: Mapping[str, Any] | None, native: Mapping[str, Any] 
     sides = []
     for side in (candidate, native):
         depth, height, width = (side or {}).get("depth"), int((side or {}).get("height") or 0), int((side or {}).get("width") or 0)
-        values = np.asarray(depth if depth is not None else [], dtype=np.float64)
+        values = np.asarray(depth if depth is not None else [], dtype=np.float64).ravel()
         if height <= 0 or width <= 0 or values.size != height * width:
             return None, "missing depth map or inconsistent dimensions"
         sides.append((values, (height, width)))

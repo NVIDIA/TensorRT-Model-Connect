@@ -151,7 +151,7 @@ def bootstrap(statistic: Callable[[Sequence[int]], tuple[float, float]], cluster
     for index, cluster in enumerate(clusters):
         groups.setdefault(cluster, []).append(index)
     keys = list(groups)
-    order = sorted(range(len(clusters)), key=lambda index: clusters[index])
+    order = sorted(range(len(clusters)), key=lambda index: clusters[index]) if block else []
 
     def excess(indices: Sequence[int]) -> tuple[float, float, float]:
         mine, theirs = statistic(indices)
