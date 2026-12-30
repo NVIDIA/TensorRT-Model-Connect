@@ -1301,7 +1301,8 @@ if(TRTMC_BUILD_TESTS)
       trtmc_api_test_perception_family trtmc_api_test_features_family trtmc_api_test_image_family
       trtmc_api_test_video_family trtmc_api_test_action_family
       trtmc_api_test_image_boxes_family trtmc_api_test_structure_family
-      trtmc_api_test_tracking_family)
+      trtmc_api_test_tracking_family trtmc_api_test_point_cloud_family trtmc_audio_diffusion_fixture
+      trtmc_conditional_forecast_fixture trtmc_test_audio_video_embedding_family)
     add_test(NAME benchmark_remaining_e2e COMMAND test_benchmark_remaining_e2e
       $<TARGET_FILE:trtmc_benchmark_worker> "${_trtmc_api_test_runtime_root}")
     set_tests_properties(benchmark_remaining_e2e PROPERTIES LABELS "cpu;e2e")
