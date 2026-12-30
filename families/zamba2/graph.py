@@ -24,9 +24,10 @@ def _bf16_bits_to_f32(bits: np.ndarray) -> np.ndarray:
 class _Network:
     dtype = trt.bfloat16
 
-    def __init__(self, network: trt.INetworkDefinition):
+    def __init__(self, network: trt.INetworkDefinition, quant=None):
         self.network = network
         self.arrays: list[np.ndarray] = []
+        self.quant = quant
 
     def constant(self, values: np.ndarray) -> trt.ITensor:
         array = np.asarray(values)
@@ -130,6 +131,25 @@ class _Network:
         output_dtype: trt.DataType | None = None,
     ) -> trt.ITensor:
         return self.linear_const(tensor, self.constant(weight), output_dtype=output_dtype)
+
+    def projection(
+        self,
+        tensor: trt.ITensor,
+        weight: np.ndarray,
+        physical: str,
+        scale_name: str,
+        *,
+        weight_const: trt.ITensor | None = None,
+        output_dtype: trt.DataType | None = None,
+    ) -> trt.ITensor:
+        """A checkpoint projection: an FP8 GEMM when the recipe quantizes ``scale_name``."""
+        if self.quant is not None and self.quant.quantized(scale_name):
+            x = self.cast(tensor, trt.bfloat16)
+            result = self.quant.linear(self.network, x, weight, physical, scale_name)
+            return self.cast(result, self.dtype if output_dtype is None else output_dtype)
+        if weight_const is None:
+            return self.linear(tensor, weight, output_dtype=output_dtype)
+        return self.linear_const(tensor, weight_const, output_dtype=output_dtype)
 
     def rms_norm_const(
         self,
@@ -696,9 +716,14 @@ def _mamba_mixer(
     causal_tril: trt.ITensor,
     strict_tril: trt.ITensor,
     apply_dt_floor: trt.ITensor,
+    layer: int,
 ) -> tuple[trt.ITensor, trt.ITensor, trt.ITensor]:
+    def project(tensor: trt.ITensor, stem: str) -> trt.ITensor:
+        name = f"{prefix}mamba.{stem}.weight"
+        return net.projection(tensor, weights[name], name, f"layer.{layer}.{stem}")
+
     rows = net.row_count(normed)
-    projected = net.linear(normed, weights[prefix + "mamba.in_proj.weight"])
+    projected = project(normed, "in_proj")
 
     d_inner = cfg.mamba_inner
     conv_dim = cfg.conv_dim
@@ -776,7 +801,7 @@ def _mamba_mixer(
         d_inner // n_groups,
         1e-5,
     )
-    out = net.linear(gated, weights[prefix + "mamba.out_proj.weight"])
+    out = project(gated, "out_proj")
     return out, present_conv, present_ssm
 
 
@@ -790,14 +815,15 @@ def _shared_transformer_layer(
     original_hidden: trt.ITensor,
     caches: tuple[trt.ITensor, trt.ITensor],
     io: dict,
+    project,
 ) -> tuple[trt.ITensor, list[trt.ITensor]]:
     concat = net.network.add_concatenation([hidden, original_hidden])
     concat.axis = 1
     normed = net.rms_norm_const(concat.get_output(0), shared_consts["input_layernorm"], cfg.epsilon)
 
-    query = _rows_to_heads(net, net.linear_const(normed, shared_consts["q_proj"]), cfg.heads, cfg.head_dim)
-    key = _rows_to_heads(net, net.linear_const(normed, shared_consts["k_proj"]), cfg.kv_heads, cfg.head_dim)
-    value = _rows_to_heads(net, net.linear_const(normed, shared_consts["v_proj"]), cfg.kv_heads, cfg.head_dim)
+    query = _rows_to_heads(net, project(normed, "q_proj"), cfg.heads, cfg.head_dim)
+    key = _rows_to_heads(net, project(normed, "k_proj"), cfg.kv_heads, cfg.head_dim)
+    value = _rows_to_heads(net, project(normed, "v_proj"), cfg.kv_heads, cfg.head_dim)
     if cfg.use_mem_rope:
         query = _rope(net, query, io["rope_cos"], io["rope_sin"], io["rope_positions"], cfg.head_dim)
         key = _rope(net, key, io["rope_cos"], io["rope_sin"], io["rope_positions"], cfg.head_dim)
@@ -814,10 +840,10 @@ def _shared_transformer_layer(
     keys, values = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
     context = _attention(net, cfg, query, keys, values, io["masks"])
     attended = _heads_to_rows(net, context, cfg.query_width)
-    attn_out = net.linear_const(attended, shared_consts["o_proj"])
+    attn_out = project(attended, "o_proj")
 
     ff_in = net.rms_norm_const(attn_out, shared_consts["pre_ff_layernorm"], cfg.epsilon)
-    base_gate_up = net.linear_const(ff_in, shared_consts["gate_up_proj"], output_dtype=trt.float32)
+    base_gate_up = project(ff_in, "gate_up_proj", trt.float32)
     adapter_mid = net.linear(ff_in, adapter_0, output_dtype=trt.float32)
     adapter_out = net.linear(adapter_mid, adapter_1, output_dtype=trt.float32)
     gate_up = net.add(base_gate_up, adapter_out)
@@ -826,7 +852,7 @@ def _shared_transformer_layer(
     gate = net.dynamic_slice(gate_up, (0, 0), (rows_count, cfg.intermediate))
     up = net.dynamic_slice(gate_up, (0, cfg.intermediate), (rows_count, cfg.intermediate))
     geglu = net.mul(net.gelu_erf_fp32(gate), up)
-    ff_out = net.linear_const(geglu, shared_consts["down_proj"])
+    ff_out = project(geglu, "down_proj")
     return ff_out, updates
 
 
@@ -849,7 +875,8 @@ def _rope_tables(cfg: Config) -> tuple[np.ndarray, np.ndarray]:
     return np.ascontiguousarray(cos), np.ascontiguousarray(sin)
 
 
-def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
+def build_engine(cfg: Config, weights: dict, verbose: bool, quant=None) -> bytes:
+    """Build the engine; ``quant`` (a ``quantization.QuantContext``) adds the FP8 projections."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -857,7 +884,9 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
     settings.builder_optimization_level = 3
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     settings.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network)
+    if quant is not None:
+        quant.configure(settings)
+    net = _Network(network, quant)
 
     token = network.add_input("token_id", trt.int32, (-1,))
     position = network.add_input("position_id", trt.int32, (-1,))
@@ -904,9 +933,13 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
 
     # Create shared transformer weight constants once per unique block to avoid duplicating weights.
     shared_blocks: list[dict[str, trt.ITensor]] = []
+    shared_names: list[dict[str, str]] = []
     for block_id in range(cfg.num_mem_blocks):
         owner = cfg.hybrid_layer_ids[block_id]
         st = f"model.layers.{owner}.shared_transformer."
+        attention = {stem: f"{st}self_attn.{stem}.weight" for stem in ("q_proj", "k_proj", "v_proj", "o_proj")}
+        mlp = {stem: f"{st}feed_forward.{stem}.weight" for stem in ("gate_up_proj", "down_proj")}
+        shared_names.append({**attention, **mlp})
         shared_blocks.append(
             {
                 "input_layernorm": net.constant(weights[st + "input_layernorm.weight"].reshape(1, -1)),
@@ -944,6 +977,25 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
                 network.add_input(f"cache_k_{hybrid_idx}", net.dtype, kv_shape),
                 network.add_input(f"cache_v_{hybrid_idx}", net.dtype, kv_shape),
             )
+
+            def project(
+                tensor,
+                stem,
+                output_dtype=None,
+                consts=shared_blocks[block_id],
+                names=shared_names[block_id],
+                run=hybrid_idx,
+            ):
+                # Every run of a shared block reads the same weight with its own activation scale.
+                return net.projection(
+                    tensor,
+                    weights[names[stem]],
+                    names[stem],
+                    f"hybrid.{run}.{stem}",
+                    weight_const=consts[stem],
+                    output_dtype=output_dtype,
+                )
+
             ff_out, presents = _shared_transformer_layer(
                 net,
                 cfg,
@@ -954,13 +1006,17 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
                 original_hidden,
                 caches,
                 io,
+                project,
             )
             for kv_name, present in zip(("k", "v"), presents, strict=True):
                 present.name = f"present_{kv_name}_{hybrid_idx}"
                 network.mark_output(present)
             hybrid_idx += 1
 
-            transformer_hidden = net.linear(ff_out, weights[f"model.layers.{layer_idx}.linear.weight"])
+            linear_name = f"model.layers.{layer_idx}.linear.weight"
+            transformer_hidden = net.projection(
+                ff_out, weights[linear_name], linear_name, f"layer.{layer_idx}.linear"
+            )
             mamba_in = net.cast(
                 net.add(net.cast(hidden, trt.float32), net.cast(transformer_hidden, trt.float32)),
                 net.dtype,
@@ -984,6 +1040,7 @@ def build_engine(cfg: Config, weights: dict, verbose: bool) -> bytes:
             causal_tril,
             strict_tril,
             apply_dt_floor,
+            layer_idx,
         )
         present_conv.name = f"present_conv_{layer_idx}"
         network.mark_output(present_conv)

@@ -46,7 +46,7 @@ def _request(tmp_path: Path, **overrides) -> BuildRequest:
         ({"max_batch_size": 2}, ValueError, "single BF16 sequence"),
         ({"tensor_parallel_size": 2}, ValueError, "single BF16 sequence"),
         ({"context_parallel_size": 2}, ValueError, "single BF16 sequence"),
-        ({"quantization": "fp8"}, ValueError, "single BF16 sequence"),
+        ({"quantization": "nvfp4"}, ValueError, "single BF16 sequence"),
         ({"fp32_layers": (0,)}, ValueError, "single BF16 sequence"),
         ({"graph_transform": lambda net: net}, ValueError, "single BF16 sequence"),
         ({"mtp_seq_len": 2}, ValueError, "single BF16 sequence"),
