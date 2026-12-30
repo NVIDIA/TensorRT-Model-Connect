@@ -108,15 +108,15 @@ def rotary_angles(grid, head_dim, class_angles):
     return np.ascontiguousarray(np.concatenate((angles, angles), axis=1))
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
-    """Serialize the engine in ``precision`` (fp16 or fp32)."""
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
+    """Serialize the engine; ``quant`` (an ``MlcdQuantContext``) makes its projections FP8."""
     if precision not in PRECISIONS:
         raise ValueError(f"mlcd builds {' or '.join(PRECISIONS)}, got {precision!r}")
     with g.constant_buffers():
-        return _build_engine(weights, cfg, verbose=verbose, precision=precision)
+        return _build_engine(weights, cfg, verbose=verbose, precision=precision, quant=quant)
 
 
-def _build_engine(weights, cfg, *, verbose, precision):
+def _build_engine(weights, cfg, *, verbose, precision, quant):
     work, work_np = (trt.float16, np.float16) if precision == "fp16" else (trt.float32, np.float32)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -124,6 +124,9 @@ def _build_engine(weights, cfg, *, verbose, precision):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     width, heads, size, patch = (
         cfg[key] for key in ("hidden_size", "num_attention_heads", "image_size", "patch_size")
     )
@@ -140,8 +143,10 @@ def _build_engine(weights, cfg, *, verbose, precision):
         )
 
     def linear(source, prefix):
+        weight = weights[prefix + ".weight"]
+        matmul = None if quant is None else quant.matmul(prefix, weight)
         return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], work_np
+            network, source, weight, weights[prefix + ".bias"], work_np, matmul=matmul
         )
 
     def cast(source, dtype):
@@ -257,8 +262,11 @@ def load_weights(root):
 def build(request, writer):
     if request.task != "image_to_pooled_features" or request.backend != "trt":
         raise ValueError("mlcd supports image_to_pooled_features on TensorRT")
-    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
-        raise NotImplementedError("mlcd supports unquantized fp16 and fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("mlcd supports fp16 and fp32, and fp8 quantization with fp16")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        # The FP8 scales and the measurements are for the fp16 graph.
+        raise ValueError(f"mlcd fp8 builds fp16 only; got precision {request.precision}")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -279,7 +287,15 @@ def build(request, writer):
     ):
         raise NotImplementedError("mlcd uses the checkpoint image resolution")
     weights = load_weights(request.model_dir)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context, scale_key
+
+        key = scale_key(cfg)
+        quant = make_quant_context(weights, key, cfg["num_hidden_layers"], "fp8")
     writer.set_header(family="mlcd", task=request.task, backend=request.backend)
-    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    plan = build_engine(
+        weights, cfg, verbose=request.verbose, precision=request.precision, quant=quant
+    )
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)
