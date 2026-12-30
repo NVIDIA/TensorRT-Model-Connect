@@ -4,6 +4,7 @@
  */
 
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -19,5 +20,8 @@ class Tokenizer {
 
   private:
     std::vector<std::pair<std::string, double>> vocab_;
+    std::array<std::int32_t, 256> byte_tokens_;
+    bool byte_fallback_;
+    double unknown_score_;
 };
 } // namespace trtmc::phonon
