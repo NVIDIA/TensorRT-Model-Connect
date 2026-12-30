@@ -23,3 +23,12 @@ def test_resolves_published_architecture():
 def test_does_not_claim_the_vision_backbone_or_internvl():
     for model_type in ("qianfan_ocr_vision", "internvl", "qwen3"):
         assert describe(ModelMetadata(config={"model_type": model_type}, model_index={})) is None
+
+
+def test_declares_bf16_fp32_and_fp8_variants():
+    support = describe(ModelMetadata(config={"model_type": "qianfan_ocr"}, model_index={}))
+    assert [(v.precision, v.quantization, v.status) for v in support.variants] == [
+        ("bf16", None, "supported"),
+        ("fp32", None, "experimental"),
+        ("bf16", "fp8", "supported"),
+    ]

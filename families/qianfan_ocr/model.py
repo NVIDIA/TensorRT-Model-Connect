@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 _TASK = "images_text_to_text"
 _DEFAULT_CONTEXT = 8192
+_LANGUAGE = "language_model.model"
 
 
 def _runtime_contract(config: QianfanOcrConfig, precision: str, max_rows: int) -> dict:
@@ -54,8 +55,13 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("qianfan_ocr supports BF16 and FP32")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise ValueError("qianfan_ocr requires batch size and parallel sizes of 1")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("qianfan_ocr uses unquantized engines without FP32 layer overrides")
+    if request.fp32_layers:
+        raise ValueError("qianfan_ocr does not support FP32 layer overrides")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError("qianfan_ocr quantization must be none or fp8")
+    if quantization != "none" and request.precision != "bf16":
+        raise ValueError("qianfan_ocr FP8 quantization requires precision bf16")
     if request.dynamic_kv_cache:
         raise NotImplementedError("qianfan_ocr does not support dynamic_kv_cache")
     if any(value is not None for value in (request.image_height, request.image_width,
@@ -96,8 +102,14 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         writer.add_json("runtime.json", _runtime_contract(config, request.precision, max_rows))
         writer.add_bytes("vision.plan", build_vision_engine(checkpoint, config, request.precision,
                                                              verbose=request.verbose))
+        quant = None
+        if quantization != "none":
+            from .quantization import decoder_quantization
+
+            norm = checkpoint.get(f"{_LANGUAGE}.norm.weight")
+            quant = decoder_quantization(config.text, norm, quantization)
         prefill, decode = build_decoder_engines(checkpoint, config, request.precision, max_rows,
-                                                verbose=request.verbose)
+                                                verbose=request.verbose, quant=quant)
         writer.add_bytes("prefill.plan", prefill)
         writer.add_bytes("decode.plan", decode)
         with writer.open_section("token_embedding.bf16") as section:

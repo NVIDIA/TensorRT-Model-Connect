@@ -20,6 +20,7 @@ import tensorrt as trt
 
 from .checkpoint import Checkpoint, QianfanOcrConfig
 from .graph import DTYPES, Net, build_engine
+from .quantization import STEMS, QuantContext
 
 _PREFIX = "language_model.model"
 # Tactic selection point for prompt rows and cached rows.
@@ -38,17 +39,25 @@ def _rotate(net: Net, tensor: trt.ITensor, cos: trt.ITensor, sin: trt.ITensor) -
 
 
 def _layer(net: Net, x: trt.ITensor, index: int, ck: Checkpoint, config: QianfanOcrConfig,
-           cos: trt.ITensor, sin: trt.ITensor, decode: bool) -> trt.ITensor:
+           cos: trt.ITensor, sin: trt.ITensor, decode: bool,
+           quant: QuantContext | None) -> trt.ITensor:
     t = config.text
     network = net.network
     p = f"{_PREFIX}.layers.{index}"
     heads, kv_heads, head_dim = t.num_attention_heads, t.num_key_value_heads, t.head_dim
     eps = t.rms_norm_eps
 
+    def project(rows: trt.ITensor, module: str) -> trt.ITensor:
+        weight = ck.get(f"{p}.{module}.weight")
+        name = f"layer.{index}.{STEMS[module]}"
+        if quant is not None and quant.quantized(name):
+            return quant.project(network, rows, weight, name)
+        return net.linear(rows, weight)
+
     h = net.rms_norm(x, ck.get(f"{p}.input_layernorm.weight"), eps)
-    query = net.reshape(net.linear(h, ck.get(f"{p}.self_attn.q_proj.weight")), (0, heads, head_dim))
-    key = net.reshape(net.linear(h, ck.get(f"{p}.self_attn.k_proj.weight")), (0, kv_heads, head_dim))
-    value = net.reshape(net.linear(h, ck.get(f"{p}.self_attn.v_proj.weight")), (0, kv_heads, head_dim))
+    query = net.reshape(project(h, "self_attn.q_proj"), (0, heads, head_dim))
+    key = net.reshape(project(h, "self_attn.k_proj"), (0, kv_heads, head_dim))
+    value = net.reshape(project(h, "self_attn.v_proj"), (0, kv_heads, head_dim))
     query = net.rms_norm(query, ck.get(f"{p}.self_attn.q_norm.weight"), eps)
     key = net.rms_norm(key, ck.get(f"{p}.self_attn.k_norm.weight"), eps)
     query = _rotate(net, query, cos, sin)
@@ -74,17 +83,18 @@ def _layer(net: Net, x: trt.ITensor, index: int, ck: Checkpoint, config: Qianfan
         scale=head_dim ** -0.5,
     )
     context = net.transpose_reshape(context, (0, 2, 1, 3), (-1, heads * head_dim))
-    attended = net.linear(context, ck.get(f"{p}.self_attn.o_proj.weight"))
+    attended = project(context, "self_attn.o_proj")
     x = net.add(x, attended)
 
     h = net.rms_norm(x, ck.get(f"{p}.post_attention_layernorm.weight"), eps)
-    gate = net.linear(h, ck.get(f"{p}.mlp.gate_proj.weight"))
-    up = net.linear(h, ck.get(f"{p}.mlp.up_proj.weight"))
-    mlp = net.linear(net.silu_product(gate, up), ck.get(f"{p}.mlp.down_proj.weight"))
+    gate = project(h, "mlp.gate_proj")
+    up = project(h, "mlp.up_proj")
+    mlp = project(net.silu_product(gate, up), "mlp.down_proj")
     return net.add(x, mlp)
 
 
-def _populate(net: Net, ck: Checkpoint, config: QianfanOcrConfig, decode: bool) -> None:
+def _populate(net: Net, ck: Checkpoint, config: QianfanOcrConfig, decode: bool,
+              quant: QuantContext | None) -> None:
     t = config.text
     network = net.network
     half = t.head_dim // 2
@@ -97,7 +107,7 @@ def _populate(net: Net, ck: Checkpoint, config: QianfanOcrConfig, decode: bool) 
 
     x = net.cast(embeds, net.dtype)
     for index in range(t.num_hidden_layers):
-        x = _layer(net, x, index, ck, config, cos3, sin3, decode)
+        x = _layer(net, x, index, ck, config, cos3, sin3, decode, quant)
     last = x if decode else net.last_row(x)
     last = net.rms_norm(last, ck.get(f"{_PREFIX}.norm.weight"), t.rms_norm_eps)
     logits = net.linear(last, ck.get("language_model.lm_head.weight"), output_dtype=trt.float32)
@@ -106,8 +116,12 @@ def _populate(net: Net, ck: Checkpoint, config: QianfanOcrConfig, decode: bool) 
 
 
 def build_decoder_engines(ck: Checkpoint, config: QianfanOcrConfig, precision: str,
-                          max_rows: int, *, verbose: bool) -> tuple[bytes, bytes]:
-    """The prefill and decode plans for a cache of ``max_rows`` rows."""
+                          max_rows: int, *, verbose: bool,
+                          quant: QuantContext | None = None) -> tuple[bytes, bytes]:
+    """The prefill and decode plans for a cache of ``max_rows`` rows.
+
+    With ``quant`` the decoder projections it lists run as FP8 GEMMs.
+    """
     t = config.text
     half = t.head_dim // 2
     dtype = DTYPES[precision]
@@ -123,8 +137,9 @@ def build_decoder_engines(ck: Checkpoint, config: QianfanOcrConfig, precision: s
         for kind in ("key", "value"):
             decode_profile[f"past_{kind}_{index}"] = (
                 (1, *cached), (opt, *cached), (max_rows - 1, *cached))
-    prefill = build_engine(lambda net: _populate(net, ck, config, False), dtype,
-                           [prefill_profile], verbose=verbose)
-    decode = build_engine(lambda net: _populate(net, ck, config, True), dtype,
-                          [decode_profile], verbose=verbose)
+    configure = None if quant is None else quant.configure
+    prefill = build_engine(lambda net: _populate(net, ck, config, False, quant), dtype,
+                           [prefill_profile], verbose=verbose, configure=configure)
+    decode = build_engine(lambda net: _populate(net, ck, config, True, quant), dtype,
+                          [decode_profile], verbose=verbose, configure=configure)
     return prefill, decode
