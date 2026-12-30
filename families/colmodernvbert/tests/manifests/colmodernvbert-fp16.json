@@ -1,0 +1,26 @@
+{
+  "name": "colmodernvbert-fp16",
+  "family": "colmodernvbert",
+  "task": "text_image_to_relevance",
+  "hf_id": "Qdrant/colmodernvbert",
+  "hf_revision": "b2e872d04c5c456ae798598b293b2da153eb4223",
+  "bundle": "colmodernvbert-fp16.bundle",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "colmodernvbert-fp16-revenue",
+      "query": "What is the quarterly revenue?",
+      "fixture": "revenue.png",
+      "premerge": true,
+      "max_score_error": 0.1
+    },
+    {
+      "name": "colmodernvbert-fp16-landmarks",
+      "query": "Where is the library on the map?",
+      "fixture": "map.png",
+      "premerge": true,
+      "max_score_error": 0.1
+    }
+  ]
+}

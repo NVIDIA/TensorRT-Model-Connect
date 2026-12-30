@@ -4,4 +4,4 @@
 from tensorrt_model_connect.model_support import family_support
 
 describe=family_support(architectures=("ColModernVBert",),
-    tasks=("text_image_to_relevance",),default_task="text_image_to_relevance")
+    tasks=("text_image_to_relevance",),default_task="text_image_to_relevance",default_precision="fp16")

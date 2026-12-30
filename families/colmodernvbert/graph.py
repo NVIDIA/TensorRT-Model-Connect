@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Lower the publisher's ONNX operators and compile semantic components."""
+"""Lower the publisher's ONNX operators and compile semantic components.
+
+The engines take and return the publisher's tensor types in every build; an FP16
+build runs every floating-point operation in FP16 between those casts.
+"""
 from pathlib import Path
 import copy
 import numpy as np
@@ -47,6 +51,44 @@ def lower_operators(graph):
         nodes.append(helper.make_node("Reshape",[context,outshape],list(node.output),name=stem+"_result"))
     del graph.node[:]
     graph.node.extend(nodes)
+
+
+def to_half(model):
+    """Convert every FP32 value of a specialized component to FP16, keeping FP32 inputs and outputs."""
+    graph=model.graph
+    FLOAT,HALF=onnx.TensorProto.FLOAT,onnx.TensorProto.FLOAT16
+    def half(tensor):
+        tensor.CopyFrom(numpy_helper.from_array(numpy_helper.to_array(tensor).astype(np.float16),tensor.name))
+    for tensor in graph.initializer:
+        if tensor.data_type==FLOAT:
+            half(tensor)
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.type==onnx.AttributeProto.GRAPH:
+                raise NotImplementedError("colmodernvbert FP16 conversion requires a specialized component")
+            if node.op_type=="Cast" and attr.name=="to" and attr.i==FLOAT:
+                attr.i=HALF
+            if attr.name=="value" and attr.type==onnx.AttributeProto.TENSOR and attr.t.data_type==FLOAT:
+                half(attr.t)
+        if node.op_type=="ConstantOfShape" and not node.attribute:
+            raise NotImplementedError("colmodernvbert FP16 conversion requires typed constants")
+    first,last=[],[]
+    for value in graph.input:
+        if value.type.tensor_type.elem_type==FLOAT:
+            for node in graph.node:
+                node.input[:]=[value.name+"_half" if name==value.name else name for name in node.input]
+            first.append(helper.make_node("Cast",[value.name],[value.name+"_half"],name=value.name+"_half",to=HALF))
+    for value in graph.output:
+        if value.type.tensor_type.elem_type==FLOAT:
+            for node in graph.node:
+                node.output[:]=[value.name+"_half" if name==value.name else name for name in node.output]
+                node.input[:]=[value.name+"_half" if name==value.name else name for name in node.input]
+            last.append(helper.make_node("Cast",[value.name+"_half"],[value.name],name=value.name+"_float",to=FLOAT))
+    nodes=first+list(graph.node)+last
+    del graph.node[:]
+    graph.node.extend(nodes)
+    del graph.value_info[:]
+    return model
 
 
 def specialize(source,mode,document_ids):
@@ -100,11 +142,14 @@ def specialize(source,mode,document_ids):
     return onnx.utils.Extractor(model).extract_model(inputs,["embeddings"])
 
 
-def build_plan(source,mode,document_ids,directory: Path,verbose=False):
+def build_plan(source,mode,document_ids,directory: Path,verbose=False,precision="fp32"):
     import tensorrt as trt
+    if precision not in ("fp16","fp32"):
+        raise NotImplementedError("colmodernvbert builds fp16 or fp32")
     directory.mkdir(parents=True,exist_ok=True)
     path=directory/"component.onnx"
-    onnx.save(specialize(source,mode,document_ids),path)
+    component=specialize(source,mode,document_ids)
+    onnx.save(to_half(component) if precision=="fp16" else component,path)
     logger=trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder=trt.Builder(logger)
     network=builder.create_network(1<<int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
