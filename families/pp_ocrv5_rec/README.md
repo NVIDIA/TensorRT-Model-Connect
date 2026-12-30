@@ -39,3 +39,32 @@ and rotation), compared with the Transformers 5.20.2 FP32 model:
 
 The largest fp16 probability error does not change the greedy CTC result on any line. The fp16 E2E cases (`pp-ocrv5-server-rec-fp16`)
 require the same exact text and character IDs as the FP32 cases.
+
+## FP8 study (not shipped)
+
+FP8 is not used: in this recognizer it reads text much worse and is not faster than
+the fp16 default. No FP8 or NVFP4 checkpoint of this model exists on the Hub (only
+ONNX exports and an INT8 build for another runtime, searched 2026-12-21), and there is
+no official quantization config. NVFP4 does not apply: 98% of the 5.9 GMAC per crop
+is in convolutions, and TensorRT has no FP4 convolution.
+
+Recipe tried (the CNN row of the team guidelines): every one-group convolution with 16n
+input and output channels (54 of 86 convolutions; the stem, the depthwise and the odd
+convolutions stay fp16), FP8 weights with a per-output-channel scale `amax / 448`, a
+static per-tensor input scale from max calibration over 64 other synthetic lines, fp16
+Dequantize. A second build also quantized the linear layers of the SVTR neck and the
+CTC head. TensorRT 11.5, one 48x320 crop, the same 256 lines as above:
+
+| Item | fp16 (default) | FP8 convolutions | FP8 convolutions and linears |
+|---|---|---|---|
+| Latency B200, eager / CUDA graph | 0.479 / 0.430 ms | 0.555 / 0.466 ms (0.86x / 0.92x) | 0.575 / 0.466 ms (0.83x / 0.92x) |
+| Latency B300, eager / CUDA graph | 0.593 / 0.394 ms | 0.820 / 0.430 ms (0.72x / 0.92x) | 0.877 / 0.434 ms (0.68x / 0.91x) |
+| Plan size | 41.4 to 41.5 MiB | 25.2 to 25.4 MiB | 23.5 MiB |
+| Character IDs equal to Transformers FP32 | 256 / 256 | 140 to 144 / 256 | 142 / 256 |
+| Text equal to the rendered string | 94.9% | 55.5% to 57.4% | 56.3% to 56.6% |
+
+Plan inspector: 78 and 90 layers read FP8 tensors. The same layers quantized in
+PyTorch (FP8 rounding of weights and inputs, no TensorRT) also match only 56% of the
+lines, so the loss comes from FP8 itself, not from TensorRT. At batch 1 the
+convolutions are small (6 x 80 and 3 x 80 positions in the last stages), so FP8 does
+not save time.
