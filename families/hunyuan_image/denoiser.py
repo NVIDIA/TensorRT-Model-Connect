@@ -17,9 +17,11 @@ _EPS = 1e-6
 
 
 class Denoiser:
-    def __init__(self, graph, weights, config, height, width):
+    def __init__(self, graph, weights, config, height, width, quant=None):
         self.g = graph
         self.weights = weights
+        # Optional QuantContext: the projections it names become FP8 products.
+        self.quant = quant
         self.heads = config["num_attention_heads"]
         self.depth = config["attention_head_dim"]
         self.hidden = self.heads * self.depth
@@ -32,7 +34,12 @@ class Denoiser:
     def linear(self, x, name, width):
         w = take(self.weights, name + ".weight", (width, int(x.shape[-1])))
         b = take(self.weights, name + ".bias", (width,))
-        return ops.linear(self.g, x, w, b)
+        if self.quant is None or name not in self.quant.input_scales:
+            return ops.linear(self.g, x, w, b)
+        g = self.g
+        lead = (1,) * (len(x.shape) - 2)
+        result = self.quant.matmul(g.network, ops.cast(g, x, g.compute), name, w)
+        return ops.add(g, result, ops.constant_compute(g, np.asarray(b).reshape(*lead, 1, -1)))
 
     def chunks(self, x, count):
         return [ops.slice_axis(self.g, x, 1, i * self.hidden, self.hidden) for i in range(count)]
@@ -283,6 +290,7 @@ def build_denoiser(
     glyph_tokens: int,
     verbose: bool,
     compute=ops.BF16,
+    quantization: str = "none",
 ) -> None:
     c = read_json(directory / "config.json")
     if (
@@ -297,10 +305,18 @@ def build_denoiser(
 
     _validate_dimensions(c)
     weights = read_safetensors(directory)
+    quant = None
+    if quantization == "fp8":
+        from .quantization import make_quant_context
+
+        quant = make_quant_context(weights, c)
     g = ops.create_graph(
         verbose=verbose, workspace_bytes=12 << 30, optimization_level=3, compute=compute
     )
-    model = Denoiser(g, weights, c, height, width)
+    if quant is not None:
+        # Kernel names in the plan show that the FP8 products really run in FP8.
+        g.config.profiling_verbosity = ops.trt.ProfilingVerbosity.DETAILED
+    model = Denoiser(g, weights, c, height, width, quant)
     n = height * width
     channels = c["in_channels"]
     latents = g.network.add_input("latents", ops.FP32, (1, channels, height, width))
