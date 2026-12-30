@@ -78,20 +78,24 @@ class Graph:
     def slice(self, x, start, size):
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
-    def linear(self, x, name, bias=True):
+    def bias(self, y, name, rank):
+        return self.add(
+            y, self.constant(self.weight(name + ".bias").reshape((1,) * (rank - 1) + (-1,)))
+        )
+
+    def linear(self, x, name, bias=True, quant=None, module=None, part=0):
+        """Matrix multiply with the stored ``[out, in]`` weight, in FP8 when *quant* covers it."""
+        module = module or name
+        if quant is not None and quant.should_quantize(module):
+            quantized = quant.quantize_input(self.n, x, module)
+            y = quant.matmul(self.n, quantized, module, part=part, out_dtype=x.dtype)
+            return self.bias(y, name, len(x.shape)) if bias else y
         weight = self.weight(name + ".weight")
         w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        if bias:
-            y = self.add(
-                y,
-                self.constant(
-                    self.weight(name + ".bias").reshape((1,) * (len(x.shape) - 1) + (-1,))
-                ),
-            )
-        return y
+        return self.bias(y, name, len(x.shape)) if bias else y
 
     def norm(self, x, name, eps):
         shape = (1,) * (len(x.shape) - 1) + (-1,)

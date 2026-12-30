@@ -1,0 +1,20 @@
+{
+ "sam3-litetext-h512-l6-i2048-n8-v49408-s77-w2.7185e+04-1.0442e+05": {
+  "text_encoder.layers.1.mlp.fc1": 0.007281942559140069,
+  "text_encoder.layers.1.mlp.fc2": 0.011733385069029672,
+  "text_encoder.layers.1.self_attn.out_proj": 0.0077071333570139745,
+  "text_encoder.layers.1.self_attn.qkv": 0.005015597811767033,
+  "text_encoder.layers.2.mlp.fc1": 0.012455461280686515,
+  "text_encoder.layers.2.mlp.fc2": 0.015347695776394435,
+  "text_encoder.layers.2.self_attn.out_proj": 0.00778280251792499,
+  "text_encoder.layers.2.self_attn.qkv": 0.005862751177379063,
+  "text_encoder.layers.3.mlp.fc1": 0.01509883999824524,
+  "text_encoder.layers.3.mlp.fc2": 0.017680582191262926,
+  "text_encoder.layers.3.self_attn.out_proj": 0.00944450284753527,
+  "text_encoder.layers.3.self_attn.qkv": 0.006507949105330876,
+  "text_encoder.layers.4.mlp.fc1": 0.018134110740252903,
+  "text_encoder.layers.4.mlp.fc2": 0.030313887766429355,
+  "text_encoder.layers.4.self_attn.out_proj": 0.01070892917258399,
+  "text_encoder.layers.4.self_attn.qkv": 0.007416939628975732
+ }
+}
