@@ -191,16 +191,26 @@ def text(g, config, capacity, debug=False):
 
 
 def compile_engine(
-    weights, config, mode, capacity=512, verbose=False, debug=False, precision="fp32"
+    weights,
+    config,
+    mode,
+    capacity=512,
+    verbose=False,
+    debug=False,
+    precision="fp32",
+    quant_ctx=None,
 ):
-    """One engine; with ``precision`` bf16 its projections run as BF16 GEMMs."""
+    """One engine; with ``precision`` bf16 its projections run as BF16 GEMMs and with
+    ``quant_ctx`` (text engine) the decoder projections it lists run as FP8 GEMMs."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights, {"fp32": trt.float32, "bf16": trt.bfloat16}[precision])
+    if quant_ctx is not None:
+        quant_ctx.configure(options)
+    g = Graph(network, weights, {"fp32": trt.float32, "bf16": trt.bfloat16}[precision], quant_ctx)
     if mode == "vision":
         vision(g, config, debug)
     elif mode == "text":
@@ -306,8 +316,11 @@ def build(request, writer):
         raise ValueError("granite4_vision uses 384x384 images")
     if request.max_sequence_length not in (None, 512):
         raise ValueError("granite4_vision uses a 512-token profile")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("granite4_vision does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"granite4_vision quantization must be none or fp8, not {quantization!r}")
+    if quantization != "none" and request.precision != "bf16":
+        raise ValueError("granite4_vision quantization requires precision bf16")
     from PIL import Image
     from transformers import Granite4VisionConfig, Granite4VisionProcessor
 
@@ -376,10 +389,24 @@ def build(request, writer):
         raise ValueError("granite4_vision requires a global image and one 384x384 tile")
     writer.set_header(family="granite4_vision", task=request.task, backend=request.backend)
     weights = load_weights(root)
+    quant_ctx = None
+    if quantization != "none":
+        from .quantization import LANGUAGE, decoder_quantization
+
+        quant_ctx = decoder_quantization(
+            c["text_config"], weights[LANGUAGE + "norm.weight"], quantization
+        )
     for mode in ("vision", "text"):
         writer.add_bytes(
             mode + ".plan",
-            compile_engine(weights, c, mode, verbose=request.verbose, precision=request.precision),
+            compile_engine(
+                weights,
+                c,
+                mode,
+                verbose=request.verbose,
+                precision=request.precision,
+                quant_ctx=quant_ctx if mode == "text" else None,
+            ),
         )
     writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json(
