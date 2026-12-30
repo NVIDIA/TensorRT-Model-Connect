@@ -307,6 +307,7 @@ def test_e2e(case_name, tmp_path, monkeypatch):
                 model_dir=checkpoint,
                 output_path=bundle,
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=manifest["tensor_parallel_size"],
                 max_sequence_length=manifest["max_sequence_length"],
                 image_height=shape[1],
@@ -368,8 +369,10 @@ def test_e2e(case_name, tmp_path, monkeypatch):
     frame_psnr = float(np.min(-10 * np.log10(np.maximum(mse, 1e-12))))
     # One B300/TensorRT 11.4 run per profile gave 66.52 dB (9 frames) and
     # 45.87 dB (93 frames). The 9-frame run with the missing provider default
-    # negative prompt gave 15.95 dB on the same input.
-    limit = 24.0
+    # negative prompt gave 15.95 dB on the same input. A quantized case sets its own bound:
+    # the 93-frame FP8 case (30 dB) gave 36.0 dB on B200 with TensorRT 11.5, and 23.7 dB and
+    # 9.8 dB with every activation scale multiplied by 0.3 and 0.1.
+    limit = float(case.get("minimum_psnr_db", 24.0))
     record_evidence(
         "reference_comparison",
         {

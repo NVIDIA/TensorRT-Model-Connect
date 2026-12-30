@@ -83,8 +83,9 @@ def test_build_wires_plans_and_vae_statistics(tmp_path, monkeypatch, frames, lat
 
     model_grid = (88, 120) if frames == 9 else (32, 56)
 
-    def denoiser(path, controlnet, layout, *, verbose, fp32_compute):
+    def denoiser(path, controlnet, layout, *, verbose, fp32_compute, quantization):
         assert fp32_compute == (frames == 9)
+        assert quantization is None
         del verbose
         assert path == tmp_path / "transformer/diffusion_pytorch_model.safetensors"
         assert controlnet == edge

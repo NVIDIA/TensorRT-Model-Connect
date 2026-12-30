@@ -23,14 +23,17 @@ from .denoiser_weights import (
     transformer_shapes,
     validate_tensors,
 )
+from .quantization import denoiser_quantization
 
 
 class _Graph:
-    def __init__(self, trt, network, *, fp32_compute=False):
+    def __init__(self, trt, network, *, fp32_compute=False, quant=None):
         self.trt = trt
         self.network = network
         self.host_weights = []
         self.compute_dtype = trt.float32 if fp32_compute else trt.bfloat16
+        # Quantized projections by Diffusers name (``quantization.QuantContext``) or None.
+        self.quant = quant
 
     def constant(self, value, *, bf16=False):
         dtype = np.uint16 if bf16 else np.float32
@@ -96,6 +99,10 @@ class _Graph:
         return tensor.contiguous().view(torch.uint16).numpy()
 
     def linear(self, tensor, handle, prefix, *, bias=False, input_width=None):
+        if self.quant is not None and self.quant.quantized(prefix):
+            if bias or input_width is not None:
+                raise ValueError(f"Cosmos Transfer2.5 cannot quantize projection {prefix}")
+            return self.quant.linear(self, tensor, self.weight(handle, f"{prefix}.weight"), prefix)
         weight = self.constant(self.weight(handle, f"{prefix}.weight", input_width), bf16=True)
         tensor, weight = self.compute(tensor), self.compute(weight)
         if bias:
@@ -275,8 +282,15 @@ def build_denoiser(
     *,
     verbose: bool,
     fp32_compute: bool = False,
+    quantization: str | None = None,
 ) -> bytes:
-    """Compile one conditional velocity evaluation at fixed batch-one latent geometry."""
+    """Compile one conditional velocity evaluation at fixed batch-one latent geometry.
+
+    ``quantization="fp8"`` quantizes the recipe projections of
+    ``quantization.py`` (BF16 compute only).
+    """
+    if quantization is not None and fp32_compute:
+        raise ValueError("Cosmos Transfer2.5 quantization requires the BF16 profile")
     import tensorrt as trt
     from safetensors import safe_open
 
@@ -303,6 +317,9 @@ def build_denoiser(
     ):
         _validate(transformer_shapes(), transformer)
         _validate(controlnet_shapes(), controlnet)
+        if quantization is not None:
+            graph.quant = denoiser_quantization(transformer, controlnet, quantization)
+            graph.quant.configure(config)
         condition = graph.conditioning(controlnet, sigma, prompt)
         base = graph.linear(latent_patches, controlnet, "patch_embed_base.proj", input_width=64)
         control = graph.linear(edge_patches, controlnet, "patch_embed.proj", input_width=64)
