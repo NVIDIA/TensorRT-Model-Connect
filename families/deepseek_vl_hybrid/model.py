@@ -137,9 +137,12 @@ def build(request, writer):
         raise ValueError("DeepSeek-VL Hybrid requires batch 1, TP1 and CP1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("deepseek_vl_hybrid does not support dynamic_kv_cache")
-    if request.quantization not in (None, "none") or request.fp32_layers:
+    if request.fp32_layers:
+        raise ValueError("DeepSeek-VL Hybrid uses a fixed precision and a request-owned K/V cache")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
         raise ValueError(
-            "DeepSeek-VL Hybrid uses an unquantized graph and a request-owned K/V cache"
+            f"DeepSeek-VL Hybrid quantization must be none or fp8, not {quantization!r}"
         )
     if any(
         value is not None
@@ -180,7 +183,14 @@ def build(request, writer):
     del vision
     decoder = load_weights(files, (LANGUAGE, LOGITS))
     writer.add_bytes("embedding.bin", decoder.pop(EMBEDDING).astype("float32").tobytes())
+    quant_ctx = None
+    if quantization == "fp8":
+        from .quantization import decoder_quantization
+
+        quant_ctx = decoder_quantization(decoder[LANGUAGE + "norm.weight"], quantization)
     writer.add_bytes(
         "decoder.plan",
-        build_decoder_engine(decoder, capacity, capacity - 1, verbose=request.verbose),
+        build_decoder_engine(
+            decoder, capacity, capacity - 1, verbose=request.verbose, quant_ctx=quant_ctx
+        ),
     )

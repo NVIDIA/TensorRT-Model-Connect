@@ -41,3 +41,50 @@ then one decoder call per token). Request time is image encoding, prefill and
 The decoder engine shrinks from 24.2 to 12.9 GiB and the vision engine from
 1.60 to 0.84 GiB. Both E2E cases still match the Transformers FP32 tokens
 exactly.
+
+## Quantization
+
+`--quantization fp8` quantizes the decoder while the engine is built (no FP8
+checkpoint of this model is published; FP8 weights are never stored). The q, k,
+v, o, gate, up and down projections of all 30 decoder layers become FP8 GEMMs
+(W8A8, per-tensor weight scale `amax / 448`, static per-tensor activation
+scales); the down projections of layers 1 and 27, whose inputs are more than
+20 times the median of their kind, stay BF16, as do the SAM and SigLIP
+encoders, the aligner, the embeddings, the norms and the language-model head.
+The activation scales in `fp8_activation_scales.json` come from ModelOpt
+`FP8_DEFAULT_CFG` max calibration (`calibrate_scales.py`, greedy answers to 128
+questions about 128 photos); another checkpoint is refused. The default stays
+`--quantization none`.
+
+```bash
+trtmc build deepseek-community/deepseek-vl-7b-chat --precision fp16 --quantization fp8 \
+  --max-sequence-length 1024 --output deepseek-vl-7b-chat-fp8.bundle
+```
+
+Measured like the table above (TensorRT 11.5; 32 held-out photos, 1,024
+teacher-forced positions):
+
+| Build | GPU | Request ms | Decode ms/token | Prefill ms | Decoder GiB | KL to FP32 | Top-1 |
+|---|---|---|---|---|---|---|---|
+| Default | B200 | 277.9 | 7.24 | 18.8 | 12.9 | 1.7e-4 | 99.5% |
+| FP8 | B200 | 210.7 | 5.21 | 15.4 | 7.3 | 8.0e-3 | 96.4% |
+| Default | B300 | 246.5 | 6.14 | 17.4 | 12.9 | 1.7e-4 | 99.6% |
+| FP8 | B300 | 211.5 | 4.98 | 15.0 | 7.3 | 8.0e-3 | 96.4% |
+
+FP8 makes a request 1.32x faster on B200 and 1.17x on B300 and the decoder
+engine 43% smaller. No output was non-finite, and both E2E answers are
+unchanged. The FP8 E2E cases check the expected answer and the teacher-forced
+KL of the bundle's engines to Transformers FP32 on a 48-token image
+description.
+
+NVFP4 was measured and is not shipped: its loss is 6 to 9 times the FP8 loss
+(the rule allows about 2 times) and it is not faster than FP8, because a
+decode step at batch 1 is not bound by the weight reads of this decoder.
+Same measurement, NVFP4 weights quantized at build time and activation scales
+`amax / (6 * 448)` from the same calibration:
+
+| NVFP4 projections (rest FP8) | B200 request ms | B300 request ms | Decoder GiB | KL to FP32 | Top-1 |
+|---|---|---|---|---|---|
+| All seven, all layers | 212.0 | 224.2 | 4.9 | 7.2e-2 | 89.3% |
+| Gate, up and down, all layers | 210.1 | 219.2 | 5.7 | 5.5e-2 | 91.5% |
+| Gate, up and down, layers 2 to 27 | 210.9 | not run | 5.9 | 5.1e-2 | 90.7% |
