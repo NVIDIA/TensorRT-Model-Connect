@@ -78,7 +78,7 @@ def _weighted_experts(graph, result, scores, expert_ids, top, width):
     return graph.reshape(total, (1, width))
 
 
-def _route(graph, weights, config, prefix, value, bank):
+def _route(graph, weights, config, prefix, value, bank, layer, quant):
     net = graph.network
     top = config.top_k
     middle = config.expert_widths[bank]
@@ -105,7 +105,11 @@ def _route(graph, weights, config, prefix, value, bank):
         middle,
     )
     batch = graph.reshape(value, (1, 1, config.width))
-    result = _selected_experts(graph, batch, expert_ids, packed)
+    experts = {"gate_up": None, "gate_up_bf16": packed.gate_up}
+    experts.update({"down": None, "down_bf16": packed.down})
+    if quant is not None and quant.quantizes(layer, bank):
+        experts = quant.experts(layer, bank, packed)
+    result = _selected_experts(graph, batch, expert_ids, experts, quant)
     return _weighted_experts(graph, result, scores, expert_ids, top, config.width)
 
 
@@ -126,17 +130,40 @@ def _selected(graph, stack, expert_ids):
     return graph.concat(picks, 0)
 
 
-def _selected_experts(graph, batch, expert_ids, packed):
+def _expert_weight(graph, quant, experts, name, expert_ids):
+    """The selected experts of one projection in BF16: dequantized FP8 or the BF16 stack.
+
+    TensorRT refuses a Gather on FP8 constants; a slice keeps the stored experts in FP8.
+    """
+    fp8 = experts[name]
+    if fp8 is None:
+        return _selected(graph, graph.constant(experts[f"{name}_bf16"]), expert_ids)
+    net = graph.network
+    picked = _selected(graph, quant.weight_grid(net, fp8), expert_ids)
+    return quant.dequantize_weight(net, picked, fp8, trt.bfloat16)
+
+
+def _expert_input(graph, quant, experts, name, value):
+    """The matmul input: Quantize/Dequantize with the static scale of an FP8 projection."""
+    fp8 = experts[name]
+    return value if fp8 is None else quant.activation(graph.network, value, fp8.input_scale)
+
+
+def _selected_experts(graph, batch, expert_ids, experts, quant):
     """The selected experts' SwiGLU MLPs: ``[top, 1, width]`` in BF16.
 
-    The matmuls take BF16 operands and return BF16 (FP32 accumulation), as in Transformers.
-    The SiLU and its product are evaluated in FP32 and rounded to BF16 like the reference.
+    The matmuls take BF16 operands and return BF16 (FP32 accumulation), as in Transformers;
+    an FP8 projection (``quant``) runs as an FP8 GEMM. The SiLU and its product are evaluated
+    in FP32 and rounded to BF16 like the reference.
     """
     net = graph.network
     top = expert_ids.shape[0]
-    weight = _selected(graph, graph.constant(packed.gate_up), expert_ids)
+    weight = _expert_weight(graph, quant, experts, "gate_up", expert_ids)
     projected = net.add_matrix_multiply(
-        batch, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE
+        _expert_input(graph, quant, experts, "gate_up", batch),
+        trt.MatrixOperation.NONE,
+        weight,
+        trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
     middle = weight.shape[1] // 2
     gate = graph.cast(graph.slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1)), trt.float32)
@@ -147,19 +174,19 @@ def _selected_experts(graph, batch, expert_ids, packed):
     silu = graph.cast(graph.cast(graph.mul(gate, sigmoid), trt.bfloat16), trt.float32)
     inner = graph.cast(graph.mul(silu, up), trt.bfloat16)
     return net.add_matrix_multiply(
-        inner,
+        _expert_input(graph, quant, experts, "down", inner),
         trt.MatrixOperation.NONE,
-        _selected(graph, graph.constant(packed.down), expert_ids),
+        _expert_weight(graph, quant, experts, "down", expert_ids),
         trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
 
 
-def _moe(graph, weights, config, prefix, value, modality):
+def _moe(graph, weights, config, prefix, value, modality, layer, quant):
     is_text = graph.binary(
         modality, graph.constant(np.zeros((1, 1), dtype=np.int32)), trt.ElementWiseOperation.EQUAL
     )
-    text = _route(graph, weights, config, prefix, value, 0)
-    media = _route(graph, weights, config, prefix, value, 1)
+    text = _route(graph, weights, config, prefix, value, 0, layer, quant)
+    media = _route(graph, weights, config, prefix, value, 1, layer, quant)
     shared = _dense(graph, weights, prefix + ".shared_experts", value)
     return graph.add(graph.select(is_text, text, media), shared)
 
@@ -169,11 +196,14 @@ def _logits(graph, value, weights):
     return graph.round_or_keep(projected, value.dtype)
 
 
-def write_decoder(writer, weights, config, capacity, *, verbose):
+def write_decoder(writer, weights, config, capacity, *, verbose, quant=None):
     for layer in range(config.layers):
         prefix = f"model.layers.{layer}"
 
-        def populate(graph, _builder, _options):
+        def populate(graph, _builder, options):
+            if quant is not None:
+                # Keeps per-layer tactic names in the plan so the FP8 GEMMs can be inspected.
+                options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
             net = graph.network
             hidden = net.add_input("hidden", trt.bfloat16, (1, config.width))
             slot = net.add_input("slot", trt.int32, (1,))
@@ -191,7 +221,9 @@ def write_decoder(writer, weights, config, capacity, *, verbose):
                 feed_forward = _dense(graph, weights, prefix + ".mlp", normal)
             else:
                 modality = net.add_input("modality", trt.int32, (1, 1))
-                feed_forward = _moe(graph, weights, config, prefix + ".mlp", normal, modality)
+                feed_forward = _moe(
+                    graph, weights, config, prefix + ".mlp", normal, modality, layer, quant
+                )
             graph.output(graph.add(hidden, feed_forward), "next_hidden")
 
         write_plan(writer, f"layer_{layer}.plan", populate, verbose=verbose)

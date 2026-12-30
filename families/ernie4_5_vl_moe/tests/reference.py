@@ -111,3 +111,79 @@ def generate(checkpoint, frames, prompt, *, video, tokens, model):
         "reference_ids": ids,
         "reference_text": tokenizer.decode([i for i in ids if i not in special]),
     }
+
+
+def prepare_text(checkpoint, prompt):
+    """Inputs of a text-only user turn (no media), in the same chat template as ``prepare``."""
+    import torch
+    from sentencepiece import SentencePieceProcessor
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    tokenizer_config = json.loads((checkpoint / "tokenizer_config.json").read_text())
+    rendered, _ = render_jinja_template(
+        [[{"role": "user", "content": [{"type": "text", "text": prompt}]}]],
+        chat_template=tokenizer_config["chat_template"],
+        add_generation_prompt=True,
+        options={"thinking_mode": False},
+    )
+    tokenizer = SentencePieceProcessor(model_file=str(checkpoint / "tokenizer.model"))
+    cls = tokenizer_config["cls_token"]
+    assert rendered[0].startswith(cls)
+    ids = [tokenizer.piece_to_id(cls), *tokenizer.encode(rendered[0].removeprefix(cls))]
+    types = torch.zeros((1, len(ids)), dtype=torch.int32)
+    return {
+        "input_ids": torch.tensor([ids]),
+        "attention_mask": torch.ones((1, len(ids)), dtype=torch.int64),
+        "mm_token_type_ids": types,
+        "moe_mm_token_type_ids": types.clone(),
+    }
+
+
+def teacher_forced_reference(checkpoint, model, frames, prompt, *, tokens):
+    """Greedy Transformers tokens with the logits that chose them and the decoder inputs.
+
+    Returns the token IDs, the index of the first generated token, the BF16 logits of every
+    generated position, and per token the language-model input embedding, its three rotary
+    positions and its expert bank (``0`` text, otherwise media).
+    """
+    import torch
+
+    if frames:
+        _, _, inputs = prepare(checkpoint, frames, prompt, video=False)
+    else:
+        inputs = prepare_text(checkpoint, prompt)
+    inputs = {name: value.to(model.device) for name, value in inputs.items()}
+    start = inputs["input_ids"].shape[1]
+    captured = {}
+
+    def capture(_module, _args, kwargs):
+        captured["embeddings"] = kwargs["inputs_embeds"]
+        captured["positions"] = kwargs["position_ids"]
+
+    hook = model.model.language_model.register_forward_pre_hook(capture, with_kwargs=True)
+    try:
+        with torch.inference_mode():
+            output = model.generate(
+                **inputs, do_sample=False, max_new_tokens=tokens, eos_token_id=2, pad_token_id=0
+            )
+            length = output.shape[1]
+            full = dict(inputs, input_ids=output)
+            full["attention_mask"] = torch.ones_like(output)
+            for name in ("mm_token_type_ids", "moe_mm_token_type_ids"):
+                padding = torch.zeros(
+                    (1, length - start), dtype=inputs[name].dtype, device=model.device
+                )
+                full[name] = torch.cat([inputs[name], padding], 1)
+            captured.clear()
+            logits = model(**full).logits[0, start - 1 : length - 1]
+    finally:
+        hook.remove()
+    positions = captured["positions"].reshape(3, length)
+    return {
+        "ids": output[0].tolist(),
+        "start": start,
+        "logits": logits.float().cpu(),
+        "embeddings": captured["embeddings"][0].to(torch.bfloat16).cpu(),
+        "positions": positions.T.tolist(),
+        "banks": full["moe_mm_token_type_ids"][0].tolist(),
+    }

@@ -19,6 +19,8 @@ MANIFESTS = {
     path.stem: json.loads(path.read_text())
     for path in sorted(Path(__file__).with_name("manifests").glob("*.json"))
 }
+UNQUANTIZED = sorted(name for name, manifest in MANIFESTS.items() if "quantization" not in manifest)
+QUANTIZED = sorted(name for name, manifest in MANIFESTS.items() if "quantization" in manifest)
 _SNAPSHOT_FILES = (
     "config.json",
     "model.safetensors.index.json",
@@ -193,7 +195,7 @@ def _native(bundle, frames, prompt, directory, *, tokens):
 
 @pytest.mark.gpu
 @covers_variant(precision="bf16")
-@pytest.mark.parametrize("case_name", sorted(MANIFESTS))
+@pytest.mark.parametrize("case_name", UNQUANTIZED)
 def test_e2e(case_name, request, tmp_path):
     _selected(request, case_name)
     from PIL import Image, ImageSequence
@@ -263,3 +265,102 @@ def test_e2e(case_name, request, tmp_path):
     assert native["text"].strip().removesuffix(".").casefold() == answer
     assert reference["reference_text"].strip().removesuffix(".").casefold() == answer
     assert native_ids == reference_ids
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16", quantization="fp8")
+@pytest.mark.parametrize("case_name", QUANTIZED)
+def test_quantized_e2e(case_name, request, tmp_path):
+    """FP8 bundle: the native answer, then teacher-forced scores against Transformers BF16.
+
+    The Transformers BF16 greedy tokens of the image prompt and the text prompts are fed
+    through the bundle's decoder plans one step at a time, with the same input embeddings and
+    rotary positions. Every step is scored by top-1 agreement and KL(Transformers || engine).
+    """
+    _selected(request, case_name)
+    from PIL import Image
+
+    from families.ernie4_5_vl_moe.tests.reference import teacher_forced_reference
+    from families.ernie4_5_vl_moe.tests.teacher_forced import DecoderPlans, scores
+
+    manifest = MANIFESTS[case_name]
+    (case,) = manifest["testcases"]
+    assert manifest["task"] == "images_text_to_text"
+    assert case["reference_backend"] == "hf_transformers"
+    assert case["reference_precision"] == "bf16"
+    assert case["oracle"] == "teacher_forced"
+    path = _media_file(tmp_path, video=False)
+    with Image.open(path) as source:
+        frames = [source.convert("RGB")]
+    prompt = case["prompt"]
+    record_evidence("inputs", {"prompt": prompt, "image": path})
+    checkpoint = _checkpoint(manifest)
+    record_evidence(
+        "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
+    )
+    bundle = tmp_path / manifest["bundle"]
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                checkpoint,
+                bundle,
+                FAMILY,
+                manifest["task"],
+                manifest["precision"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest["quantization"],
+            )
+        )
+    with evidence_stage("native"):
+        native = _native(bundle, frames, prompt, tmp_path, tokens=case["max_new_tokens"])
+        record_evidence("native", native)
+    assert native["text"].strip().removesuffix(".").casefold() == case["expected_answer"]
+
+    with evidence_stage("reference"):
+        import torch
+
+        model = load_model(checkpoint, "cuda:0")
+        try:
+            tokens = case["teacher_forced_tokens"]
+            references = [
+                teacher_forced_reference(checkpoint, model, frames, prompt, tokens=tokens)
+            ]
+            references += [
+                teacher_forced_reference(checkpoint, model, [], text, tokens=tokens)
+                for text in case["teacher_forced_prompts"]
+            ]
+        finally:
+            del model
+            torch.cuda.empty_cache()
+        record_evidence(
+            "reference",
+            {
+                "mode": "hf_transformers_bf16",
+                "prompts": [prompt, *case["teacher_forced_prompts"]],
+                "greedy_token_ids": [
+                    reference["ids"][reference["start"] :] for reference in references
+                ],
+            },
+        )
+    with evidence_stage("teacher_forced"):
+        plans = DecoderPlans(bundle)
+        agree, kl, finite = [], [], True
+        for reference in references:
+            step_agree, step_kl, step_finite = scores(reference["logits"], plans.run(reference))
+            agree += step_agree
+            kl += step_kl
+            finite = finite and step_finite
+        del plans
+    top1 = sum(agree) / len(agree)
+    kl_mean = sum(kl) / len(kl)
+    record_evidence(
+        "teacher_forced",
+        {"steps": len(kl), "top1": top1, "kl_mean": kl_mean, "finite": finite},
+    )
+    print(
+        f"ERNIE VL fp8 teacher-forced over {len(kl)} steps: top-1 {top1:.4f}, KL mean {kl_mean:.5f}"
+    )
+    assert finite, "the FP8 engine produced non-finite logits"
+    assert top1 >= case["teacher_forced_top1_min"], f"top-1 agreement {top1:.4f}"
+    assert kl_mean <= case["teacher_forced_kl_mean"], f"KL mean {kl_mean:.5f}"
