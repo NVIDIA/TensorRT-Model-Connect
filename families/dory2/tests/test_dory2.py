@@ -67,8 +67,16 @@ def _read_bundle_sections(bundle_path: Path) -> dict[str, bytes]:
 
 
 def _run_trt_stage_logits(
-    sections: dict[str, bytes], prompt_ids: list[int], num_loops: int, decode_steps: int
+    sections: dict[str, bytes],
+    prompt_ids: list[int],
+    num_loops: int,
+    decode_steps: int,
+    forced_tokens: list[int] | None = None,
 ) -> tuple[list[object], dict[str, object]]:
+    """Logits after the prompt and after each decode step, run like the native runtime.
+
+    Each decode step feeds the greedy token, or ``forced_tokens[step]`` when given.
+    """
     import tensorrt as trt
     import torch
 
@@ -227,8 +235,12 @@ def _run_trt_stage_logits(
             offset += len(chunk)
         assert last_logits is not None
         step_logits.append(last_logits)
-        for _ in range(decode_steps):
-            nxt_tok = int(last_logits.argmax().item())
+        for index in range(decode_steps):
+            nxt_tok = (
+                int(last_logits.argmax().item())
+                if forced_tokens is None
+                else forced_tokens[index]
+            )
             last_logits = step([nxt_tok])
             step_logits.append(last_logits)
         stream.synchronize()
@@ -328,7 +340,7 @@ def test_builder_rejects_unsupported_request_options(tmp_path: Path) -> None:
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
         {"context_parallel_size": 2},
-        {"quantization": "fp8"},
+        {"quantization": "nvfp4"},
         {"fp32_layers": (0,)},
         {"mtp_seq_len": 2},
         {"image_height": 224},

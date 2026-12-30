@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a single-GPU BF16 Dory2.0 text continuation bundle with three dual-profile engines."""
+"""Build a single-GPU BF16 Dory2.0 text continuation bundle with three dual-profile engines.
+
+``quantization="fp8"`` adds FP8 GEMMs for the decoder projections (``quantization.py``).
+"""
 
 from __future__ import annotations
 
@@ -35,11 +38,14 @@ def _build_dual_profile_plan(
     dynamic_shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]],
     decode_shapes: dict[str, tuple[int, ...]],
     stage_name: str,
+    quant=None,
 ) -> trt.IHostMemory:
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(config)
 
     prefill_profile = builder.create_optimization_profile()
     for name, (min_shape, opt_shape, max_shape) in dynamic_shapes.items():
@@ -66,8 +72,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise NotImplementedError("dory2 does not support dynamic_kv_cache")
     if request.fp32_layers or request.mtp_seq_len is not None:
         raise ValueError("Dory2 does not support MTP or precision overrides")
-    if request.quantization not in (None, "none"):
-        raise ValueError("Dory2 does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise ValueError("Dory2 supports quantization none or fp8")
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames)):
         raise ValueError("Dory2 accepts text only")
 
@@ -85,6 +91,11 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     weights = load_weights(directory, cfg)
     weights["lm_head.weight"] = weights["lm_head.weight"][:token_count]
     tables = precompute_loop_tables(cfg, weights)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(cfg, weights["model.norm_f.weight"], request.quantization)
 
     max_prefill_chunk = min(max_cache, _MAX_PREFILL_CHUNK)
     opt_chunk = min(64, max_prefill_chunk)
@@ -98,13 +109,14 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
 
     # 1. Input block engine
     in_net = builder.create_network(net_flags)
-    in_graph = define_input_network(in_net, cfg, weights, max_cache, max_prefill_chunk)
+    in_graph = define_input_network(in_net, cfg, weights, max_cache, max_prefill_chunk, quant)
     in_plan = _build_dual_profile_plan(
         builder,
         in_net,
         {"token_id": ((1,), (opt_chunk,), (max_prefill_chunk,))},
         {"token_id": (1,)},
         "input",
+        quant,
     )
     del in_graph, in_net
     with writer.open_section("input.plan") as section:
@@ -113,7 +125,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
 
     # 2. Shared recurrent block engine (single copy of weights reused across loops 1..n_recurrent_loops)
     rec_net = builder.create_network(net_flags)
-    rec_graph = define_recurrent_network(rec_net, cfg, weights, max_cache, max_prefill_chunk, tables)
+    rec_graph = define_recurrent_network(
+        rec_net, cfg, weights, max_cache, max_prefill_chunk, tables, quant
+    )
     rec_plan = _build_dual_profile_plan(
         builder,
         rec_net,
@@ -123,6 +137,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         },
         {"state": (1, h), "input_h": (1, h)},
         "recurrent",
+        quant,
     )
     del rec_graph, rec_net
     with writer.open_section("recurrent.plan") as section:
@@ -131,15 +146,18 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
 
     # 3. Output block engine
     out_net = builder.create_network(net_flags)
-    out_graph = define_output_network(out_net, cfg, weights, max_cache, max_prefill_chunk, tables)
+    out_graph = define_output_network(
+        out_net, cfg, weights, max_cache, max_prefill_chunk, tables, quant
+    )
     out_plan = _build_dual_profile_plan(
         builder,
         out_net,
         {"state": ((1, h), (opt_chunk, h), (max_prefill_chunk, h))},
         {"state": (1, h)},
         "output",
+        quant,
     )
-    del out_graph, out_net, tables, weights
+    del out_graph, out_net, tables, weights, quant
     with writer.open_section("output.plan") as section:
         section.write(out_plan)
     del out_plan
