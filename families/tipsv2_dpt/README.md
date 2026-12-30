@@ -45,6 +45,31 @@ fp16 case is gated by the largest absolute error (0.2), the relative L2 error
 of each map (0.02) and the smallest per-position cosine over the channels
 (0.998); measured at most 0.067 and 0.0085, and at least 0.99959.
 
+## FP8 quantization study (not shipped)
+
+No FP8 or NVFP4 checkpoint of TIPSv2 DPT is published, so FP8 was measured by
+self-quantization: the q, k, v, attention output, fc1 and fc2 projections of all
+12 blocks as FP8 GEMMs (per-tensor weight scale `amax / 448` computed at build
+time, static activation scales from ModelOpt `FP8_DEFAULT_CFG` max calibration
+over 512 COCO val2017 images, no outlier projection), fp16 Dequantize, the rest
+of the fp16 engine unchanged. The plan inspector shows 84 FP8 layers.
+TensorRT 11.5, one image, CUDA graph; quality against the float32 reference on
+128 other COCO images, with the reference class tokens for the DPT heads:
+
+| Build | B200 | B300 | Plan | Map relative L2 (mean per stage) | Depth change mean / worst | Same segmentation class mean / worst |
+|---|---|---|---|---|---|---|
+| fp16 (default) | 0.69 ms | 0.61 ms | 167 MiB | 0.76% to 0.83% | 0.08% / 0.27% | 99.85% / 99.0% |
+| FP8, all projections | 0.64 ms (1.08x) | 0.57 ms (1.07x) | 88 MiB | 9.3% to 14.0% | 2.2% / 9.7% | 96.1% / 74.0% |
+| FP8 without fc2 | 0.67 ms | 0.60 ms | 115 MiB | 8.4% to 12.5% | 1.9% | 96.6% |
+| FP8 without q, k, v | 0.62 ms | 0.57 ms | 108 MiB | 7.2% to 11.6% | 1.7% | 96.9% |
+
+FP8 is not shipped: the gain is at most 8% because the fused fp16 attention
+over 1,026 tokens stays fp16, while the error of the feature maps grows about
+12 to 18 times over fp16 and no subset of projections brings it close to fp16.
+The engine size halves, but a dense-prediction backbone cannot give up that much
+accuracy for it. NVFP4 was not built. Measured with TensorRT 11.5 on B200 and
+B300.
+
 ## Tests
 
 The direct test strictly loads the checkpoint's vision weights into the
