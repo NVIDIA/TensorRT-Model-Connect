@@ -35,3 +35,37 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
 
 Set `TRTMC_BAMBA_MODEL_DIR` to the pinned checkpoint directory,
 `TRTMC_BINARY` to `trtmc`, and `TRTMC_RUNTIME_ROOT` to the native build directory.
+
+## Quantization
+
+`--quantization fp8` (with `--precision fp32`) quantizes the checkpoint while
+the engine is built (no FP8 checkpoint of Bamba-9B is published; FP8 weights are
+never stored). The recipe follows the published FP8 recipe of NVIDIA's hybrid
+Mamba2 models (Nemotron-H): the Mamba `in_proj` and `out_proj` and the
+feed-forward `gate_proj`, `up_proj` and `down_proj` of every layer become FP8
+GEMMs (W8A8, per-tensor weight scale `amax / 448`, static per-tensor activation
+scales). The attention projections, the causal convolution, the state
+recurrence, the norms and the embedding stay FP32, and so do 7 projections whose
+inputs are more than 20 times the median of their kind (`out_proj` of layer 8
+and `down_proj` of layers 18, 26, 27, 29, 30 and 31). The activation scales in
+`fp8_activation_scales.json` come from ModelOpt `FP8_DEFAULT_CFG` max
+calibration (`calibrate_scales.py`, 512 windows of at most 64 tokens of
+Nemotron post-training text); another checkpoint is refused. The default stays
+`--quantization none`.
+
+TensorRT 11.5, one sequence, engine time per request; quality on 64 held-out
+64-token text windows (4,096 positions) against Transformers FP32, with the
+next-token distributions from the checkpoint's language-model head:
+
+| Build | GPU | 64 tokens ms | 13 tokens ms | 1 token ms | Plan GiB | KL | Top-1 | Perplexity |
+|---|---|---|---|---|---|---|---|---|
+| FP32 | B200 | 38.8 | 19.1 | 16.6 | 34.5 | < 1e-8 | 100% | 5.221 |
+| FP8 | B200 | 12.3 | 6.8 | 4.8 | 11.5 | 3.2e-3 | 98.8% | 5.239 |
+| FP32 | B300 | 36.9 | 18.6 | 16.3 | 34.5 | < 1e-8 | 100% | 5.221 |
+| FP8 | B300 | 11.2 | 6.4 | 4.6 | 11.5 | 3.2e-3 | 98.8% | 5.239 |
+
+Transformers FP32 perplexity on the same tokens is 5.221. FP8 is 3.2x faster on
+B200 and 3.3x on B300; no feature was non-finite. The FP8 E2E case encodes an
+English passage and checks the mean per-token cosine to the FP64 features and
+the next-token KL. NVFP4 for the same projections was measured and is not
+offered: the KL is 7 times the FP8 KL (0.023) at the same speed.
