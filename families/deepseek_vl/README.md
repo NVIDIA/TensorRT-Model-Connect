@@ -49,3 +49,39 @@ then one decoder call per token). Request time is image encoding, prefill and
 
 The decoder engine shrinks from 5.4 to 3.1 GiB and the vision engine from 1.16
 to 0.58 GiB. Both E2E cases still match the Transformers FP32 tokens exactly.
+
+## Quantization
+
+`--quantization fp8` quantizes the decoder while the engine is built (no FP8
+checkpoint of this model is published; FP8 weights are never stored). The q, k,
+v, o, gate, up and down projections of all 24 decoder layers become FP8 GEMMs
+(W8A8, per-tensor weight scale `amax / 448`, static per-tensor activation
+scales); the down projections of layers 1 and 23, whose inputs are more than
+20 times the median of their kind, stay BF16, as do the SigLIP encoder, the
+aligner, the embeddings, the norms and the language-model head. The activation
+scales in `fp8_activation_scales.json` come from ModelOpt `FP8_DEFAULT_CFG`
+max calibration (`calibrate_scales.py`, greedy answers to 128 questions about
+128 photos); another checkpoint is refused. The default stays
+`--quantization none`.
+
+```bash
+PYTHONPATH=core/builder:. python3 -m tensorrt_model_connect build \
+  deepseek-community/deepseek-vl-1.3b-chat \
+  --revision aa84ba9a033b7201d3a0a2e871291f0bb9c27329 \
+  --precision fp16 --quantization fp8 --max-sequence-length 1024 --output deepseek-vl-fp8.bundle
+```
+
+Measured like the table above (TensorRT 11.5; 32 held-out photos, 1,024
+teacher-forced positions):
+
+| Build | GPU | Request ms | Decode ms/token | Prefill ms | Decoder GiB | KL to FP32 | Top-1 |
+|---|---|---|---|---|---|---|---|
+| Default | B200 | 142.2 | 3.66 | 8.5 | 3.09 | 9.3e-5 | 99.4% |
+| FP8 | B200 | 123.3 | 3.06 | 7.7 | 1.96 | 4.1e-3 | 96.7% |
+| Default | B300 | 150.0 | 3.60 | 8.3 | 3.09 | 9.5e-5 | 99.5% |
+| FP8 | B300 | 129.3 | 2.96 | 7.7 | 1.96 | 4.1e-3 | 96.7% |
+
+FP8 makes a request 1.15x faster on B200 and 1.16x on B300 and the decoder
+engine 37% smaller. No output was non-finite, and both E2E answers are
+unchanged. The FP8 E2E cases check the expected word and the teacher-forced KL
+of the bundle's engines to Transformers FP32 on a 48-token image description.
