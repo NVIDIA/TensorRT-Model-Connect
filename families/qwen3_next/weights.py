@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded, mmap-backed access to BF16 safetensors without allocating the model."""
+"""Bounded, mmap-backed access to BF16/FP8 safetensors without allocating the model."""
 
 from contextlib import contextmanager
 import json
@@ -38,14 +38,15 @@ class Weights:
         _, offset, header = cached
         entry = header[name]
         start, end = entry["data_offsets"]
-        if entry["dtype"] not in {"BF16", "F32"}:
+        width = {"BF16": 2, "F32": 4, "F8_E4M3": 1}.get(entry["dtype"])
+        if width is None:
             raise ValueError(f"unsupported checkpoint dtype for {name}: {entry['dtype']}")
         if type(start) is not int or type(end) is not int or not 0 <= start <= end:
             raise ValueError(f"invalid safetensors offsets for {name}")
         elements = 1
         for dimension in entry["shape"]:
             elements *= dimension
-        if end - start != elements * (2 if entry["dtype"] == "BF16" else 4):
+        if end - start != elements * width:
             raise ValueError(f"invalid safetensors range for {name}")
         if offset + end > info.st_size:
             raise ValueError(f"truncated checkpoint shard for {name}")

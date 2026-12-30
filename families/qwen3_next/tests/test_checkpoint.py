@@ -106,3 +106,16 @@ def test_optional_checkpoint_requires_the_assets_selected_by_each_test(tmp_path,
         checkpoint.local_checkpoint_or_skip()
     (tmp_path / "model.safetensors").touch()
     assert checkpoint.local_checkpoint_or_skip() == tmp_path
+
+
+def test_fp8_manifest_has_its_own_checkpoint_override(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    fp8 = json.loads((Path(checkpoint.__file__).parent / "manifests/qwen3-next-fp8.json").read_text())
+    monkeypatch.setenv("TRTMC_QWEN3_NEXT_CHECKPOINT", str(tmp_path / "bf16"))
+    monkeypatch.setenv("TRTMC_QWEN3_NEXT_FP8_CHECKPOINT", str(tmp_path / "fp8"))
+    assert checkpoint.resolve_checkpoint() == tmp_path / "bf16"
+    assert checkpoint.resolve_checkpoint(fp8) == tmp_path / "fp8"
+    assert_pinned_checkpoint(snapshot(tmp_path, "Qwen--Qwen3-Coder-Next-FP8", fp8["hf_revision"]), fp8)
+    with pytest.raises(AssertionError, match="pinned checkpoint"):
+        assert_pinned_checkpoint(snapshot(tmp_path, revision=fp8["hf_revision"]), fp8)

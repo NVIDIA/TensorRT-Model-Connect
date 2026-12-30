@@ -9,6 +9,8 @@ from tensorrt_model_connect.bundle_writer import BundleWriter
 from tensorrt_model_connect.graph_transform import graph_transform
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family, resolve_model
 
+from .quantization import QUANTIZATIONS
+
 
 @dataclass(frozen=True)
 class BuildRequest:
@@ -18,6 +20,7 @@ class BuildRequest:
     backend: str = "trt"
     max_sequence_length: int = 1024
     tensor_parallel_size: int = 1
+    quantization: str | None = None
     verbose: bool = False
 
     def __post_init__(self):
@@ -27,6 +30,8 @@ class BuildRequest:
             raise ValueError("Qwen3Next requires TensorRT on one GPU")
         if type(self.max_sequence_length) is not int or self.max_sequence_length <= 0:
             raise ValueError("Qwen3Next max_sequence_length must be positive")
+        if self.quantization not in (None, "none", *QUANTIZATIONS):
+            raise ValueError(f"Qwen3Next does not support quantization={self.quantization!r}")
 
 
 def coerce_request(request):
@@ -35,7 +40,6 @@ def coerce_request(request):
     unsupported = {
         "max_batch_size": 1,
         "context_parallel_size": 1,
-        "quantization": None,
         "dynamic_kv_cache": False,
         "fp32_layers": (),
         "image_height": None,
@@ -45,8 +49,6 @@ def coerce_request(request):
     }
     for field, expected in unsupported.items():
         value = getattr(request, field, expected)
-        if field == "quantization" and value == "none":
-            value = None
         if value != expected:
             raise ValueError(f"Qwen3Next does not support {field}={value!r}")
     ignored = {"family", "output_path", "graph_transform", *unsupported}
@@ -80,12 +82,18 @@ def build(
     output: Path,
     revision: str | None = None,
     max_sequence_length: int = 1024,
+    quantization: str = "none",
     verbose: bool = False,
 ) -> int:
     directory = resolve_model(model, revision)
     resolve_family(load_model_metadata(directory), "qwen3_next")
     build_bundle(
-        BuildRequest(model_dir=directory, max_sequence_length=max_sequence_length, verbose=verbose),
+        BuildRequest(
+            model_dir=directory,
+            max_sequence_length=max_sequence_length,
+            quantization=quantization,
+            verbose=verbose,
+        ),
         output,
     )
     return 0

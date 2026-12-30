@@ -115,6 +115,7 @@ def test_builder_aborts_before_publishing_external_bundle_assets(tmp_path, monke
         max_position_embeddings: int = 1024
         layer_types: tuple[str, ...] = ("linear_attention",)
         conv_dim: int = 3
+        checkpoint_quantization: str | None = None
 
     monkeypatch.setattr(model.Config, "load", lambda _: SmallConfig())
     monkeypatch.setattr(cli, "select_backend", lambda _: "trt")

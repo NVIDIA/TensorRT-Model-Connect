@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .checkpoint_files import open_checkpoint_file
+from .quantization import checkpoint_quantization
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,8 @@ class Config:
     linear_num_value_heads: int
     max_position_embeddings: int
     eos_token_id: int
+    # Weight storage of the checkpoint itself: None (BF16) or "fp8".
+    checkpoint_quantization: str | None = None
 
     @property
     def layer_types(self):
@@ -65,8 +68,12 @@ class Config:
         for field, expected in required.items():
             if raw.get(field) != expected:
                 raise ValueError(f"unsupported Qwen3-Next {field}: {raw.get(field)!r}")
-        config = cls(**{field: raw[field] for field in cls.__dataclass_fields__})
-        for field in cls.__dataclass_fields__:
+        sizes = [field for field in cls.__dataclass_fields__ if field != "checkpoint_quantization"]
+        config = cls(
+            **{field: raw[field] for field in sizes},
+            checkpoint_quantization=checkpoint_quantization(raw),
+        )
+        for field in sizes:
             if getattr(config, field) <= 0:
                 raise ValueError(f"Qwen3-Next {field} must be positive")
         if (

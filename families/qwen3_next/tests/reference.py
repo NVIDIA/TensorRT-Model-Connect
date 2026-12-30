@@ -36,7 +36,14 @@ class OfficialReference:
         filename = self.files[name]
         if filename not in self.readers:
             self.readers[filename] = safe_open(self.root / filename, framework="pt", device="cpu")
-        return self.readers[filename].get_tensor(name)
+        value = self.readers[filename].get_tensor(name)
+        if value.dtype != torch.float8_e4m3fn:
+            return value
+        # The published FP8 checkpoint stores E4M3 weights with one inverse
+        # scale per 128x128 block. The oracle uses those exact weights in FP32.
+        scale = self.weight(name + "_scale_inv").float()
+        scale = scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        return value.float() * scale[: value.shape[0], : value.shape[1]]
 
     def layer(self, index):
         with torch.device("meta"):
