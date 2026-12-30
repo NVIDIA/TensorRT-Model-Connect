@@ -34,7 +34,7 @@ def test_checkpoint_profile_matches_reference_geometry():
     "options",
     [
         {"precision": "fp16"},
-        {"quantization": "fp8"},
+        {"quantization": "int8"},
         {"tensor_parallel_size": 2},
         {"task": "video_text_to_video_edit"},
         {"context_parallel_size": 2},
