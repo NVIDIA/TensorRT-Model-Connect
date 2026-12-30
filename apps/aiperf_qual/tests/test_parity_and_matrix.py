@@ -446,6 +446,12 @@ def test_depth_parity_applies_the_family_correlation_and_error_gate():
     assert gold_metrics.depth_parity(side(depth + 0.5), side(depth), gate)[0] is False
     assert gold_metrics.depth_parity(side(depth[::-1]), side(depth), gate)[0] is False
     assert gold_metrics.depth_parity({"depth": [1.0], "height": 3, "width": 4}, side(depth), gate)[0] is None
+    depth_2d = depth.reshape(3, 4)
+    assert gold_metrics.depth_parity(
+        {"depth": (depth_2d * 1.0005).tolist(), "height": 3, "width": 4},
+        {"depth": depth_2d.tolist(), "height": 3, "width": 4},
+        gate,
+    )[0] is True
 
 
 def test_vector_parity_reads_the_gate_field():

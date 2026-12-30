@@ -59,3 +59,16 @@ def test_relative_margins_and_their_zero_native_score():
     zero = noninferiority.bootstrap(lambda indices: (0.0, 0.0), [0, 1], {"margin": 0.0, "relative_margin": 0.01},
                                     False, 10)
     assert zero["outcome"] == "not-comparable"
+
+
+def test_bootstrap_without_block_allows_heterogeneous_cluster_keys():
+    scores = [10.0, 20.0, 30.0, 40.0]
+    result = noninferiority.bootstrap(
+        lambda indices: (sum(scores[i] for i in indices), sum(scores[i] for i in indices)),
+        ["doc-a", 1, "doc-b", 2],
+        {"margin": 1.0},
+        True,
+        20,
+        block=None,
+    )
+    assert result["outcome"] == "pass" and "block" not in result
