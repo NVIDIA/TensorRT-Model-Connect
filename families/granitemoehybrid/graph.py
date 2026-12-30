@@ -26,9 +26,10 @@ def layer_tensor_name(stem: str, layer: int) -> str:
 class _Graph:
     """Network plus the host arrays its raw-pointer constants reference."""
 
-    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType) -> None:
+    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType, quant_ctx=None) -> None:
         self.net = network
         self.work = work
+        self.quant_ctx = quant_ctx
         self._keep: list[np.ndarray] = []
 
     def const(self, array: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -62,8 +63,17 @@ class _Graph:
         layer.reshape_dims = dims
         return layer.get_output(0)
 
-    def linear(self, x: trt.ITensor, weight: np.ndarray, *, fp32: bool = False) -> trt.ITensor:
-        """``x @ weight.T`` for a ``[out, in]`` checkpoint weight."""
+    def linear(
+        self, x: trt.ITensor, weight: np.ndarray, *, fp32: bool = False, name: str | None = None
+    ) -> trt.ITensor:
+        """``x @ weight.T`` for a ``[out, in]`` checkpoint weight.
+
+        A projection ``name`` (``layers.N.<stem>``) that the quantization context lists runs as
+        an FP8 GEMM whose Dequantize writes FP32 with ``fp32`` and the work type otherwise.
+        """
+        if name is not None and self.quant_ctx is not None and self.quant_ctx.quantized(name):
+            dtype = trt.float32 if fp32 else self.work
+            return self.quant_ctx.linear(self.net, x, weight, name, dtype)
         rank = len(x.shape)
         w = self.const(weight, (1,) * (rank - 2) + tuple(weight.shape))
         return self.matmul(x, w, _TRANSPOSE, fp32=fp32)
@@ -120,10 +130,10 @@ def _partition(graph: _Graph, values: trt.ITensor, widths: tuple[int, ...]):
         start += width
 
 
-def _float_projection(g: _Graph, x: trt.ITensor, weights: np.ndarray) -> trt.ITensor:
+def _float_projection(g: _Graph, x: trt.ITensor, weights: np.ndarray, name: str) -> trt.ITensor:
     # Matrix multiplication consumes strongly typed model activations. Its
     # result is widened before any further multiplication or reduction.
-    return g.cast(g.linear(x, weights), trt.float32)
+    return g.cast(g.linear(x, weights, name=name), trt.float32)
 
 
 def _output(g: _Graph, tensor: trt.ITensor, name: str) -> None:
@@ -149,9 +159,10 @@ def _softplus(g: _Graph, x: trt.ITensor) -> trt.ITensor:
 
 
 def _attention(g: _Graph, cfg: HybridConfig, x, layer_weights, mask, capacity, layer):
-    q = _float_projection(g, x, layer_weights["q_proj.weight"])
-    k = g.linear(x, layer_weights["k_proj.weight"])
-    v = g.linear(x, layer_weights["v_proj.weight"])
+    prefix = f"layers.{layer}.self_attn."
+    q = _float_projection(g, x, layer_weights["q_proj.weight"], prefix + "q_proj")
+    k = g.linear(x, layer_weights["k_proj.weight"], name=prefix + "k_proj")
+    v = g.linear(x, layer_weights["v_proj.weight"], name=prefix + "v_proj")
     history = []
     for stem, current in (("k", k), ("v", v)):
         cached = g.net.add_input(
@@ -183,7 +194,9 @@ def _attention(g: _Graph, cfg: HybridConfig, x, layer_weights, mask, capacity, l
     softmax.axes = 1 << 2
     context = g.matmul(softmax.get_output(0), values, _NONE, fp32=True)
     return g.linear(
-        g.cast(g.reshape(context, (1, cfg.hidden_size)), g.work), layer_weights["o_proj.weight"]
+        g.cast(g.reshape(context, (1, cfg.hidden_size)), g.work),
+        layer_weights["o_proj.weight"],
+        name=prefix + "o_proj",
     )
 
 
@@ -203,7 +216,7 @@ def _state_decay(g: _Graph, step, biased_step, a_log):
 def _mamba(g: _Graph, cfg: HybridConfig, x, weights, layer: int):
     h, p, n = cfg.mamba_n_heads, cfg.mamba_d_head, cfg.mamba_d_state
     inner, conv, taps = cfg.mamba_inner, cfg.conv_width, cfg.mamba_d_conv
-    projected = g.linear(x, weights["in_proj.weight"])
+    projected = g.linear(x, weights["in_proj.weight"], name=f"layers.{layer}.mamba.in_proj")
     gate, conv_input, dt = _partition(g, projected, (inner, conv, h))
     old_conv = g.net.add_input(layer_tensor_name("conv_in", layer), g.work, (conv, taps))
     tail = g.net.add_slice(old_conv, (0, 1), (conv, taps - 1), (1, 1)).get_output(0)
@@ -240,13 +253,19 @@ def _mamba(g: _Graph, cfg: HybridConfig, x, weights, layer: int):
     y = g.reshape(g.ew(y, g.ew(skip, value, _EW.PROD), _EW.SUM), (1, inner))
     gated = g.ew(y, g.silu(g.cast(gate, trt.float32)), _EW.PROD)
     normalized = g.rms_norm(gated, weights["norm.weight"], cfg.rms_norm_eps, 1, output_dtype=g.work)
-    return g.linear(normalized, weights["out_proj.weight"])
+    return g.linear(normalized, weights["out_proj.weight"], name=f"layers.{layer}.mamba.out_proj")
 
 
-def _shared_mlp(g: _Graph, normed, in_weight, out_weight, width: int):
-    mlp = g.linear(normed, in_weight, fp32=True)
+def _shared_mlp(g: _Graph, normed, in_weight, out_weight, width: int, layer: int | None = None):
+    prefix = None if layer is None else f"layers.{layer}.shared_mlp."
+    mlp = g.linear(normed, in_weight, fp32=True, name=prefix and prefix + "input_linear")
     gate, value = _partition(g, mlp, (width, width))
-    return g.linear(g.ew(g.silu(gate), value, _EW.PROD), out_weight, fp32=True)
+    return g.linear(
+        g.ew(g.silu(gate), value, _EW.PROD),
+        out_weight,
+        fp32=True,
+        name=prefix and prefix + "output_linear",
+    )
 
 
 def _residual(g: _Graph, residual, update, scale: float):
@@ -261,13 +280,15 @@ def define_network(
     weights: dict[str, np.ndarray],
     capacity: int,
     precision: str,
+    quant_ctx=None,
 ) -> _Graph:
+    """The token step network; with ``quant_ctx`` its listed projections run as FP8 GEMMs."""
     work = trt.bfloat16 if precision == "bf16" else trt.float32
     if work == trt.float32:
         weights = {
             name: np.ascontiguousarray(value, dtype=np.float32) for name, value in weights.items()
         }
-    g = _Graph(network, work)
+    g = _Graph(network, work, quant_ctx)
     token = network.add_input("token_id", trt.int32, (1,))
     mask = network.add_input("attention_mask", trt.int32, (capacity + 1,))
     embedding = g.const(weights["model.embed_tokens.weight"])
@@ -306,6 +327,7 @@ def define_network(
             layer_weights["shared_mlp.input_linear.weight"],
             layer_weights["shared_mlp.output_linear.weight"],
             cfg.shared_intermediate_size,
+            layer,
         )
         x = _residual(g, x, update, cfg.residual_multiplier)
     x = g.rms_norm(x, weights["model.norm.weight"], cfg.rms_norm_eps, 1)

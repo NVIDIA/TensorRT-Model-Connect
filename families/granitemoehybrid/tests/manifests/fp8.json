@@ -1,0 +1,23 @@
+{
+  "name": "granite-4.0-h-350m-fp8",
+  "hf_id": "ibm-granite/granite-4.0-h-350m",
+  "hf_revision": "3b17b717b8f2f5d305b0a92c1491e239aeda19c8",
+  "family": "granitemoehybrid",
+  "task": "text_continuation",
+  "reference_precision": "fp32",
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "bundle": "granite-4.0-h-350m-fp8.bundle",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "granite-4.0-h-350m-fp8-capital",
+      "premerge": true,
+      "prompt_file": "capital.json",
+      "max_new_tokens": 2,
+      "answer_pattern": "paris",
+      "kl_text": "A small town library opened a new reading room last spring. Volunteers painted the walls, built wooden shelves and sorted thousands of donated books by subject. On weekday afternoons, students come to study, retired teachers help with homework, and a local baker brings bread for the evening book club. The librarian says the room is full almost every day, and the town council has agreed to keep it open on Saturday mornings as well."
+    }
+  ]
+}
