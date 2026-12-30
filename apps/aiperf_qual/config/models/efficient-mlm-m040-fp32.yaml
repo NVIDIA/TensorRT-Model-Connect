@@ -8,8 +8,21 @@ benchmarks:
     truncate_tokens: null
     suite_definition:
       suite: efficient-mlm-m040-masked-token-parity
-      version: 1
-      source: {kind: catalog_testcase, profile: efficient-mlm-m040-fp32, all_testcases: true}
-      selection: {method: first, count: 2}
+      version: 2
+      source:
+        kind: hf_file
+        repo: mteb/stsbenchmark-sts
+        revision: 96943a16ea6a35129e253c659081cb59daf81b30
+        filename: test.jsonl.gz
+        explode: [sentence1, sentence2]
+        ascii_field: text
+        mask_field: text
+        mask_token: "<mask>"
+        mask_counts: [1, 2]
+        max_chars_field: text
+        max_chars: 60
+      selection: {method: first, count: 200}
+      smoke_samples: 8
+      fields: {text: prompt}
 performance:
   suite: {from_benchmark: efficient-mlm-m040-masked-token-parity}

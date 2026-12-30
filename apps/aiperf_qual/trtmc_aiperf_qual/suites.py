@@ -512,6 +512,9 @@ def _json_manifest_records(source: Mapping[str, Any], environment: Environment) 
     ``file_fields`` (dotted names reach nested values) are resolved relative to the manifest
     directory, so ``*_path`` request fields are inlined (``square_crop`` fields become their centered
     square once selected); ``explode`` turns each record into one record per listed text field.
+    ``mask_field`` replaces evenly spaced words with ``mask_token``, cycling through ``mask_counts``
+    (default [1, 2]) in record order after ASCII filtering. It skips non-text, already masked, and
+    too-short inputs, retaining at least one unmasked word. Character filtering applies afterward.
     """
     path = _hf_file(source) if source.get("kind") == "hf_file" else _verified(source, environment)
     data = _read_records(path)
@@ -553,6 +556,35 @@ def _json_manifest_records(source: Mapping[str, Any], environment: Environment) 
             return all((32 <= ord(ch) < 128 or ch in "\t\n\r\f\v") and ch not in forbidden for ch in value)
 
         records = [record for record in records if _is_clean_ascii(record.get(ascii_field))]
+    if "mask_field" in source:
+        import re
+
+        mask_field = source["mask_field"]
+        mask_token = require(source, "mask_token", "source")
+        mask_counts = source.get("mask_counts", [1, 2])
+        if not isinstance(mask_field, str) or not mask_field.strip():
+            raise ConfigError("mask_field must be a nonempty string")
+        if not isinstance(mask_token, str) or not mask_token.strip():
+            raise ConfigError("mask_token must be a nonempty string")
+        if not isinstance(mask_counts, list) or not mask_counts or any(
+            isinstance(count, bool) or not isinstance(count, int) or count <= 0 for count in mask_counts
+        ):
+            raise ConfigError("mask_counts must be a nonempty list of positive integers")
+        word_pattern = re.compile(r"\b[^\W\d_]+(?:'[^\W\d_]+)*\b")
+        masked_records = []
+        for index, record in enumerate(records):
+            text = record.get(mask_field)
+            if not isinstance(text, str) or mask_token in text:
+                continue
+            words = list(word_pattern.finditer(text))
+            count = mask_counts[index % len(mask_counts)]
+            if len(words) <= count:
+                continue
+            selected = [words[(position + 1) * len(words) // (count + 1)] for position in range(count)]
+            for word in reversed(selected):
+                text = text[:word.start()] + mask_token + text[word.end():]
+            masked_records.append({**record, mask_field: text})
+        records = masked_records
     max_chars_field = source.get("max_chars_field")
     if max_chars_field:
         max_chars = int(require(source, "max_chars", "source"))
