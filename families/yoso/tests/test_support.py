@@ -10,7 +10,7 @@ def test_masked_checkpoint_resolves_to_vocabulary_scores():
     family, support = resolve_family(metadata)
     assert family == "yoso"
     assert support.default_task == "masked_text_to_token_scores"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert (
         describe(
             ModelMetadata(

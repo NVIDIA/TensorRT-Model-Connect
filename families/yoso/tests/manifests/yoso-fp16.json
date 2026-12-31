@@ -1,0 +1,19 @@
+{
+  "name": "yoso-4096-fp16",
+  "hf_id": "uw-madison/yoso-4096",
+  "hf_revision": "51a64263ef39d9e633f821a13ec9fafe5711061f",
+  "family": "yoso",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "yoso-4096-fp16.bundle",
+  "testcases": [
+    {
+      "name": "yoso-4096-fp16",
+      "premerge": true,
+      "max_abs": 0.5,
+      "min_cosine": 0.9995
+    }
+  ]
+}
