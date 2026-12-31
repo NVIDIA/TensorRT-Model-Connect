@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest
-from families.bitnet.model import build, geometry, unpack_ternary
+from families.bitnet.model import build, compile_engine, geometry, required_shapes, unpack_ternary
 
 
 def _config():
@@ -41,7 +41,69 @@ def test_unpacking_matches_upstream_packer():
 
 def test_unsupported_profiles_fail_before_weights(tmp_path):
     request = BuildRequest(tmp_path, tmp_path / "out.bundle", "bitnet", "text_generation", "fp32")
-    for update in ({"precision": "bf16"}, {"task": "embedding"}, {"tensor_parallel_size": 2},
+    for update in ({"precision": "fp16"}, {"task": "embedding"}, {"tensor_parallel_size": 2},
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **update), None)
+
+
+def _tiny_checkpoint():
+    import ml_dtypes
+
+    config = {**_config(), "hidden_size": 64, "intermediate_size": 96, "num_attention_heads": 4,
+              "num_key_value_heads": 2, "num_hidden_layers": 2, "vocab_size": 128, "max_position_embeddings": 16,
+              "rms_norm_eps": 1e-5}
+    random = np.random.default_rng(2041)
+    weights = {}
+    for name, shape in required_shapes(config).items():
+        if name.endswith(".weight_scale"):
+            weights[name] = np.array([0.03125], dtype=np.float32)
+        elif name == "model.embed_tokens.weight":
+            # The checkpoint stores the tied table in BF16.
+            weights[name] = random.standard_normal(shape).astype(ml_dtypes.bfloat16).astype(np.float32)
+        elif len(shape) == 2:
+            weights[name] = random.integers(-1, 2, shape).astype(np.float32)
+        else:
+            weights[name] = (1 + 0.1 * random.standard_normal(shape)).astype(np.float32)
+    weights["lm_head.weight"] = weights["model.embed_tokens.weight"]
+    return config, weights
+
+
+def _greedy_logits(plan, tokens):
+    import tensorrt as trt
+    import torch
+
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+    names = [engine.get_tensor_name(index) for index in range(engine.num_io_tensors)]
+    tensors = {name: torch.zeros(tuple(engine.get_tensor_shape(name)), device="cuda",
+                                 dtype=torch.int32 if name in ("input_ids", "position") else torch.float32)
+               for name in names}
+    caches = {name: tensors[name] for name in names if name.startswith("past_")}
+    stream = torch.cuda.Stream()
+    rows = []
+    for position, token in enumerate(tokens):
+        tensors["input_ids"].fill_(token)
+        tensors["position"].fill_(position)
+        for name in names:
+            source = caches[name] if name.startswith("past_") else tensors[name]
+            assert context.set_tensor_address(name, source.data_ptr())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        rows.append(tensors["logits"].reshape(-1).clone())
+        caches = {name: tensors["present_" + name.removeprefix("past_")].clone() for name in caches}
+    return torch.stack(rows)
+
+
+@pytest.mark.gpu
+def test_bf16_decoder_matches_fp32_decoder():
+    import torch
+
+    config, weights = _tiny_checkpoint()
+    tokens = [1, 5, 7, 9, 11, 13, 17, 19]
+    reference = _greedy_logits(compile_engine(config, weights, 8), tokens)
+    actual = _greedy_logits(compile_engine(config, weights, 8, precision="bf16"), tokens)
+    assert torch.isfinite(actual).all()
+    # Only the BF16 GEMM outputs and the language head input round.
+    torch.testing.assert_close(actual, reference, atol=0.05 * reference.abs().max().item(), rtol=0)
+    assert (actual.argmax(-1) == reference.argmax(-1)).float().mean() >= 0.75
