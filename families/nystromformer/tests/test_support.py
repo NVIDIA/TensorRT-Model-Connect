@@ -13,6 +13,11 @@ def test_support_uses_the_masked_text_task():
     support = describe(metadata)
     assert support.tasks == ("masked_text_to_token_scores",)
     assert support.default_task == "masked_text_to_token_scores"
+    assert support.default_precision == "fp16"
+    assert {(item.precision, item.quantization) for item in support.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+    }
 
 
 def test_support_does_not_claim_other_model_types():
