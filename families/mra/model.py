@@ -6,7 +6,7 @@
 from pathlib import Path
 
 from .checkpoint import SEQUENCE, TOKENIZER, TOKENIZER_REVISION, VOCABULARY, read_config, read_weights
-from .support import TASK
+from .support import PRECISIONS, TASK
 
 SPECIAL_IDS = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 50264}
 
@@ -41,14 +41,16 @@ def _tokenizer_bytes() -> bytes:
 def build(request, writer) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("mra does not support dynamic_kv_cache")
-    if (request.task != TASK or request.backend != "trt" or request.precision != "fp32"
+    if (request.task != TASK or request.backend != "trt" or request.precision not in PRECISIONS
             or request.tensor_parallel_size != 1 or request.context_parallel_size != 1
             or request.max_batch_size != 1 or request.max_sequence_length not in (None, SEQUENCE)
             or request.quantization not in (None, "none")
             or request.fp32_layers or request.mtp_seq_len is not None
             or request.image_width is not None or request.image_height is not None
             or request.video_num_frames is not None or request.graph_transform is not None):
-        raise ValueError("MRA supports a single 512-token FP32 masked-LM sequence with TensorRT")
+        raise ValueError(
+            "MRA supports a single 512-token fp16 or FP32 masked-LM sequence with TensorRT"
+        )
 
     from .graph import build_network, trt
 
@@ -62,7 +64,7 @@ def build(request, writer) -> None:
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
-    retained_weights = build_network(network, weights, epsilon)
+    retained_weights = build_network(network, weights, epsilon, request.precision)
     plan = builder.build_serialized_network(network, config)
     del retained_weights
     if plan is None:

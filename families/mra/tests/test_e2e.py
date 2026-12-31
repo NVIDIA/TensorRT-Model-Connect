@@ -17,10 +17,20 @@ from families.mra.support import TASK
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import record_evidence
 
-_MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests/mra-base-512-4.json").read_text(encoding="utf-8")
-)
-_CASES = {case["name"]: case for case in _MANIFEST["testcases"]}
+_MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+}
+# The FP32 manifest pins the checkpoint and the tokenizer; every manifest uses the same ones.
+_MANIFEST = _MANIFESTS["mra-base-512-4"]
+_CASES = {
+    case["name"]: (manifest, case)
+    for manifest in _MANIFESTS.values()
+    for case in manifest["testcases"]
+}
 
 
 def _options(config, name):
@@ -48,12 +58,12 @@ def pytest_generate_tests(metafunc):
     if not models and not testcases:
         metafunc.parametrize("case_name", [])
         return
-    family = {"mra", _MANIFEST["name"]}
     cases = [
-        name for name in _CASES
-        if (not models or models.intersection(family | {name})) and (not testcases or name in testcases)
+        name for name, (manifest, _) in _CASES.items()
+        if (not models or models.intersection({"mra", manifest["name"], name}))
+        and (not testcases or name in testcases)
     ]
-    if models.intersection(family | _CASES.keys()) and not cases:
+    if models.intersection({"mra", *_MANIFESTS, *_CASES}) and not cases:
         raise pytest.UsageError("MRA selection did not match a testcase")
     if not models and not cases:
         cases = [None]
@@ -86,19 +96,31 @@ def setup_model(tmp_path_factory):
     binary = Path(os.environ["TRTMC_BINARY"])
     assert binary.is_file()
     assert (runtime_root / "libtrtmc_model_mra.so").is_file()
-    bundle = tmp_path_factory.mktemp("mra") / _MANIFEST["bundle"]
     external_dir = os.environ.get("TRTMC_MRA_MODEL_DIR")
+    bundles = {}
+
+    def bundle_for(manifest):
+        if manifest["name"] not in bundles:
+            bundle = tmp_path_factory.mktemp("mra") / manifest["bundle"]
+            with pytest.MonkeyPatch.context() as patch:
+                if external_dir:
+                    cache = tmp_path_factory.mktemp("mra-tokenizer-hub")
+                    _stage_tokenizer(external_dir, cache)
+                    patch.setattr(hub_constants, "HF_HUB_CACHE", str(cache))
+                build(BuildRequest(
+                    model_dir=checkpoint, output_path=bundle, family=manifest["family"],
+                    task=manifest["task"], precision=manifest["precision"],
+                    max_sequence_length=manifest["max_sequence_length"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                ))
+            bundles[manifest["name"]] = bundle
+        return bundles[manifest["name"]]
+
     with pytest.MonkeyPatch.context() as patch:
         if external_dir:
             cache = tmp_path_factory.mktemp("mra-tokenizer-hub")
             _stage_tokenizer(external_dir, cache)
             patch.setattr(hub_constants, "HF_HUB_CACHE", str(cache))
-        build(BuildRequest(
-            model_dir=checkpoint, output_path=bundle, family=_MANIFEST["family"],
-            task=_MANIFEST["task"], precision=_MANIFEST["precision"],
-            max_sequence_length=_MANIFEST["max_sequence_length"],
-            tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
-        ))
         source = tokenizer_path()
         build_dir = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
         schema = subprocess.run(
@@ -107,12 +129,24 @@ def setup_model(tmp_path_factory):
         )
         assert schema.returncode == 0, schema.stderr
         tokenizer = Tokenizer.from_file(str(source))
-    return bundle, binary, runtime_root, load_reference(checkpoint), tokenizer
+    return bundle_for, binary, runtime_root, load_reference(checkpoint), tokenizer
 
 
 # Three Blackwell/TensorRT 11.5.0.63 cases had worst error below 1e-4.
 # The long case also rejects a reference mutation that removes coarse attention.
 _LOGIT_ATOL = 0.01
+# FP32 bounds; an fp16 manifest states its own in "thresholds".
+# The full window repeats one word, so many coarse block scores tie at the selection cutoff.
+_DEFAULT_LIMITS = {
+    "logit_atol": _LOGIT_ATOL, "full_window_logit_atol": _LOGIT_ATOL, "max_top_token_mismatches": 0,
+}
+
+
+def _limits(manifest):
+    extra = manifest.get("thresholds", {})
+    unknown = set(extra) - set(_DEFAULT_LIMITS)
+    assert not unknown, f"unknown MRA E2E thresholds: {sorted(unknown)}"
+    return _DEFAULT_LIMITS | extra
 
 
 def _check(name, label, actual, operator, expected, passed, *, scope="independent_reference"):
@@ -122,15 +156,16 @@ def _check(name, label, actual, operator, expected, passed, *, scope="independen
     }
 
 
-def _dense_negative_control(dense, reference):
+def _dense_negative_control(dense, reference, atol=_LOGIT_ATOL):
     separation = float(np.max(np.abs(dense - reference)))
     return _check(
         "dense_negative_control", "All-fine attention differs from the MRA reference",
-        separation, ">=", 2 * _LOGIT_ATOL, separation >= 2 * _LOGIT_ATOL, scope="contract",
+        separation, ">=", 2 * atol, separation >= 2 * atol, scope="contract",
     )
 
 
-def _comparison(tmp_path, actual, expected, native_top, reference_top, extra_checks):
+def _comparison(tmp_path, actual, expected, native_top, reference_top, extra_checks,
+                limits=_DEFAULT_LIMITS):
     files = {}
     for role, logits in (("native", actual), ("reference", expected)):
         path = tmp_path / f"{role}.npy"
@@ -138,10 +173,10 @@ def _comparison(tmp_path, actual, expected, native_top, reference_top, extra_che
         files[role] = path
     error = float(np.max(np.abs(actual - expected)))
     mismatches = int(np.count_nonzero(native_top != reference_top))
+    atol, allowed = limits["logit_atol"], limits["max_top_token_mismatches"]
     checks = [
-        _check("logit_error", "Maximum absolute logit error", error, "<=", _LOGIT_ATOL,
-               error <= _LOGIT_ATOL),
-        _check("top_token", "Top token mismatches", mismatches, "==", 0, mismatches == 0),
+        _check("logit_error", "Maximum absolute logit error", error, "<=", atol, error <= atol),
+        _check("top_token", "Top token mismatches", mismatches, "<=", allowed, mismatches <= allowed),
         *extra_checks,
     ]
     record_evidence("reference_comparison", {
@@ -208,8 +243,10 @@ def test_e2e(case_name, tmp_path, request):
         assert wanted <= matching, f"No collected testcases for {sorted(wanted - matching)}"
     if case_name is None:
         pytest.skip("Selected E2E cases belong to another collected family")
-    bundle, binary, root, model, tokenizer = request.getfixturevalue("setup_model")
-    case = _CASES[case_name]
+    bundle_for, binary, root, model, tokenizer = request.getfixturevalue("setup_model")
+    manifest, case = _CASES[case_name]
+    limits = _limits(manifest)
+    bundle = bundle_for(manifest)
     text = case.get("context", "") * case.get("repeat", 0) + case["text"]
     input_path = tmp_path / "input.txt"
     input_path.write_text(text, encoding="utf-8")
@@ -279,9 +316,9 @@ def test_e2e(case_name, tmp_path, request):
         error = float(np.max(np.abs(boundary_logits - boundary_reference[0])))
         extra_checks.append(_check(
             "full_window_logit_error", "Full 512-token window absolute logit error",
-            error, "<=", _LOGIT_ATOL, error <= _LOGIT_ATOL,
+            error, "<=", limits["full_window_logit_atol"], error <= limits["full_window_logit_atol"],
         ))
     if case_name.endswith("multiresolution"):
         dense = run_reference(model, ids, selected, all_fine_blocks=True)
-        extra_checks.append(_dense_negative_control(dense, reference))
-    _comparison(tmp_path, native, reference, native_top, reference_top, extra_checks)
+        extra_checks.append(_dense_negative_control(dense, reference, limits["logit_atol"]))
+    _comparison(tmp_path, native, reference, native_top, reference_top, extra_checks, limits)
