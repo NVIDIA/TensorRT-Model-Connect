@@ -1,12 +1,28 @@
 # YOLOS
 
 This family builds YOLOS detectors (`YolosForObjectDetection`, for example
-`hustvl/yolos-small`) for `object_detection` as one TensorRT engine: a ViT
+`hustvl/yolos-small`) for `image_to_boxes` as one TensorRT engine: a ViT
 encoder over the image patches plus 100 detection tokens, followed by the class
 and box heads. The engine takes the native input size of the checkpoint
 (512 x 864 for yolos-small, 1728 patches + 1 + 100 tokens = 1829 tokens),
 batch 1, fp16 or fp32 (the manifest uses fp16). The family has no quantized
 build.
+
+Rebuild bundles created for `object_detection` so their header declares
+`image_to_boxes`. The engine outputs (`logits` and `pred_boxes`) and the
+`runtime.json` fields are unchanged.
+
+## SDK validation
+
+With `TRTMC_BUILD_TESTS=ON`, building `trtmc_model_yolos` also builds the standalone
+`test_yolos_sdk_c` and `test_yolos_sdk_cpp` consumers. The `yolos-small` E2E runs
+both against the same bundle. Set `TRTMC_NATIVE_BUILD_DIR` to the build directory
+if it differs from `TRTMC_RUNTIME_ROOT`.
+
+Both consumers use contiguous HWC float32 RGB pixels in [0, 1]. They check invalid
+requests, reject unknown configuration fields, and verify that a black image
+returns zero boxes with the original dimensions. The E2E compares the detections
+retained after model release with the FP32 reference.
 
 ## FP8 quantization study (not shipped)
 

@@ -8,9 +8,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace trtmc {
 namespace {
@@ -57,8 +60,29 @@ YolosObjectDetectionPipeline::YolosObjectDetectionPipeline(std::unique_ptr<ITrtM
         throw std::runtime_error("YolosObjectDetectionPipeline: invalid model");
 }
 
-ObjectDetectionResult YolosObjectDetectionPipeline::detect(const float* pixels, int32_t height,
-                                                           int32_t width) {
+internal::DetectedBoxesResult
+YolosObjectDetectionPipeline::run(const internal::ImageToBoxesRequest& request,
+                                  internal::ConfigView config) {
+    if (!config.empty())
+        throw internal::ConfigError("yolos has no runtime configuration");
+
+    const auto& source = request.image;
+    // The resizer takes signed 32-bit dimensions and a byte stride.
+    constexpr auto kMaxInt = std::numeric_limits<std::int32_t>::max();
+    constexpr std::size_t kPixelBytes = 3 * sizeof(float);
+    if (!source.data || source.format != internal::ImageFormat::Float32 || source.channels != 3 ||
+        !source.height || !source.width || source.height > kMaxInt ||
+        source.width > kMaxInt / kPixelBytes ||
+        source.height > std::numeric_limits<std::size_t>::max() / source.width / kPixelBytes ||
+        source.byte_size != static_cast<std::size_t>(source.height) * source.width * kPixelBytes)
+        throw std::invalid_argument("yolos requires one contiguous float32 RGB image");
+
+    const auto* pixels = static_cast<const float*>(source.data);
+    if (!std::all_of(pixels, pixels + source.byte_size / sizeof(float),
+                     [](float value) { return value >= 0.0F && value <= 1.0F; }))
+        throw std::invalid_argument("yolos requires RGB values in [0, 1]");
+    const auto height = static_cast<std::int32_t>(source.height);
+    const auto width = static_cast<std::int32_t>(source.width);
     auto pixel_values = preprocess_yolos_image(pixels, height, width, preprocess_config_);
 
     Tensor image;
@@ -66,24 +90,28 @@ ObjectDetectionResult YolosObjectDetectionPipeline::detect(const float* pixels, 
     image.shape = {1, 3, preprocess_config_.input_image_h, preprocess_config_.input_image_w};
     image.dtype = DType::kFloat32;
 
-    auto outputs = model_->forward({{"pixel_values", image}});
+    // The module may reuse its output buffers on the next forward call.
+    std::lock_guard guard(inference_mutex_);
+    const auto outputs = model_->forward({{"pixel_values", image}});
 
-    ObjectDetectionResult result;
+    internal::DetectedBoxesResult result;
     result.image_height = height;
     result.image_width = width;
 
     const Tensor& logits_tensor = require_output(outputs, "logits");
     const Tensor& boxes_tensor = require_output(outputs, "pred_boxes");
-    if (logits_tensor.shape.size() < 3 || boxes_tensor.shape.size() < 3)
-        throw std::runtime_error("yolos engine outputs have unexpected rank");
+    if (!logits_tensor.data || !boxes_tensor.data || logits_tensor.dtype != DType::kFloat32 ||
+        boxes_tensor.dtype != DType::kFloat32 || logits_tensor.shape.size() != 3 ||
+        boxes_tensor.shape.size() != 3 || logits_tensor.shape[0] != 1 ||
+        boxes_tensor.shape[0] != 1 || logits_tensor.shape[1] <= 0 ||
+        logits_tensor.shape[1] > kMaxInt || logits_tensor.shape[2] < 2 ||
+        logits_tensor.shape[2] > kMaxInt || boxes_tensor.shape[1] != logits_tensor.shape[1] ||
+        boxes_tensor.shape[2] != 4)
+        throw std::runtime_error("yolos expected float32 logits [1,N,C+1] and boxes [1,N,4]");
 
     const auto detections = static_cast<int32_t>(logits_tensor.shape[1]);
     const auto class_count = static_cast<int32_t>(logits_tensor.shape[2]);
     const int32_t label_count = class_count - 1;
-    if (detections <= 0 || label_count <= 0 ||
-        boxes_tensor.numel() < static_cast<std::size_t>(detections) * 4U)
-        throw std::runtime_error("yolos engine outputs have unexpected shapes");
-
     const auto* logits = static_cast<const float*>(logits_tensor.data);
     const auto* boxes = static_cast<const float*>(boxes_tensor.data);
     const auto scale_x = static_cast<float>(width);

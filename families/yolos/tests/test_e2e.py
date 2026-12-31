@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from tools.e2e_evidence import record_evidence, record_reference_comparison
+from tools.e2e_evidence import evidence_stage, record_evidence, record_reference_comparison
 from families.yolos.tests.reporting import record_detection_views
 
 import json
@@ -18,7 +18,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "yolos"
-TASKS = frozenset({"object_detection"})
+TASKS = frozenset({"image_to_boxes"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 
@@ -221,7 +221,7 @@ def _box_iou(left: list[float], right: list[float]) -> float:
     return intersection / union if union > 0.0 else 0.0
 
 
-def _assert_parity(native: list[dict], reference: list[dict], case: dict) -> None:
+def _assert_parity(native: list[dict], reference: list[dict], case: dict, *, source: str = "CLI") -> None:
     assert native, f"native {FAMILY} returned no detections"
     assert reference, f"official {FAMILY} reference returned no detections"
     assert len(native) == len(reference), (
@@ -229,29 +229,83 @@ def _assert_parity(native: list[dict], reference: list[dict], case: dict) -> Non
     )
     minimum_iou = float(case["min_box_iou"])
     maximum_score_difference = float(case["max_score_abs_diff"])
-    for detection in native:
-        candidates = [item for item in reference if item["label"] == detection["label"]]
-        assert candidates, (
-            f"native detection label={detection['label']} has no reference match"
-        )
-        best = max(candidates, key=lambda item: _box_iou(detection["box"], item["box"]))
-        overlap = _box_iou(detection["box"], best["box"])
-        assert overlap >= minimum_iou, (
-            f"native detection label={detection['label']} box={detection['box']} "
-            f"overlaps its reference by {overlap:.4f}"
-        )
-        assert abs(detection["score"] - best["score"]) <= maximum_score_difference, (
-            f"native detection label={detection['label']} score={detection['score']:.4f} "
-            f"differs from reference {best['score']:.4f}"
-        )
+    candidates = [
+        [
+            index for index, expected in enumerate(reference)
+            if expected["label"] == detection["label"]
+            and _box_iou(detection["box"], expected["box"]) >= minimum_iou
+            and abs(detection["score"] - expected["score"]) <= maximum_score_difference
+        ]
+        for detection in native
+    ]
+    owners: dict[int, int] = {}
+
+    def assign(prediction: int, visited: set[int]) -> bool:
+        # A previous prediction may fit another box that this one cannot use.
+        for index in candidates[prediction]:
+            if index in visited:
+                continue
+            visited.add(index)
+            if index not in owners or assign(owners[index], visited):
+                owners[index] = prediction
+                return True
+        return False
+
+    for prediction, detection in enumerate(native):
+        if not assign(prediction, set()):
+            raise AssertionError(
+                f"{source} has no one-to-one reference match for {detection} "
+                f"with the same label, IoU >= {minimum_iou} and score error <= {maximum_score_difference}"
+            )
+
+    # Record only the final matches, after all reassignments are complete.
+    for index, prediction in owners.items():
+        detection = native[prediction]
+        expected = reference[index]
+        overlap = _box_iou(detection["box"], expected["box"])
         record_reference_comparison(
-            f"Detection label {detection['label']}", detection, best,
+            f"{source} detection label {detection['label']}", detection, expected,
             [{"name": "box_iou", "scope": "independent_reference", "actual": overlap,
               "operator": ">=", "expected": minimum_iou, "passed": True},
              {"name": "score_error", "scope": "independent_reference",
-              "actual": abs(detection["score"] - best["score"]), "operator": "<=",
+              "actual": abs(detection["score"] - expected["score"]), "operator": "<=",
               "expected": maximum_score_difference, "passed": True}],
         )
+
+
+def _check_sdk_consumers(bundle: Path, runtime_root: Path, case: dict, reference: list[dict],
+                         tmp_path: Path) -> None:
+    import numpy as np
+    from PIL import Image
+
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root)
+    raw = tmp_path / "sdk-input.f32"
+    with Image.open(_asset(case["test_image"])) as image:
+        pixels = np.asarray(image.convert("RGB"), dtype=np.float32) / 255
+    pixels.tofile(raw)
+    height, width, _ = pixels.shape
+
+    outputs = {}
+    for language in ("c", "cpp"):
+        executable = build_dir / f"test_yolos_sdk_{language}"
+        command = [str(executable), str(bundle), str(runtime_root), str(raw), str(height), str(width)]
+        record_evidence("commands", {"argv": command})
+        completed = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True, timeout=300)
+        # Each row is a retained detection read after the consumer has released its model.
+        detections = []
+        for line in completed.stdout.splitlines():
+            label, score, x1, y1, x2, y2 = line.split()
+            values = np.asarray([score, x1, y1, x2, y2], dtype=np.float32)
+            assert np.isfinite(values).all()
+            confidence, left, top, right, bottom = values.tolist()
+            assert 0.5 < confidence <= 1.0 and left <= right and top <= bottom
+            assert not detections or confidence <= detections[-1]["score"]
+            detections.append({"label": int(label), "score": confidence,
+                               "box": [left, top, right, bottom]})
+        record_evidence(f"sdk_{language}", {"detections": detections})
+        _assert_parity(detections, reference, case, source=f"SDK {language}")
+        outputs[language] = detections
+    assert outputs["c"] == outputs["cpp"], "YOLOS C and C++ results differ on identical RGB input"
 
 
 def test_e2e(case_name: str, tmp_path: Path) -> None:
@@ -271,3 +325,5 @@ def test_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("reference", {"detections": reference})
     record_detection_views(native, reference, _asset(case["test_image"]), tmp_path / "detection-views")
     _assert_parity(native, reference, case)
+    with evidence_stage("sdk_consumers"):
+        _check_sdk_consumers(bundle, runtime_root, case, reference, tmp_path)

@@ -5,9 +5,15 @@
 
 from __future__ import annotations
 
+import json
+from unittest.mock import Mock
+
 import pytest
 
+from tensorrt_model_connect import BuildRequest
+
 from families.yolos import config as config_module
+from families.yolos import model
 
 
 def test_manifest_test_images_resolve_to_committed_assets():
@@ -89,3 +95,36 @@ def test_config_reads_the_architecture():
 
     assert config.model_type == "yolos"
     assert config.architecture == "YolosForObjectDetection"
+
+
+@pytest.mark.parametrize("task", ["object_detection", "image_text_to_boxes"])
+def test_build_rejects_other_tasks_before_checkpoint_access(tmp_path, task):
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "yolos", task, "fp16")
+    with pytest.raises(ValueError, match="task=image_to_boxes"):
+        model.build(request, None)
+
+
+@pytest.mark.parametrize("precision", ["fp16", "fp32"])
+def test_build_records_image_to_boxes_and_preserves_runtime_config(tmp_path, monkeypatch, precision):
+    (tmp_path / "config.json").write_text(json.dumps(_raw()), encoding="utf-8")
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "yolos", "image_to_boxes", precision)
+    monkeypatch.setattr(model, "_load_tensors", lambda path: {})
+    engine = Mock(return_value=b"plan")
+    monkeypatch.setattr(model, "build_engine", engine)
+    writer = Mock()
+
+    model.build(request, writer)
+
+    assert engine.call_args.kwargs["precision"] == precision
+    writer.set_header.assert_called_once_with(family="yolos", task="image_to_boxes", backend="trt")
+    writer.add_bytes.assert_called_once_with("engine.plan", b"plan")
+    writer.add_json.assert_called_once_with(
+        "runtime.json",
+        {
+            "input_image_h": 512,
+            "input_image_w": 864,
+            "image_mean": [0.485, 0.456, 0.406],
+            "image_std": [0.229, 0.224, 0.225],
+            "num_detection_tokens": 100,
+        },
+    )

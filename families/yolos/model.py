@@ -236,8 +236,8 @@ def build_engine(tensors: dict, cfg: dict, *, precision: str, verbose: bool = Fa
 
 def build(request, writer) -> None:
     """Build one YOLOS object-detection bundle."""
-    if request.task != "object_detection":
-        raise ValueError("yolos supports only task=object_detection")
+    if request.task != "image_to_boxes":
+        raise ValueError("yolos supports only task=image_to_boxes")
     if request.backend not in {"trt", "trt_rtx"}:
         raise ValueError("yolos supports only backend=trt")
     if request.dynamic_kv_cache:
