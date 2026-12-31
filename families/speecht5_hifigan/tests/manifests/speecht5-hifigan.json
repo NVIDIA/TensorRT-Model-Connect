@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "speecht5-hifigan",
+      "inputs": {"spectrogram_path": {"tensor": {"dtype": "float32", "shape": [64, 80], "fill": "normal", "mean": -2.0, "std": 1.0, "seed": 0}}, "frames": 64, "mel_bins": 80},
       "premerge": true,
       "audio": "librispeech-test-clean-6930-75918-0003.wav",
       "max_abs_error": 0.0001,

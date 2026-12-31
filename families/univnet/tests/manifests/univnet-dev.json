@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "univnet-dev-speech",
+      "inputs": {"spectrogram_path": {"tensor": {"dtype": "float32", "shape": [256, 100], "fill": "normal", "mean": -5.0, "std": 2.0, "seed": 0}}, "frames": 256, "mel_bins": 100},
       "premerge": true,
       "audio": "librispeech-test-clean-6930-75918-0003.wav",
       "max_abs_error": 0.001,
@@ -18,6 +19,7 @@
     },
     {
       "name": "univnet-dev-min-frames",
+      "inputs": {"spectrogram_path": {"tensor": {"dtype": "float32", "shape": [4, 100], "fill": "normal", "mean": -5.0, "std": 2.0, "seed": 0}}, "frames": 4, "mel_bins": 100},
       "premerge": true,
       "audio": "librispeech-test-clean-6930-75918-0003.wav",
       "max_abs_error": 0.001,
@@ -27,6 +29,7 @@
     },
     {
       "name": "univnet-dev-max-frames",
+      "inputs": {"spectrogram_path": {"tensor": {"dtype": "float32", "shape": [1024, 100], "fill": "normal", "mean": -5.0, "std": 2.0, "seed": 0}}, "frames": 1024, "mel_bins": 100},
       "premerge": true,
       "audio": "librispeech-test-clean-6930-75918-0003.wav",
       "max_abs_error": 0.001,

@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "pp-formulanet-plus-l-image-features-fp16",
+      "inputs": {"image_path": {"noise_image": {"size": [768, 768], "seed": 555}}},
       "max_relative_error": 0.02,
       "min_cosine": 0.9995,
       "premerge": true

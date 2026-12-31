@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "kosmos-2-5-document-features-fp16",
+      "inputs": {"image_path": {"noise_image": {"size": [1024, 1024], "seed": 511}}},
       "premerge": true,
       "feature_bounds": {"mean_cosine": 0.999, "min_cosine": 0.7, "relative_l2": 0.04}
     }

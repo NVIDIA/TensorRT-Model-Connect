@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "videoprism-lvt-base-image-coast",
+      "inputs": {"image_path": "data/test_img.jpeg", "image_crop": [0, 0, 288, 288]},
       "premerge": true,
       "candidates": ["a classroom", "a rocky coastline with mountains", "a person playing a piano"],
       "expected_top": 1

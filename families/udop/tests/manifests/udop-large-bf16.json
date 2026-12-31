@@ -12,6 +12,7 @@
   "testcases": [
     {
       "name": "udop-large-bf16-document-date",
+      "inputs": {"image_path": {"words_image": {"size": [512, 224], "words": ["DATE:", "9/30/92"], "origin": [24, 70], "font_size": 26, "gap": 14}}, "max_new_tokens": 24},
       "premerge": true,
       "prompt": "Question answering. What is the date on the form?",
       "words": ["DATE:", "9/30/92"],
@@ -19,6 +20,7 @@
     },
     {
       "name": "udop-large-bf16-invoice-number",
+      "inputs": {"image_path": {"words_image": {"size": [512, 224], "words": ["INVOICE", "NUMBER:", "12345"], "origin": [24, 70], "font_size": 26, "gap": 14}}, "max_new_tokens": 24},
       "premerge": true,
       "prompt": "Question answering. What is the invoice number?",
       "words": ["INVOICE", "NUMBER:", "12345"],

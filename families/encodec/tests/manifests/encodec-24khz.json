@@ -10,6 +10,7 @@
   "bundle": "encodec-24khz.bundle",
   "testcases": [{
     "name": "encodec-24khz-fp32",
+    "inputs": {"audio_path": "data/speech_16k_mono.wav", "audio_sample_rate": 24000, "audio_offset_s": 2.0, "audio_num_samples": 6400},
     "premerge": true,
     "reference_precision": "fp32",
     "sample_rate": 24000,

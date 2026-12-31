@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "rf-detr-base-spatial-features",
+      "inputs": {"image_path": {"noise_image": {"size": [560, 560], "seed": 463}}},
       "premerge": true
     }
   ]

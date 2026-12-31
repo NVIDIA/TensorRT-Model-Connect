@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "videoprism-lvt-base-video-parked-car",
+      "inputs": {"image_path": "data/test_img.jpeg", "image_crop": [328, 110, 616, 398], "num_frames": 16},
       "premerge": true,
       "candidates": ["a parked white car", "a person playing a piano", "a kitchen"],
       "expected_top": 0
