@@ -57,7 +57,8 @@ def checkpoint():
 
 @pytest.fixture(scope="module")
 def bundles(checkpoint, tmp_path_factory):
-    """One bundle per manifest, built on first use: the manifests differ only in their precision."""
+    """One bundle per manifest, built on first use: the manifests differ only in their precision and
+    quantization."""
 
     root = tmp_path_factory.mktemp("evolla")
     built = {}
@@ -73,6 +74,7 @@ def bundles(checkpoint, tmp_path_factory):
                         family=manifest["family"],
                         task=manifest["task"],
                         precision=manifest["precision"],
+                        quantization=manifest.get("quantization"),
                         tensor_parallel_size=manifest["tensor_parallel_size"],
                     )
                 )
@@ -173,8 +175,8 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             model.cpu()
             torch.cuda.empty_cache()
     actual = json.loads(destination.read_text())
-    # A half-precision body follows the FP32 reference until the first near-tie of greedy decoding, so those
-    # cases compare a fixed number of leading tokens instead of the whole answer.
+    # A half-precision or FP8 body follows the FP32 reference until the first near-tie of greedy decoding, so
+    # those cases compare a fixed number of leading tokens instead of the whole answer.
     prefix = case.get("exact_prefix_tokens")
     record_evidence(
         "thresholds",

@@ -8,5 +8,9 @@ describe = family_support(
     tasks=("protein_text_to_text",),
     default_task="protein_text_to_text",
     default_precision="fp16",
-    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp16", quantization="fp8"),
+        Variant(precision="fp32"),
+    ),
 )
