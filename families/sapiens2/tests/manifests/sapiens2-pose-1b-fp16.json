@@ -10,6 +10,7 @@
   "bundle": "sapiens2-pose-1b-fp16.bundle",
   "testcases": [{
     "name": "sapiens2-pose-1b-fp16",
+    "inputs": {"image_path": "data/person.jpg"},
     "premerge": true,
     "reference_precision": "fp32",
     "score_threshold": 0.0,

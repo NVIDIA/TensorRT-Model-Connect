@@ -15,6 +15,7 @@
   "testcases": [
     {
       "name": "nomic-embed-text-v1_5-fp16",
+      "inputs": {"role": "query"},
       "premerge": true,
       "query": "What is the capital of France?",
       "document": "The capital of France is Paris.",

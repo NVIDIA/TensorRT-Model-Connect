@@ -15,6 +15,7 @@
   "testcases": [
     {
       "name": "colqwen2-v1.0-hf-fp8",
+      "inputs": {"query": "What is shown in the picture?"},
       "premerge": true,
       "reference_precision": "fp32",
       "min_query_cosine": 0.99,

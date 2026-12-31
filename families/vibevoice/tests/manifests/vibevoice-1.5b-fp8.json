@@ -22,6 +22,7 @@
   "testcases": [
     {
       "name": "vibevoice-1.5b-fp8-single",
+      "inputs": {"prompt": "Hello! This is a short test of a new speech model. The weather today is sunny and warm."},
       "premerge": true,
       "text": "Hello! This is a short test of a new speech model. The weather today is sunny and warm.",
       "seed": 42,

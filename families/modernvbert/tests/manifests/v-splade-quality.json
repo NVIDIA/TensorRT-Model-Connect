@@ -8,9 +8,9 @@
   "precision": "bf16",
   "tensor_parallel_size": 1,
   "testcases": [
-    {"name": "v-splade-quality-image", "premerge": true, "mode": "image"},
-    {"name": "v-splade-quality-caption", "premerge": true, "mode": "caption"},
-    {"name": "v-splade-quality-text", "premerge": true, "mode": "text"},
-    {"name": "v-splade-quality-query", "premerge": true, "mode": "query"}
+    {"name": "v-splade-quality-image", "inputs": {"image_path": "data/test_img.jpeg"}, "premerge": true, "mode": "image"},
+    {"name": "v-splade-quality-caption", "inputs": {"image_path": "data/test_img.jpeg", "text": "Archive services"}, "premerge": true, "mode": "caption"},
+    {"name": "v-splade-quality-text", "inputs": {"text": "Send signed forms to the records office."}, "premerge": true, "mode": "text"},
+    {"name": "v-splade-quality-query", "inputs": {"query": "records records office"}, "premerge": true, "mode": "query"}
   ]
 }

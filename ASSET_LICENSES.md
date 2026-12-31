@@ -109,6 +109,11 @@ inclusion and redistribution in this repository under the Apache License 2.0:
   camera pan of 224x224 crops from it)
 - `families/videoprism/tests/data/test_img.jpeg`
 - `families/x_clip/tests/data/test_img.jpeg`
+- `families/aimv2/tests/data/test_img.jpeg`
+- `families/altclip/tests/data/test_img.jpeg`
+- `families/flava/tests/data/test_img.jpeg`
+- `families/lightglue/tests/data/test_img.jpeg`
+- `families/modernvbert/tests/data/test_img.jpeg`
 
 `families/gemma3n/tests/data/test_img_car.jpeg` is a byte-identical copy of
 `families/timm_resnet/tests/data/test_img_car.jpeg`, a crop of the same

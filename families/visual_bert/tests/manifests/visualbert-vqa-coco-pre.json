@@ -17,6 +17,7 @@
   "testcases": [
     {
       "name": "visualbert-vqa-coco-pre-default",
+      "inputs": {"region_width": 2048},
       "premerge": true,
       "reference_precision": "fp32",
       "prompt": "the capital of france is [MASK].",
@@ -38,6 +39,7 @@
     },
     {
       "name": "visualbert-vqa-coco-pre-aligned",
+      "inputs": {"region_width": 2048},
       "premerge": true,
       "reference_precision": "fp32",
       "prompt": "a person rides a [MASK] on the street.",
@@ -114,6 +116,7 @@
     },
     {
       "name": "visualbert-vqa-coco-pre-profile-limit",
+      "inputs": {"region_width": 2048},
       "premerge": true,
       "reference_precision": "fp32",
       "prompt": "a person rides a [MASK] on the street.",

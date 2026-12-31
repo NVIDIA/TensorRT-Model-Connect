@@ -11,11 +11,13 @@
   "testcases": [
     {
       "name": "lightglue-superpoint-identity",
+      "inputs": {"image_paths": ["data/test_img.jpeg", "data/test_img.jpeg"]},
       "premerge": true,
       "offset": [0, 0]
     },
     {
       "name": "lightglue-superpoint-translation",
+      "inputs": {"image_paths": ["data/test_img.jpeg", "data/test_img.jpeg"]},
       "premerge": true,
       "offset": [16, 8]
     }
