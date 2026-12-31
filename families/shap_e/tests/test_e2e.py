@@ -14,8 +14,10 @@ from tensorrt_model_connect.build import BuildRequest, build
 
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/shap-e.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [
+    json.loads(path.read_text()) for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _noise(seed):
@@ -106,39 +108,37 @@ def _compare(actual, expected, case):
 
 @pytest.mark.parametrize("case_name", CASES)
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
-    models = pytestconfig.getoption("--e2e-model")
-    cases = pytestconfig.getoption("--e2e-testcase")
-    if not (
-        case_name in cases
-        or not cases and any(
-            name in {"shap_e", "shap-e", "all"} for group in models for name in group.split(",")
-        )
-    ):
+    models, cases = (
+        {name.strip() for group in pytestconfig.getoption(option) for name in group.split(",")}
+        for option in ("--e2e-model", "--e2e-testcase")
+    )
+    if not (case_name in cases or not cases and models & {"shap_e", "shap-e", "all"}):
         pytest.skip("select shap_e with an explicit E2E selector")
 
     import torch
     from huggingface_hub import snapshot_download
 
-    case = CASES[case_name]
+    manifest, case = CASES[case_name]
     with evidence_stage("setup"):
         assert torch.cuda.is_available(), "Shap-E correctness proof requires CUDA"
         assert case["reference_precision"] == "fp32"
         checkpoint = Path(os.environ.get("TRTMC_SHAP_E_CHECKPOINT") or snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         ))
         native_root = Path(os.environ["TRTMC_RUNTIME_ROOT"])
         qualification = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "families/shap_e/test_shap_e_task"
         record_evidence("checkpoint", {
-            "hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
         })
         record_evidence("inputs", {
             key: case[key] for key in ("prompt", "seed", "steps", "guidance_scale")
         })
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(
-            checkpoint, bundle, "shap_e", MANIFEST["task"], MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            checkpoint, bundle, "shap_e", manifest["task"], manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         ))
     with evidence_stage("native"):
         actual = _native(qualification, native_root, bundle, case, tmp_path)

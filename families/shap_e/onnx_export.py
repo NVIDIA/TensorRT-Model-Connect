@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Lower the checkpoint's text encoder, diffusion prior and implicit field."""
+"""Lower the checkpoint's text encoder, diffusion prior and implicit field.
+
+Every graph takes and returns FP32 tensors. In an fp16 build the prior, the
+parameter projection and the field run their layers in fp16; the CLIP text encoder
+(run once per request) and the field's positional encoding stay FP32.
+"""
 
 import math
 
@@ -36,10 +41,11 @@ class Prior(nn.Module):
         self.prior = prior
 
     def forward(self, latents, timestep, embedding):
+        dtype = self.prior.dtype
         result = self.prior(
-            latents, timestep=timestep, proj_embedding=embedding
+            latents.to(dtype), timestep=timestep, proj_embedding=embedding.to(dtype)
         ).predicted_image_embedding
-        return result[..., :LATENT_DIM]
+        return result[..., :LATENT_DIM].float()
 
 
 class Projection(nn.Module):
@@ -48,7 +54,8 @@ class Projection(nn.Module):
         self.projection = projection
 
     def forward(self, latents):
-        return tuple(param.squeeze(0) for param in self.projection(latents).values())
+        latents = latents.to(next(self.projection.parameters()).dtype)
+        return tuple(param.squeeze(0).float() for param in self.projection(latents).values())
 
 
 class Field(nn.Module):
@@ -60,15 +67,18 @@ class Field(nn.Module):
     def forward(self, positions, weight_0, weight_1, weight_2, weight_3):
         from diffusers.pipelines.shap_e.renderer import encode_direction, encode_position
 
-        weights = (weight_0, weight_1, weight_2, weight_3)
-        activation = encode_position(positions)
+        # The positional encoding reaches 2**14 times the position: keep it in FP32.
+        dtype = self.layers[0].weight.dtype
+        weights = tuple(weight.to(dtype) for weight in (weight_0, weight_1, weight_2, weight_3))
+        activation = encode_position(positions).to(dtype)
         for index, layer in enumerate(self.layers):
             if index == self.insert_direction_at:
-                activation = torch.cat((activation, encode_direction(positions)), dim=-1)
+                activation = torch.cat((activation, encode_direction(positions).to(dtype)), dim=-1)
             weight = weights[index] if index < len(weights) else layer.weight
             activation = activation @ weight.transpose(-1, -2) + layer.bias
             if index < len(self.layers) - 1:
                 activation = nn.functional.silu(activation)
+        activation = activation.float()
         return torch.cat((activation[..., :1].tanh(), activation[..., 3:6].sigmoid()), dim=-1)
 
 
@@ -90,13 +100,22 @@ def _networks(pipeline):
     )
 
 
-def export_networks(pipeline, directory):
-    """Yield each exported graph path after tracing its checkpoint component."""
+def export_networks(pipeline, directory, dtype=torch.float32):
+    """Yield each exported graph path after tracing its checkpoint component.
+
+    A component in ``dtype`` fp16 is traced on the GPU, where every fp16 kernel exists.
+    """
     for name, model, inputs, input_names, output_names in _networks(pipeline):
         path = directory / f"{name}.onnx"
+        device = "cpu"
+        if name != "text_encoder" and dtype != torch.float32:
+            device = "cuda"
+            model = model.to(device=device, dtype=dtype)
+        inputs = tuple(tensor.to(device) for tensor in inputs)
         with torch.no_grad():
             torch.onnx.export(
                 model.eval(), inputs, str(path), opset_version=18, dynamo=False,
                 input_names=input_names, output_names=output_names,
             )
+        model.cpu()
         yield name, path
