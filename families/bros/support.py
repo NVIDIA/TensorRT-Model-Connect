@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("BrosModel",),
     tasks=("document_tokens_to_token_and_pooled_features",),
     default_task="document_tokens_to_token_and_pooled_features",
-    default_precision="fp32",
+    default_precision="fp16",
 )
