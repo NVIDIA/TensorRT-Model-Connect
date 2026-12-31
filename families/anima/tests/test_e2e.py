@@ -15,7 +15,18 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/anima-base-v1.0.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Every manifest pins the same checkpoint and reference Diffusers version.
+MANIFEST = MANIFESTS[0]
+assert all(
+    (m["hf_id"], m["hf_revision"], m["diffusers_version"])
+    == (MANIFEST["hf_id"], MANIFEST["hf_revision"], MANIFEST["diffusers_version"])
+    for m in MANIFESTS
+)
 
 
 def pytest_generate_tests(metafunc):
@@ -31,13 +42,13 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"anima", MANIFEST["name"], case["name"]}):
+    for name, (manifest, case) in CASES.items():
+        if models and not models.intersection({"anima", manifest["name"], name}):
             continue
-        if cases and case["name"] not in cases:
+        if cases and name not in cases:
             continue
         marks = [] if selected else [pytest.mark.skip(reason="select Anima E2E explicitly")]
-        parameters.append(pytest.param(case["name"], id=case["name"], marks=marks))
+        parameters.append(pytest.param(name, id=name, marks=marks))
     metafunc.parametrize("case_name", parameters)
 
 
@@ -143,7 +154,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         check_step_and_latent_transform,
     )
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
     check_stages()
     check_vae()
@@ -163,7 +174,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         np.random.default_rng(seed).standard_normal((1, 16, 1, 8, 8), dtype=np.float32)
         for seed in (item["seed"] for item in inputs)
     ]
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case))
+    record_evidence("inputs", dict(manifest=manifest, case=case))
     record_evidence(
         "checkpoint",
         dict(model_dir=str(root), **checkpoint_identity),
@@ -174,19 +185,19 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         np.fromfile(expected[0], np.float32), np.fromfile(expected[-1], np.float32)
     )
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                image_height=MANIFEST["image_height"],
-                image_width=MANIFEST["image_width"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                image_height=manifest["image_height"],
+                image_width=manifest["image_width"],
             )
         )
     requests = []
@@ -227,7 +238,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         image = np.fromfile(tmp_path / item["file"], np.float32)
         ref = np.fromfile(path, np.float32)
         assert image.shape == ref.shape == (64 * 64 * 3,)
-        np.testing.assert_allclose(image, ref, atol=case["pixel_atol"], rtol=case["pixel_rtol"])
+        assert np.isfinite(image).all()
+        if "pixel_atol" in case:
+            np.testing.assert_allclose(image, ref, atol=case["pixel_atol"], rtol=case["pixel_rtol"])
+        else:
+            # 16-bit builds: bound the image distance to the FP32 reference.
+            error = np.abs(image - ref)
+            psnr = 10 * np.log10(1 / max(float(np.mean(error**2)), 1e-12))
+            assert error.mean() <= case["max_mean_abs_error"], (error.mean(), psnr)
+            assert psnr >= case["min_psnr_db"], (error.mean(), psnr)
         observed.append(image)
     np.testing.assert_array_equal(observed[0], observed[-1])
     with evidence_stage("cli"):
@@ -259,11 +278,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert png.format == "PNG" and png.mode == "RGB"
             image = np.asarray(png, dtype=np.float32) / np.float32(255)
         assert image.shape == (64, 64, 3)
-        np.testing.assert_allclose(
-            image.reshape(-1),
-            np.fromfile(expected[0], np.float32),
-            atol=case["pixel_atol"] + 1 / 255,
-            rtol=case["pixel_rtol"],
-        )
+        if "pixel_atol" in case:
+            np.testing.assert_allclose(
+                image.reshape(-1),
+                np.fromfile(expected[0], np.float32),
+                atol=case["pixel_atol"] + 1 / 255,
+                rtol=case["pixel_rtol"],
+            )
+        else:
+            # The CLI runs the same engines as the replay above; allow PNG rounding.
+            np.testing.assert_allclose(image.reshape(-1), observed[0], atol=1 / 255 + 1e-6, rtol=0)
         record_evidence("commands", dict(argv=command))
     record_evidence("native", actual)
