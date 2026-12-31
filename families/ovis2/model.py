@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Ovis2 vision encoder, soft visual tokenizer, and visual embedding table."""
+"""Ovis2 vision encoder, soft visual tokenizer, and visual embedding table.
+
+The default fp16 engine keeps fp16 weights, residual stream, attention and projections.
+Every RMS norm, the classifier LayerNorm and the softmax over the visual vocabulary run in
+float32, and the image input and the feature output stay float32, so the runtime does not
+depend on the precision. ``precision="fp32"`` builds the same network in float32.
+"""
 
 import json
 import math
@@ -90,7 +96,14 @@ def resolve(root):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+PRECISIONS = ("fp16", "fp32")
+
+
+def build_engine(weights, cfg, *, precision="fp16", verbose=False):
+    if precision not in PRECISIONS:
+        raise ValueError(f"ovis2 builds fp16 or fp32 engines, got {precision}")
+    work = trt.float16 if precision == "fp16" else trt.float32
+    work_np = np.float16 if precision == "fp16" else np.float32
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -102,12 +115,17 @@ def build_engine(weights, cfg, *, verbose=False):
     )
     length, head_dim = (size // patch) ** 2, width // heads
 
-    def constant(values):
-        values = np.ascontiguousarray(values, dtype=np.float32)
+    def constant(values, dtype=None):
+        values = np.ascontiguousarray(values, dtype=dtype or work_np)
         return network.add_constant(values.shape, values).get_output(0)
 
-    def scalar(value, rank):
-        return constant(np.full((1,) * rank, value, dtype=np.float32))
+    def scalar(value, rank, dtype=None):
+        return constant(np.full((1,) * rank, value), dtype)
+
+    def cast(source, dtype):
+        if source.dtype == dtype:
+            return source
+        return network.add_cast(source, dtype).get_output(0)
 
     def operation(a, b, op):
         return network.add_elementwise(a, b, op).get_output(0)
@@ -139,19 +157,20 @@ def build_engine(weights, cfg, *, verbose=False):
         return output
 
     def rms(source, prefix):
+        # The whole norm runs in float32: fp16 squares of the residual stream overflow.
         rank = len(source.shape)
+        source = cast(source, trt.float32)
         squared = multiply(source, source)
         mean = network.add_reduce(
             squared, trt.ReduceOperation.AVG, 1 << (rank - 1), True
         ).get_output(0)
         deviation = network.add_unary(
-            add(mean, scalar(cfg["rms_norm_eps"], rank)), trt.UnaryOperation.SQRT
+            add(mean, scalar(cfg["rms_norm_eps"], rank, np.float32)), trt.UnaryOperation.SQRT
         ).get_output(0)
         inverse = network.add_unary(deviation, trt.UnaryOperation.RECIP).get_output(0)
         normalized = multiply(source, inverse)
-        return multiply(
-            normalized, constant(weights[prefix + ".weight"].reshape((1,) * (rank - 1) + (width,)))
-        )
+        scale = weights[prefix + ".weight"].reshape((1,) * (rank - 1) + (width,))
+        return cast(multiply(normalized, constant(scale, np.float32)), work)
 
     def heads_layout(source, rows):
         return shuffle(source, (1, rows, heads, head_dim), (0, 2, 1, 3))
@@ -170,12 +189,16 @@ def build_engine(weights, cfg, *, verbose=False):
         return shuffle(output, (1, rows, width))
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
-    kernel = np.ascontiguousarray(weights["vision_tower.transformer.embeddings.patch_embedding.weight"])
-    bias = np.ascontiguousarray(weights["vision_tower.transformer.embeddings.patch_embedding.bias"])
+    kernel = np.ascontiguousarray(
+        weights["vision_tower.transformer.embeddings.patch_embedding.weight"], dtype=work_np
+    )
+    bias = np.ascontiguousarray(
+        weights["vision_tower.transformer.embeddings.patch_embedding.bias"], dtype=work_np
+    )
     if kernel.shape != (width, 3, patch, patch):
         raise ValueError("ovis2 patch weights disagree with its metadata")
     embedded = network.add_convolution_nd(
-        pixels, width, (patch, patch), trt.Weights(kernel), trt.Weights(bias)
+        cast(pixels, work), width, (patch, patch), trt.Weights(kernel), trt.Weights(bias)
     )
     embedded.stride_nd = (patch, patch)
     hidden = shuffle(embedded.get_output(0), (1, width, length), (0, 2, 1))
@@ -219,10 +242,11 @@ def build_engine(weights, cfg, *, verbose=False):
     classes = cfg["vocab_size"] - cfg["num_visual_indicator_tokens"]
     if tuple(logits.shape) != (1, merged_grid * merged_grid, classes):
         raise ValueError("ovis2 visual-token classifier disagrees with its vocabulary")
+    # The LayerNorm and the softmax over the visual vocabulary run in float32.
     norm = network.add_normalization_v2(
-        logits,
-        constant(weights["vision_tower.head_norm.weight"].reshape(1, 1, classes)),
-        constant(weights["vision_tower.head_norm.bias"].reshape(1, 1, classes)),
+        cast(logits, trt.float32),
+        constant(weights["vision_tower.head_norm.weight"].reshape(1, 1, classes), np.float32),
+        constant(weights["vision_tower.head_norm.bias"].reshape(1, 1, classes), np.float32),
         1 << 2,
     )
     norm.epsilon = 1e-5
@@ -234,13 +258,15 @@ def build_engine(weights, cfg, *, verbose=False):
     # Upstream pads the probability vector with zero indicator probabilities.
     # Multiplication by the non-indicator rows is exactly the same operation.
     embedding = network.add_matrix_multiply(
-        probability.get_output(0),
+        cast(probability.get_output(0), work),
         trt.MatrixOperation.NONE,
         constant(table[:classes][None]),
         trt.MatrixOperation.NONE,
     ).get_output(0)
     embedding = shuffle(
-        embedding, (1, merged_grid, merged_grid, cfg["projection_dim"]), (0, 3, 1, 2)
+        cast(embedding, trt.float32),
+        (1, merged_grid, merged_grid, cfg["projection_dim"]),
+        (0, 3, 1, 2),
     )
     embedding.name = "image_features"
     network.mark_output(embedding)
@@ -253,8 +279,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("ovis2 supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("ovis2 supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("ovis2 supports unquantized fp16 and fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -287,5 +313,8 @@ def build(request, writer):
     if not weights:
         raise ValueError("ovis2 checkpoint has no vision tower or visual embedding table")
     writer.set_header(family="ovis2", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+    )
     writer.add_json("runtime.json", runtime)

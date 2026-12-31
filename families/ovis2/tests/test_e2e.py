@@ -13,21 +13,35 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import record_evidence
+from tools.variant_coverage import covers_variant
 
 FAMILY = "ovis2"
 TASKS = frozenset({"image_to_spatial_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/ovis2-1b.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+# The fp32 manifest pins the checkpoint; every manifest uses the same Hub revision.
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "ovis2-1b-image-features")
+assert all(
+    (m["hf_id"], m["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+    for m in MANIFESTS
+)
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select ovis2 with an explicit E2E selector")
+    manifest, case = CASES[case_name]
     import torch
     from PIL import Image
     from transformers import Ovis2Model, Ovis2ImageProcessor
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_OVIS2_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -37,15 +51,15 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         )
     binary, runtime = Path(os.environ["TRTMC_BINARY"]), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_ovis2.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=Path(model_dir),
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     torch.set_num_threads(4)
@@ -71,7 +85,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(path),
             ],
@@ -105,7 +119,27 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             record_evidence("native", values)
             record_evidence("reference", features)
             assert np.isfinite(values).all()
-            np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+            if "thresholds" not in case:
+                np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+                continue
+            # Reduced-precision builds: bounds on the whole map and on every 28x28 cell.
+            limits = case["thresholds"]
+            native_rows = values.reshape(values.shape[0], -1).T.astype(np.float64)
+            reference_rows = features.reshape(features.shape[0], -1).T.astype(np.float64)
+            cosines = (native_rows * reference_rows).sum(1) / (
+                np.linalg.norm(native_rows, axis=1) * np.linalg.norm(reference_rows, axis=1)
+            )
+            relative_l2 = np.linalg.norm(native_rows - reference_rows) / np.linalg.norm(
+                reference_rows
+            )
+            largest = float(np.abs(native_rows - reference_rows).max())
+            record_evidence(
+                "metrics",
+                {"max_abs": largest, "relative_l2": relative_l2, "min_cosine": cosines.min()},
+            )
+            assert largest <= limits["max_abs"], largest
+            assert relative_l2 <= limits["max_relative_l2"], relative_l2
+            assert cosines.min() >= limits["min_cosine"], cosines.min()
         transform = actual["source_to_processed"]
         assert transform["scale_y"] == transform["scale_x"] == 1.0
         assert transform["offset_y"] == transform["offset_x"] == 0.0

@@ -1,0 +1,18 @@
+{
+  "name": "ovis2-1b-image-features-fp16",
+  "hf_id": "thisisiron/Ovis2-1B-hf",
+  "hf_revision": "9d91fce00dd32ac9bc5b53bc93c5d4ef804e0c8b",
+  "family": "ovis2",
+  "task": "image_to_spatial_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "ovis2-1b-image-features-fp16.bundle",
+  "testcases": [
+    {
+      "name": "ovis2-1b-image-features-fp16",
+      "premerge": true,
+      "inputs": {"image_path": "../../colpali/tests/fixtures/map.png"},
+      "thresholds": {"max_abs": 0.01, "max_relative_l2": 0.015, "min_cosine": 0.999}
+    }
+  ]
+}
