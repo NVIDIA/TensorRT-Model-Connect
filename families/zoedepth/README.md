@@ -84,3 +84,38 @@ PYTHONPATH=core/builder:apps/benchmark:. HF_HUB_OFFLINE=1 python -m pytest \
 
 An explicit `TRTMC_ZOEDEPTH_MODEL_DIR` supports local comparisons. Its
 checkpoint revision is recorded as unverified.
+
+## FP8 quantization study (not shipped)
+
+No FP8 or NVFP4 checkpoint of ZoeDepth exists, so FP8 self-quantization of the
+fp16 build was measured with TensorRT 11.5.0.63 and is not shipped:
+`--quantization fp8` stays refused.
+
+Recipe measured (the public ViT recipe: every encoder linear, per tensor):
+FP8 e4m3 weights with one scale per tensor (`amax / 448`) computed at build
+time, static per-tensor activation scales (`max(abs(input)) / 448`, recorded
+with forward pre-hooks on the FP32 Transformers model over 200 ImageNet
+validation images, disjoint from the 150 evaluation images), Quantize and
+Dequantize in fp16 in front of each GEMM, query, key and value sharing one
+Quantize. Quantized projections are chosen from the 24 BEiT layers; the DPT
+neck convolutions, the patch embedding and the heads stay fp16 / float32 as in
+the default build. Same images, metrics and timing as in
+[Precision](#precision):
+
+| FP8 projections (24 layers) | GEMMs | AbsRel mean (worst image) | delta1 | Same head | B200 | B300 | Plan |
+|---|---|---|---|---|---|---|---|
+| none (fp16 default) | 0 | 0.066% (0.18%) | 99.999% | 150 / 150 | 9.65 ms | 9.54 ms | 691 MiB |
+| q, k, v, attention output, fc1, fc2 | 144 | 5.3% (338%) | 98.7% | 148 / 150 | 9.43 ms (1.02x) | 9.08 ms (1.05x) | 406 MiB |
+| q, k, v, fc1, fc2 | 120 | 3.0% (332%) | 99.3% | 149 / 150 | 9.44 ms (1.02x) | 9.08 ms (1.05x) | 428 MiB |
+| fc1, fc2 | 48 | 2.8% (330%) | 99.3% | 149 / 150 | 9.51 ms (1.01x) | 9.15 ms (1.04x) | 499 MiB |
+| all of the first row and the 4 readout projections | 148 | 5.5% (343%) | 98.7% | 148 / 150 | - | 9.03 ms (1.06x) | 398 MiB |
+
+Why it is not shipped: the speed gain is at most 6% (the BEiT GEMMs are a
+small part of the call next to the DPT fusion and the metric heads), while the
+depth error grows 40x to 80x over fp16 and, on 1 to 2 of 150 images, the FP8
+domain classifier picks the other dataset head (NYU instead of KITTI or the
+reverse), which changes the whole depth map by about 3x (worst image AbsRel
+above 300%). Even the MLP-only recipe flips one image. No build gave a
+non-finite value on the evaluation images or on white, black, mid-gray and
+noise inputs. NVFP4 was not measured: it is lossier than FP8, and TensorRT has
+no NVFP4 path for the convolutions of the neck.
