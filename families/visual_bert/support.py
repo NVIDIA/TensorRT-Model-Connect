@@ -6,9 +6,15 @@
 from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, Variant
 
 TASK = "text_region_features_to_pretraining_scores"
+PRECISIONS = ("fp16", "fp32")
 
 
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
     if metadata.model_type != "visual_bert" or "VisualBertForPreTraining" not in metadata.architectures:
         return None
-    return FamilySupport(tasks=(TASK,), default_task=TASK, variants=(Variant(precision="fp32"),))
+    return FamilySupport(
+        tasks=(TASK,),
+        default_task=TASK,
+        default_precision="fp16",
+        variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+    )

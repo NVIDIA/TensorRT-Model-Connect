@@ -3,9 +3,13 @@
 
 import json
 
+import numpy as np
 import pytest
+from tensorrt_model_connect.model_support import ModelMetadata
 
 from families.visual_bert.model import Config
+from families.visual_bert.support import describe
+from tools.variant_coverage import covers_variant
 
 
 def _config():
@@ -96,4 +100,141 @@ def test_build_rejects_nonintegral_profile_length(tmp_path, length):
         max_sequence_length=length,
     )
     with pytest.raises(ValueError, match="max_sequence_length"):
+        build(request, None)
+
+
+def _tiny_config():
+    return Config(
+        hidden=64,
+        heads=4,
+        layers=2,
+        intermediate=128,
+        positions=32,
+        vocab=160,
+        type_vocab=2,
+        visual_width=64,
+        epsilon=1e-12,
+        tie_word_embeddings=True,
+    )
+
+
+def _tiny_weights(config, seed=0):
+    import torch
+
+    generator = torch.Generator().manual_seed(seed)
+    hidden, inter = config.hidden, config.intermediate
+    shapes = {
+        "visual_bert.embeddings.word_embeddings.weight": (config.vocab, hidden),
+        "visual_bert.embeddings.token_type_embeddings.weight": (config.type_vocab, hidden),
+        "visual_bert.embeddings.position_embeddings.weight": (config.positions, hidden),
+        "visual_bert.embeddings.visual_token_type_embeddings.weight": (config.type_vocab, hidden),
+        "visual_bert.embeddings.visual_position_embeddings.weight": (config.positions, hidden),
+        "visual_bert.embeddings.visual_projection.weight": (hidden, config.visual_width),
+        "visual_bert.pooler.dense.weight": (hidden, hidden),
+        "cls.seq_relationship.weight": (2, hidden),
+        "cls.predictions.transform.dense.weight": (hidden, hidden),
+        "cls.predictions.decoder.weight": (config.vocab, hidden),
+    }
+    norms = ["visual_bert.embeddings.LayerNorm", "cls.predictions.transform.LayerNorm"]
+    for index in range(config.layers):
+        prefix = f"visual_bert.encoder.layer.{index}"
+        for name in ("query", "key", "value"):
+            shapes[f"{prefix}.attention.self.{name}.weight"] = (hidden, hidden)
+        shapes[f"{prefix}.attention.output.dense.weight"] = (hidden, hidden)
+        shapes[f"{prefix}.intermediate.dense.weight"] = (inter, hidden)
+        shapes[f"{prefix}.output.dense.weight"] = (hidden, inter)
+        norms += [f"{prefix}.attention.output.LayerNorm", f"{prefix}.output.LayerNorm"]
+    weights = {}
+    for name, shape in shapes.items():
+        weights[name] = torch.randn(shape, generator=generator) * 0.1
+        if "embeddings." not in name or "projection" in name:
+            weights[name.removesuffix("weight") + "bias"] = torch.randn(shape[0], generator=generator) * 0.02
+    for name in norms:
+        weights[f"{name}.weight"] = 1.0 + torch.randn(hidden, generator=generator) * 0.1
+        weights[f"{name}.bias"] = torch.randn(hidden, generator=generator) * 0.02
+    # The masked-language-model decoder is tied to the word embeddings, as in the checkpoint.
+    weights["cls.predictions.decoder.weight"] = weights["visual_bert.embeddings.word_embeddings.weight"]
+    return weights
+
+
+def _run_plan(plan, config, ids, regions, masked_key=None):
+    import tensorrt as trt
+    import torch
+
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+    text, count = len(ids), len(regions)
+    bias = torch.zeros(1, 1, text + count)
+    if masked_key is not None:
+        bias[0, 0, masked_key] = torch.finfo(torch.float32).min
+    inputs = {
+        "input_ids": torch.tensor(ids, dtype=torch.int32),
+        "text_segment_ids": torch.zeros(text, dtype=torch.int32),
+        "position_ids": torch.arange(text, dtype=torch.int32),
+        "region_features": torch.tensor(np.asarray(regions, dtype=np.float32)),
+        "region_segment_ids": torch.ones(count, dtype=torch.int32),
+        "alignment": torch.zeros(count, text),
+        "attention_bias": bias,
+    }
+    inputs = {name: value.cuda().contiguous() for name, value in inputs.items()}
+    outputs = {
+        "token_logits": torch.empty(text + count, config.vocab, device="cuda"),
+        "relation_logits": torch.empty(1, 2, device="cuda"),
+    }
+    for name, value in inputs.items():
+        context.set_input_shape(name, tuple(value.shape))
+        context.set_tensor_address(name, value.data_ptr())
+    for name, value in outputs.items():
+        assert engine.get_tensor_dtype(name) == trt.float32
+        context.set_tensor_address(name, value.data_ptr())
+    stream = torch.cuda.Stream()
+    assert context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+    return outputs["token_logits"].cpu().numpy(), outputs["relation_logits"].cpu().numpy()
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@covers_variant(precision="fp16")
+def test_fp16_plan_tracks_fp32_plan_with_masked_keys():
+    import torch
+
+    from families.visual_bert.network import build_plan
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for TensorRT graph test")
+    config = _tiny_config()
+    weights = _tiny_weights(config)
+    rng = np.random.default_rng(3)
+    ids = [5, 17, 33, 2, 60, 9]
+    regions = rng.standard_normal((3, config.visual_width))
+    plans = {
+        precision: build_plan(config, weights, 16, 8, precision=precision, verbose=False)
+        for precision in ("fp32", "fp16")
+    }
+    for masked_key in (None, 2):
+        reference = _run_plan(plans["fp32"], config, ids, regions, masked_key)
+        actual = _run_plan(plans["fp16"], config, ids, regions, masked_key)
+        for got, expected in zip(actual, reference, strict=True):
+            assert np.isfinite(got).all()
+            assert np.abs(got - expected).max() <= 0.02 * np.abs(expected).max() + 1e-3
+
+
+def test_fp16_is_the_default_and_bf16_is_refused(tmp_path):
+    from tensorrt_model_connect import BuildRequest
+
+    from families.visual_bert.model import build
+    from families.visual_bert.support import TASK
+
+    support = describe(ModelMetadata(_config(), {}))
+    assert support.default_precision == "fp16"
+    (tmp_path / "config.json").write_text(json.dumps(_config()), encoding="utf-8")
+    request = BuildRequest(
+        model_dir=tmp_path,
+        output_path=tmp_path / "output.bundle",
+        family="visual_bert",
+        task=TASK,
+        precision="bf16",
+    )
+    with pytest.raises(ValueError, match="fp16 or fp32"):
         build(request, None)
