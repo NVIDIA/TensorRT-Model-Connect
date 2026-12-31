@@ -1,0 +1,28 @@
+{
+  "name": "glm-z1-32b-0414-fp8",
+  "bundle": "glm-z1-32b-0414-fp8.bundle",
+  "hf_id": "zai-org/GLM-Z1-32B-0414",
+  "hf_revision": "8eb2858992c1f749e2a6d4075455decc2484722d",
+  "family": "glm4",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 2048,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "glm-z1-32b-0414-fp8-fibonacci",
+      "premerge": true,
+      "prompt": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+      "max_new_tokens": 32,
+      "logit_gap_tolerance": 3.0
+    },
+    {
+      "name": "glm-z1-32b-0414-fp8-planet",
+      "premerge": true,
+      "prompt": "Q: What is the largest planet in our solar system?\nA:",
+      "max_new_tokens": 32,
+      "logit_gap_tolerance": 3.0
+    }
+  ]
+}

@@ -22,6 +22,15 @@ _MANIFEST = json.loads(
     (Path(__file__).parent / "manifests" / "glm-z1-32b-0414.json").read_text(encoding="utf-8")
 )
 _CASES = {case["name"]: case for case in _MANIFEST["testcases"]}
+# FP8 build of the same checkpoint: every generated token must be within the case's
+# ``logit_gap_tolerance`` of the BF16 Transformers maximum (teacher-forced on the native
+# tokens); exact parity with the BF16 reference is not required.
+_FP8_MANIFEST = json.loads(
+    (Path(__file__).parent / "manifests" / "glm-z1-32b-0414-fp8.json").read_text(encoding="utf-8")
+)
+_FP8_CASES = {case["name"]: case for case in _FP8_MANIFEST["testcases"]}
+_ALL_CASES = {**_CASES, **_FP8_CASES}
+assert len(_ALL_CASES) == len(_CASES) + len(_FP8_CASES)
 # Calibrated on GB300 (TRT 11.5.0.63, torch 2.12.0+cu130, transformers 5.2.0) on
 # zai-org/GLM-Z1-32B-0414: n=9 healthy runs (4 fresh TRT builds, FP32-prob TRT,
 # BF16 SDPA, BF16 eager, FP32 SDPA, and the #4098 nightly replay) had max_gap in
@@ -61,7 +70,8 @@ def _require_selected(case_name: str, request: pytest.FixtureRequest) -> None:
         models |= _name_set([line for line in lines if not line.lstrip().startswith("#")])
     if not models and not cases and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("set TRTMC_E2E=1 or select a GLM4 testcase")
-    if models and models.isdisjoint((_FAMILY, _MANIFEST["name"])):
+    manifest = _FP8_MANIFEST if case_name in _FP8_CASES else _MANIFEST
+    if models and models.isdisjoint((_FAMILY, manifest["name"])):
         pytest.skip(f"{_FAMILY} was not selected")
     if cases:
         collected = {
@@ -73,7 +83,7 @@ def _require_selected(case_name: str, request: pytest.FixtureRequest) -> None:
         }
         if unknown := cases - collected:
             pytest.fail(f"No collected E2E testcase matches {sorted(unknown)}")
-        if models and cases.isdisjoint(_CASES):
+        if models and cases.isdisjoint(_ALL_CASES):
             pytest.fail(f"No GLM4 testcase matches {sorted(cases)}")
         if case_name not in cases:
             pytest.skip(f"{case_name} was not selected")
@@ -90,22 +100,34 @@ def _checkpoint() -> Path:
     )
 
 
-@pytest.fixture(scope="module")
-def _engine(tmp_path_factory: pytest.TempPathFactory, _checkpoint: Path) -> Path:
-    bundle = tmp_path_factory.mktemp(_FAMILY) / _MANIFEST["bundle"]
+def _build_bundle(
+    manifest: dict, tmp_path_factory: pytest.TempPathFactory, checkpoint: Path
+) -> Path:
+    bundle = tmp_path_factory.mktemp(_FAMILY) / manifest["bundle"]
     build(
         BuildRequest(
-            model_dir=_checkpoint,
+            model_dir=checkpoint,
             output_path=bundle,
             family=_FAMILY,
             task="text_continuation",
-            precision=_MANIFEST["precision"],
-            tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
-            max_sequence_length=_MANIFEST["max_sequence_length"],
+            precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
         )
     )
     assert bundle.is_file() and bundle.stat().st_size > 0
     return bundle
+
+
+@pytest.fixture(scope="module")
+def _engine(tmp_path_factory: pytest.TempPathFactory, _checkpoint: Path) -> Path:
+    return _build_bundle(_MANIFEST, tmp_path_factory, _checkpoint)
+
+
+@pytest.fixture(scope="module")
+def _fp8_engine(tmp_path_factory: pytest.TempPathFactory, _checkpoint: Path) -> Path:
+    return _build_bundle(_FP8_MANIFEST, tmp_path_factory, _checkpoint)
 
 
 def _run_native(bundle: Path, input_file: Path, max_new_tokens: int) -> dict:
@@ -421,14 +443,26 @@ def _run_reference(
 @pytest.mark.e2e
 @pytest.mark.parametrize("case_name", list(_CASES))
 def test_glm4_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: Path) -> None:
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("case_name", list(_FP8_CASES))
+def test_glm4_fp8_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: Path) -> None:
+    _check_case(case_name, request, tmp_path)
+
+
+def _check_case(case_name: str, request: pytest.FixtureRequest, tmp_path: Path) -> None:
     _require_selected(case_name, request)
-    case = _CASES[case_name]
+    quantized = case_name in _FP8_CASES
+    manifest = _FP8_MANIFEST if quantized else _MANIFEST
+    case = _ALL_CASES[case_name]
     input_file = tmp_path / "prompt.txt"
     input_file.write_text(case["prompt"], encoding="utf-8")
     record_evidence(
         "inputs",
         {
-            "manifest": _MANIFEST,
+            "manifest": manifest,
             "case": case,
             "input_file": input_file,
             "prompt": input_file.read_text(encoding="utf-8"),
@@ -437,7 +471,7 @@ def test_glm4_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: Path
 
     with evidence_stage("build"):
         checkpoint = request.getfixturevalue("_checkpoint")
-        bundle = request.getfixturevalue("_engine")
+        bundle = request.getfixturevalue("_fp8_engine" if quantized else "_engine")
     with evidence_stage("native"):
         native = _run_native(bundle, input_file, case["max_new_tokens"])
         native_ids = native["token_ids"]
@@ -462,14 +496,15 @@ def test_glm4_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: Path
             },
         )
     with evidence_stage("compare"):
-        allow_near_tie = case_name in _NEAR_TIE_CASES
+        allow_near_tie = quantized or case_name in _NEAR_TIE_CASES
+        tolerance = case["logit_gap_tolerance"] if quantized else _NEAR_TIE_LOGIT_TOLERANCE
         rounded_gaps = [round(float(gap), 6) for gap in teacher_forced_gaps]
         record_evidence(
             "thresholds",
             {
                 "allow_near_tie": allow_near_tie,
                 "exact_parity_required": not allow_near_tie,
-                "near_tie_logit_tolerance": _NEAR_TIE_LOGIT_TOLERANCE,
+                "near_tie_logit_tolerance": tolerance,
             },
         )
         native_file = tmp_path / "native.json"
@@ -499,6 +534,7 @@ def test_glm4_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: Path
             reference_eos_token_ids=reference_eos_token_ids,
             vocab_size=vocab_size,
             allow_near_tie=allow_near_tie,
+            tolerance=tolerance,
         )
         record_evidence(
             "reference_comparison",

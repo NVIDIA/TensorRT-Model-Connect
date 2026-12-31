@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import load_config
+from .quantization import QUANTIZATIONS, build_quantization
 from .tokenizer import validate_tokenizer
 from .weights import load_weights
 
@@ -28,8 +29,11 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         1,
     ):
         raise ValueError("GLM4 supports one sequence on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("GLM4 supports native BF16 weights")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, *QUANTIZATIONS) or request.fp32_layers:
+        raise ValueError(
+            f"GLM4 supports BF16 weights with --quantization none, {' or '.join(QUANTIZATIONS)}"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("glm4 does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -60,8 +64,15 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     from .graph import PREFILL_CHUNK_TOKENS, build_engine
 
     weights = load_weights(model_dir, config)
+    quant = None
+    if quantization is not None:
+        quant = build_quantization(config, weights.final_norm, quantization)
     plan = build_engine(
-        config, weights, max_cache_length=cache_length, verbose=bool(request.verbose)
+        config,
+        weights,
+        max_cache_length=cache_length,
+        verbose=bool(request.verbose),
+        quant=quant,
     )
     del weights
     writer.set_header(family="glm4", task=request.task, backend=request.backend)
