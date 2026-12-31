@@ -23,6 +23,7 @@ UNMATCHED = "<unmatched-videoprism-testcase>"
 # On the video, the former probability output is a negative control and
 # differs from the raw-logit reference by 0.2744. The score limits allow
 # FP32 backend rounding and reject normalization or ordered-score swaps.
+# A case may set its own "max_abs_error" (the fp16 cases do).
 MAX_ABSOLUTE_ERROR = {"text_image_to_relevance": 1e-4, "text_video_to_relevance": 2e-5}
 
 
@@ -219,6 +220,7 @@ def table(candidates, scores):
 
 
 @covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 def test_videoprism_e2e(case_name, request, tmp_path):
     if case_name == UNMATCHED:
         requested = options(request.config, "--e2e-testcase")
@@ -284,7 +286,7 @@ def test_videoprism_e2e(case_name, request, tmp_path):
     np.save(native_path, native, allow_pickle=False)
     np.save(reference_path, expected, allow_pickle=False)
     maximum = float(np.max(np.abs(native - expected)))
-    limit = MAX_ABSOLUTE_ERROR[manifest["task"]]
+    limit = case.get("max_abs_error", MAX_ABSOLUTE_ERROR[manifest["task"]])
     native_top = int(native.argmax())
     reference_top = int(expected.argmax())
     matches = native_top == reference_top == case["expected_top"]

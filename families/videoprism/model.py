@@ -13,6 +13,7 @@ from . import contract as c
 
 MAX_CONFIG_BYTES = 32 * 1024
 MAX_TOKENIZER_BYTES = 4 * 1024 * 1024
+PRECISIONS = ("fp16", "fp32")
 
 
 def _read(path, maximum):
@@ -162,8 +163,9 @@ def validate_tokenizer(data):
 def build(request, writer):
     if request.task not in (c.VIDEO_TASK, c.IMAGE_TASK):
         raise ValueError("VideoPrism requires a text-to-video or text-to-image relevance Task")
-    if request.backend != "trt" or request.precision.lower() != "fp32":
-        raise ValueError("VideoPrism requires the TensorRT backend and FP32")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in PRECISIONS:
+        raise ValueError("VideoPrism requires the TensorRT backend and fp16 or fp32")
     for name, value, expected, optional in (
         ("max_batch_size", request.max_batch_size, 1, False),
         ("tensor_parallel_size", request.tensor_parallel_size, 1, False),
@@ -201,6 +203,6 @@ def build(request, writer):
 
     writer.set_header(family="videoprism", task=request.task, backend=request.backend)
     with safe_open(root / "model.safetensors", framework="np") as weights:
-        writer.add_bytes("video.plan", build_plan(weights, video_encoder, request.verbose))
-        writer.add_bytes("text.plan", build_plan(weights, text_encoder, request.verbose))
+        for name, encoder in (("video.plan", video_encoder), ("text.plan", text_encoder)):
+            writer.add_bytes(name, build_plan(weights, encoder, request.verbose, precision))
     writer.add_bytes("tokenizer.json", tokenizer)

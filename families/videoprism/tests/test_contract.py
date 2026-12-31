@@ -47,17 +47,18 @@ def request(**changes):
         },
     ],
 )
-def test_fixed_profile_reaches_checkpoint_loading(dimensions):
+@pytest.mark.parametrize("precision", ["fp16", "FP16", "fp32"])
+def test_fixed_profile_reaches_checkpoint_loading(dimensions, precision):
     with pytest.raises(FileNotFoundError, match="config.json"):
-        build(request(**dimensions), None)
+        build(request(precision=precision, **dimensions), None)
 
 
 @pytest.mark.parametrize(
     "changes",
     [
         {"task": "image_to_class_scores"},
-        {"precision": "fp16"},
         {"precision": "bf16"},
+        {"precision": "int8"},
         {"max_batch_size": True},
         {"video_num_frames": 8},
         {"max_sequence_length": 65},

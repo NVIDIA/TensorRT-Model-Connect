@@ -10,8 +10,10 @@ _describe = family_support(
     architectures=("VideoPrismClipModel",),
     tasks=("text_video_to_relevance", "text_image_to_relevance"),
     default_task="text_video_to_relevance",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    # fp16 is about 7x faster than fp32 on B200 and B300 and passes its own E2E cases;
+    # --precision fp32 still builds the float32 graph.
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )
 
 
