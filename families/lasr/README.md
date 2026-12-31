@@ -7,7 +7,7 @@ Speech transcription with Google LASR Conformer CTC (`LasrForCTC`), validated on
 | | |
 |---|---|
 | Task | `speech_transcription` |
-| Precision | `fp32` (default, matching the checkpoint's stored dtype) or `bf16` |
+| Precision | `bf16` (default) or `fp32` (the checkpoint's stored dtype) |
 | Input | 16 kHz float32 PCM; multi-channel clips are averaged to mono; other sample rates are rejected (no resampler) |
 | Length | 2,320 samples (one CTC frame) up to `max_sequence_length` samples (default 960,000 = 60 s, bounded by 600 s and `max_position_embeddings`) |
 | Decoding | greedy CTC: first maximum logit per frame, consecutive repeats collapsed, blank (`<epsilon>`, id 0) dropped, special tokens skipped, Metaspace decoded (`▁` -> `' '`, one leading space stripped) |
@@ -35,9 +35,35 @@ Speech transcription with Google LASR Conformer CTC (`LasrForCTC`), validated on
 
 ```bash
 python -m tensorrt_model_connect build google/medasr \
-  --revision ae1e4845b4b07479735d93e1e591e566435b7104 -o medasr.bundle --precision fp32
+  --revision ae1e4845b4b07479735d93e1e591e566435b7104 -o medasr.bundle
 trtmc transcribe medasr.bundle --runtime-root /path/to/runtime --input test_audio.wav
 ```
+
+Add `--precision fp32` for the FP32 engine that matches the official FP32 `LasrForCTC` token for token.
+
+## Performance
+
+`bf16` is the default since it is about 1.9x faster than `fp32` at the same accuracy. Encoder time per
+request (`google/medasr`, TensorRT 11.5.0.63, batch 1, 200 LibriSpeech test-clean/test-other clips for the
+error rates):
+
+| GPU | Clip | `fp32` | `bf16` | Speedup |
+|---|---|---|---|---|
+| B200 | 10 s | 5.16 ms | 2.02 ms | 2.55x |
+| B200 | 30 s | 8.11 ms | 3.81 ms | 2.13x |
+| B200 | 60 s | 15.72 ms | 8.45 ms | 1.86x |
+| B300 | 10 s | 4.95 ms | 1.90 ms | 2.61x |
+| B300 | 30 s | 7.81 ms | 3.60 ms | 2.17x |
+| B300 | 60 s | 15.19 ms | 8.09 ms | 1.88x |
+
+| Metric (200 clips) | `fp32` | `bf16` |
+|---|---|---|
+| Engine size | 408 MB | 212 MB |
+| Collapsed CTC tokens that differ from FP32 `LasrForCTC` (edit distance / tokens) | 0 | 0.12% to 0.15% |
+| Clips identical to FP32 `LasrForCTC` | 200 | 190 to 191 |
+| WER against the LibriSpeech transcripts (FP32 `LasrForCTC`: 21.05%) | 21.05% | 20.96% to 20.99% |
+
+The WER is high because MedASR targets medical dictation, not read audiobooks; it is a relative check here.
 
 ## Tests
 

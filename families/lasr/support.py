@@ -8,7 +8,7 @@ from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, V
 _SUPPORT = FamilySupport(
     tasks=("speech_transcription",),
     default_task="speech_transcription",
-    default_precision="fp32",
+    default_precision="bf16",
     variants=(
         Variant(precision="fp32"),
         Variant(precision="bf16"),

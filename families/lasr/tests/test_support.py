@@ -30,10 +30,10 @@ def test_architecture_only_without_model_type_is_not_claimed():
     ) is None
 
 
-def test_default_precision_matches_checkpoint_dtype():
+def test_default_precision_is_bf16():
     support = describe(ModelMetadata(config={"model_type": "lasr_ctc"}, model_index={}))
     assert support is not None
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
     assert tuple(v.precision for v in support.variants) == ("fp32", "bf16")
 
 
