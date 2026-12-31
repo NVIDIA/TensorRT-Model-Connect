@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build an FP32 Shap-E text-to-mesh bundle."""
+"""Build a Shap-E text-to-mesh bundle in fp16 (default) or FP32."""
 
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .support import TASK
+from .support import PRECISIONS, TASK
 
 
 def _build_plan(builder, logger, path):
@@ -67,8 +67,8 @@ def _config(pipeline, steps):
 
 
 def build(request, writer):
-    if request.task != TASK or request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("Shap-E supports FP32 TensorRT text-to-mesh generation")
+    if request.task != TASK or request.backend != "trt" or request.precision not in PRECISIONS:
+        raise ValueError("Shap-E supports fp16 and FP32 TensorRT text-to-mesh generation")
     if request.dynamic_kv_cache:
         raise NotImplementedError("shap_e does not support dynamic_kv_cache")
     if (
@@ -87,6 +87,7 @@ def build(request, writer):
         raise ValueError("Shap-E supports one prompt with at most 77 CLIP tokens")
     from diffusers import ShapEPipeline
     import tensorrt as trt
+    import torch
 
     from .onnx_export import STEPS, export_networks
 
@@ -98,6 +99,7 @@ def build(request, writer):
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     with TemporaryDirectory(prefix="trtmc-shap-e-") as temporary:
-        for name, graph in export_networks(pipeline, Path(temporary)):
+        dtype = {"fp16": torch.float16, "fp32": torch.float32}[request.precision]
+        for name, graph in export_networks(pipeline, Path(temporary), dtype):
             result = _build_plan(builder, logger, graph)
             writer.add_bytes(f"{name}.plan", memoryview(result))
