@@ -11,7 +11,8 @@ def test_backbone_resolves_to_pooled_features():
     )
     assert family == "hiera"
     assert support.default_task == "image_to_pooled_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert {variant.precision for variant in support.variants} == {"fp16", "fp32"}
 
 
 def test_classifier_and_mae_heads_are_not_claimed():

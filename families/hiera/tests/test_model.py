@@ -80,7 +80,7 @@ def test_graph_semantic_changes_are_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"backend": "trt_rtx"},
         {"task": "image_to_class_scores"},
         {"quantization": "fp8"},
