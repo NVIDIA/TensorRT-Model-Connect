@@ -12,6 +12,9 @@ import tensorrt as trt
 
 from . import graph as g
 
+# Graph precision -> NumPy and TensorRT types of the work tensors.
+WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
 
 def resolve(root, max_sequence_length=None):
     cfg = json.loads((Path(root) / "config.json").read_text())
@@ -83,7 +86,11 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, precision="fp32", verbose=False):
+    """Serialize the masked-LM plan; ``precision`` is the graph type, the logits stay float32."""
+    if precision not in WORK_TYPES:
+        raise ValueError(f"yoso builds fp16 or fp32, not {precision}")
+    work_np = WORK_TYPES[precision][0]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -111,17 +118,26 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], work_np
+        )
+
+    def constant(value):
+        return g.add_constant(network, (1, 1, 1, 1), np.asarray(value), work_np)
 
     def embed(source, prefix, rows):
         table = weights[prefix + ".weight"]
         if table.shape != (rows, width):
             raise ValueError(f"yoso invalid embedding shape: {prefix}")
         return network.add_gather(
-            g.add_constant(network, table.shape, table), source, 0
+            g.add_constant(network, table.shape, table, work_np), source, 0
         ).get_output(0)
 
     def l2(source):
+        # Unit length in float32: a 16-bit sum of squares can overflow on long sequences.
+        original = source.dtype
+        if original != trt.float32:
+            source = network.add_cast(source, trt.float32).get_output(0)
         rank = len(source.shape)
         square = network.add_elementwise(source, source, trt.ElementWiseOperation.PROD).get_output(
             0
@@ -134,9 +150,10 @@ def build_engine(weights, cfg, *, verbose=False):
         denominator = network.add_elementwise(
             norm, epsilon, trt.ElementWiseOperation.MAX
         ).get_output(0)
-        return network.add_elementwise(
+        unit = network.add_elementwise(
             source, denominator, trt.ElementWiseOperation.DIV
         ).get_output(0)
+        return unit if original == trt.float32 else network.add_cast(unit, original).get_output(0)
 
     def split_heads(source):
         shuffle = network.add_shuffle(source)
@@ -148,7 +165,7 @@ def build_engine(weights, cfg, *, verbose=False):
     types = weights["yoso.embeddings.token_type_embeddings.weight"]
     if types.shape != (cfg["type_vocab_size"], width):
         raise ValueError("yoso token-type embedding shape disagrees with config")
-    hidden = g.add_sum(network, hidden, g.add_constant(network, (1, 1, width), types[0]))
+    hidden = g.add_sum(network, hidden, g.add_constant(network, (1, 1, width), types[0], work_np))
     hidden = g.add_sum(
         network,
         hidden,
@@ -169,16 +186,24 @@ def build_engine(weights, cfg, *, verbose=False):
         similarity = network.add_matrix_multiply(
             l2(q), trt.MatrixOperation.NONE, l2(k), trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+        if precision != "fp32":
+            # 16-bit rounding can push a cosine of unit vectors past +-1, where acos is NaN.
+            similarity = network.add_elementwise(
+                similarity, constant(1.0), trt.ElementWiseOperation.MIN
+            ).get_output(0)
+            similarity = network.add_elementwise(
+                similarity, constant(-1.0), trt.ElementWiseOperation.MAX
+            ).get_output(0)
         angle = network.add_unary(similarity, trt.UnaryOperation.ACOS).get_output(0)
-        inverse_pi = g.add_constant(network, (1, 1, 1, 1), np.asarray(1 / math.pi))
+        inverse_pi = constant(1 / math.pi)
         angle = network.add_elementwise(
             angle, inverse_pi, trt.ElementWiseOperation.PROD
         ).get_output(0)
-        one = g.add_constant(network, (1, 1, 1, 1), np.asarray(1))
+        one = constant(1)
         probability = network.add_elementwise(one, angle, trt.ElementWiseOperation.SUB).get_output(
             0
         )
-        exponent = g.add_constant(network, (1, 1, 1, 1), np.asarray(cfg["hash_code_len"]))
+        exponent = constant(cfg["hash_code_len"])
         probability = network.add_elementwise(
             probability, exponent, trt.ElementWiseOperation.POW
         ).get_output(0)
@@ -191,14 +216,17 @@ def build_engine(weights, cfg, *, verbose=False):
         combined.reshape_dims = (0, 0, width)
         attention = linear(combined.get_output(0), prefix + ".attention.output.dense")
         hidden = norm(g.add_sum(network, hidden, attention), prefix + ".attention.output.LayerNorm")
-        inner = g.add_gelu(network, linear(hidden, prefix + ".intermediate.dense"))
+        inner = g.add_gelu(network, linear(hidden, prefix + ".intermediate.dense"), work_np)
         inner = linear(inner, prefix + ".output.dense")
         hidden = norm(g.add_sum(network, hidden, inner), prefix + ".output.LayerNorm")
     transformed = norm(
-        g.add_gelu(network, linear(hidden, "cls.predictions.transform.dense")),
+        g.add_gelu(network, linear(hidden, "cls.predictions.transform.dense"), work_np),
         "cls.predictions.transform.LayerNorm",
     )
     logits = linear(transformed, "cls.predictions.decoder")
+    if logits.dtype != trt.float32:
+        # A 16-bit graph returns float32 logits, so the runtime contract is unchanged.
+        logits = network.add_cast(logits, trt.float32).get_output(0)
     logits.name = "logits"
     network.mark_output(logits)
     plan = builder.build_serialized_network(network, settings)
@@ -210,8 +238,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "masked_text_to_token_scores" or request.backend != "trt":
         raise ValueError("yoso supports masked_text_to_token_scores on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("yoso supports unquantized fp32")
+    if request.precision not in WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("yoso supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -236,7 +264,10 @@ def build(request, writer):
     )
     weights = {name: value.float().numpy() for name, value in tensors.items()}
     writer.set_header(family="yoso", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+    )
     writer.add_json(
         "runtime.json",
         {

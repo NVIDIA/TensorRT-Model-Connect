@@ -11,6 +11,6 @@ def describe(metadata):
         and not metadata.config.get("causal", False)
     ):
         return FamilySupport(
-            ("masked_text_to_token_scores",), "masked_text_to_token_scores", "fp32"
+            ("masked_text_to_token_scores",), "masked_text_to_token_scores", "fp16"
         )
     return None
