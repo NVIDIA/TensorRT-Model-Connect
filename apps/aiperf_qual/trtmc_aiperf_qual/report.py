@@ -131,11 +131,18 @@ def write_report(out: Path, result: Mapping[str, Any]) -> tuple[Path, Path]:
     json_path.write_text(json.dumps(result, indent=2, default=str))
     verdict = result.get("verdict", {})
     reference = result.get("reference", {})
+    perf_prec = reference.get("actual_perf_precision") or reference.get("timing_precision") or reference.get("perf_precision")
+    acc_prec = (
+        ", ".join(str(p) for p in reference["actual_accuracy_precisions"])
+        if reference.get("actual_accuracy_precisions")
+        else (reference.get("actual_accuracy_precision") or reference.get("accuracy_precision"))
+    )
+    acc_clause = f", accuracy precision {acc_prec}" if acc_prec and acc_prec != perf_prec else ""
     lines = [f"# {result['model']} — AIPerf qualification", "",
              f"Task `{result.get('task')}`, operation `{result.get('operation')}`; verdict **{verdict.get('category')}** "
              f"(Acc {verdict.get('acc')}, Perf {verdict.get('perf')}).", "",
              f"Reference: backend `{reference.get('backend')}`, native mode {native_modes(result) or 'n/a'}, perf precision "
-             f"{reference.get('timing_precision') or reference.get('perf_precision')}; "
+             f"{perf_prec}{acc_clause}; "
              f"platform `{result.get('platform', {}).get('id')}`; "
              f"aiperf {result['provenance'].get('aiperf')}, plugins {result['provenance'].get('plugins')}.", ""]
     if result.get("coverage"):

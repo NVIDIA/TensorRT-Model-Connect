@@ -177,29 +177,48 @@ def not_replayed(outputs: Mapping[str, Sequence[tuple[Path, Mapping[str, Any]]]]
 
 def item(suite: Any, verdict: Mapping[str, Any], native: str, floor: str | None, outputs: Mapping[str, Any],
          reasons: Sequence[str] = ()) -> dict[str, Any]:
-    failures = [dict(failure) for failure in verdict.get("failures", [])[:10]]
-    for failure in failures:  # where to look at the two renderings
-        index = next(i for i, sample in enumerate(suite.samples) if sample["sample_id"] == failure["sample_id"])
+    from . import diagnostics
+
+    sample_index = {sample["sample_id"]: i for i, sample in enumerate(suite.samples)}
+    all_failures = [dict(failure) for failure in verdict.get("failures", [])]
+    for failure in all_failures:  # where to look at the two renderings
+        index = sample_index[failure["sample_id"]]
         failure.update(actual=str(outputs["candidate"][index][0]), expected=str(outputs["native"][index][0]))
-    return {"suite": "replay-parity", "source": "task",
-            "benchmark": f"pixel parity under latent replay ({suite.name}, native {native}, full precision {floor or 'none'})",
-            "status": "not-comparable" if reasons else verdict["status"],
-            **({"error": verdict["error"]} if verdict.get("error") else {}),
-            "samples": verdict.get("samples", len(suite.samples)), "expected_samples": verdict.get("samples", len(suite.samples)),
-            "passed": None if reasons else verdict["passed"],
-            "required_passes": None, "gate": dict(verdict.get("gate", {})), "metrics": dict(verdict.get("metrics", {})),
-            "failures": failures, **({"reasons": list(reasons)} if reasons else {})}
+    failures = all_failures[:10]
+    entry = {"suite": "replay-parity", "source": "task",
+             "benchmark": f"pixel parity under latent replay ({suite.name}, native {native}, full precision {floor or 'none'})",
+             "status": "not-comparable" if reasons else verdict["status"],
+             **({"error": verdict["error"]} if verdict.get("error") else {}),
+             "samples": verdict.get("samples", len(suite.samples)), "expected_samples": verdict.get("samples", len(suite.samples)),
+             "passed": None if reasons else verdict["passed"],
+             "required_passes": None, "gate": dict(verdict.get("gate", {})), "metrics": dict(verdict.get("metrics", {})),
+             "failures": failures, **({"reasons": list(reasons)} if reasons else {})}
+    diagnostics.safe_record(
+        "replay_parity",
+        lambda: diagnostics.record_suite(diagnostics.build_suite_record(
+            suite="replay-parity",
+            source="task",
+            benchmark=entry["benchmark"],
+            metric="replay_parity",
+            status=str(entry["status"]),
+            expected_samples=int(entry["expected_samples"]),
+            samples=int(entry["samples"]),
+            failures=all_failures,
+            extra={"per_sample": (verdict.get("metrics") or {}).get("per_sample")},
+        )),
+    )
+    return entry
 
 
 def _floor(environment: Environment, model: dict[str, Any], suite: Any, python: str, out: Path, backend: str,
            precision: str, reuse: bool = False) -> tuple[list[tuple[Path, dict[str, Any]]], str] | tuple[None, None]:
     """The same backend at the next native precision (a script reference does not replay the noise)."""
-    from .runner import timing_precisions
+    from .runner import accuracy_precisions, timing_precisions
 
     # fp32 first (how far the native half-precision run is from full precision; it never overflows),
     # then the other half precision where fp32 does not fit.
     preferred = {"bf16": ["fp32", "fp16"], "fp16": ["fp32", "bf16"]}.get(precision, ["bf16", "fp16"])
-    for other in dict.fromkeys([*preferred, *timing_precisions(model["reference"])]):
+    for other in dict.fromkeys([*preferred, *accuracy_precisions(model["reference"]), *timing_precisions(model["reference"])]):
         if other == precision:
             continue
         try:

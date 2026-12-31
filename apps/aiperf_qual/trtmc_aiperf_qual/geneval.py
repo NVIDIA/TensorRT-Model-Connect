@@ -352,25 +352,99 @@ def apply_output_guards(entry: Mapping[str, Any], candidate: Sequence[Mapping[st
     if not guard_reasons:
         return updated
     updated["metrics"]["guard_reasons"] = guard_reasons
-    updated["failures"] = [*list(updated.get("failures") or []), *integrity, *drops][:10]
+    all_guard_failures = [*list(updated.get("failures") or []), *integrity, *drops]
+    updated["failures"] = all_guard_failures[:10]
     if updated.get("status") != "error":
         updated["status"], updated["reasons"] = absolute.status(updated)
+    from . import diagnostics
+
+    def _record_guards() -> None:
+        if not updated.get("suite"):
+            return
+        suite_name = str(updated["suite"])
+        session = diagnostics.current()
+        if session is None:
+            return
+        if suite_name in session.suites:
+            diagnostics.append_suite_failures(
+                suite_name,
+                [*integrity, *drops],
+                status=str(updated.get("status") or "fail"),
+                extra={"guard_reasons": guard_reasons},
+            )
+        else:
+            diagnostics.record_suite(diagnostics.build_suite_record(
+                suite=suite_name,
+                source=str(updated.get("source") or "task"),
+                benchmark=updated.get("benchmark"),
+                metric=updated.get("benchmark"),
+                status=str(updated.get("status") or "fail"),
+                expected_samples=count,
+                samples=int(updated.get("samples") or count),
+                failures=all_guard_failures,
+                extra={"guard_reasons": guard_reasons},
+            ))
+
+    diagnostics.safe_record("geneval_guards", _record_guards)
     return updated
 
 
 def video_validity(name: str, problems: Sequence[Mapping[str, Any]], candidate: Sequence[Mapping[str, Any]],
                    native: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Every TRTMC video has the native video's frame count and moves at least MIN_MOTION_RATIO as much."""
-    failures = []
+    from . import diagnostics
+
+    collect_diag = diagnostics.current() is not None
+    failures, passing_controls = [], []
+    diag_acc = diagnostics.FailureAccumulator()
     for index, (mine, theirs) in enumerate(zip(candidate, native)):
         if mine["frames"] != theirs["frames"]:
-            failures.append({"sample_id": str(index), "explanation": f"{mine['frames']} frames, native {theirs['frames']}"})
+            reason, kind = f"{mine['frames']} frames, native {theirs['frames']}", "invalid_numeric" if mine["frames"] == 0 else "tolerance_exceeded"
         elif theirs["motion"] > 0 and mine["motion"] < MIN_MOTION_RATIO * theirs["motion"]:
-            failures.append({"sample_id": str(index),
-                             "explanation": f"frozen: motion {mine['motion']:.2f} vs native {theirs['motion']:.2f}"})
+            reason, kind = f"frozen: motion {mine['motion']:.2f} vs native {theirs['motion']:.2f}", "invalid_numeric"
+        else:
+            reason, kind = None, "tolerance_exceeded"
+        if reason:
+            failures.append({"sample_id": str(index), "explanation": reason})
+            if collect_diag:
+                diag_acc.add(
+                    kind,
+                    lambda idx=index, rsn=reason, m=mine, t=theirs: {
+                        "index": idx,
+                        "sample_id": str(idx),
+                        "explanation": rsn,
+                        "candidate_boundary": {"frames": m.get("frames"), "motion": m.get("motion")},
+                        "native_boundary": {"frames": t.get("frames"), "motion": t.get("motion")},
+                    },
+                    fallback={"index": index, "sample_id": str(index), "explanation": reason},
+                )
+        elif collect_diag and len(passing_controls) < diagnostics.MAX_PASSING_CONTROLS:
+            passing_controls.append({
+                "index": index,
+                "sample_id": str(index),
+                "candidate_boundary": {"frames": mine.get("frames"), "motion": mine.get("motion")},
+                "native_boundary": {"frames": theirs.get("frames"), "motion": theirs.get("motion")},
+            })
     count = len(problems)
-    return {"suite": f"{name}-video-validity", "source": "task", "benchmark": "video validity (frames, motion)",
-            "samples": count, "expected_samples": count, "passed": count - len(failures), "required_passes": count,
-            "status": "pass" if not failures and len(candidate) == count else "fail", "failures": failures[:5],
-            "reasons": [f"{len(failures)} of {count} videos invalid"] if failures else [],
-            "gate": {"same_frames": True, "min_motion_ratio": MIN_MOTION_RATIO}}
+    entry = {"suite": f"{name}-video-validity", "source": "task", "benchmark": "video validity (frames, motion)",
+             "samples": count, "expected_samples": count, "passed": count - len(failures), "required_passes": count,
+             "status": "pass" if not failures and len(candidate) == count else "fail", "failures": failures[:5],
+             "reasons": [f"{len(failures)} of {count} videos invalid"] if failures else [],
+             "gate": {"same_frames": True, "min_motion_ratio": MIN_MOTION_RATIO}}
+    diagnostics.safe_record(
+        "geneval_video_validity",
+        lambda: diagnostics.record_suite(diagnostics.build_suite_record(
+            suite=entry["suite"],
+            source="task",
+            benchmark=entry["benchmark"],
+            metric="video_validity",
+            status=entry["status"],
+            expected_samples=count,
+            samples=count,
+            failures=diag_acc.rows,
+            total_failures=diag_acc.total,
+            failure_kind_counts=diag_acc.kind_counts,
+            passing_controls=passing_controls,
+        )),
+    )
+    return entry

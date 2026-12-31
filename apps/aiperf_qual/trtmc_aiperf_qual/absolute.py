@@ -36,9 +36,9 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterator, Mapping, Sequence
 
-from . import cancel, execution, gold_metrics, noninferiority, services
+from . import cancel, diagnostics, execution, gold_metrics, noninferiority, services
 from .aiperf_runner import RAW_EXPORT, READY_MARKER, FailFastError, run_aiperf
 from .config import ConfigError, Environment
 from .judge import CPU_REFERENCE_TIMING, light
@@ -710,7 +710,7 @@ def _run_side(environment: Environment, service: Mapping[str, Any], model: Mappi
                 raise CompileBudgetError(f"torch.compile aborted during {item['suite']}: {error}") from error
             raise
         side = plugin_side(run, problems, capacity=capacity)
-        for key in ("records", "exit", "timings", "rejected", "failed"):
+        for key in ("records", "exit", "timings", "token_ids", "rejected", "failed"):
             if key in side:
                 runs.setdefault(key, {})[name] = side[key]
     return runs
@@ -761,6 +761,8 @@ def plugin_side(run, problems: Sequence[Mapping[str, Any]], *, capacity: bool = 
             raise ValueError(f"accuracy conversation {record['conversation_id']!r} has a mismatched gold answer")
         records[position] = record
     side = {"records": records, "exit": run.exit_code, "timings": timings(raw, indices)}
+    if diagnostics.current() is not None and _raw_has_token_ids(raw):
+        side["token_ids"] = _LazyTokenLookup(run, indices)
     if rejected:
         side["rejected"] = rejected
     if failed:
@@ -864,6 +866,192 @@ def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int]
     return found
 
 
+def _raw_has_token_ids(raw_records: Sequence[Mapping[str, Any]]) -> bool:
+    """Fast check for whether any raw response payload carries ``trtmc_observation.token_ids``."""
+    for record in raw_records:
+        for response in record.get("responses") or []:
+            text = response.get("text")
+            if isinstance(text, str) and "token_ids" in text:
+                return True
+    return False
+
+
+def _extract_record_token_ids(
+    record: Mapping[str, Any],
+    indices: Mapping[str, int] | None,
+    allowed_positions: Collection[int] | None = None,
+) -> tuple[int, list[int]] | None:
+    metadata = record.get("metadata") or {}
+    try:
+        position = (
+            indices[execution.normalize_sample_id(metadata["conversation_id"])]
+            if indices is not None
+            else int(metadata["session_num"])
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    if allowed_positions is not None and position not in allowed_positions:
+        return None
+    for response in record.get("responses") or []:
+        text = response.get("text")
+        if not isinstance(text, str) or "token_ids" not in text:
+            continue
+        try:
+            body = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        obs = body.get("trtmc_observation")
+        tids = obs.get("token_ids") if isinstance(obs, Mapping) else None
+        if not isinstance(tids, list):
+            continue
+        try:
+            return position, [int(t) for t in tids]
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return None
+
+
+def _response_token_ids(
+    raw_records: Sequence[Mapping[str, Any]],
+    indices: Mapping[str, int] | None = None,
+    *,
+    positions: Collection[int] | None = None,
+) -> dict[int, list[int]]:
+    """Extract generated token_ids when response bodies include ``trtmc_observation.token_ids``.
+
+    When ``positions`` is given, only those problem indices are parsed and retained so corpus-sized
+    token arrays are never copied into memory for unselected samples.
+    """
+    allowed = set(positions) if positions is not None else None
+    found: dict[int, list[int]] = {}
+    for record in raw_records:
+        extracted = _extract_record_token_ids(record, indices, allowed)
+        if extracted is not None:
+            pos, tids = extracted
+            found[pos] = tids
+    return found
+
+
+class _LazyTokenLookup(Mapping[int, list[int]]):
+    """On-demand token_ids accessor that extracts full sequences only for selected diagnostic rows.
+
+    Retains only the run handle and index mapping (~O(1) memory relative to token counts) instead of
+    copying every sample's token array across the entire corpus.
+    """
+
+    def __init__(
+        self,
+        run: Any,
+        indices: Mapping[str, int] | None,
+        *,
+        keep: Sequence[int] | None = None,
+    ) -> None:
+        self._run = run
+        self._indices = indices
+        self._keep: tuple[int, ...] | None = tuple(keep) if keep is not None else None
+        self._cache: dict[int, list[int] | None] = {}
+
+    def remap(self, keep: Sequence[int]) -> "_LazyTokenLookup":
+        if self._keep is None:
+            mapped_keep = [int(old) for old in keep]
+        else:
+            mapped_keep = [self._keep[int(old)] for old in keep if 0 <= int(old) < len(self._keep)]
+        return _LazyTokenLookup(self._run, self._indices, keep=mapped_keep)
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+    def _to_orig(self, pos: int) -> int | None:
+        if self._keep is None:
+            return pos
+        if 0 <= pos < len(self._keep):
+            return self._keep[pos]
+        return None
+
+    def prefetch(self, positions: Collection[int]) -> None:
+        orig_to_local: dict[int, int] = {}
+        for pos in positions:
+            if pos in self._cache:
+                continue
+            orig = self._to_orig(pos)
+            if orig is not None:
+                orig_to_local[orig] = pos
+        if not orig_to_local:
+            return
+        needed_orig = set(orig_to_local)
+        extracted: dict[int, list[int]] = {}
+        run_dir = getattr(self._run, "directory", None)
+        if isinstance(run_dir, (str, Path)) and Path(run_dir).is_dir():
+            from .aiperf_runner import _walk_matching
+
+            exit_code = int(getattr(self._run, "exit_code", 0) or 0)
+            try:
+                walked = _walk_matching(Path(run_dir))
+                merged, shards = walked["merged"], walked["shards"]
+                if exit_code != 0:
+                    paths = [*merged, *shards]
+                else:
+                    non_empty_merged = [p for p in merged if p.is_file() and p.stat().st_size > 0]
+                    paths = non_empty_merged or shards or merged
+                errors_mode = "replace" if exit_code != 0 else "strict"
+                for path in paths:
+                    try:
+                        with open(path, "rb") as handle:
+                            for raw_line in handle:
+                                # Match both raw "token_ids" and JSON-escaped \"token_ids\" inside responses[].text.
+                                if b"token_ids" not in raw_line:
+                                    continue
+                                stripped = raw_line.strip()
+                                if not stripped:
+                                    continue
+                                try:
+                                    item = json.loads(stripped.decode("utf-8", errors=errors_mode))
+                                except ValueError:
+                                    continue
+                                if not isinstance(item, dict):
+                                    continue
+                                if (item.get("metadata") or {}).get("benchmark_phase") != "profiling":
+                                    continue
+                                got = _extract_record_token_ids(item, self._indices, needed_orig)
+                                if got is not None:
+                                    extracted[got[0]] = got[1]
+                    except OSError as exc:
+                        diagnostics.record_error("lazy_token_lookup_read", exc)
+                        continue
+            except OSError as exc:
+                diagnostics.record_error("lazy_token_lookup_scan", exc)
+                extracted = {}
+        else:
+            try:
+                raw = self._run.raw_records()
+            except Exception as exc:  # noqa: BLE001 - diagnostic token lookup must never break judging
+                diagnostics.record_error("lazy_token_lookup_raw_records", exc)
+                raw = []
+            extracted = _response_token_ids(raw, self._indices, positions=needed_orig)
+        for orig, local in orig_to_local.items():
+            self._cache[local] = extracted.get(orig)
+
+    def get(self, key: int, default: Any = None) -> Any:
+        if not isinstance(key, int):
+            return default
+        if key not in self._cache:
+            self.prefetch((key,))
+        val = self._cache.get(key)
+        return default if val is None else val
+
+    def __getitem__(self, key: int) -> list[int]:
+        val = self.get(key)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(k for k, v in self._cache.items() if v is not None)
+
+    def __len__(self) -> int:
+        return sum(1 for v in self._cache.values() if v is not None)
+
+
 def workload_perf(candidate: Mapping[int, Mapping[str, Any]], native: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
     """Model-call time on the benchmark's own requests, over the problems both sides answered with the
     same number of tokens (informational: the Perf performance gate times the catalog request)."""
@@ -902,7 +1090,13 @@ def _missing_as_wrong(candidate: Mapping[str, Any], native: Mapping[str, Any]) -
         mine = dict((candidate.get("records") or {}).get(name) or {})
         for index in theirs:
             if index not in mine:
-                mine[index] = {"passed": False, "unparsed": True, "actual": NO_ANSWER}
+                mine[index] = {
+                    "passed": False,
+                    "unparsed": False,
+                    "missing": True,
+                    "failure_kind": "missing_output",
+                    "actual": NO_ANSWER,
+                }
                 missed.add(index)
         records[name] = mine
     if not missed:
@@ -915,28 +1109,237 @@ def _correct(record: Mapping[str, Any] | None) -> bool | None:
     return None if record is None else bool(record.get("passed"))
 
 
+def _record_failure_kind(record: Mapping[str, Any]) -> str:
+    explicit = record.get("failure_kind")
+    if isinstance(explicit, str) and explicit in diagnostics.FAILURE_KINDS:
+        return explicit
+    if record.get("missing") or record.get("actual") == NO_ANSWER:
+        return "missing_output"
+    if record.get("unparsed"):
+        return "parse_error"
+    return "tolerance_exceeded"
+
+
 def _paired(problems: Sequence[Mapping[str, Any]], candidate: Mapping[int, Any],
-            native: Mapping[int, Any]) -> dict[str, Any]:
+            native: Mapping[int, Any], *,
+            candidate_observations: Mapping[int, Any] | None = None,
+            native_observations: Mapping[int, Any] | None = None,
+            candidate_tokens: Mapping[int, Any] | None = None,
+            native_tokens: Mapping[int, Any] | None = None,
+            candidate_timings: Mapping[int, Any] | None = None,
+            native_timings: Mapping[int, Any] | None = None,
+            rejected_indices: Mapping[int, str] | None = None,
+            collect_diagnostics: bool = False) -> dict[str, Any]:
     counts = Counter()
     per_task: dict[str, Counter] = defaultdict(Counter)
     examples = []
+    failure_acc = diagnostics.FailureAccumulator()
+    passing_controls = []
+    pending_failures: list[
+        tuple[str, int, str, Mapping[str, Any], str, Mapping[str, Any] | None, Mapping[str, Any] | None]
+    ] = []
+    pending_controls: list[tuple[int, Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]] = []
+    rejected_map = rejected_indices or {}
     for index, problem in enumerate(problems):
-        mine, theirs = _correct(candidate.get(index)), _correct(native.get(index))
+        cand_raw, nat_raw = candidate.get(index), native.get(index)
+        mine, theirs = _correct(cand_raw), _correct(nat_raw)
         if mine is None or theirs is None:
             counts["missing_trtmc" if mine is None else "missing_native"] += 1
+            if collect_diagnostics:
+                sample_id = f"{problem['task']}/{index}"
+                if mine is None and index in rejected_map:
+                    diag_kind = "capacity_rejected"
+                    diag_explanation = (
+                        f"capacity rejected: {rejected_map[index]}"
+                        + (" (native also missing)" if theirs is None else "")
+                    )
+                elif mine is None and theirs is None:
+                    diag_kind = "missing_output"
+                    diag_explanation = "missing TRTMC and native answers"
+                elif mine is None:
+                    diag_kind = "missing_output"
+                    diag_explanation = "missing TRTMC answer (no paired grade record)"
+                else:
+                    diag_kind = "missing_output"
+                    diag_explanation = "missing native answer (no paired grade record)"
+                if len(pending_failures) < failure_acc.cap:
+                    pending_failures.append((
+                        diag_kind,
+                        index,
+                        sample_id,
+                        problem,
+                        diag_explanation,
+                        cand_raw if isinstance(cand_raw, Mapping) else None,
+                        nat_raw if isinstance(nat_raw, Mapping) else None,
+                    ))
+                else:
+                    failure_acc.total += 1
+                    failure_acc.kind_counts[diag_kind] += 1
             continue
         key = {(True, True): "both_correct", (True, False): "trtmc_only", (False, True): "native_only",
                (False, False): "both_wrong"}[(mine, theirs)]
         counts[key] += 1
         per_task[problem["task"]][key] += 1
-        counts["trtmc_unparsed"] += bool(candidate[index].get("unparsed"))
+        is_missing = bool(candidate[index].get("missing")) or candidate[index].get("actual") == NO_ANSWER
+        counts["trtmc_missing"] += is_missing
+        counts["trtmc_unparsed"] += bool(candidate[index].get("unparsed")) and not is_missing
         counts["native_unparsed"] += bool(native[index].get("unparsed"))
-        if key == "native_only" and len(examples) < 5:
-            examples.append({"sample_id": f"{problem['task']}/{index}",
-                             "explanation": f"native correct, TRTMC wrong (gold {str(problem['gold'])[:80]!r})",
-                             "actual": str(candidate[index].get("actual"))[:200],
-                             "expected": str(native[index].get("actual"))[:200]})
-    return {"counts": dict(counts), "per_task": per_task, "examples": examples}
+        if key == "native_only":
+            fkind = _record_failure_kind(candidate[index])
+            sample_id = f"{problem['task']}/{index}"
+            if fkind == "missing_output" and index in rejected_map:
+                diag_kind = "capacity_rejected"
+                diag_explanation = f"capacity rejected: {rejected_map[index]}"
+            else:
+                diag_kind = fkind
+                diag_explanation = (
+                    f"native correct, TRTMC missing answer (gold {str(problem['gold'])[:80]!r})"
+                    if fkind == "missing_output"
+                    else f"native correct, TRTMC unparsed (gold {str(problem['gold'])[:80]!r})"
+                    if fkind == "parse_error"
+                    else f"native correct, TRTMC wrong (gold {str(problem['gold'])[:80]!r})"
+                )
+            explanation = (
+                f"native correct, TRTMC missing answer (gold {str(problem['gold'])[:80]!r})"
+                if fkind == "missing_output"
+                else f"native correct, TRTMC unparsed (gold {str(problem['gold'])[:80]!r})"
+                if fkind == "parse_error"
+                else f"native correct, TRTMC wrong (gold {str(problem['gold'])[:80]!r})"
+            )
+            if len(examples) < 5:
+                examples.append({
+                    "sample_id": sample_id,
+                    "failure_kind": fkind,
+                    "explanation": explanation,
+                    "actual": str(candidate[index].get("actual"))[:200],
+                    "expected": str(native[index].get("actual"))[:200],
+                })
+            if collect_diagnostics:
+                if len(pending_failures) < failure_acc.cap:
+                    pending_failures.append((
+                        diag_kind, index, sample_id, problem, diag_explanation, candidate[index], native[index]
+                    ))
+                else:
+                    failure_acc.total += 1
+                    failure_acc.kind_counts[diag_kind] += 1
+        elif collect_diagnostics and key == "both_correct" and len(pending_controls) < diagnostics.MAX_PASSING_CONTROLS:
+            pending_controls.append((index, problem, candidate[index], native[index]))
+    if collect_diagnostics and (pending_failures or pending_controls):
+        selected_indices = {item[1] for item in pending_failures} | {item[0] for item in pending_controls}
+
+        def _collect_paired_diagnostics() -> None:
+            cand_tok = candidate_tokens
+            nat_tok = native_tokens
+            try:
+                if isinstance(cand_tok, _LazyTokenLookup):
+                    try:
+                        cand_tok.prefetch(selected_indices)
+                    except Exception as exc:  # noqa: BLE001 - optional token enrichment must not drop failure rows
+                        diagnostics.record_error("paired_candidate_token_prefetch", exc)
+                        cand_tok = None
+                if isinstance(nat_tok, _LazyTokenLookup):
+                    try:
+                        nat_tok.prefetch(selected_indices)
+                    except Exception as exc:  # noqa: BLE001 - optional token enrichment must not drop failure rows
+                        diagnostics.record_error("paired_native_token_prefetch", exc)
+                        nat_tok = None
+                for diag_kind, idx, sid, prob, exp, cand_rec, nat_rec in pending_failures:
+                    def _make_row(
+                        idx: int = idx,
+                        sid: str = sid,
+                        prob: Mapping[str, Any] = prob,
+                        exp: str = exp,
+                        cand_rec: Mapping[str, Any] | None = cand_rec,
+                        nat_rec: Mapping[str, Any] | None = nat_rec,
+                        cand_tok: Any = cand_tok,
+                        nat_tok: Any = nat_tok,
+                    ) -> dict[str, Any]:
+                        cand_obs = _diagnostic_record_obs(
+                            cand_rec, (candidate_observations or {}).get(idx), (cand_tok or {}).get(idx)
+                        )
+                        nat_obs = _diagnostic_record_obs(
+                            nat_rec, (native_observations or {}).get(idx), (nat_tok or {}).get(idx)
+                        )
+                        row: dict[str, Any] = {
+                            "index": idx,
+                            "sample_id": sid,
+                            "task": prob["task"],
+                            "explanation": exp,
+                            "actual": str(cand_rec.get("actual"))[:240] if isinstance(cand_rec, Mapping) else None,
+                            "expected": str(nat_rec.get("actual"))[:240] if isinstance(nat_rec, Mapping) else None,
+                            "input_boundary": diagnostics.summarize_input(prob, idx),
+                            "candidate_boundary": diagnostics.summarize_observation(
+                                cand_obs, timing=(candidate_timings or {}).get(idx)
+                            ),
+                            "native_boundary": diagnostics.summarize_observation(
+                                nat_obs, timing=(native_timings or {}).get(idx)
+                            ),
+                        }
+                        diff = diagnostics.summarize_pair_diff(cand_obs, nat_obs)
+                        if diff:
+                            row["diff"] = diff
+                        return row
+
+                    failure_acc.add(diag_kind, _make_row, fallback={"index": idx, "sample_id": sid, "explanation": exp})
+                for idx, prob, cand_rec, nat_rec in pending_controls:
+                    def _add_ctrl(
+                        idx: int = idx,
+                        prob: Mapping[str, Any] = prob,
+                        cand_rec: Mapping[str, Any] = cand_rec,
+                        nat_rec: Mapping[str, Any] = nat_rec,
+                        cand_tok: Any = cand_tok,
+                        nat_tok: Any = nat_tok,
+                    ) -> None:
+                        cand_obs = _diagnostic_record_obs(
+                            cand_rec, (candidate_observations or {}).get(idx), (cand_tok or {}).get(idx)
+                        )
+                        nat_obs = _diagnostic_record_obs(
+                            nat_rec, (native_observations or {}).get(idx), (nat_tok or {}).get(idx)
+                        )
+                        passing_controls.append({
+                            "index": idx,
+                            "sample_id": f"{prob['task']}/{idx}",
+                            "input_boundary": diagnostics.summarize_input(prob, idx),
+                            "candidate_boundary": diagnostics.summarize_observation(
+                                cand_obs, timing=(candidate_timings or {}).get(idx)
+                            ),
+                            "native_boundary": diagnostics.summarize_observation(
+                                nat_obs, timing=(native_timings or {}).get(idx)
+                            ),
+                        })
+
+                    diagnostics.safe_record("paired_control", _add_ctrl)
+            finally:
+                if isinstance(candidate_tokens, _LazyTokenLookup):
+                    candidate_tokens.clear_cache()
+                if isinstance(native_tokens, _LazyTokenLookup):
+                    native_tokens.clear_cache()
+
+        diagnostics.safe_record("paired_diagnostics", _collect_paired_diagnostics)
+    return {
+        "counts": dict(counts),
+        "per_task": per_task,
+        "examples": examples,
+        "failure_acc": failure_acc,
+        "passing_controls": passing_controls,
+    }
+
+
+def _diagnostic_record_obs(
+    record: Mapping[str, Any] | None, observation: Any, token_ids: Any
+) -> dict[str, Any] | None:
+    if record is None and observation is None and token_ids is None:
+        return None
+    merged: dict[str, Any] = {}
+    if isinstance(observation, Mapping):
+        merged.update(observation)
+    if isinstance(record, Mapping):
+        for key in ("actual", "passed", "unparsed", "missing", "model_output"):
+            if key in record and key not in merged:
+                merged[key] = record[key]
+    if isinstance(token_ids, list) and "token_ids" not in merged:
+        merged["token_ids"] = token_ids
+    return merged
 
 
 def status(entry: Mapping[str, Any]) -> tuple[str, list[str]]:
@@ -991,23 +1394,318 @@ def _graded(item: Mapping[str, Any], problems: Sequence[Mapping[str, Any]], side
     return {**side, "records": records}
 
 
+def _pair_diff_differs(pair_diff: Mapping[str, Any] | None) -> bool:
+    if not isinstance(pair_diff, Mapping):
+        return False
+    for dv in pair_diff.values():
+        if isinstance(dv, Mapping):
+            if (
+                dv.get("identical") is False
+                or dv.get("non_finite")
+                or dv.get("diff_overflow")
+                or dv.get("length_mismatch")
+            ):
+                return True
+            if isinstance(dv.get("max_abs_diff"), (int, float)) and dv["max_abs_diff"] > 1e-9:
+                return True
+            if isinstance(dv.get("delta"), (int, float)) and abs(dv["delta"]) > 1e-9:
+                return True
+    return False
+
+
+def _complete_comparable_corpus_indices(
+    metric: str,
+    problems: Sequence[Mapping[str, Any]],
+    comparable_set: set[int],
+) -> tuple[list[int], int]:
+    """Return ``(complete_indices, min_units_for_grouped_stat)`` preserving structural grouping for
+    multi-sample metrics (e.g. ``sts_spearman`` sentence pairs, ``retrieval_ndcg`` query/doc blocks)."""
+    if metric == "sts_spearman":
+        complete: list[int] = []
+        for idx in range(0, len(problems) - 1, 2):
+            if idx in comparable_set and (idx + 1) in comparable_set:
+                complete.extend((idx, idx + 1))
+        return complete, 3
+    if metric == "retrieval_ndcg":
+        complete = []
+        idx = 0
+        while idx < len(problems):
+            if problems[idx].get("task") != "query":
+                idx += 1
+                continue
+            end = idx + 1
+            while end < len(problems) and problems[end].get("task") == "document":
+                end += 1
+            if end > idx + 1 and all(k in comparable_set for k in range(idx, end)):
+                complete.extend(range(idx, end))
+            idx = end
+        return complete, 1
+    if metric == "retrieval_ndcg10":
+        documents = [idx for idx, problem in enumerate(problems) if problem.get("task") == "document"]
+        queries = [idx for idx, problem in enumerate(problems) if problem.get("task") == "query" and idx in comparable_set]
+        if documents and queries and all(idx in comparable_set for idx in documents):
+            keep = set(documents) | set(queries)
+            return [idx for idx in range(len(problems)) if idx in keep], 1
+        return [], 1
+    return sorted(comparable_set), 1
+
+
 def judge_corpus(item: Mapping[str, Any], problems: Sequence[Mapping[str, Any]], candidate: Mapping[str, Any],
                  native: Mapping[str, Any]) -> dict[str, Any]:
     """The entry of a corpus metric (WER, chrF, Spearman, mAP): both sides' statistic and the bootstrap
     outcome."""
     expected = len(problems)
-    mine = gold_metrics.answered(item["metric"], problems, candidate["observations"]["greedy"])
-    theirs = gold_metrics.answered(item["metric"], problems, native["observations"]["greedy"])
-    missed = sorted(set(theirs) - set(mine)) if item["metric"] in EMPTY_ANSWERS else []
-    mine = {**mine, **{index: dict(EMPTY_ANSWERS[item["metric"]]) for index in missed}}
+    raw_mine = candidate["observations"]["greedy"]
+    raw_theirs = native["observations"]["greedy"]
+    answered_mine = gold_metrics.answered(item["metric"], problems, raw_mine)
+    theirs = gold_metrics.answered(item["metric"], problems, raw_theirs)
+    missed = sorted(set(theirs) - set(answered_mine)) if item["metric"] in EMPTY_ANSWERS else []
+    missed_set = set(missed)
+    mine = {**answered_mine, **{index: dict(EMPTY_ANSWERS[item["metric"]]) for index in missed}}
     paired = len(set(mine) & set(theirs))
     entry: dict[str, Any] = {"suite": item["suite"], "source": "absolute", "benchmark": item["metric"],
                              "endpoint": "trtmc_task", "expected_samples": expected, "samples": paired, "passed": None,
                              "gate": dict(item["gate"]),
                              "aiperf_exit": {"trtmc": candidate["exit"], "native": native["exit"]}}
+    beyond_map = rejected(candidate)
     if paired < expected:
         entry["status"], entry["reasons"] = "error", [f"{expected - paired} of {expected} problems lack a usable output "
                                                       "on one side"]
+        def _record_corpus_error() -> None:
+            utterance_ledger = None
+            err_controls: list[dict[str, Any]] = []
+            cand_malformed_set = {idx for idx in range(expected) if idx in raw_mine and idx not in answered_mine}
+            nat_malformed_set = {idx for idx in range(expected) if idx in raw_theirs and idx not in theirs}
+            cand_missing_set = {idx for idx in range(expected) if idx not in answered_mine}
+            extra_error_diag: dict[str, Any] = {}
+            if item["metric"] in ("wer", "cer"):
+                utterance_ledger, err_acc, err_controls = diagnostics.build_utterance_ledger_with_failures(
+                    problems,
+                    raw_mine,
+                    raw_theirs,
+                    metric=item["metric"],
+                    missed_indices=cand_missing_set,
+                    malformed_indices=cand_malformed_set,
+                    native_malformed_indices=nat_malformed_set,
+                    rejected_indices=beyond_map,
+                    candidate_timings=(candidate.get("timings") or {}).get("greedy"),
+                    native_timings=(native.get("timings") or {}).get("greedy"),
+                    missing_explanation="missing TRTMC usable output",
+                    include_boundary_summaries=True,
+                )
+            else:
+                err_acc = diagnostics.FailureAccumulator()
+                comparable_indices: list[int] = []
+                for idx in range(expected):
+                    cand_ok = idx in answered_mine
+                    nat_ok = idx in theirs
+                    if cand_ok and nat_ok:
+                        comparable_indices.append(idx)
+                        continue
+                    cand_plain_missing = False
+                    if not cand_ok:
+                        if idx in cand_malformed_set:
+                            fkind, explanation = "parse_error", "malformed TRTMC output (failed metric answer schema)"
+                        elif idx in beyond_map:
+                            fkind, explanation = "capacity_rejected", f"capacity rejected: {beyond_map[idx]}"
+                        else:
+                            cand_plain_missing = True
+                            fkind = "missing_output"
+                            explanation = (
+                                "missing TRTMC usable output (native also missing)"
+                                if (not nat_ok and idx not in nat_malformed_set)
+                                else "missing TRTMC usable output"
+                            )
+                        err_acc.add(
+                            fkind,
+                            lambda i=idx, exp=explanation: {
+                                "index": i,
+                                "sample_id": str(problems[i].get("sample_id") or i),
+                                "explanation": exp,
+                                "input_boundary": diagnostics.summarize_input(problems[i], i),
+                                "candidate_boundary": diagnostics.summarize_observation(raw_mine.get(i)),
+                                "native_boundary": diagnostics.summarize_observation(raw_theirs.get(i)),
+                            },
+                            fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id") or idx), "explanation": explanation},
+                        )
+                    if not nat_ok and (idx in nat_malformed_set or not cand_plain_missing):
+                        if idx in nat_malformed_set:
+                            nfkind, nexp = "parse_error", "malformed native output (failed metric answer schema)"
+                        else:
+                            nfkind, nexp = "missing_output", "missing native usable output"
+                        err_acc.add(
+                            nfkind,
+                            lambda i=idx, exp=nexp: {
+                                "index": i,
+                                "sample_id": str(problems[i].get("sample_id") or i),
+                                "explanation": exp,
+                                "input_boundary": diagnostics.summarize_input(problems[i], i),
+                                "candidate_boundary": diagnostics.summarize_observation(raw_mine.get(i)),
+                                "native_boundary": diagnostics.summarize_observation(raw_theirs.get(i)),
+                            },
+                            fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id") or idx), "explanation": nexp},
+                        )
+                if comparable_indices:
+                    comparable_set = set(comparable_indices)
+                    complete_indices, min_grouped_units = _complete_comparable_corpus_indices(
+                        item["metric"], problems, comparable_set
+                    )
+                    complete_pos = {idx: pos for pos, idx in enumerate(complete_indices)}
+                    units_of, statistic, higher = gold_metrics.CORPUS[item["metric"]]
+                    mine_units: Sequence[Any] | None = None
+                    theirs_units: Sequence[Any] | None = None
+                    if complete_indices:
+                        sub_problems = [problems[i] for i in complete_indices]
+                        sub_mine = {pos: answered_mine[i] for pos, i in enumerate(complete_indices)}
+                        sub_theirs = {pos: theirs[i] for pos, i in enumerate(complete_indices)}
+                        try:
+                            if item["metric"] in gold_metrics.PARAMETRIC:
+                                mine_units = units_of(sub_problems, sub_mine, item.get("metric_params") or {})
+                                theirs_units = units_of(sub_problems, sub_theirs, item.get("metric_params") or {})
+                            else:
+                                mine_units = units_of(sub_problems, sub_mine)
+                                theirs_units = units_of(sub_problems, sub_theirs)
+                        except Exception:  # noqa: BLE001 - diagnostic scoring must never break corpus error path
+                            mine_units = None
+                            theirs_units = None
+                    aligned_units = (
+                        mine_units is not None
+                        and theirs_units is not None
+                        and len(mine_units) == len(complete_indices)
+                        and len(theirs_units) == len(complete_indices)
+                        and item["metric"] not in STRUCTURED_METRICS
+                    )
+                    grouped_cand_score: float | None = None
+                    grouped_nat_score: float | None = None
+                    grouped_reg: float | None = None
+                    if (
+                        mine_units is not None
+                        and theirs_units is not None
+                        and len(mine_units) >= min_grouped_units
+                        and len(theirs_units) >= min_grouped_units
+                    ):
+                        try:
+                            gcs = diagnostics._safe_float(statistic(mine_units))
+                            gns = diagnostics._safe_float(statistic(theirs_units))
+                            if gcs is not None and gns is not None and math.isfinite(gcs) and math.isfinite(gns):
+                                grouped_cand_score, grouped_nat_score = gcs, gns
+                                gdiff = (gns - gcs) if higher else (gcs - gns)
+                                if math.isfinite(gdiff):
+                                    grouped_reg = gdiff
+                                    extra_error_diag["comparable_subset_metrics"] = {
+                                        "complete_samples": len(complete_indices),
+                                        "complete_units": len(mine_units),
+                                        "candidate_score": gcs,
+                                        "native_score": gns,
+                                        "regression": gdiff,
+                                    }
+                        except Exception:  # noqa: BLE001 - best-effort grouped comparison
+                            pass
+                    for idx in comparable_indices:
+                        pos = complete_pos.get(idx)
+                        cand_score: float | None = None
+                        nat_score: float | None = None
+                        reg: float | None = None
+                        if aligned_units and pos is not None:
+                            try:
+                                cs = diagnostics._safe_float(statistic([mine_units[pos]]))  # type: ignore[index]
+                                ns = diagnostics._safe_float(statistic([theirs_units[pos]]))  # type: ignore[index]
+                                if cs is not None and ns is not None and math.isfinite(cs) and math.isfinite(ns):
+                                    cand_score, nat_score = cs, ns
+                                    diff_score = (ns - cs) if higher else (cs - ns)
+                                    if math.isfinite(diff_score):
+                                        reg = diff_score
+                            except Exception:  # noqa: BLE001 - multi-sample-only stats (e.g. spearman)
+                                pass
+                        if reg is not None and reg > 1e-12:
+                            exp = (
+                                f"{item['metric']} regression: candidate {cand_score:.6g} vs "
+                                f"native {nat_score:.6g} (delta {reg:.6g})"
+                            )
+                            err_acc.add(
+                                "tolerance_exceeded",
+                                lambda i=idx, e=exp, cs_v=cand_score, ns_v=nat_score, rg=reg: {
+                                    "index": i,
+                                    "sample_id": str(problems[i].get("sample_id") or i),
+                                    "explanation": e,
+                                    "candidate_score": cs_v,
+                                    "native_score": ns_v,
+                                    "regression": rg,
+                                    "input_boundary": diagnostics.summarize_input(problems[i], i),
+                                    "candidate_boundary": diagnostics.summarize_observation(
+                                        raw_mine.get(i), timing=(candidate.get("timings") or {}).get("greedy", {}).get(i)
+                                    ),
+                                    "native_boundary": diagnostics.summarize_observation(
+                                        raw_theirs.get(i), timing=(native.get("timings") or {}).get("greedy", {}).get(i)
+                                    ),
+                                    **({"diff": d} if (d := diagnostics.summarize_pair_diff(raw_mine.get(i), raw_theirs.get(i))) else {}),
+                                },
+                                fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id") or idx), "explanation": exp},
+                            )
+                        elif reg is not None:
+                            if len(err_controls) < diagnostics.MAX_PASSING_CONTROLS:
+                                err_controls.append({
+                                    "index": idx,
+                                    "sample_id": str(problems[idx].get("sample_id") or idx),
+                                    "candidate_score": cand_score,
+                                    "native_score": nat_score,
+                                    "input_boundary": diagnostics.summarize_input(problems[idx], idx),
+                                    "candidate_boundary": diagnostics.summarize_observation(raw_mine.get(idx)),
+                                    "native_boundary": diagnostics.summarize_observation(raw_theirs.get(idx)),
+                                })
+                        elif pos is not None and grouped_reg is not None:
+                            pair_diff = diagnostics.summarize_pair_diff(raw_mine.get(idx), raw_theirs.get(idx))
+                            differs = _pair_diff_differs(pair_diff)
+                            if grouped_reg > 1e-12 and differs:
+                                exp = (
+                                    f"{item['metric']} grouped regression on comparable subset "
+                                    f"(candidate {grouped_cand_score:.6g} vs native {grouped_nat_score:.6g}, "
+                                    f"delta {grouped_reg:.6g}); sample output differs"
+                                )
+                                err_acc.add(
+                                    "tolerance_exceeded",
+                                    lambda i=idx, e=exp, pd=pair_diff, gcs_v=grouped_cand_score, gns_v=grouped_nat_score, grg=grouped_reg: {
+                                        "index": i,
+                                        "sample_id": str(problems[i].get("sample_id") or i),
+                                        "explanation": e,
+                                        "grouped_candidate_score": gcs_v,
+                                        "grouped_native_score": gns_v,
+                                        "grouped_regression": grg,
+                                        "input_boundary": diagnostics.summarize_input(problems[i], i),
+                                        "candidate_boundary": diagnostics.summarize_observation(raw_mine.get(i)),
+                                        "native_boundary": diagnostics.summarize_observation(raw_theirs.get(i)),
+                                        **({"diff": pd} if pd else {}),
+                                    },
+                                    fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id") or idx), "explanation": exp},
+                                )
+                            elif grouped_reg <= 1e-12 and not differs and len(err_controls) < diagnostics.MAX_PASSING_CONTROLS:
+                                err_controls.append({
+                                    "index": idx,
+                                    "sample_id": str(problems[idx].get("sample_id") or idx),
+                                    "grouped_candidate_score": grouped_cand_score,
+                                    "grouped_native_score": grouped_nat_score,
+                                    "input_boundary": diagnostics.summarize_input(problems[idx], idx),
+                                    "candidate_boundary": diagnostics.summarize_observation(raw_mine.get(idx)),
+                                    "native_boundary": diagnostics.summarize_observation(raw_theirs.get(idx)),
+                                    **({"diff": pair_diff} if pair_diff else {}),
+                                })
+            diagnostics.record_suite(diagnostics.build_suite_record(
+                suite=item["suite"],
+                source="absolute",
+                benchmark=item["metric"],
+                metric=item["metric"],
+                status="error",
+                expected_samples=expected,
+                samples=paired,
+                failures=err_acc.rows,
+                total_failures=err_acc.total,
+                failure_kind_counts=err_acc.kind_counts,
+                passing_controls=err_controls,
+                utterance_ledger=utterance_ledger,
+                extra=extra_error_diag or None,
+            ))
+
+        diagnostics.safe_record("corpus_error", _record_corpus_error)
         return entry
     comparison = gold_metrics.compare_corpus(item["metric"], problems, mine, theirs, item["gate"], item.get("metric_params"))
     test = {key: comparison[key] for key in ("outcome", "regression_points", "margin_points", "excess_interval90",
@@ -1018,6 +1716,171 @@ def judge_corpus(item: Mapping[str, Any], problems: Sequence[Mapping[str, Any]],
     entry["status"], entry["reasons"] = status(entry)
     if missed:
         entry["notes"] = [_unanswered_note(len(missed), candidate)]
+
+    def _record_corpus_diag() -> None:
+        utterance_ledger = None
+        passing_controls: list[dict[str, Any]] = []
+        malformed_set = {idx for idx in missed_set if idx in raw_mine}
+        if item["metric"] in ("wer", "cer"):
+            utterance_ledger, corpus_acc, passing_controls = diagnostics.build_utterance_ledger_with_failures(
+                problems,
+                raw_mine,
+                raw_theirs,
+                metric=item["metric"],
+                missed_indices=missed_set,
+                malformed_indices=malformed_set,
+                rejected_indices=beyond_map,
+                candidate_timings=(candidate.get("timings") or {}).get("greedy"),
+                native_timings=(native.get("timings") or {}).get("greedy"),
+                missing_explanation=NO_ANSWER,
+                include_boundary_summaries=True,
+            )
+        else:
+            corpus_acc = diagnostics.FailureAccumulator()
+            for idx in missed:
+                if idx in malformed_set:
+                    fkind = "parse_error"
+                    explanation = "malformed candidate output (failed metric answer schema)"
+                elif idx in beyond_map:
+                    fkind = "capacity_rejected"
+                    explanation = f"capacity rejected: {beyond_map[idx]}"
+                else:
+                    fkind = "missing_output"
+                    explanation = NO_ANSWER
+                corpus_acc.add(
+                    fkind,
+                    lambda i=idx, exp=explanation: {
+                        "index": i,
+                        "sample_id": str(problems[i].get("sample_id") or i),
+                        "explanation": exp,
+                        "input_boundary": diagnostics.summarize_input(problems[i], i),
+                        "candidate_boundary": diagnostics.summarize_observation(raw_mine.get(i)),
+                        "native_boundary": diagnostics.summarize_observation(raw_theirs.get(i)),
+                    },
+                    fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id") or idx), "explanation": explanation},
+                )
+            units_of, statistic, higher = gold_metrics.CORPUS[item["metric"]]
+            mine_units: Sequence[Any] | None = None
+            theirs_units: Sequence[Any] | None = None
+            try:
+                if item["metric"] in gold_metrics.PARAMETRIC:
+                    mine_units = units_of(problems, mine, item.get("metric_params") or {})
+                    theirs_units = units_of(problems, theirs, item.get("metric_params") or {})
+                else:
+                    mine_units = units_of(problems, mine)
+                    theirs_units = units_of(problems, theirs)
+            except Exception:  # noqa: BLE001 - diagnostic scoring must never break corpus judging
+                mine_units = None
+                theirs_units = None
+            per_sample_units_aligned = (
+                mine_units is not None
+                and theirs_units is not None
+                and len(mine_units) == expected
+                and len(theirs_units) == expected
+            )
+            for idx in range(expected):
+                if idx in missed_set:
+                    continue
+                cand_score: float | None = None
+                nat_score: float | None = None
+                reg: float | None = None
+                if per_sample_units_aligned:
+                    try:
+                        cs = diagnostics._safe_float(statistic([mine_units[idx]]))  # type: ignore[index]
+                        ns = diagnostics._safe_float(statistic([theirs_units[idx]]))  # type: ignore[index]
+                        if cs is not None and ns is not None and math.isfinite(cs) and math.isfinite(ns):
+                            cand_score, nat_score = cs, ns
+                            diff_score = (ns - cs) if higher else (cs - ns)
+                            if math.isfinite(diff_score):
+                                reg = diff_score
+                    except Exception:  # noqa: BLE001 - multi-sample-only stats (e.g. spearman)
+                        pass
+                if reg is not None and reg > 1e-12:
+                    exp_text = (
+                        f"{item['metric']} regression: candidate {cand_score:.6g} vs native {nat_score:.6g} "
+                        f"(regression {reg:+.6g})"
+                    )
+                    corpus_acc.add(
+                        "tolerance_exceeded",
+                        lambda i=idx, exp=exp_text, cs=cand_score, ns=nat_score, rg=reg: {
+                            "index": i,
+                            "sample_id": str(problems[i].get("sample_id") or i),
+                            "explanation": exp,
+                            "candidate_score": cs,
+                            "native_score": ns,
+                            "regression": rg,
+                            "input_boundary": diagnostics.summarize_input(problems[i], i),
+                            "candidate_boundary": diagnostics.summarize_observation(
+                                raw_mine.get(i), timing=((candidate.get("timings") or {}).get("greedy") or {}).get(i)
+                            ),
+                            "native_boundary": diagnostics.summarize_observation(
+                                raw_theirs.get(i), timing=((native.get("timings") or {}).get("greedy") or {}).get(i)
+                            ),
+                            **({"diff": d} if (d := diagnostics.summarize_pair_diff(raw_mine.get(i), raw_theirs.get(i))) else {}),
+                        },
+                        fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id") or idx), "explanation": exp_text},
+                    )
+                elif reg is not None:
+                    if len(passing_controls) < diagnostics.MAX_PASSING_CONTROLS:
+                        passing_controls.append({
+                            "index": idx,
+                            "sample_id": str(problems[idx].get("sample_id") or idx),
+                            "candidate_score": cand_score,
+                            "native_score": nat_score,
+                            "input_boundary": diagnostics.summarize_input(problems[idx], idx),
+                            "candidate_boundary": diagnostics.summarize_observation(
+                                raw_mine.get(idx), timing=((candidate.get("timings") or {}).get("greedy") or {}).get(idx)
+                            ),
+                            "native_boundary": diagnostics.summarize_observation(
+                                raw_theirs.get(idx), timing=((native.get("timings") or {}).get("greedy") or {}).get(idx)
+                            ),
+                            **({"diff": d} if (d := diagnostics.summarize_pair_diff(raw_mine.get(idx), raw_theirs.get(idx))) else {}),
+                        })
+                else:
+                    # Multi-sample-only statistic (e.g. spearman): classify differing samples on failed suites as
+                    # regression contributors instead of falsely labeling them passing controls.
+                    pair_diff = diagnostics.summarize_pair_diff(raw_mine.get(idx), raw_theirs.get(idx))
+                    differs = _pair_diff_differs(pair_diff)
+                    if entry["status"] == "fail" and differs:
+                        exp_text = f"{item['metric']} output differs from native on failed corpus suite"
+                        corpus_acc.add(
+                            "tolerance_exceeded",
+                            lambda i=idx, exp=exp_text, pd=pair_diff: {
+                                "index": i,
+                                "sample_id": str(problems[i].get("sample_id") or i),
+                                "explanation": exp,
+                                "input_boundary": diagnostics.summarize_input(problems[i], i),
+                                "candidate_boundary": diagnostics.summarize_observation(raw_mine.get(i)),
+                                "native_boundary": diagnostics.summarize_observation(raw_theirs.get(i)),
+                                **({"diff": pd} if pd else {}),
+                            },
+                            fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id") or idx), "explanation": exp_text},
+                        )
+                    elif (entry["status"] != "fail" or not differs) and len(passing_controls) < diagnostics.MAX_PASSING_CONTROLS:
+                        passing_controls.append({
+                            "index": idx,
+                            "sample_id": str(problems[idx].get("sample_id") or idx),
+                            "input_boundary": diagnostics.summarize_input(problems[idx], idx),
+                            "candidate_boundary": diagnostics.summarize_observation(raw_mine.get(idx)),
+                            "native_boundary": diagnostics.summarize_observation(raw_theirs.get(idx)),
+                            **({"diff": pair_diff} if pair_diff else {}),
+                        })
+        diagnostics.record_suite(diagnostics.build_suite_record(
+            suite=item["suite"],
+            source="absolute",
+            benchmark=item["metric"],
+            metric=item["metric"],
+            status=entry["status"],
+            expected_samples=expected,
+            samples=paired,
+            failures=corpus_acc.rows,
+            total_failures=corpus_acc.total,
+            failure_kind_counts=corpus_acc.kind_counts,
+            passing_controls=passing_controls,
+            utterance_ledger=utterance_ledger,
+        ))
+
+    diagnostics.safe_record("corpus_suite", _record_corpus_diag)
     return entry
 
 
@@ -1036,50 +1899,292 @@ def judge_parity(item: Mapping[str, Any], problems: Sequence[Mapping[str, Any]],
             return False
 
     native_usable = [index for index in range(expected) if usable(theirs.get(index))]
-    missed = [index for index in native_usable if not usable(mine.get(index))]  # TRTMC's misses: outside it
-    paired = [index for index in native_usable if index not in missed]
+    missing_indices = [index for index in native_usable if index not in mine]
+    unusable_indices = [index for index in native_usable if index in mine and not usable(mine.get(index))]
+    paired = [index for index in native_usable if index in mine and usable(mine.get(index))]
     entry: dict[str, Any] = {"suite": item["suite"], "source": "absolute", "benchmark": item["metric"],
                              "endpoint": "trtmc_task", "expected_samples": expected, "samples": len(native_usable),
                              "gate": dict(item["gate"]), "aiperf_exit": {"trtmc": candidate["exit"], "native": native["exit"]}}
     if len(native_usable) < expected:
-        return {**entry, "passed": None, "status": "error",
-                "reasons": [f"{expected - len(native_usable)} of {expected} problems lack a usable native output"]}
-    results = [(index, *compare(mine[index], theirs[index], item["gate"])) for index in paired]
-    results += [(index, False, NO_ANSWER) for index in missed]
-    unreadable = [reason for _, ok, reason in results if ok is None]
+        err_entry = {**entry, "passed": None, "status": "error",
+                     "reasons": [f"{expected - len(native_usable)} of {expected} problems lack a usable native output"]}
+
+        def _record_native_unusable_parity() -> None:
+            err_acc = diagnostics.FailureAccumulator()
+            native_usable_set = set(native_usable)
+            beyond_map = rejected(candidate)
+            missing_set_err = set(missing_indices)
+            paired_set_err = set(paired)
+            for idx in range(expected):
+                if idx not in native_usable_set:
+                    if idx not in theirs:
+                        nfkind, nrsn = "missing_output", "native output missing"
+                    else:
+                        nfkind, raw_rsn = diagnostics.classify_parity_self_check(
+                            theirs.get(idx), compare, item["gate"]
+                        )
+                        nrsn = f"native: {raw_rsn}"
+                    err_acc.add(
+                        nfkind,
+                        lambda i=idx, r=nrsn: {
+                            "index": i,
+                            "sample_id": str(problems[i].get("sample_id", i)),
+                            "explanation": r,
+                            "input_boundary": diagnostics.summarize_input(problems[i], i),
+                            "candidate_boundary": diagnostics.summarize_observation(mine.get(i)),
+                            "native_boundary": diagnostics.summarize_observation(theirs.get(i)),
+                        },
+                        fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id", idx)), "explanation": nrsn},
+                    )
+                    if idx in mine and not usable(mine.get(idx)):
+                        cfkind, raw_crsn = diagnostics.classify_parity_self_check(
+                            mine.get(idx), compare, item["gate"]
+                        )
+                        crsn = f"candidate: {raw_crsn}"
+                        err_acc.add(
+                            cfkind,
+                            lambda i=idx, r=crsn: {
+                                "index": i,
+                                "sample_id": str(problems[i].get("sample_id", i)),
+                                "explanation": r,
+                                "input_boundary": diagnostics.summarize_input(problems[i], i),
+                                "candidate_boundary": diagnostics.summarize_observation(mine.get(i)),
+                                "native_boundary": diagnostics.summarize_observation(theirs.get(i)),
+                            },
+                            fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id", idx)), "explanation": crsn},
+                        )
+                    elif idx not in mine and idx in beyond_map:
+                        crsn = f"capacity rejected: {beyond_map[idx]}"
+                        err_acc.add(
+                            "capacity_rejected",
+                            lambda i=idx, r=crsn: {
+                                "index": i,
+                                "sample_id": str(problems[i].get("sample_id", i)),
+                                "explanation": r,
+                                "input_boundary": diagnostics.summarize_input(problems[i], i),
+                                "candidate_boundary": diagnostics.summarize_observation(mine.get(i)),
+                                "native_boundary": diagnostics.summarize_observation(theirs.get(i)),
+                            },
+                            fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id", idx)), "explanation": crsn},
+                        )
+                elif idx in missing_set_err:
+                    if idx in beyond_map:
+                        mfkind, mrsn = "capacity_rejected", f"capacity rejected: {beyond_map[idx]}"
+                    else:
+                        mfkind, mrsn = "missing_output", NO_ANSWER
+                    err_acc.add(
+                        mfkind,
+                        lambda i=idx, r=mrsn: {
+                            "index": i,
+                            "sample_id": str(problems[i].get("sample_id", i)),
+                            "explanation": r,
+                            "input_boundary": diagnostics.summarize_input(problems[i], i),
+                            "candidate_boundary": diagnostics.summarize_observation(mine.get(i)),
+                            "native_boundary": diagnostics.summarize_observation(theirs.get(i)),
+                        },
+                        fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id", idx)), "explanation": mrsn},
+                    )
+                elif idx in paired_set_err:
+                    ok_p, rsn_p = compare(mine[idx], theirs[idx], item["gate"])
+                    if ok_p is not True:
+                        pfkind = "tolerance_exceeded" if ok_p is False else "parse_error"
+                        err_acc.add(
+                            pfkind,
+                            lambda i=idx, r=rsn_p: {
+                                "index": i,
+                                "sample_id": str(problems[i].get("sample_id", i)),
+                                "explanation": r,
+                                "input_boundary": diagnostics.summarize_input(problems[i], i),
+                                "candidate_boundary": diagnostics.summarize_observation(mine.get(i)),
+                                "native_boundary": diagnostics.summarize_observation(theirs.get(i)),
+                            },
+                            fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id", idx)), "explanation": rsn_p},
+                        )
+                else:
+                    cfkind, crsn = diagnostics.classify_parity_self_check(mine.get(idx), compare, item["gate"])
+                    err_acc.add(
+                        cfkind,
+                        lambda i=idx, r=crsn: {
+                            "index": i,
+                            "sample_id": str(problems[i].get("sample_id", i)),
+                            "explanation": r,
+                            "input_boundary": diagnostics.summarize_input(problems[i], i),
+                            "candidate_boundary": diagnostics.summarize_observation(mine.get(i)),
+                            "native_boundary": diagnostics.summarize_observation(theirs.get(i)),
+                        },
+                        fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id", idx)), "explanation": crsn},
+                    )
+            diagnostics.record_suite(diagnostics.build_suite_record(
+                suite=item["suite"],
+                source="absolute",
+                benchmark=item["metric"],
+                metric=item["metric"],
+                status="error",
+                expected_samples=expected,
+                samples=len(native_usable),
+                failures=err_acc.rows,
+                total_failures=err_acc.total,
+                failure_kind_counts=err_acc.kind_counts,
+            ))
+
+        diagnostics.safe_record("parity_native_unusable", _record_native_unusable_parity)
+        return err_entry
+    results: list[tuple[int, bool | None, str, str]] = []
+    for index in paired:
+        ok, reason = compare(mine[index], theirs[index], item["gate"])
+        fkind = "tolerance_exceeded" if ok is False else ("parse_error" if ok is None else "pass")
+        results.append((index, ok, reason, fkind))
+    missing_set = set(missing_indices)
+    for index in sorted(missing_indices + unusable_indices):
+        if index in missing_set:
+            results.append((index, False, NO_ANSWER, "missing_output"))
+        else:
+            fkind, reason = diagnostics.classify_parity_self_check(mine.get(index), compare, item["gate"])
+            results.append((index, False, reason, fkind))
+    unreadable = [(index, reason) for index, ok, reason, _ in results if ok is None]
     if unreadable:  # an output missing or unreadable is missing evidence, never a failure
-        return {**entry, "passed": None, "status": "error",
-                "reasons": [f"{len(unreadable)} of {expected} outputs lack readable evidence ({unreadable[0][:200]})"]}
-    failures = [{"sample_id": problems[index].get("sample_id", str(index)), "explanation": reason}
-                for index, ok, reason in results if not ok]
+        err_entry = {**entry, "passed": None, "status": "error",
+                     "reasons": [f"{len(unreadable)} of {expected} outputs lack readable evidence ({unreadable[0][1][:200]})"]}
+        def _record_unreadable() -> None:
+            beyond_map = rejected(candidate)
+            unreadable_acc = diagnostics.FailureAccumulator()
+            for idx, ok_r, rsn, fk in sorted(results, key=lambda row: row[0]):
+                if ok_r is True:
+                    continue
+                if ok_r is False and idx in missing_set and idx in beyond_map:
+                    ufk, ursn = "capacity_rejected", f"capacity rejected: {beyond_map[idx]}"
+                else:
+                    ufk, ursn = (fk if ok_r is False else "parse_error"), rsn
+                unreadable_acc.add(
+                    ufk,
+                    lambda i=idx, r=ursn: {
+                        "index": i,
+                        "sample_id": str(problems[i].get("sample_id", i)),
+                        "explanation": r,
+                        "input_boundary": diagnostics.summarize_input(problems[i], i),
+                        "candidate_boundary": diagnostics.summarize_observation(mine.get(i)),
+                        "native_boundary": diagnostics.summarize_observation(theirs.get(i)),
+                    },
+                    fallback={"index": idx, "sample_id": str(problems[idx].get("sample_id", idx)), "explanation": ursn},
+                )
+            diagnostics.record_suite(diagnostics.build_suite_record(
+                suite=item["suite"],
+                source="absolute",
+                benchmark=item["metric"],
+                metric=item["metric"],
+                status="error",
+                expected_samples=expected,
+                samples=len(native_usable),
+                failures=unreadable_acc.rows,
+                total_failures=unreadable_acc.total,
+                failure_kind_counts=unreadable_acc.kind_counts,
+            ))
+
+        diagnostics.safe_record("parity_unreadable", _record_unreadable)
+        return err_entry
+    failures = [
+        {"sample_id": problems[index].get("sample_id", str(index)), "failure_kind": fkind, "explanation": reason}
+        for index, ok, reason, fkind in results
+        if not ok
+    ]
     allowed = _tolerated_outliers(item["gate"], compare, mine, theirs, results, expected) if failures else None
     if allowed is not None:  # single-sample outliers of one precision, each within the relaxed outlier gate
         entry.update(passed=expected - len(failures), required_passes=expected - allowed, failures=[],
                      outliers=failures[:10], status="pass", reasons=[],
                      notes=[f"{len(failures)} of {expected} outputs outside the tolerance but within the outlier gate "
                             f"(at most {allowed} allowed)"])
-        return entry
-    entry.update(passed=expected - len(failures), required_passes=expected, failures=failures[:5],
-                 status="pass" if not failures else "fail",
-                 reasons=[f"{len(failures)} of {expected} outputs outside the tolerance"] if failures else [])
+    else:
+        entry.update(passed=expected - len(failures), required_passes=expected, failures=failures[:5],
+                     status="pass" if not failures else "fail",
+                     reasons=[f"{len(failures)} of {expected} outputs outside the tolerance"] if failures else [])
+
+    def _record_parity_diag() -> None:
+        beyond_map = rejected(candidate)
+        cand_timings = (candidate.get("timings") or {}).get("greedy") or {}
+        nat_timings = (native.get("timings") or {}).get("greedy") or {}
+        diag_acc = diagnostics.FailureAccumulator()
+        passing_controls: list[dict[str, Any]] = []
+        for index, ok, reason, fkind in results:
+            sample_id = str(problems[index].get("sample_id", index))
+            if not ok:
+                diag_kind = "capacity_rejected" if (index in missing_set and index in beyond_map) else fkind
+                diag_reason = f"capacity rejected: {beyond_map[index]}" if diag_kind == "capacity_rejected" else reason
+                def _make_parity_row(i: int = index, sid: str = sample_id, rsn: str = diag_reason) -> dict[str, Any]:
+                    row: dict[str, Any] = {
+                        "index": i,
+                        "sample_id": sid,
+                        "explanation": rsn,
+                        "input_boundary": diagnostics.summarize_input(problems[i], i),
+                        "candidate_boundary": diagnostics.summarize_observation(
+                            mine.get(i), timing=cand_timings.get(i)
+                        ),
+                        "native_boundary": diagnostics.summarize_observation(
+                            theirs.get(i), timing=nat_timings.get(i)
+                        ),
+                    }
+                    diff = diagnostics.summarize_pair_diff(mine.get(i), theirs.get(i))
+                    if diff:
+                        row["diff"] = diff
+                    return row
+
+                diag_acc.add(diag_kind, _make_parity_row, fallback={"index": index, "sample_id": sample_id, "explanation": diag_reason})
+            elif len(passing_controls) < diagnostics.MAX_PASSING_CONTROLS:
+                ctrl: dict[str, Any] = {
+                    "index": index,
+                    "sample_id": sample_id,
+                    "explanation": reason,
+                    "input_boundary": diagnostics.summarize_input(problems[index], index),
+                    "candidate_boundary": diagnostics.summarize_observation(
+                        mine.get(index), timing=cand_timings.get(index)
+                    ),
+                    "native_boundary": diagnostics.summarize_observation(
+                        theirs.get(index), timing=nat_timings.get(index)
+                    ),
+                }
+                diff = diagnostics.summarize_pair_diff(mine.get(index), theirs.get(index))
+                if diff:
+                    ctrl["diff"] = diff
+                passing_controls.append(ctrl)
+        diagnostics.record_suite(diagnostics.build_suite_record(
+            suite=item["suite"],
+            source="absolute",
+            benchmark=item["metric"],
+            metric=item["metric"],
+            status=entry["status"],
+            expected_samples=expected,
+            samples=len(native_usable),
+            failures=diag_acc.rows if allowed is None else [],
+            total_failures=diag_acc.total if allowed is None else 0,
+            failure_kind_counts=diag_acc.kind_counts if allowed is None else {},
+            passing_controls=passing_controls,
+            extra={"tolerated_outliers": diag_acc.rows} if allowed is not None else None,
+        ))
+
+    diagnostics.safe_record("parity_suite", _record_parity_diag)
     return entry
 
 
 def _tolerated_outliers(gate: Mapping[str, Any], compare: Callable, mine: Mapping[int, Any], theirs: Mapping[int, Any],
-                        results: Sequence[tuple[int, bool | None, str]], expected: int) -> int | None:
+                        results: Sequence[tuple[int, bool | None, str, str]], expected: int) -> int | None:
     """How many outliers the gate's ``outliers`` policy (``max_fraction`` of the problems, each within
     ``outliers.gate`` merged over the gate) allows, when every output outside the tolerance is such an
-    outlier; None otherwise. A missing answer is never an outlier, and a systematic error fails as before."""
+    outlier; None otherwise. A missing, unparseable, or non-finite answer is never an outlier, and a
+    systematic error fails as before."""
     policy = gate.get("outliers")
     if not policy:
         return None
-    failed = [(index, reason) for index, ok, reason in results if not ok]
+    failed = [(index, reason, fkind) for index, ok, reason, fkind in results if not ok]
     allowed = int(float(policy["max_fraction"]) * expected)
     if len(failed) > allowed:
         return None
     relaxed = {**{key: value for key, value in gate.items() if key != "outliers"}, **dict(policy.get("gate") or {})}
-    if any(reason == NO_ANSWER or compare(mine[index], theirs[index], relaxed)[0] is not True
-           for index, reason in failed):
+    if any(
+        fkind != "tolerance_exceeded"
+        or reason == NO_ANSWER
+        or index not in mine
+        or compare(mine[index], theirs[index], relaxed)[0] is not True
+        for index, reason, fkind in failed
+    ):
         return None
     return allowed
 
@@ -1116,7 +2221,24 @@ def judge(item: Mapping[str, Any], problems: Sequence[Mapping[str, Any]], candid
                              "endpoint": item.get("endpoint", "trtmc_task"), "expected_samples": expected, "passed": None,
                              "gate": dict(item["gate"]), "aiperf_exit": {"trtmc": candidate["exit"], "native": native["exit"]}}
     repetitions = list(candidate["records"])
-    paired = [_paired(problems, candidate["records"][name], native["records"].get(name, {})) for name in repetitions]
+    collect_diag = diagnostics.current() is not None
+    beyond_map = rejected(candidate)
+    paired = [
+        _paired(
+            problems,
+            candidate["records"][name],
+            native["records"].get(name, {}),
+            candidate_observations=(candidate.get("observations") or {}).get(name),
+            native_observations=(native.get("observations") or {}).get(name),
+            candidate_tokens=(candidate.get("token_ids") or {}).get(name),
+            native_tokens=(native.get("token_ids") or {}).get(name),
+            candidate_timings=(candidate.get("timings") or {}).get(name),
+            native_timings=(native.get("timings") or {}).get(name),
+            rejected_indices=beyond_map,
+            collect_diagnostics=collect_diag,
+        )
+        for name in repetitions
+    ]
     answered = [index for index in range(expected)
                 if all(index in candidate["records"][name] and index in native["records"].get(name, {})
                        for name in repetitions)]
@@ -1153,6 +2275,39 @@ def judge(item: Mapping[str, Any], problems: Sequence[Mapping[str, Any]], candid
     entry["status"], entry["reasons"] = status(entry)
     if unanswered_note:
         entry["notes"] = [*entry.get("notes", []), unanswered_note]
+    def _record_binary_diag() -> None:
+        if len(repetitions) == 1:
+            merged_acc = paired[0]["failure_acc"]
+            diag_controls = paired[0]["passing_controls"]
+        else:
+            merged_acc = diagnostics.FailureAccumulator()
+            for rep_name, p in zip(repetitions, paired):
+                merged_acc.merge_from(p["failure_acc"], extra_fields={"repetition": rep_name})
+            diag_controls = [
+                ctrl
+                for ctrl in (paired[0]["passing_controls"] if paired else [])
+                if all(
+                    _correct(candidate["records"][rep].get(ctrl["index"])) is True
+                    and _correct(native["records"].get(rep, {}).get(ctrl["index"])) is True
+                    for rep in repetitions
+                )
+            ]
+        diagnostics.record_suite(diagnostics.build_suite_record(
+            suite=item["suite"],
+            source="absolute",
+            benchmark=item.get("plugin") or item["metric"],
+            metric=item.get("metric") or item.get("plugin"),
+            status=entry["status"],
+            expected_samples=expected,
+            samples=scored,
+            failures=merged_acc.rows,
+            total_failures=merged_acc.total,
+            failure_kind_counts=merged_acc.kind_counts,
+            passing_controls=diag_controls,
+            extra={"repetitions": repetitions, "endpoint": entry["endpoint"]},
+        ))
+
+    diagnostics.safe_record("binary_suite", _record_binary_diag)
     return entry
 
 
@@ -1164,9 +2319,17 @@ def rejected(side: Mapping[str, Any]) -> dict[int, str]:
 def _kept(side: Mapping[str, Any], keep: Sequence[int]) -> dict[str, Any]:
     """``side`` with only the problems ``keep`` (old indices), renumbered in that order."""
     new = {old: index for index, old in enumerate(keep)}
-    renumbered = {key: {name: {new[old]: value for old, value in found.items() if old in new}
-                        for name, found in (side.get(key) or {}).items()}
-                  for key in ("records", "observations", "timings") if key in side}
+    renumbered: dict[str, Any] = {}
+    for key in ("records", "observations", "timings", "token_ids"):
+        if key not in side:
+            continue
+        remapped: dict[str, Any] = {}
+        for name, found in (side.get(key) or {}).items():
+            if isinstance(found, _LazyTokenLookup):
+                remapped[name] = found.remap(keep)
+            else:
+                remapped[name] = {new[old]: value for old, value in found.items() if old in new}
+        renumbered[key] = remapped
     return {**side, **renumbered, "rejected": {}}
 
 
@@ -1174,6 +2337,96 @@ def _kept(side: Mapping[str, Any], keep: Sequence[int]) -> dict[str, Any]:
 STRUCTURED_METRICS = {"sts_spearman", "retrieval_ndcg", "retrieval_ndcg10"}
 # Fixed-input custom family parity suites where every required sample must run (capacity rejections fail, never omit).
 STRICT_PARITY_METRICS = {"family_parity"}
+
+
+def _attach_capacity_diagnostics(
+    suite_name: str,
+    beyond: Mapping[int, str],
+    *,
+    keep: Sequence[int] | None = None,
+    problems: Sequence[Mapping[str, Any]] | None = None,
+    is_binary: bool = False,
+    remap_sample_id: Callable[[str], str] | None = None,
+) -> None:
+    def _remap_row(row: Mapping[str, Any]) -> dict[str, Any]:
+        item = dict(row)
+        kept_idx = item.get("index")
+        orig_idx: int | None = None
+        if keep is not None and isinstance(kept_idx, int) and 0 <= kept_idx < len(keep):
+            orig_idx = keep[kept_idx]
+            item["index"] = orig_idx
+            orig_prob = problems[orig_idx] if (problems is not None and 0 <= orig_idx < len(problems)) else None
+            explicit_sid = orig_prob.get("sample_id") if isinstance(orig_prob, Mapping) else None
+            if isinstance(item.get("input_boundary"), Mapping):
+                ib = dict(item["input_boundary"])
+                ib["index"] = orig_idx
+                # Use authoritative provenance from the original problem instead of string-shape heuristics.
+                if orig_prob is not None:
+                    if explicit_sid:
+                        ib["sample_id"] = diagnostics._preview_text(explicit_sid, 200)
+                    elif orig_prob.get("task"):
+                        ib["sample_id"] = diagnostics._preview_text(f"{orig_prob['task']}/{orig_idx}", 200)
+                    else:
+                        ib["sample_id"] = str(orig_idx)
+                item["input_boundary"] = ib
+            if orig_prob is not None:
+                if is_binary and orig_prob.get("task"):
+                    item["sample_id"] = f"{orig_prob['task']}/{orig_idx}"
+                elif explicit_sid:
+                    item["sample_id"] = diagnostics._preview_text(explicit_sid, 200)
+                else:
+                    item["sample_id"] = str(orig_idx)
+                return item
+        if remap_sample_id is not None and isinstance(item.get("sample_id"), str):
+            item["sample_id"] = remap_sample_id(item["sample_id"])
+        return item
+
+    def _apply() -> None:
+        session = diagnostics.current()
+        if session is None or suite_name not in session.suites:
+            return
+        rec = dict(session.suites[suite_name])
+        kind_counts: Counter[str] = Counter(
+            {str(k): int(v) for k, v in (rec.get("failure_kind_counts") or {}).items() if int(v) > 0}
+        )
+        updated_failures: list[dict[str, Any]] = [_remap_row(failure) for failure in (rec.get("failures") or ())]
+        rejected_detail = [
+            {"index": int(idx), "failure_kind": "capacity_rejected", "reason": str(reason)[:300]}
+            for idx, reason in sorted(beyond.items())[: diagnostics.MAX_LEDGER_FAILURES]
+        ]
+        if keep is not None:
+            kind_counts["capacity_rejected"] += len(beyond)
+            new_total = max(int(rec.get("total_failures") or 0) + len(beyond), sum(kind_counts.values()))
+            rec["total_failures"] = new_total
+            rec["passing_controls"] = [_remap_row(ctrl) for ctrl in (rec.get("passing_controls") or ())]
+            if isinstance(rec.get("utterance_ledger"), Mapping):
+                ul = dict(rec["utterance_ledger"])
+                for ukey in ("utterances", "top_regressing_utterances"):
+                    if isinstance(ul.get(ukey), list):
+                        ul[ukey] = [_remap_row(u) for u in ul[ukey] if isinstance(u, Mapping)]
+                rec["utterance_ledger"] = ul
+            if isinstance(rec.get("tolerated_outliers"), list):
+                rec["tolerated_outliers"] = [_remap_row(o) for o in rec["tolerated_outliers"] if isinstance(o, Mapping)]
+        else:
+            # Strict/structured suites already classify capacity-rejected indices before truncation in judge/judge_corpus/judge_parity.
+            # Never overwrite unrelated native-failure rows on the same index; only add shortfall if any rejected index was uncounted.
+            already = kind_counts.get("capacity_rejected", 0)
+            if already < len(beyond):
+                shortfall = len(beyond) - already
+                kind_counts["capacity_rejected"] += shortfall
+                new_total = max(int(rec.get("total_failures") or 0) + shortfall, sum(kind_counts.values()))
+                rec["total_failures"] = new_total
+        rec["failures"] = updated_failures
+        rec["failure_kind_counts"] = {k: v for k, v in sorted(kind_counts.items()) if v > 0}
+        rec["capacity_rejections_detail"] = rejected_detail
+        rec["truncated_failures"] = max(
+            0,
+            int(rec.get("total_failures") or 0)
+            - diagnostics._retained_failure_event_count(updated_failures, rejected_detail),
+        )
+        session.record_suite(rec)
+
+    diagnostics.safe_record("attach_capacity_diagnostics", _apply)
 
 
 def judge_in_capacity(item: Mapping[str, Any], problems: Sequence[Mapping[str, Any]], candidate: Mapping[str, Any],
@@ -1189,22 +2442,49 @@ def judge_in_capacity(item: Mapping[str, Any], problems: Sequence[Mapping[str, A
             f" ({next(iter(beyond.values()))})")
     if item.get("metric") in STRUCTURED_METRICS:
         entry = judge(item, problems, candidate, native)
+        _attach_capacity_diagnostics(item["suite"], beyond)
         return {**entry, "out_of_capacity": len(beyond), "notes": [*entry.get("notes", []), note]}
     if item.get("metric") in STRICT_PARITY_METRICS:
         entry = judge(item, problems, candidate, native)
+        _attach_capacity_diagnostics(item["suite"], beyond)
         # Do not set out_of_capacity here: timing coverage must not treat rejected parity samples as excluded.
         return {**entry, "capacity_rejections": len(beyond), "notes": [*entry.get("notes", []), note]}
     keep = [index for index in range(len(problems)) if index not in beyond]
     note += " and are left out on both sides"
     if not keep:
-        return {**error_entry(item, len(problems), f"every problem exceeds the bundle's capacity: {note}"),
-                "out_of_capacity": len(beyond)}
+        entry = {**error_entry(item, len(problems), f"every problem exceeds the bundle's capacity: {note}"),
+                 "out_of_capacity": len(beyond)}
+        if diagnostics.current() is not None:
+            diagnostics.record_suite(diagnostics.build_suite_record(
+                suite=item["suite"],
+                source="absolute",
+                benchmark=item.get("plugin") or item.get("metric"),
+                metric=item.get("metric") or item.get("plugin"),
+                status="error",
+                expected_samples=len(problems),
+                samples=0,
+                failures=[],
+                capacity_rejections=beyond,
+            ))
+        return entry
     entry = judge(item, [problems[index] for index in keep], _kept(candidate, keep), _kept(native, keep))
 
     def original(sample_id: str) -> str:  # a right/wrong entry's task/index: the request's own index
         task, _, index = str(sample_id).rpartition("/")
-        return f"{task}/{keep[int(index)]}" if "counts" in entry and task and index.isdigit() else sample_id
+        if "counts" in entry and task and index.isdigit():
+            pos = int(index)
+            if 0 <= pos < len(keep):
+                return f"{task}/{keep[pos]}"
+        return sample_id
 
+    _attach_capacity_diagnostics(
+        item["suite"],
+        beyond,
+        keep=keep,
+        problems=problems,
+        is_binary="counts" in entry,
+        remap_sample_id=original,
+    )
     failures = [{**failure, "sample_id": original(failure.get("sample_id", ""))} for failure in entry.get("failures", [])]
     return {**entry, **({"failures": failures} if "failures" in entry else {}), "out_of_capacity": len(beyond),
             "notes": [*entry.get("notes", []), note]}
@@ -2765,10 +4045,10 @@ def run_native(environment: Environment, model: Mapping[str, Any], python: str, 
                go: threading.Event | None = None, finished: threading.Event | None = None,
                release: threading.Event | None = None, copies: int | None = None) -> dict[str, Any]:
     """Every benchmark on the native model: the reference adapter at the first precision of
-    ``timing_precisions`` and mode of ``native_modes`` it serves (torch.compile, else eager in its place). The
+    ``accuracy_precisions`` and mode of ``native_modes`` it serves (torch.compile, else eager in its place). The
     adapter runs as up to ``native_replicas`` (environment) copies that fit on the GPU, each answering one
     problem at a time: the answers do not change, its model-call times are then not comparable."""
-    from .runner import first_native
+    from .runner import accuracy_precisions, first_native
 
     def answer(attempt: Any) -> dict[str, Any]:
         tag = f"{attempt.mode}-{attempt.precision}"
@@ -2809,7 +4089,11 @@ def run_native(environment: Environment, model: Mapping[str, Any], python: str, 
                     cancel.check()
         return {"runs": runs, "replicas": service["replicas"], "mps": bool(service.get("mps"))}
 
-    native, attempt = first_native(model["reference"], answer, precisions=precisions)
+    native, attempt = first_native(
+        model["reference"],
+        answer,
+        precisions=precisions if precisions is not None else accuracy_precisions(model["reference"]),
+    )
     return {"backend": "reference", "precision": attempt.precision, "mode": attempt.mode, **native,
             **({"compile_fallback": attempt.compile_fallback} if attempt.compile_fallback else {}),
             **({"fallback_from": attempt.precision_fallback} if attempt.precision_fallback else {})}
@@ -2865,7 +4149,7 @@ def overlapped_acc(environment: Environment, model: Mapping[str, Any], python: s
     of either side stops before both sides have answered (a client leaving the shared MPS server stalled the other
     side's copies on GB300). An interrupt cancels the native side's work before the daemon stops."""
     import contextvars
-    from .runner import timing_precisions
+    from .runner import accuracy_precisions
     from .services import REPLICA_GROWTH, mps
 
     result: dict[str, Any] = {}
@@ -2882,7 +4166,7 @@ def overlapped_acc(environment: Environment, model: Mapping[str, Any], python: s
             # The native side's servers and runs in a directory of the overlap's own: a fallback run keeps them.
             native_ctx = contextvars.copy_context()
             native = pool.submit(native_ctx.run, run_native, environment, model, python, plans, out / "acc-overlap", probe_request,
-                                 mps_env=shared, precisions=timing_precisions(model["reference"])[:1], started=up, go=go,
+                                 mps_env=shared, precisions=accuracy_precisions(model["reference"])[:1], started=up, go=go,
                                  finished=native_finished, release=release)
 
             def native_answered() -> None:  # a client leaving the shared MPS server can stall the others' work

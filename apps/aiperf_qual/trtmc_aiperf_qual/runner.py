@@ -596,13 +596,40 @@ def reported_reference(reference: Mapping[str, Any], performance: Sequence[Mappi
                        accuracy: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """The report's native-reference summary. ``precision`` is the precision the native model ran at (as timed,
     else as it answered the benchmarks, else the first it would be timed at); the configured fallback precision
-    is ``fallback_precision``, so a reader does not take the fallback for the precision that ran."""
-    ran = next((precision for precision in [*((item.get("reference") or {}).get("precision") for item in performance),
-                                            *((item.get("native") or {}).get("precision") for item in accuracy)]
-                if precision), None)
-    return {"backend": reference.get("backend"), "precision": ran or timing_precisions(reference)[0],
-            "fallback_precision": reference.get("precision"), "perf_precision": reference.get("perf_precision"),
-            "timing_precision": reference.get("timing_precision")}
+    is ``fallback_precision``, so a reader does not take the fallback for the precision that ran. Quality oracle
+    precision (``accuracy_precision`` / ``actual_accuracy_precision``) is reported separately from performance
+    timing precision (``timing_precision`` / ``actual_perf_precision``)."""
+    perf_ran = next((p for p in ((item.get("reference") or {}).get("precision") for item in performance) if p), None)
+    acc_ran_list = list(dict.fromkeys(p for p in ((item.get("native") or {}).get("precision") for item in accuracy) if p))
+    acc_declared = reference.get("accuracy_precision")
+    if len(acc_ran_list) <= 1:
+        acc_ran = acc_ran_list[0] if acc_ran_list else None
+    else:
+        acc_ran = acc_declared if acc_declared in acc_ran_list else acc_ran_list[-1]
+    ran = perf_ran or acc_ran
+    timing_declared = reference.get("timing_precision")
+    acc_source = (
+        "declared"
+        if acc_declared
+        else "timing_precision_fallback"
+        if timing_declared
+        else "candidate_or_fallback"
+    )
+    fallback_precisions = timing_precisions(reference)
+    summary: dict[str, Any] = {
+        "backend": reference.get("backend"),
+        "precision": ran or (fallback_precisions[0] if fallback_precisions else None),
+        "fallback_precision": reference.get("precision"),
+        "perf_precision": reference.get("perf_precision"),
+        "timing_precision": timing_declared,
+        "accuracy_precision": acc_declared,
+        "actual_perf_precision": perf_ran,
+        "actual_accuracy_precision": acc_ran,
+        "accuracy_precision_source": acc_source,
+    }
+    if len(acc_ran_list) > 1:
+        summary["actual_accuracy_precisions"] = acc_ran_list
+    return summary
 
 
 def timing_precisions(reference: Mapping[str, Any]) -> list[str]:
@@ -611,7 +638,16 @@ def timing_precisions(reference: Mapping[str, Any]) -> list[str]:
     then the reference precision (fp32) as the fallback."""
     if reference.get("timing_precision"):
         return [reference["timing_precision"]]
-    return list(dict.fromkeys(value for value in (reference["perf_precision"], reference["precision"]) if value))
+    return list(dict.fromkeys(value for value in (reference.get("perf_precision"), reference.get("precision")) if value))
+
+
+def accuracy_precisions(reference: Mapping[str, Any]) -> list[str]:
+    """Precisions to run the native quality oracle at, in order: a declared ``accuracy_precision``
+    (strictly honored without falling back to ``timing_precision``), else ``timing_precisions`` for
+    backward compatibility with profiles that do not declare a separate quality oracle precision."""
+    if reference.get("accuracy_precision"):
+        return [reference["accuracy_precision"]]
+    return timing_precisions(reference)
 
 
 def native_modes(reference: Mapping[str, Any]) -> list[str]:
@@ -921,15 +957,18 @@ def qualify(model: dict[str, Any], environment: Environment, out: Path) -> dict[
     environment = Environment({**environment.values, "native_replicas": 1, "candidate_replicas": 1,
                                "acc_mps": False, "acc_overlap": False})
     out.mkdir(parents=True, exist_ok=True)
-    from . import gold_metrics
+    from . import diagnostics, gold_metrics
 
     gold_metrics.preflight_code_sandbox(model, environment.values, out)
     execution.reset_ledger(out / "execution.jsonl")
     evidence = execution_session(model, environment, out)
-    with execution.session(evidence):
+    diag = diagnostics.Session()
+    with execution.session(evidence), diagnostics.session(diag):
         result = _qualify(model, environment, out)
     result["schema_version"] = execution.SCHEMA
     result["performance"].extend(evidence.natural_performance(result["accuracy"]))
+    if isinstance(model.get("reference"), Mapping) and model["reference"].get("backend") != "unsupported":
+        result["reference"] = reported_reference(model["reference"], result["performance"], result["accuracy"])
     if quality_only(model):
         result["performance_source"] = "quality"
         result["performance_expected"] = [item["suite"] for item in model.get("absolute", [])]
@@ -943,6 +982,11 @@ def qualify(model: dict[str, Any], environment: Environment, out: Path) -> dict[
                            "device_layout": "single-serial", "replicas": 1, "concurrency": 1,
                            "quality_outputs_reused": True, "workloads": [
                                {"name": batch["workload"], "role": batch["role"]} for batch in evidence.batches]}
+    try:
+        diagnostics.write_diagnostics(out, result, model=model, collector=diag)
+        result["diagnostics"] = recorded_path(out, out / diagnostics.FILENAME)
+    except Exception as exc:  # noqa: BLE001 - diagnostics write failure must never erase a completed verdict
+        result.setdefault("notes", []).append(f"numerical diagnostics skipped: {type(exc).__name__}: {str(exc)[:200]}")
     write_report(out, result)
     return result
 

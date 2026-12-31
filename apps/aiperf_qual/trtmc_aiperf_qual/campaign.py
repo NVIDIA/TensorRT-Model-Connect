@@ -255,7 +255,8 @@ def _probe_capacity(environment: Environment, model: Mapping[str, Any]) -> tuple
 _FAILURE_PHASES = frozenset({
     "family_dso_build", "worker_load", "bundle_inspect", "asset_fetch", "ref_env_install", "reference_prepare",
 })
-_EVICTABLE_FAILURE_CATEGORIES = ("error", "build-failed", "smoke-fail")
+_EVICTABLE_FAILURE_CATEGORIES = retention.ERROR_CATEGORIES
+_ALL_RETAINED_FAILURE_CATEGORIES = retention.FAILURE_CATEGORIES
 _IN_RUN_ALL: contextvars.ContextVar[bool] = contextvars.ContextVar("_IN_RUN_ALL", default=False)
 
 
@@ -318,7 +319,7 @@ def _finished_failure_evidence(out: Path, category: str) -> dict[str, Any]:
         "checkpoint_fingerprints": None,
         "failed_at": None,
     }
-    if category not in _EVICTABLE_FAILURE_CATEGORIES:
+    if category not in _ALL_RETAINED_FAILURE_CATEGORIES:
         return evidence
     sources: list[tuple[str, Mapping[str, Any], float]] = []
     for name in ("retention.json", "error.json", "build.json", "report.json"):
@@ -381,7 +382,7 @@ def _finished_failure_evidence(out: Path, category: str) -> dict[str, Any]:
 
 def _finished_failure_owns_checkpoint(out: Path, category: str) -> bool:
     """Whether a resumed failed result in ``out`` reached checkpoint-consuming work and still owns its checkpoints."""
-    if category not in _EVICTABLE_FAILURE_CATEGORIES:
+    if category not in _ALL_RETAINED_FAILURE_CATEGORIES:
         return False
     for name in ("retention.json", "build.json", "error.json"):
         path = out / name
@@ -625,9 +626,11 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
             category = "pass"
         if retention.should_delete_bundle(bundle_policy, category, built=build.get("status") == "built"):
             record["bundle_deleted"] = retention.delete_bundle(environment, model)
+    failure_categories = retention.retained_failure_categories(bundle_policy)
+    built_only = retention.is_built_only_policy(bundle_policy)
     # Reconcile persisted failure ledgers after standalone `run` as well as campaign `run-all`
     # (clear_* is a no-op when no ledger entry exists and never creates files on unmanaged caches).
-    if record["category"] not in _EVICTABLE_FAILURE_CATEGORIES and record["category"] != "environment-blocked":
+    if record["category"] not in failure_categories and record["category"] != "environment-blocked":
         bdir = _bundle_dir_rel(model)
         if bdir and environment.values.get("bundle_root"):
             bundle_root_path = Path(environment["bundle_root"])
@@ -642,10 +645,10 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
     category = record["category"]
     if category == "measured" and record.get("acc") == "pass" and record.get("perf") == "measured":
         category = "pass"
-    if category in _EVICTABLE_FAILURE_CATEGORIES and "failed_at" not in record:
+    if category in failure_categories and "failed_at" not in record:
         record["failed_at"] = time.time()
     checkpoint_fps: dict[str, dict[str, Any]] = {}
-    if (category in _EVICTABLE_FAILURE_CATEGORIES and touched_checkpoints
+    if (category in failure_categories and touched_checkpoints
             and environment.values.get("hf_hub_cache")):
         hf_cache_path = Path(environment["hf_hub_cache"])
         for repo in sorted(touched_checkpoints):
@@ -659,7 +662,7 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
         "hf_cache_policy": hf_policy,
         "temporary_files": retention.cleanup_temporary(environment, out, category),
     }
-    if category in _EVICTABLE_FAILURE_CATEGORIES:
+    if category in failure_categories:
         cleanup["failure_evidence"] = {
             "category": category,
             "failed_at": record["failed_at"],
@@ -697,12 +700,10 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
         standalone_failed_bdirs: list[str] = []
         standalone_failed_owned: dict[str, list[str]] = {}
         standalone_failed_repos: list[str] = []
-        if category in _EVICTABLE_FAILURE_CATEGORIES:
+        if category in failure_categories:
             rec_failed_at = record["failed_at"]
             bdir = _bundle_dir_rel(model)
-            bundle_evictable = (
-                bundle_built if bundle_policy == "delete_built_unless_error" else bundle_touched
-            )
+            bundle_evictable = bundle_built if built_only else bundle_touched
             if bdir and bundle_evictable:
                 standalone_failed_bdirs.append(bdir)
                 if bundle_owned_files is not None:
@@ -716,6 +717,7 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
                         owned_files=bundle_owned_files,
                         artifact_fingerprint=post_build_fp if post_build_heavy else None,
                         built=bundle_built,
+                        category=category,
                     )
             if touched_checkpoints and record.get("build_phase") != "family_dso_build":
                 for repo in sorted(touched_checkpoints):
@@ -740,7 +742,7 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
                 ttl_seconds=limits["failed_bundle_ttl_seconds"],
                 protected_roots=bundle_protected_roots,
                 owned_files=standalone_failed_owned or None,
-                built_only=(bundle_policy == "delete_built_unless_error"),
+                built_only=built_only,
             )
             if pruned_bundles["evicted"] or pruned_bundles["protected_skipped"]:
                 cleanup.setdefault("failed_retention", {})["bundles"] = pruned_bundles
@@ -829,6 +831,8 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
     """Each profile in turn (grouped by checkpoint, or in the given order with ``keep_order``: an assignment's);
     campaign.jsonl records the host, start time, and outcome of each."""
     bundle_policy, hf_policy = retention.policies(environment)
+    failure_categories = retention.retained_failure_categories(bundle_policy)
+    built_only = retention.is_built_only_policy(bundle_policy)
     limits = retention.failed_limits(environment)
     manage_bundle_ledger = (
         bundle_policy != "retain"
@@ -906,7 +910,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                 category = record["category"]
                 bdir = _bundle_dir_rel(model)
                 if record.get("status") == "skipped":
-                    if category in _EVICTABLE_FAILURE_CATEGORIES:
+                    if category in failure_categories:
                         ev = _finished_failure_evidence(out, category)
                         ev_failed_at = ev.get("failed_at")
                         ev_cp_fps = ev.get("checkpoint_fingerprints") or {}
@@ -958,7 +962,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                         ev_bundle_touched = ev.get("bundle_touched")
                         bundle_evictable = (
                             (ev_bundle_built is True if ev_bundle_built is not None else ev_bundle_touched is True)
-                            if bundle_policy == "delete_built_unless_error"
+                            if built_only
                             else ev_bundle_touched is not False
                         )
                         if bdir and bundle_evictable:
@@ -1000,6 +1004,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                                         owned_files=ev_owned,
                                         artifact_fingerprint=ev_fp,
                                         built=ev_bundle_built if ev_bundle_built is not None else None,
+                                        category=category,
                                         preserve_existing=True,
                                     )
                     elif category != "environment-blocked":
@@ -1043,7 +1048,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                                         failed_checkpoint_fingerprints.pop(repo, None)
                                         failed_checkpoints.discard(repo)
                 else:
-                    if category in _EVICTABLE_FAILURE_CATEGORIES:
+                    if category in failure_categories:
                         rec_failed_at = record.get("failed_at")
                         rec_cp_fps = record.get("checkpoint_fingerprints") or {}
                         rec_touched_repos = record.get("touched_checkpoints")
@@ -1078,7 +1083,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                         bundle_evictable = (
                             (record.get("bundle_built") is True if "bundle_built" in record
                              else record.get("bundle_touched") is True)
-                            if bundle_policy == "delete_built_unless_error"
+                            if built_only
                             else record.get("bundle_touched") is not False
                         )
                         if bdir and bundle_evictable:
@@ -1103,6 +1108,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                                     owned_files=rec_owned if isinstance(rec_owned, list) else None,
                                     artifact_fingerprint=rec_fp if isinstance(rec_fp, Mapping) else None,
                                     built=bool(record.get("bundle_built")),
+                                    category=category,
                                 )
                     elif category != "environment-blocked":
                         if bdir:
@@ -1163,7 +1169,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                     if (remaining[repo] == 0 and hf_policy == "delete_unused"
                             and repo not in failed_checkpoints
                             and not (hf_cache_path is not None and retention.is_failed_checkpoint(hf_cache_path, repo))
-                            and category not in _EVICTABLE_FAILURE_CATEGORIES
+                            and category not in failure_categories
                             and category != "environment-blocked"):
                         receipt = (
                             retention.delete_checkpoint(
@@ -1191,7 +1197,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                         protected_roots=bundle_protected_roots,
                         active_bundles=active_bundle_dirs,
                         owned_files={k: sorted(v) for k, v in failed_bundle_owned_files.items()},
-                        built_only=(bundle_policy == "delete_built_unless_error"),
+                        built_only=built_only,
                     )
                     if pruned_bundles["evicted"] or pruned_bundles["protected_skipped"]:
                         record.setdefault("failed_retention", {})["bundles"] = pruned_bundles
@@ -1622,9 +1628,9 @@ def summary(roots: Sequence[Path], baseline: Sequence[Path] = ()) -> tuple[str, 
 
 
 REMOTE_ROOT = re.compile(r"^(?:(?P<name>[\w.-]+)=)?(?P<host>[\w.@-]+):(?P<path>/.*)$")
-RESULT_FILES = ("report.json", "model.json", "build.json", "retention.json", "execution.jsonl",
-                "execution.timing-recovered.jsonl", "execution.aligned.jsonl", "execution.rechecked.jsonl",
-                "error.json", EXCLUSIONS, PLAN)
+RESULT_FILES = ("report.json", "numerical_diagnostics.json", "model.json", "build.json", "retention.json",
+                "execution.jsonl", "execution.timing-recovered.jsonl", "execution.aligned.jsonl",
+                "execution.rechecked.jsonl", "error.json", EXCLUSIONS, PLAN)
 EVIDENCE_FILES = ("report.md", "phase-errors.log", "build.log", "error.log", "server.log", "result.json")
 MAX_EVIDENCE_BYTES = "5M"
 

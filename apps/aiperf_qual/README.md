@@ -224,9 +224,10 @@ JSON retains every run's exported statistics and units. Markdown and HTML show o
 per workload, with separate precision, run-count, and total-request columns. Repeated runs use the median
 of each exported statistic; displayed latency p50/p99 are medians of run percentiles, not pooled request
 percentiles. Hovering a metric in HTML shows the range across runs. Different workloads, modes, precisions,
-and concurrency levels are never averaged together. The main Native row uses the declared timing precision
-when available; additional native settings (such as fp32 quality references or compiled modes) appear in
-a separate collapsed section. Precision mismatches remain explicit. Output-token throughput appears only
+and concurrency levels are never averaged together. The main Native row uses the declared timing precision (`reference.timing_precision`)
+when available; additional native settings (such as `reference.accuracy_precision` quality oracles or compiled modes) appear in
+a separate collapsed section. Set `reference.accuracy_precision` explicitly when the quality oracle precision differs
+from `reference.timing_precision` so accuracy evaluation never silently inherits the timing fallback. Precision mismatches remain explicit. Output-token throughput appears only
 where exported; missing metrics stay unavailable and partial statistics show available/total runs.
 HTML shows these tables directly below the model summary, with links from each model and the same
 search/result filters. Summaries reuse existing exports without extra inference or load sweeps and never
@@ -415,8 +416,8 @@ batch advances (all default to `retain`):
 
 | key | values | effect |
 |---|---|---|
-| `bundle` | `retain`, `delete_on_pass`, `delete_unless_error`, `delete_built_unless_error` | delete `bundle_root/<name>/` after the model's run (`delete_built_unless_error`: only a bundle the run built itself); `error`, `build-failed`, and `smoke-fail` verdicts keep the bundle unless bounded by `failed_bundle_*` limits |
-| `temporary_files` | `retain`, `delete_on_pass`, `delete_unless_error` | after scoring and server shutdown, remove generated request `scratch/` directories (images, videos, audio, arrays, uploaded inputs and initial noise); keep raw exports, scores, timings and logs |
+| `bundle` | `retain`, `delete_on_pass`, `delete_unless_error`, `delete_built_unless_error`, `delete_unless_failure`, `delete_built_unless_failure` | delete `bundle_root/<name>/` after the model's run (`delete_built_*`: only a bundle the run built itself); `*_unless_error` keeps `error`, `build-failed`, and `smoke-fail` verdicts, while `*_unless_failure` also keeps `acc-issue` bundles bounded by `failed_bundle_*` limits |
+| `temporary_files` | `retain`, `delete_on_pass`, `delete_unless_error`, `delete_unless_failure` | after scoring and server shutdown, remove generated request `scratch/` directories (images, videos, audio, arrays, uploaded inputs and initial noise); keep raw exports, scores, timings and logs; `delete_unless_failure` also retains `acc-issue` scratch evidence |
 | `hf_cache` | `retain`, `delete_unused` | `run-all` deletes a checkpoint repository from `hf_hub_cache` once no remaining profile of the batch (and no unresolved failure entry) uses it |
 | `failed_bundle_budget_bytes` | non-negative integer | optional byte cap on retained failed bundles; evicts heavy binaries (`.bundle`, `.engine`, `.plan`, `.safetensors`, etc.) oldest-first while preserving small diagnostic logs/JSON |
 | `failed_bundle_ttl_seconds` | non-negative number | optional TTL (seconds since failure) after which heavy binaries in failed bundles are evicted |
@@ -474,6 +475,7 @@ Each new model result has one working directory:
 ```text
 <profile>/
   report.md / report.json       # Acc and Perf together
+  numerical_diagnostics.json    # bounded numerical failure ledger, boundaries and runtime identity
   model.json                   # resolved configuration
   execution.jsonl              # requests, identities, timings and work evidence
   build.json / retention.json  # build identity and cleanup receipt
