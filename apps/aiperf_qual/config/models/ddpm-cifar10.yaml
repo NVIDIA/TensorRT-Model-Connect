@@ -6,7 +6,8 @@ reference:
   requirements: families/ddpm/requirements.txt
   precision: fp32
   mode: eager
-request: {height: 32, width: 32, num_steps: 20, guidance_scale: 1.0}
+# DDPM is unconditional: it takes no classifier-free guidance scale.
+request: {height: 32, width: 32, num_steps: 20, guidance_scale: 1.0, cfg_scale: null}
 absolute: [fixed_latent_image_parity]
 supplementary: []
 benchmarks:

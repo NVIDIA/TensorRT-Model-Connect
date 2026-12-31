@@ -9,7 +9,7 @@
   "bundle": "pp-ocrv6-tiny-rec.bundle",
   "reference_environment": "isolated",
   "testcases": [
-    {"name": "pp-ocrv6-tiny-rec-padded", "premerge": true},
-    {"name": "pp-ocrv6-tiny-rec-wide", "premerge": true}
+    {"name": "pp-ocrv6-tiny-rec-padded", "inputs": {"prompt": "", "image_path": "../../pp_ocrv5_mobile_rec/tests/data/cafe.png"}, "premerge": true},
+    {"name": "pp-ocrv6-tiny-rec-wide", "inputs": {"prompt": "", "image_path": "../../pp_ocrv5_mobile_rec/tests/data/station.png"}, "premerge": true}
   ]
 }

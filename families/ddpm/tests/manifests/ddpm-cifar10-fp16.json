@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "ddpm-cifar10-fp16-fixed-large",
+      "inputs": {"prompt": "", "num_sampling_steps": 20},
       "premerge": true,
       "reference_precision": "fp32",
       "num_steps": 20,

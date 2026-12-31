@@ -27,6 +27,7 @@
   "testcases": [
     {
       "name": "nemotron-bolt-74b-primes",
+      "inputs": {"text_only": true},
       "premerge": true,
       "requests": [
         {
@@ -58,6 +59,7 @@
     },
     {
       "name": "nemotron-bolt-74b-lilicorr",
+      "inputs": {"text_only": true},
       "premerge": false,
       "requests": [
         {

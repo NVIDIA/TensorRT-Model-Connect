@@ -44,6 +44,7 @@
     },
     {
       "name": "minicpm-v-4.6-text-only",
+      "inputs": {"text_only": true},
       "prompt": "What is the capital of France? Answer in one word.",
       "max_new_tokens": 8,
       "oracle": "teacher_forced",

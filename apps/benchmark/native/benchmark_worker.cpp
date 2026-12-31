@@ -4572,9 +4572,10 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
     const bool video_edit = primary == trtmc::VideoTextToVideoEdit::kTask;
     const bool masked_video = primary == trtmc::MaskedVideoTextToVideo::kTask;
     const bool audio_video = primary == trtmc::TextToAudioVideo::kTask;
+    const bool initial_audio_video = primary == trtmc::InitialImageTextToAudioVideo::kTask;
     const bool video = primary == trtmc::TextToVideo::kTask ||
                        primary == trtmc::ImageTextActionToVideo::kTask || initial || video_edit ||
-                       masked_video || audio_video;
+                       masked_video || audio_video || initial_audio_video;
     if (request.contains("media_type") &&
         (!request.at("media_type").is_string() ||
          request.at("media_type").get<std::string>() != (video ? "video" : "image")))
@@ -4655,9 +4656,10 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
         paths = request.at("frame_paths").get<std::vector<std::string>>();
     const bool edit = primary == trtmc::ImagesTextToImageEdit::kTask;
     const bool world = primary == trtmc::ImageTextActionToVideo::kTask;
-    if ((!edit && !world && !initial && !video_edit && !masked_video && !paths.empty()) ||
+    const bool single_image = world || initial || initial_audio_video;
+    if ((!edit && !single_image && !video_edit && !masked_video && !paths.empty()) ||
         ((edit || video_edit || masked_video) && paths.empty()) ||
-        ((world || initial) && paths.size() != 1))
+        (single_image && paths.size() != 1))
         throw std::invalid_argument("conditioning image count does "
                                     "not match the selected Task");
     const auto replay_path = request.value("initial_latents_path", std::string{});
@@ -4821,6 +4823,46 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
                 return output;
             });
     }
+    auto observe_audio_video = [&](const trtmc::AudioVideoGenerationResult& result) {
+        const auto frames = result.frames();
+        if (frames.empty())
+            throw std::runtime_error("audio-video completion produced no "
+                                     "frames");
+        auto shapes = Json::array();
+        std::uint64_t elements = 0;
+        std::vector<trtmc::ImageResultView> views;
+        views.reserve(frames.size());
+        for (const auto& frame : frames) {
+            elements += frame.pixel_count;
+            shapes.push_back({frame.height, frame.width, frame.channels});
+            views.push_back({{frame.pixels, static_cast<std::size_t>(frame.pixel_count)},
+                             frame.height,
+                             frame.width,
+                             frame.channels});
+        }
+        const auto audio = result.audio();
+        const auto sample_rate = audio.sample_rate.value_or(0U);
+        const double audio_seconds =
+            sample_rate > 0
+                ? static_cast<double>(audio.samples.size()) /
+                      static_cast<double>(sample_rate * std::max<std::uint32_t>(audio.channels, 1U))
+                : 0.0;
+        return Json{{"generated_images", 1},
+                    {"batch_size", 1},
+                    {"generated_frames", frames.size()},
+                    {"num_frames", frames.size()},
+                    {"output_elements", elements},
+                    {"media_type", "video"},
+                    {"height", frames[0].height},
+                    {"width", frames[0].width},
+                    {"channels", frames[0].channels},
+                    {"frame_shapes", std::move(shapes)},
+                    {"timestamps_seconds", json_values(result.timestamps_seconds())},
+                    {"frame_artifacts", write_images(views)},
+                    {"audio_sample_rate", sample_rate},
+                    {"audio_channels", audio.channels},
+                    {"audio_seconds", audio_seconds}};
+    };
     if (audio_video) {
         const auto task = task_for_operation<trtmc::TextToAudioVideo>(model, task_id);
         const auto config = sdk_config(
@@ -4828,47 +4870,20 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
             {"prompt", "batch_size", "media_type", "initial_latents_path", "_artifact_prefix"});
         return run(
             task, config, [&](const auto&) { return trtmc::TextToAudioVideoRequest{prompt}; },
-            [&](const trtmc::AudioVideoGenerationResult& result) {
-                const auto frames = result.frames();
-                if (frames.empty())
-                    throw std::runtime_error("audio-video completion produced no "
-                                             "frames");
-                auto shapes = Json::array();
-                std::uint64_t elements = 0;
-                std::vector<trtmc::ImageResultView> views;
-                views.reserve(frames.size());
-                for (const auto& frame : frames) {
-                    elements += frame.pixel_count;
-                    shapes.push_back({frame.height, frame.width, frame.channels});
-                    views.push_back({{frame.pixels, static_cast<std::size_t>(frame.pixel_count)},
-                                     frame.height,
-                                     frame.width,
-                                     frame.channels});
-                }
-                const auto audio = result.audio();
-                const auto sample_rate = audio.sample_rate.value_or(0U);
-                const double audio_seconds =
-                    sample_rate > 0
-                        ? static_cast<double>(audio.samples.size()) /
-                              static_cast<double>(sample_rate *
-                                                  std::max<std::uint32_t>(audio.channels, 1U))
-                        : 0.0;
-                return Json{{"generated_images", 1},
-                            {"batch_size", 1},
-                            {"generated_frames", frames.size()},
-                            {"num_frames", frames.size()},
-                            {"output_elements", elements},
-                            {"media_type", "video"},
-                            {"height", frames[0].height},
-                            {"width", frames[0].width},
-                            {"channels", frames[0].channels},
-                            {"frame_shapes", std::move(shapes)},
-                            {"timestamps_seconds", json_values(result.timestamps_seconds())},
-                            {"frame_artifacts", write_images(views)},
-                            {"audio_sample_rate", sample_rate},
-                            {"audio_channels", audio.channels},
-                            {"audio_seconds", audio_seconds}};
-            });
+            observe_audio_video);
+    }
+    if (initial_audio_video) {
+        const auto task = task_for_operation<trtmc::InitialImageTextToAudioVideo>(model, task_id);
+        const auto config = sdk_config(request, task.config_fields(),
+                                       {"prompt", "image_path", "image_paths", "batch_size",
+                                        "media_type", "_artifact_prefix"});
+        return run(
+            task, config,
+            [&](const auto& assets) {
+                return trtmc::InitialImageTextToAudioVideoRequest{sdk_image_view(assets.first[0]),
+                                                                  prompt};
+            },
+            observe_audio_video);
     }
     if (video_edit) {
         const auto task = task_for_operation<trtmc::VideoTextToVideoEdit>(model, task_id);

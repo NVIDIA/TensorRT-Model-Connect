@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "nougat-base-methods-page",
+      "inputs": {"prompt": ""},
       "premerge": true,
       "image": "data/measurement-note.png",
       "expected_text": "A note on sample measurements Alex Miller Abstract We describe a simple procedure for reporting repeated measurements. The samples were kept at room temperature. Each sample was measured three times. The reported result is the arithmetic mean."

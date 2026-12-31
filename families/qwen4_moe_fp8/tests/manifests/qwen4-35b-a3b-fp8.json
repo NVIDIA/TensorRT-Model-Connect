@@ -12,6 +12,7 @@
   "testcases": [
     {
       "name": "qwen4-35b-a3b-fp8-text",
+      "inputs": {"text_only": true},
       "premerge": true,
       "prompt": "What is the capital of France? Answer with only the city name.",
       "max_new_tokens": 8,

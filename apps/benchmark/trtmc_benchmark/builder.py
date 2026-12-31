@@ -157,6 +157,7 @@ class BundleBuilder:
                     cases[0].runtime_root,
                     _manifest_checkpoint(model),
                     explicit=all(case.bundle_is_explicit for case in cases),
+                    case_task=_shared_case_task(cases),
                 )
             return requested, BundlePreparation(
                 model.name,
@@ -372,8 +373,12 @@ def _inspect_bundle(
     checkpoint: Mapping[str, str] | None,
     *,
     explicit: bool = False,
+    case_task: str | None = None,
 ) -> tuple[Mapping[str, Any] | None, str | None]:
-    """Return the build provenance and any explicitly accepted alternate primary Task."""
+    """Return the build provenance and any explicitly accepted alternate primary Task.
+
+    ``case_task``: the Task the testcase selects. A family test that runs another Task of its model
+    builds its bundle for that Task (kandinsky6 image-to-audio-video), which is that testcase's bundle."""
     # Reuse the public native Bundle reader; do not duplicate its file parser in Python.
     native = runtime_root / "trtmc" if runtime_root is not None else None
     command = (
@@ -399,7 +404,8 @@ def _inspect_bundle(
     if provenance is not None and not isinstance(provenance, dict):
         raise BenchmarkError(f"invalid bundle inspection result for {bundle}")
     compatible = explicit and actual[1] in model.compatible_bundle_tasks
-    if actual[0] != model.family or (actual[1] != model.task and not compatible):
+    own = case_task is not None and actual[1] == case_task != model.task
+    if actual[0] != model.family or (actual[1] != model.task and not compatible and not own):
         raise BenchmarkError(
             f"bundle identity mismatch for {bundle}: expected family {model.family!r} "
             f"and Task {model.task!r}, found family {actual[0]!r} and Task {actual[1]!r}; "
@@ -419,7 +425,12 @@ def _inspect_bundle(
         )
     if compatible:
         _validate_alternate_profile(model, info, provenance)
-    return provenance, actual[1] if compatible else None
+    return provenance, actual[1] if compatible or own else None
+
+
+def _shared_case_task(cases: Sequence[ResolvedCase]) -> str | None:
+    tasks = {case.effective_task for case in cases}
+    return tasks.pop() if len(tasks) == 1 else None
 
 
 def _validate_bundle(

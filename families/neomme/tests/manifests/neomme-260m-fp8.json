@@ -21,6 +21,7 @@
     },
     {
       "name": "neomme-260m-fp8-text",
+      "inputs": {"selected_task": "text_to_token_features"},
       "premerge": true,
       "mode": "text",
       "prompt": "<doc>Multilingual encoder check: Café 123 — 東京 — Καλημέρα.",
@@ -30,6 +31,7 @@
     },
     {
       "name": "neomme-260m-fp8-mlm",
+      "inputs": {"selected_task": "masked_text_to_token_scores"},
       "premerge": true,
       "mode": "mlm",
       "prompt": "<doc>The capital of <mask> is London.",

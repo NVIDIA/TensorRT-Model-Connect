@@ -62,10 +62,19 @@ def test_vision_language_catalog_case_carries_its_prompt_and_image(profile: str,
     assert Path(case.request["image_path"]).is_file()
 
 
+def _no_request_manifest(root: Path) -> Path:
+    # An image-text testcase that states no prompt: preparing or listing its bundle needs no request.
+    manifest = root / "families/example/tests/manifests/example.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({
+        "name": "example", "hf_id": "owner/example", "bundle": "example.bundle", "family": "example",
+        "task": "images_text_to_text", "precision": "fp32", "testcases": [{"name": "caption", "image": "x.png"}],
+    }))
+    return root / "families"
+
+
 def test_bundle_only_resolution_keeps_a_testcase_that_is_no_request(tmp_path: Path) -> None:
-    # blip's first testcase is an unconditional caption (an empty prompt): its family test sends it, trtmc-bench
-    # cannot. Preparing or listing the bundle needs no request; executing it still fails.
-    model = ManifestCatalog(REPO / "families").resolve("blip-image-captioning-base")
+    model = ManifestCatalog(_no_request_manifest(tmp_path)).resolve("example")
     with pytest.raises(BenchmarkError, match="non-empty prompt"):
         resolve_case(model, tmp_path / "model.bundle")
     case = resolve_case(model, tmp_path / "model.bundle", bundle_only=True)
@@ -80,7 +89,7 @@ def test_bundle_only_resolution_keeps_a_testcase_that_is_no_request(tmp_path: Pa
 def test_cli_dry_run_lists_the_bundle_of_a_testcase_that_is_no_request(tmp_path: Path, capsys) -> None:
     bundle = tmp_path / "model.bundle"
     bundle.write_bytes(b"bundle")
-    assert main(["run", "--model", "blip-image-captioning-base", "--manifest-root", str(REPO / "families"),
+    assert main(["run", "--model", "example", "--manifest-root", str(_no_request_manifest(tmp_path)),
                  "--bundle", str(bundle), "--dry-run", "--no-build"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert "non-empty prompt" in payload[0]["request_error"]

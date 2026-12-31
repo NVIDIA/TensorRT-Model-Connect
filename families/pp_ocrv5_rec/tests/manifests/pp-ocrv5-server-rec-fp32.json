@@ -10,12 +10,14 @@
   "testcases": [
     {
       "name": "pp-ocrv5-hello",
+      "inputs": {"prompt": ""},
       "image": "fixtures/hello.png",
       "expected_text": "HELLO WORLD",
       "premerge": true
     },
     {
       "name": "pp-ocrv5-connect",
+      "inputs": {"prompt": ""},
       "image": "fixtures/connect.png",
       "expected_text": "Model Connect 2026",
       "premerge": true
