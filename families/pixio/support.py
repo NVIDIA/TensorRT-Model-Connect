@@ -9,4 +9,5 @@ describe = family_support(
     architectures=("PixioModel",),
     tasks=("image_to_token_and_pooled_features",),
     default_task="image_to_token_and_pooled_features",
+    default_precision="fp16",
 )

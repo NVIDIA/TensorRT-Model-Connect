@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pixio's eight class tokens, pre-norm encoder, and final normalized rows."""
+"""Pixio's eight class tokens, pre-norm encoder, and final normalized rows.
+
+Precision: fp16 (the default) runs the 32 encoder layers and the final layer
+norm in float16; the patch embedding, the class-token and position tables, the
+layer-norm statistics and the engine I/O stay float32. fp32 runs every layer in
+float32 with TF32 off.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +18,9 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+
+# Work type of the encoder layers per precision: TensorRT type and numpy type of the weights.
+_WORK_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
 def resolve(directory: Path, weights: dict) -> dict:
@@ -66,7 +75,10 @@ def resolve(directory: Path, weights: dict) -> dict:
             "mean": mean, "std": std}
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    if precision not in _WORK_TYPES:
+        raise NotImplementedError(f"pixio builds fp16 or fp32, not {precision}")
+    work, np_work = _WORK_TYPES[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -86,13 +98,16 @@ def build_engine(weights, cfg, *, verbose=False):
     concatenated.axis = 0
     hidden = g.add_sum(network, concatenated.get_output(0), g.add_constant(
         network, (grid * grid + classes, width), weights["embeddings.position_embeddings"]))
+    if work != trt.float32:
+        hidden = network.add_cast(hidden, work).get_output(0)
 
     def norm(value, name):
         return g.add_layer_norm(network, value, weights[name + ".weight"],
                                 weights[name + ".bias"], cfg["eps"])
 
     def linear(value, name):
-        return g.add_linear(network, value, weights[name + ".weight"], weights[name + ".bias"])
+        return g.add_linear(network, value, weights[name + ".weight"], weights[name + ".bias"],
+                            dtype=np_work)
 
     for index in range(cfg["layers"]):
         base = f"encoder.layer.{index}"
@@ -102,9 +117,12 @@ def build_engine(weights, cfg, *, verbose=False):
         attended = g.add_attention(network, q, k, v, num_heads=cfg["heads"],
                                    head_dim=width // cfg["heads"])
         hidden = g.add_sum(network, hidden, linear(attended, base + ".attention.output.dense"))
-        intermediate = g.add_gelu(network, linear(norm(hidden, base + ".norm2"), base + ".mlp.fc1"))
+        intermediate = g.add_gelu(network, linear(norm(hidden, base + ".norm2"), base + ".mlp.fc1"),
+                                  dtype=np_work)
         hidden = g.add_sum(network, hidden, linear(intermediate, base + ".mlp.fc2"))
     hidden = norm(hidden, "layernorm")
+    if work != trt.float32:
+        hidden = network.add_cast(hidden, trt.float32).get_output(0)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, build_config)
@@ -118,12 +136,13 @@ def build(request, writer):
         raise ValueError("pixio supports image_to_token_and_pooled_features")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pixio does not support dynamic_kv_cache")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("pixio builds backend=trt and precision=fp32")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in _WORK_TYPES:
+        raise NotImplementedError("pixio builds backend=trt and precision fp16 or fp32")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise NotImplementedError("pixio builds one image on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("pixio builds an unquantized FP32 graph")
+        raise NotImplementedError("pixio builds an unquantized fp16 or fp32 graph")
     if request.max_sequence_length is not None or request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("pixio accepts one image without text or video")
     directory = Path(request.model_dir)
@@ -134,7 +153,8 @@ def build(request, writer):
     if request.image_height not in (None, cfg["size"]) or request.image_width not in (None, cfg["size"]):
         raise NotImplementedError("pixio builds the trained image grid")
     writer.set_header(family="pixio", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=bool(request.verbose)))
+    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=bool(request.verbose),
+                                                 precision=precision))
     writer.add_json("runtime.json", {"input_image_h": cfg["size"], "input_image_w": cfg["size"],
         "image_mean": cfg["mean"], "image_std": cfg["std"], "resample": 3,
         "patch_size": cfg["patch"], "grid": cfg["grid"], "hidden_size": cfg["width"],

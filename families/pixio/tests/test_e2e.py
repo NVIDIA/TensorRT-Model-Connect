@@ -15,10 +15,17 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/pixio-vith16-fp32.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Bounds against the Transformers float32 reference. The fp32 engine keeps the
+# original exact bounds; a case may widen them (``max_abs``, ``min_cosine``). fp16
+# measured on B200 and B300 (TensorRT 11.5), both images: largest feature error
+# 0.015 to 0.019 and cosine 0.999995 or higher (bounds 0.05 and 0.9999).
+MAX_ABS = 0.005
+MIN_COSINE = 0.99999
 
 
-def selected(config, case):
+def selected(config, manifest, case):
     names = set()
     for option in ("--e2e-model", "--e2e-testcase"):
         for raw in config.getoption(option) or []:
@@ -28,7 +35,7 @@ def selected(config, case):
         names.update(line.strip() for line in Path(models_file).read_text().splitlines()
                      if line.strip() and not line.lstrip().startswith("#"))
     return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]})
+        names & {manifest["family"], manifest["name"], case["name"]})
 
 
 @pytest.fixture(scope="module")
@@ -38,16 +45,27 @@ def checkpoint():
         return Path(explicit)
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True))
+    revisions = {(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS}
+    assert len(revisions) == 1
+    hf_id, revision = revisions.pop()
+    return Path(snapshot_download(hf_id, revision=revision, local_files_only=True))
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    path = tmp_path_factory.mktemp("pixio") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(BuildRequest(model_dir=checkpoint, output_path=path, family=MANIFEST["family"],
-                           task=MANIFEST["task"], precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
-    return path
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def get(manifest):
+        if manifest["name"] not in built:
+            path = tmp_path_factory.mktemp("pixio") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(BuildRequest(model_dir=checkpoint, output_path=path, family=manifest["family"],
+                                   task=manifest["task"], precision=manifest["precision"],
+                                   tensor_parallel_size=manifest["tensor_parallel_size"]))
+            built[manifest["name"]] = path
+        return built[manifest["name"]]
+
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -75,21 +93,21 @@ def image(pattern, path):
     return result
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    if not selected(request.config, case):
+    manifest, case = CASES[case_name]
+    if not selected(request.config, manifest, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"model_dir": str(directory), "hf_id": MANIFEST["hf_id"],
-                                   "hf_revision": MANIFEST["hf_revision"]})
+    target = request.getfixturevalue("bundles")(manifest)
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"model_dir": str(directory), "hf_id": manifest["hf_id"],
+                                   "hf_revision": manifest["hf_revision"]})
     path = tmp_path / "input.png"
     source = image(case["image_pattern"], path)
     with evidence_stage("native"):
         completed = subprocess.run([os.environ["TRTMC_BINARY"], "extract-features", str(target),
-            "--runtime-root", os.environ["TRTMC_RUNTIME_ROOT"], "--task", MANIFEST["task"],
+            "--runtime-root", os.environ["TRTMC_RUNTIME_ROOT"], "--task", manifest["task"],
             "--image", str(path)], check=True, capture_output=True, text=True, timeout=120)
         actual = json.loads(completed.stdout)
     record_evidence("native", actual)
@@ -106,14 +124,18 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         pooled = expected.pooler_output.float().cpu().numpy()[0]
     native = np.asarray(actual["last_hidden_state"]).reshape(actual["last_hidden_state_shape"])
     record_evidence("reference", {"last_hidden_state": hidden.tolist(), "pooler_output": pooled.tolist()})
-    record_evidence("thresholds", {"max_abs": 0.005, "cosine": 0.99999})
+    max_abs, min_cosine = case.get("max_abs", MAX_ABS), case.get("min_cosine", MIN_COSINE)
+    record_evidence("thresholds", {"max_abs": max_abs, "cosine": min_cosine})
     with evidence_stage("compare"):
         assert native.shape == hidden.shape == (1, 264, 1280)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, hidden, atol=0.005, rtol=0)
+        print(f"PIXIO_E2E {case_name} max_abs={np.abs(native - hidden).max():.3e} "
+              f"pooled_max_abs={np.abs(np.asarray(actual['pooler_output']) - pooled).max():.3e}")
+        np.testing.assert_allclose(native, hidden, atol=max_abs, rtol=0)
         cosine = np.dot(native.ravel(), hidden.ravel()) / (np.linalg.norm(native) * np.linalg.norm(hidden))
-        assert cosine >= 0.99999
-        np.testing.assert_allclose(actual["pooler_output"], pooled, atol=0.005, rtol=0)
+        print(f"PIXIO_E2E {case_name} cosine={cosine:.7f}")
+        assert cosine >= min_cosine
+        np.testing.assert_allclose(actual["pooler_output"], pooled, atol=max_abs, rtol=0)
         np.testing.assert_allclose(actual["pooler_output"], native[0, :8].mean(axis=0), atol=1e-5, rtol=0)
         assert actual["pooling"] == "mean_class_tokens" and actual["normalization"] == "none"
         tokens = actual["tokens"]
