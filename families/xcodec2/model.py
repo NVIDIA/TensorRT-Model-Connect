@@ -7,14 +7,14 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .support import TASK
+from .support import PRECISIONS, TASK
 
 MAX_FRAMES = 256
 
 
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != (TASK, "trt", "fp32"):
-        raise ValueError("X-Codec2 requires FP32 codec token decoding on TensorRT")
+    if (request.task, request.backend) != (TASK, "trt") or request.precision not in PRECISIONS:
+        raise ValueError("X-Codec2 requires fp16 or FP32 codec token decoding on TensorRT")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -58,7 +58,7 @@ def build(request, writer):
         onnx_path = Path(directory) / "decoder.onnx"
         with torch.inference_mode():
             torch.onnx.export(
-                Decoder(root / "model.safetensors").eval(),
+                Decoder(root / "model.safetensors", request.precision).eval(),
                 (torch.zeros((1, frames), dtype=torch.int32),),
                 onnx_path,
                 input_names=["codes"],
