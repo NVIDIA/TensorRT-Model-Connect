@@ -37,3 +37,16 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m tools.model_ci validate
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
   families/dfine/tests --e2e-model dfine -q
 ```
+
+## FP8 quantization (not shipped)
+
+`--quantization` accepts only `none`, and FP8 was not measured, because the
+FP8 recipe used by other families (FP8 Quantize and Dequantize in front of the
+linear-layer GEMMs) does not reach most of the compute. Of the 63.4M
+checkpoint parameters, 82% are convolution kernels (HGNetV2 backbone and the
+convolutions of the hybrid encoder) and only 15% are linear-layer matrices
+(encoder attention and the decoder over 300 queries); multiscale deformable
+attention runs as grid sampling, not as GEMMs. No FP8 or NVFP4 checkpoint of
+D-FINE is published. The family builds FP32 only; a 16-bit build would be the
+first step to a faster engine, and FP8 convolution would then need its own
+speed and accuracy study against the detection checks of the E2E case.
