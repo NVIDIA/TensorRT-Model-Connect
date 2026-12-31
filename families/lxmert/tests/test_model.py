@@ -55,7 +55,8 @@ def test_unsupported_encoder_semantics_are_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
+        {"precision": "fp16", "quantization": "int8"},
         {"backend": "trt_rtx"},
         {"task": "text_generation"},
         {"quantization": "fp8"},

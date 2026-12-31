@@ -10,5 +10,5 @@ def describe(metadata):
         and metadata.architectures == ("LxmertModel",)
         and not metadata.config.get("is_decoder", False)
     ):
-        return FamilySupport(("text_to_token_features",), "text_to_token_features", "fp32")
+        return FamilySupport(("text_to_token_features",), "text_to_token_features", "fp16")
     return None
