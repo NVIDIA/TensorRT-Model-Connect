@@ -3,7 +3,7 @@
 
 """Family-owned support for Qianfan-OCR."""
 
-from tensorrt_model_connect.model_support import family_support
+from tensorrt_model_connect.model_support import Variant, family_support
 
 
 describe = family_support(
@@ -12,4 +12,9 @@ describe = family_support(
     tasks=("images_text_to_text",),
     default_task="images_text_to_text",
     default_precision="bf16",
+    variants=(
+        Variant(precision="bf16"),
+        Variant(precision="fp32", status="experimental"),
+        Variant(precision="bf16", quantization="fp8"),
+    ),
 )
