@@ -64,3 +64,47 @@ The fp16 premerge E2E case `yoso-4096-fp16` compares every returned logit with
 Transformers on the E2E token IDs: largest absolute difference at most 0.5 and
 cosine per masked row at least 0.9995 (measured at most 0.11 and at least
 0.99998 on B200 and B300).
+
+## FP8 quantization study (not shipped)
+
+`--quantization fp8` is not offered: FP8 loses too much accuracy for its speed.
+Measured with TensorRT 11.5.0.63 on top of the fp16 default, one sequence:
+FP8 e4m3 weights with one scale per tensor (`amax / 448`, computed from the
+checkpoint at build time), static per-tensor activation scales from max
+calibration on 512 short and 32 full-length WikiText-2 train passages, fp16
+Dequantize. Query, key and value (one shared input Quantize), `intermediate.dense`
+and `output.dense` of the 12 layers were quantized; the attention output
+projection, embeddings, attention and head stayed fp16. No calibrated scale was
+an outlier (all within 20 times the median of its kind).
+
+Engine GPU time per call (median; fp16 and FP8 engines built and timed
+alternately in one process, two builds each):
+
+| GPU | Profile | fp16 | FP8 | Speedup |
+|---|---|---|---|---|
+| B200 | 64 tokens (default) | 0.535 ms | 0.494 ms | 1.08x |
+| B200 | 512 tokens | 1.137 ms | 1.022 ms | 1.11x |
+| B300 | 64 tokens (default) | 0.570 ms | 0.592 ms | 0.96x |
+| B300 | 512 tokens | 1.110 ms | 0.955 ms | 1.16x |
+
+The plan shrinks from 320 to 245 MiB; the engine inspector shows 36 GEMMs with
+FP8 inputs and FP8 weights (fused query/key/value, `intermediate.dense` and
+`output.dense` of the 12 layers). Quality against the FP32 Transformers model
+on held-out WikiText-2 test passages, 15% of the tokens masked (1107 masks at 64
+tokens, 1185 at 512):
+
+| GPU | Profile | Build | Same top token | Mean KL | Largest logit diff | Masked-token accuracy (FP32) |
+|---|---|---|---|---|---|---|
+| B200 | 64 | fp16 | 99.5% | 9e-5 | 0.12 | 33.0% (33.0%) |
+| B200 | 64 | FP8 | 88.2% | 0.039 | 3.5 | 31.5% (33.0%) |
+| B200 | 512 | FP8 | 92.7% | 0.027 | 4.3 | 52.9% (53.4%) |
+| B300 | 64 | fp16 | 99.6% | 6e-5 | 0.16 | 33.0% (33.0%) |
+| B300 | 64 | FP8 | 88.1% | 0.039 | 3.5 | 31.5% (33.0%) |
+| B300 | 512 | FP8 | 91.5% | 0.026 | 3.7 | 53.4% (53.4%) |
+
+No output was non-finite. The loss is spread over all projection kinds (B300,
+64 tokens, one kind in FP8 at a time: query/key/value KL 0.0075, attention output
+0.0066, `intermediate.dense` 0.019, `output.dense` 0.011), and no single kind
+was faster than fp16 by itself. Adding the attention output projection gave
+0.94x to 1.20x and a higher loss. NVFP4 was not tried, since FP8 already fails on
+accuracy.
