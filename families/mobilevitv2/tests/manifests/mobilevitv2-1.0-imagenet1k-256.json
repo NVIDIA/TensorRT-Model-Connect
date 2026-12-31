@@ -10,7 +10,8 @@
   "testcases": [
     {
       "name": "mobilevitv2-1.0-imagenet1k-256",
-      "premerge": true
+      "premerge": true,
+      "inputs": {"image_path": "../../timm_regnet/tests/data/stop.png"}
     }
   ]
 }

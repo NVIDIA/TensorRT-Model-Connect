@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "blenderbot-400m-distill",
+      "inputs": {"prompt": "The quick brown fox jumps over the lazy dog."},
       "premerge": true
     }
   ]

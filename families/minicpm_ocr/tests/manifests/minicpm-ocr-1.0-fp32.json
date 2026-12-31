@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "minicpm-ocr-fp32-page",
+      "inputs": {"image_path": "minicpm_ocr_page.png"},
       "premerge": false,
       "images": ["minicpm_ocr_page.png"],
       "prompt": "Text Recognition:",
@@ -19,6 +20,7 @@
     },
     {
       "name": "minicpm-ocr-fp32-line",
+      "inputs": {"image_path": "minicpm_ocr_line.png"},
       "premerge": false,
       "images": ["minicpm_ocr_line.png"],
       "prompt": "Text Recognition:",
@@ -27,6 +29,7 @@
     },
     {
       "name": "minicpm-ocr-fp32-two-regions",
+      "inputs": {"image_path": "minicpm_ocr_paragraph.png"},
       "premerge": false,
       "images": ["minicpm_ocr_paragraph.png", "minicpm_ocr_block.png"],
       "prompt": "Text Recognition:",

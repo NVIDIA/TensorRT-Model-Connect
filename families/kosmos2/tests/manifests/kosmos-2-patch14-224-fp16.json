@@ -18,6 +18,7 @@
       "reference_precision": "fp32",
       "premerge": true,
       "max_new_tokens": 16,
+      "inputs": {"image_path": "data/test_img.jpeg"},
       "logit_margin": 1.0,
       "prompts": ["<grounding> An image of", "<grounding> An image of", "Describe this image in detail:", "<grounding> An image of"]
     }

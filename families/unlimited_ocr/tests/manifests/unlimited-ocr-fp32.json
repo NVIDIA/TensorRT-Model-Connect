@@ -14,6 +14,7 @@
       "premerge": true,
       "prompt": "document parsing.",
       "max_new_tokens": 96,
+      "inputs": {"image_path": "data/printed_total.png"},
       "fixtures": {
         "printed_total.png": "TOTAL AMOUNT: RM 25.80",
         "printed_receipt.png": "2X ICED LATTE 12.50 SST 6% 0.75 CASH 20.00 CHANGE 6.75",

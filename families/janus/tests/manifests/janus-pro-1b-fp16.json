@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "janus-pro-1b-image-features-fp16",
+      "inputs": {"image_path": "../../cohere_compass/tests/data/red-circle.png"},
       "premerge": true,
       "max_relative_error": 0.08,
       "min_cosine": 0.995

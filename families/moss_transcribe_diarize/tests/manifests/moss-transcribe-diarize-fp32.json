@@ -20,6 +20,7 @@
       "name": "moss-transcribe-diarize-fp32-four-speakers",
       "premerge": false,
       "input_audio_parts": ["data/two_speakers_22s.wav", "data/continuation_20s.wav"],
+      "inputs": {"audio_path": "data/two_speakers_22s.wav"},
       "max_new_tokens": 1024,
       "oracle": "token_exact"
     }

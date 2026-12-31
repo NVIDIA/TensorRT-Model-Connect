@@ -13,6 +13,7 @@
   "testcases": [
     {
       "name": "marigold-iid-appearance-v1-1",
+      "inputs": {"prompt": ""},
       "premerge": true,
       "image": "data/test_img.jpeg",
       "seed": 19,

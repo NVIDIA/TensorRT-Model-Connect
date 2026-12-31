@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "textnet-base",
+      "inputs": {"image_path": "../../dinov3/tests/data/test_img.jpeg"},
       "premerge": true
     }
   ]

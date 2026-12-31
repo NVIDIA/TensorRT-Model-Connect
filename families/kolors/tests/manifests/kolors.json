@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "kolors-chatglm-token-features",
+      "inputs": {"token_ids": [2, 0, 144, 215, 286]},
       "premerge": true
     }
   ]

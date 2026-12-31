@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "vit-mae-base-fp16-masked-patches",
+      "inputs": {"image_path": "../../sam/tests/data/test_img.jpeg"},
       "premerge": true,
       "reference_precision": "fp32",
       "max_abs_error": 0.05,

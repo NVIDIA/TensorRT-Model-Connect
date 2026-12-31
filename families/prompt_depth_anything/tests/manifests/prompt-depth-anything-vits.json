@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "prompt-depth-anything-vits-no-prompt",
+      "inputs": {"image_path": "../../superglue/tests/data/astronaut.png"},
       "premerge": true
     }
   ]

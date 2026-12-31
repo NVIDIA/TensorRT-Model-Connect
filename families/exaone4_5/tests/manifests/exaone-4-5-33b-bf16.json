@@ -12,6 +12,7 @@
   "testcases": [
     {
       "name": "exaone-4-5-33b-bf16-ocr-blue",
+      "image": "../../deepseek_vl/tests/data/park-sign.png",
       "premerge": true,
       "visible_text": "BLUE",
       "size": [336, 224],
@@ -20,6 +21,7 @@
     },
     {
       "name": "exaone-4-5-33b-bf16-ocr-park",
+      "image": "../../deepseek_vl/tests/data/park-sign.png",
       "premerge": true,
       "visible_text": "PARK",
       "size": [351, 216],

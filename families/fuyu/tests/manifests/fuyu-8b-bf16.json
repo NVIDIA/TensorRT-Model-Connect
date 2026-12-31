@@ -17,6 +17,7 @@
       "oracle": "greedy_tokens",
       "prompt": "What word is written on the sign?\n",
       "max_new_tokens": 9,
+      "inputs": {"image_path": "../../deepseek_vl_hybrid/tests/data/stop-sign.png"},
       "expected_word": "stop"
     },
     {
@@ -27,6 +28,7 @@
       "oracle": "greedy_tokens",
       "prompt": "What color is the sign?\n",
       "max_new_tokens": 9,
+      "inputs": {"image_path": "../../deepseek_vl_hybrid/tests/data/stop-sign.png"},
       "expected_word": "red"
     }
   ]

@@ -12,6 +12,7 @@
   "testcases": [
     {
       "name": "fastspeech2-conformer-fp16-hello",
+      "inputs": {"prompt": "Hello, my dog is cute."},
       "text": "Hello, my dog is cute.",
       "premerge": true,
       "max_abs_error": 0.1,
@@ -20,6 +21,7 @@
     },
     {
       "name": "fastspeech2-conformer-fp16-sun",
+      "inputs": {"prompt": "The sun is warm today."},
       "text": "The sun is warm today.",
       "premerge": true,
       "max_abs_error": 0.1,

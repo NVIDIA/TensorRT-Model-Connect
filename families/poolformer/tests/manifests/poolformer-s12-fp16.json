@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "poolformer-s12-fp16",
+      "inputs": {"image_path": "../../dinov3/tests/data/test_img.jpeg"},
       "premerge": true,
       "max_logit_error": 0.05
     }

@@ -12,12 +12,14 @@
     {
       "name": "dinat-street",
       "mirror": false,
-      "premerge": true
+      "premerge": true,
+      "inputs": {"image_path": "fixtures/street.png"}
     },
     {
       "name": "dinat-mirrored-street",
       "mirror": true,
-      "premerge": true
+      "premerge": true,
+      "inputs": {"image_path": "fixtures/street.png"}
     }
   ]
 }

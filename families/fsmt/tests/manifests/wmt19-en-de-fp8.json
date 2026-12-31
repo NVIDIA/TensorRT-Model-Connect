@@ -12,6 +12,7 @@
   "testcases": [
     {
       "name": "fsmt-fp8-berlin-train",
+      "inputs": {"prompt_file": "berlin-train.txt"},
       "premerge": true,
       "source_file": "berlin-train.txt",
       "max_new_tokens": 48,
@@ -19,6 +20,7 @@
     },
     {
       "name": "fsmt-fp8-company-payment",
+      "inputs": {"prompt_file": "company-payment.txt"},
       "premerge": true,
       "source_file": "company-payment.txt",
       "max_new_tokens": 48,

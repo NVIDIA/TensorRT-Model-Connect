@@ -12,6 +12,7 @@
   "testcases": [
     {
       "name": "minicpm-ocr-fp8-page",
+      "inputs": {"image_path": "minicpm_ocr_page.png"},
       "premerge": true,
       "images": ["minicpm_ocr_page.png"],
       "prompt": "Text Recognition:",

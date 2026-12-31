@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "prompt-depth-anything-vits-no-prompt-fp16",
+      "inputs": {"image_path": "../../superglue/tests/data/astronaut.png"},
       "premerge": true,
       "min_correlation": 0.999,
       "max_normalized_rmse": 0.01

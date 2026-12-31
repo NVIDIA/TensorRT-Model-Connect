@@ -13,6 +13,7 @@
   "testcases": [
     {
       "name": "paddleocr-vl-1.6-fp16",
+      "inputs": {"image_path": "../../qianfan_ocr/tests/data/total.png"},
       "premerge": true,
       "max_new_tokens": 64,
       "pages": [

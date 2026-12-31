@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "doge-320m-original-features",
+      "inputs": {"prompt": "The quick brown fox jumps over the lazy dog."},
       "premerge": true
     }
   ]

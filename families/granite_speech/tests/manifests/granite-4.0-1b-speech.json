@@ -10,24 +10,28 @@
   "testcases": [
     {
       "name": "granite-4.0-1b-speech",
+      "inputs": {"audio_path": "../../dac/tests/data/speech_16k_mono.wav"},
       "premerge": true,
       "checkpoint_audio": "multilingual_sample.wav",
       "max_new_tokens": 200
     },
     {
       "name": "granite-4.0-1b-speech-first-7s",
+      "inputs": {"audio_path": "../../dac/tests/data/speech_16k_mono.wav"},
       "checkpoint_audio": "multilingual_sample.wav",
       "end_seconds": 7.3,
       "max_new_tokens": 200
     },
     {
       "name": "granite-4.0-1b-speech-twice",
+      "inputs": {"audio_path": "../../dac/tests/data/speech_16k_mono.wav"},
       "checkpoint_audio": "multilingual_sample.wav",
       "repeat": 2,
       "max_new_tokens": 400
     },
     {
       "name": "granite-4.0-1b-speech-12-tokens",
+      "inputs": {"audio_path": "../../dac/tests/data/speech_16k_mono.wav"},
       "checkpoint_audio": "multilingual_sample.wav",
       "max_new_tokens": 12
     }

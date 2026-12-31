@@ -8,9 +8,9 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "testcases": [
-    {"name": "pp-lcnet-x1-doc-ori-upright", "premerge": true},
-    {"name": "pp-lcnet-x1-doc-ori-clockwise", "premerge": true},
-    {"name": "pp-lcnet-x1-doc-ori-upside-down", "premerge": true},
-    {"name": "pp-lcnet-x1-doc-ori-counterclockwise", "premerge": true}
+    {"name": "pp-lcnet-x1-doc-ori-upright", "premerge": true, "image": "../../uvdoc/tests/fixtures/document.png"},
+    {"name": "pp-lcnet-x1-doc-ori-clockwise", "premerge": true, "image": "../../uvdoc/tests/fixtures/document.png"},
+    {"name": "pp-lcnet-x1-doc-ori-upside-down", "premerge": true, "image": "../../uvdoc/tests/fixtures/document.png"},
+    {"name": "pp-lcnet-x1-doc-ori-counterclockwise", "premerge": true, "image": "../../uvdoc/tests/fixtures/document.png"}
   ]
 }

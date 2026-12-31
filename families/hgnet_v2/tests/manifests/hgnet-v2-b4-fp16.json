@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "hgnet-v2-b4-fp16-spatial-features",
+      "inputs": {"image_path": "../../sam/tests/data/test_img.jpeg"},
       "premerge": true,
       "max_abs_error": 10.0,
       "max_relative_l2": 0.03

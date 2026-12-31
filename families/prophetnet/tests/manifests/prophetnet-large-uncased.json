@@ -13,12 +13,14 @@
       "name": "prophetnet-museum",
       "premerge": true,
       "source_file": "museum.txt",
+      "inputs": {"prompt_file": "data/museum.txt"},
       "max_new_tokens": 24
     },
     {
       "name": "prophetnet-bridge",
       "premerge": true,
       "source_file": "bridge.txt",
+      "inputs": {"prompt_file": "data/bridge.txt"},
       "max_new_tokens": 24
     }
   ]

@@ -9,12 +9,14 @@
   "testcases": [
     {
       "name": "nemotron-3-diarization-conversation",
+      "inputs": {"audio_path": "data/librispeech-test-clean-6930-75918-0003.wav"},
       "premerge": true,
       "test_input": "conversation",
       "logit_tolerance": 0.001
     },
     {
       "name": "nemotron-3-diarization-single-speaker",
+      "inputs": {"audio_path": "data/librispeech-test-clean-6930-75918-0003.wav"},
       "premerge": false,
       "test_input": "single_speaker",
       "logit_tolerance": 0.001

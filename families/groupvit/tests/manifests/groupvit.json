@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "groupvit-gcc-yfcc-text",
+      "token_ids": [2, 49407, 1, 215, 286],
       "premerge": true
     }
   ]

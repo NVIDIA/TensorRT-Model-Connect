@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "text2vec-base-chinese-paraphrase-zh",
+      "prompt": "如何更换花呗绑定银行卡",
       "premerge": true,
       "sentences": [
         "如何更换花呗绑定银行卡",
@@ -20,6 +21,7 @@
     },
     {
       "name": "text2vec-base-chinese-paraphrase-multilingual",
+      "prompt": "ERNIE 3.0 中文语义匹配测试: Café naïve 99.5%!",
       "premerge": true,
       "sentences": [
         "ERNIE 3.0 中文语义匹配测试: Café naïve 99.5%!",

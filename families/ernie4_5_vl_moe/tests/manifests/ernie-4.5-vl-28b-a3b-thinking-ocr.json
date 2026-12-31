@@ -10,6 +10,7 @@
   "max_sequence_length": 512,
   "testcases": [{
     "name": "ernie-4.5-vl-28b-a3b-thinking-ocr",
+    "inputs": {"image_path": "../../deepseek_vl/tests/data/park-sign.png"},
     "premerge": true,
     "prompt": "What single word is printed on the sign? Answer with only that word.",
     "expected_answer": "open",

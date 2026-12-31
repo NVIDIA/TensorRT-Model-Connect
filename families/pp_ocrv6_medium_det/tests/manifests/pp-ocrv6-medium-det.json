@@ -9,8 +9,8 @@
   "bundle": "pp-ocrv6-medium-det.bundle",
   "reference_environment": "isolated",
   "testcases": [
-    {"name": "pp-ocrv6-medium-det-landscape", "premerge": true},
-    {"name": "pp-ocrv6-medium-det-portrait", "premerge": true},
-    {"name": "pp-ocrv6-medium-det-strip", "premerge": true}
+    {"name": "pp-ocrv6-medium-det-landscape", "inputs": {"image_path": "../../glm_ocr/tests/data/orc_test_img.jpeg"}, "premerge": true},
+    {"name": "pp-ocrv6-medium-det-portrait", "inputs": {"image_path": "../../beit/tests/data/invoice.png"}, "premerge": true},
+    {"name": "pp-ocrv6-medium-det-strip", "inputs": {"image_path": "../../glm_ocr/tests/data/orc_test_img_line.png"}, "premerge": true}
   ]
 }

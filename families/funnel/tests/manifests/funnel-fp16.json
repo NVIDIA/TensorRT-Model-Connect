@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "funnel-small-fp16",
+      "inputs": {"prompt": "The quick brown fox jumps over the lazy dog."},
       "premerge": true,
       "max_relative_l2": 0.03,
       "min_cosine": 0.9995

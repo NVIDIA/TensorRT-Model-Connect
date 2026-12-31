@@ -10,6 +10,7 @@
   "bundle": "vivit-b-16x2.bundle",
   "testcases": [{
     "name": "vivit-b-16x2-fp32",
+    "inputs": {"image_path": "data/test_img.jpeg"},
     "premerge": true,
     "reference_precision": "fp32",
     "frames": 32,

@@ -13,6 +13,9 @@
   "testcases": [
     {
       "name": "nemotron-omni-nvfp4-native",
+      "prompt": "List the colors of the three small vases on the table, from left to right. Reply only with the colors separated by commas.",
+      "test_image": "data/example_reasoning_input.png",
+      "max_new_tokens": 96,
       "premerge": true,
       "reference_backend": "golden_snapshot",
       "modalities": [

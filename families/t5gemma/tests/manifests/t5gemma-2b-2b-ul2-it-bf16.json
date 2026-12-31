@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "t5gemma-2b-bf16-translate",
+      "prompt": "<start_of_turn>user\nTranslate this sentence into French: The library opens at nine in the morning.<end_of_turn>\n<start_of_turn>model\n",
       "premerge": true,
       "source_file": "translate.txt",
       "max_new_tokens": 32,
@@ -18,6 +19,7 @@
     },
     {
       "name": "t5gemma-2b-bf16-summarize",
+      "prompt": "<start_of_turn>user\nSummarize in one sentence: The city planted 300 trees along three bus routes last spring. The project aims to give riders more shade while they wait during the summer.<end_of_turn>\n<start_of_turn>model\n",
       "premerge": true,
       "source_file": "summarize.txt",
       "max_new_tokens": 48,

@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "janus-pro-1b-image-features",
+      "inputs": {"image_path": "../../cohere_compass/tests/data/red-circle.png"},
       "premerge": true
     }
   ]

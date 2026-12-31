@@ -7,5 +7,5 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "bundle": "data2vec-vision-base.bundle",
-  "testcases": [{"name": "data2vec-vision-base", "premerge": true}]
+  "testcases": [{"name": "data2vec-vision-base", "premerge": true, "inputs": {"image_path": "../../timm_regnet/tests/data/stop.png"}}]
 }

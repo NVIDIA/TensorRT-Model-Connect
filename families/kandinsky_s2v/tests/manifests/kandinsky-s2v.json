@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "kandinsky-s2v-clip-token-features",
+      "token_ids": [2, 1, 144, 215, 286],
       "premerge": true
     }
   ]

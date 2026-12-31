@@ -7,5 +7,5 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "bundle": "cvt-13.bundle",
-  "testcases": [{"name": "cvt-13", "premerge": true}]
+  "testcases": [{"name": "cvt-13", "inputs": {"image_path": "../../sam/tests/data/test_img.jpeg"}, "premerge": true}]
 }

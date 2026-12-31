@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "xcodec-hubert-general-fp32",
+      "inputs": {"audio_path": "../../longcat_video_avatar/tests/data/speech_sample.wav"},
       "premerge": true,
       "reference_precision": "fp32",
       "sample_rate": 16000,

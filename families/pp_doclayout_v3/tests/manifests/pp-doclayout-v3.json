@@ -15,5 +15,5 @@
   "image_width": 800,
   "tensor_parallel_size": 1,
   "bundle": "pp-doclayout-v3.bundle",
-  "testcases": [{"name": "pp-doclayout-v3", "premerge": true}]
+  "testcases": [{"name": "pp-doclayout-v3", "premerge": true, "image": "../../uvdoc/tests/fixtures/document.png"}]
 }

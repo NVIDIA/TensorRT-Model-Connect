@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "music-flamingo-2601-short-melody",
+      "inputs": {"audio_path": "../../dac/tests/data/speech_16k_mono.wav"},
       "premerge": true,
       "seconds": 8,
       "prompt": "Does this recording consist of music or spoken speech? Answer exactly one word: music or speech.",
@@ -19,6 +20,7 @@
     },
     {
       "name": "music-flamingo-2601-two-window-melody",
+      "inputs": {"audio_path": "../../cohere_asr_v2/tests/data/librispeech-test-clean-6930-75918-0003.wav"},
       "premerge": true,
       "seconds": 32,
       "prompt": "Does this recording consist of music or spoken speech? Answer exactly one word: music or speech.",

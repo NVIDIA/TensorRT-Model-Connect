@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "vilt-b32-finetuned-vqa",
+      "test_image": "data/test_img.jpeg",
       "premerge": true,
       "questions": [
         "What type of vehicle is shown?",

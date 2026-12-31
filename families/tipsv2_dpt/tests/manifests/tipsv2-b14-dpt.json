@@ -15,6 +15,7 @@
   "testcases": [
     {
       "name": "tipsv2-b14-dpt-spatial-features",
+      "inputs": {"image_path": "../../colpali/tests/fixtures/map.png"},
       "premerge": true
     }
   ],

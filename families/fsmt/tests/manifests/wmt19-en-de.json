@@ -11,18 +11,21 @@
   "testcases": [
     {
       "name": "fsmt-berlin-train",
+      "inputs": {"prompt_file": "berlin-train.txt"},
       "premerge": true,
       "source_file": "berlin-train.txt",
       "max_new_tokens": 48
     },
     {
       "name": "fsmt-company-payment",
+      "inputs": {"prompt_file": "company-payment.txt"},
       "premerge": true,
       "source_file": "company-payment.txt",
       "max_new_tokens": 48
     },
     {
       "name": "fsmt-ellipsis",
+      "inputs": {"prompt_file": "are-you-there.txt"},
       "premerge": true,
       "source_file": "are-you-there.txt",
       "max_new_tokens": 48

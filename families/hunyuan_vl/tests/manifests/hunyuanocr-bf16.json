@@ -11,6 +11,9 @@
   "testcases": [
     {
       "name": "hunyuanocr-bf16",
+      "image": "../../qianfan_ocr/tests/data/invoice.png",
+      "max_new_tokens": 96,
+      "prompt": "Extract all text from the image.",
       "premerge": true,
       "reference_precision": "fp32",
       "reference_backend": "hf_transformers"

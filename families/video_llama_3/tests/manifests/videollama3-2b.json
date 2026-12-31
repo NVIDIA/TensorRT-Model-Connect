@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "videollama3-2b-image-features",
+      "inputs": {"image_path": "../../idefics/tests/data/stop.png"},
       "premerge": true
     }
   ]
