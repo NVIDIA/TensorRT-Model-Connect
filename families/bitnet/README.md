@@ -53,3 +53,36 @@ time with the cache on the GPU) and on 32 WikiText-2 test windows of 128 tokens
 Transformers itself gives perplexity 31.75. The FP32 build differs from it only
 because Transformers runs the window in one pass, which changes FP32 reductions
 before BitNet's activation rounding.
+
+## FP8 quantization
+
+`--quantization fp8` (with the default `--precision bf16`) runs the q/k/v, o,
+gate/up and down projections of all 30 layers as FP8 GEMMs (120 FP8 GEMM layers
+in the plan, q/k/v and gate/up fused by TensorRT). No FP8 checkpoint and no
+calibration are needed: the ternary weights are exact in E4M3, with the
+checkpoint's per-matrix scale as the weight Dequantize scale, and BitNet's own
+per-token integer activation codes in [-128, 127] are quantized with one fixed
+step (128/448) that maps them onto the E4M3 range. Codes above 16 round to the
+E4M3 grid; that is the only error added to the BF16 build. The GEMMs dequantize
+to BF16 (FP16 overflows). The tied embedding table, the language head, norms,
+attention and the cache stay as in the BF16 build, and the default build is
+unchanged.
+
+Measured as in the precision table:
+
+| Build | B200 step | B300 step | Plan | KL | Top-1 agreement | Perplexity |
+|---|---|---|---|---|---|---|
+| BF16 (default) | 2.87 ms | 2.82 ms | 4.5 GiB | 0.0029 | 96.9% | 31.79 |
+| FP8 | 2.43 ms | 2.37 ms | 2.6 GiB | 0.0066 | 95.0% | 31.77 |
+
+FP8 is 1.18x (B200) to 1.19x (B300) faster per decode step than BF16 and 1.42x
+than FP32. A decode step runs about 400 kernels and is bound by their latency
+more than by weight bytes, so halving the weights gives less than 2x. The FP8
+E2E case greedy-decodes four prompts and bounds each native token's FP32 logit
+gap at 2.0 (measured 0: the native tokens are the Transformers greedy tokens)
+and the teacher-forced KL to FP32 Transformers at 0.03 (measured 0.0054 on B200
+and B300); it fails with the activation step multiplied by 0.1 (KL 4.2) or 0.3
+(KL 1.4).
+
+NVFP4 is not built: four-bit activations would drop the checkpoint's 8-bit
+activation codes, and the step time is not bound by weight bytes.

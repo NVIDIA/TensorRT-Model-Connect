@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest
-from families.bitnet.model import build, compile_engine, geometry, required_shapes, unpack_ternary
+from families.bitnet.model import (FP8_CODE_STEP, Graph, build, compile_engine, geometry, required_shapes,
+                                   unpack_ternary)
 
 
 def _config():
@@ -107,3 +108,28 @@ def test_bf16_decoder_matches_fp32_decoder():
     # Only the BF16 GEMM outputs and the language head input round.
     torch.testing.assert_close(actual, reference, atol=0.05 * reference.abs().max().item(), rtol=0)
     assert (actual.argmax(-1) == reference.argmax(-1)).float().mean() >= 0.75
+
+
+def test_fp8_code_step_covers_the_integer_codes():
+    assert -128 / FP8_CODE_STEP == -448
+    config, weights = _tiny_checkpoint()
+    with pytest.raises(ValueError, match="precision=bf16"):
+        Graph(None, config, weights, 8, precision="fp32", quantization="fp8")
+
+
+@pytest.mark.gpu
+def test_fp8_decoder_runs_fp8_gemms_close_to_fp32_decoder():
+    import tensorrt as trt
+    import torch
+
+    config, weights = _tiny_checkpoint()
+    tokens = [1, 5, 7, 9, 11, 13, 17, 19]
+    plan = compile_engine(config, weights, 8, precision="bf16", quantization="fp8")
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(plan)
+    layers = engine.create_engine_inspector().get_engine_information(trt.LayerInformationFormat.JSON)
+    assert '"Datatype": "FP8"' in layers
+    reference = _greedy_logits(compile_engine(config, weights, 8), tokens)
+    actual = _greedy_logits(plan, tokens)
+    assert torch.isfinite(actual).all()
+    # Codes above 16 round to E4M3 on top of the BF16 rounding.
+    torch.testing.assert_close(actual, reference, atol=0.1 * reference.abs().max().item(), rtol=0)

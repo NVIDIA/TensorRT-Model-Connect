@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned BitNet checkpoint -> TensorRT bundle -> native Task -> exact greedy tokens."""
+"""Pinned BitNet checkpoint -> TensorRT bundle -> native Task -> greedy tokens.
+
+The unquantized bundle must reproduce the FP32 Transformers greedy tokens
+exactly. The FP8 bundle (``bitnet-2b-4t-fp8.json``) must keep every native token
+within ``near_tie_logit_tolerance`` of the FP32 top logit at its position, and
+its decoder, forced through the native tokens, must stay within
+``teacher_forced_kl_mean`` of FP32 Transformers (``thresholds/<case>.json``).
+"""
 
 import json
 import os
@@ -14,6 +21,7 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/bitnet-2b-4t.json").read_text())
+FP8_MANIFEST = json.loads((ROOT / "manifests/bitnet-2b-4t-fp8.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
@@ -21,6 +29,7 @@ def pytest_generate_tests(metafunc):
 
     if "case_name" not in metafunc.fixturenames:
         return
+    manifest = FP8_MANIFEST if metafunc.function.__name__ == "test_fp8_checkpoint_e2e" else MANIFEST
     model_filters = set()
     for value in metafunc.config.getoption("--e2e-model"):
         model_filters.update(value.split(","))
@@ -32,8 +41,8 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"bitnet", MANIFEST["name"], case["name"]}):
+    for case in manifest["testcases"]:
+        if model_filters and not model_filters.intersection({"bitnet", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -177,6 +186,71 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=180)
     record_evidence("commands", {"argv": command})
     assert json.loads(result.stdout.strip().splitlines()[-1])["token_ids"] == expected[0]["token_ids"]
+
+
+def test_fp8_checkpoint_e2e(case_name, tmp_path):
+    import torch
+    from tools.ci.environment import prepared_python
+    from tools.e2e_evidence import evidence_stage, record_evidence
+    from families.bitnet.tests.fp8_check import engine_log_probs
+
+    case = next(item for item in FP8_MANIFEST["testcases"] if item["name"] == case_name)
+    thresholds = json.loads((ROOT / "thresholds" / f"{case_name}.json").read_text())["threshold_overrides"]
+    model_dir = _checkpoint()
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    subprocess.run(["cmake", "--build", str(native_build), "--target", "bitnet_e2e"], check=True, timeout=1800)
+    record_evidence("inputs", {"manifest": FP8_MANIFEST, "case": case})
+    bundle = tmp_path / FP8_MANIFEST["bundle"]
+    with evidence_stage("build"):
+        build(BuildRequest(model_dir, bundle, FP8_MANIFEST["family"], FP8_MANIFEST["task"],
+                           FP8_MANIFEST["precision"], max_sequence_length=FP8_MANIFEST["max_sequence_length"],
+                           tensor_parallel_size=FP8_MANIFEST["tensor_parallel_size"],
+                           quantization=FP8_MANIFEST["quantization"]))
+    prompts = [*case["prompts"], case["prompts"][0]]
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]} for text in prompts]))
+    with evidence_stage("native"):
+        result = subprocess.run([str(native_build / "bitnet_e2e"), str(bundle), str(runtime), str(requests)],
+                                check=True, text=True, capture_output=True, timeout=600)
+        actual = json.loads(result.stdout.strip().splitlines()[-1])
+    record_evidence("native", actual)
+    assert actual[0] == actual[-1]
+    sequences = [(item["source_ids"], item["token_ids"]) for item in actual[:-1]]
+    work = tmp_path / "reference"
+    work.mkdir()
+    (work / "sequences.json").write_text(json.dumps(sequences))
+    repository = Path(__file__).resolve().parents[3]
+    environment = os.environ.copy()
+    environment.pop("PYTHONHOME", None)
+    environment["PYTHONPATH"] = os.pathsep.join(str(path) for path in (repository / "core/builder", repository))
+    with evidence_stage("reference"):
+        python = prepared_python(repository, "bitnet", dict(os.environ))
+        subprocess.run([str(python), "-m", "families.bitnet.tests.fp8_check", str(model_dir.resolve()), str(work)],
+                       check=True, env=environment, cwd=repository, timeout=1800)
+        reference = torch.load(work / "forced_reference.pt")
+        record_evidence(
+            "reference",
+            {
+                "mode": "hf_transformers_fp32_teacher_forced",
+                "forced_reference": work / "forced_reference.pt",
+                "native_token_logit_gaps": [expected["gaps"] for expected in reference],
+            },
+        )
+    with evidence_stage("compare"):
+        gaps, divergences = [], []
+        for (source, generated), expected in zip(sequences, reference, strict=True):
+            assert generated and len(source) + len(generated) <= FP8_MANIFEST["max_sequence_length"]
+            log_probs = engine_log_probs(bundle, [*source, *generated])
+            assert torch.isfinite(log_probs).all()
+            truth = expected["log_probs"]
+            divergences.append((truth.exp() * (truth - log_probs)).sum(-1))
+            gaps.extend(expected["gaps"])
+        kl = float(torch.cat(divergences).mean())
+        record_evidence("teacher_forced", {"kl_mean": kl, "largest_gap": max(gaps),
+                                           "thresholds": thresholds})
+        assert max(gaps) <= thresholds["near_tie_logit_tolerance"], {"gaps": gaps}
+        assert kl <= thresholds["teacher_forced_kl_mean"], {"teacher_forced_kl_mean": kl}
 
 
 

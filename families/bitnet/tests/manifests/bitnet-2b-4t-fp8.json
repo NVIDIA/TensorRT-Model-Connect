@@ -1,0 +1,27 @@
+{
+  "name": "bitnet-b1.58-2b-4t-fp8",
+  "hf_id": "microsoft/bitnet-b1.58-2B-4T",
+  "hf_revision": "04c3b9ad9361b824064a1f25ea60a8be9599b127",
+  "bundle": "bitnet-2b-4t-fp8.bundle",
+  "family": "bitnet",
+  "task": "text_generation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "reference_environment": "isolated",
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "bitnet-2b-4t-fp8-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "prompts": [
+        "The capital of France is",
+        "The sum of two and three is",
+        "User: Reply with Yes.<|eot_id|>Assistant: ",
+        "Water boils at a lower temperature on a high mountain because the air pressure there is lower. Climbers therefore need more time to cook pasta, while a pressure cooker raises the boiling point again by trapping the steam inside a sealed pot. The same idea also explains why"
+      ]
+    }
+  ]
+}
