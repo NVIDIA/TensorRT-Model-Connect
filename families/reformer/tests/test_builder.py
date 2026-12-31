@@ -169,7 +169,7 @@ def test_runtime_config_matches_builder_contract():
     [
         ({"task": "text_generation"}, ValueError, "supports only task=text_continuation"),
         ({"backend": "trt_rtx"}, ValueError, "supports only the trt backend"),
-        ({"precision": "fp16"}, ValueError, "at fp32 only"),
+        ({"precision": "bf16"}, ValueError, "at precision fp16 or fp32"),
         ({"quantization": "fp8"}, NotImplementedError, "does not support quantization"),
         ({"image_height": 64}, NotImplementedError, "does not support image_height"),
         ({"image_width": 64}, NotImplementedError, "does not support image_width"),

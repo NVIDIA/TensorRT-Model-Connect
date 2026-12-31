@@ -11,6 +11,12 @@ Oracles (one per case):
 * ``sampling_support``: seeded sampling repeats for the same seed, differs for another seed,
   and every sampled token is kept by transformers' temperature, top-k, and top-p processors
   on the float32 reference logits of the same prefix.
+* ``teacher_forced`` (16-bit builds, whose greedy text may leave the float32 one after a near
+  tie): the bundle's engine is fed the float32 transformers greedy tokens one step at a time,
+  like the native runtime, and every step is scored against the float32 logits: the share of
+  steps where the engine picks the float32 token (``teacher_forced_top1_min``) and the mean
+  KL(float32 || engine) (``teacher_forced_kl_mean``). The native greedy tokens must be the
+  engine's own argmax along the native continuation.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ import struct
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
@@ -31,7 +38,11 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 _TEST_DIR = Path(__file__).resolve().parent
 _FAMILY = _TEST_DIR.parent.name
 _TASK = "text_continuation"
-_ORACLES = ("token_exact", "sampling_support")
+_ORACLES = ("token_exact", "sampling_support", "teacher_forced")
+_PRECISIONS = ("fp16", "fp32")
+_TEACHER_FORCED = ("teacher_forced_top1_min", "teacher_forced_kl_mean")
+# The native runtime binds the active KV rows in buckets of this many rows (runtime/kv_cache.cpp).
+_ACTIVE_ROW_BUCKET = 32
 _INPUTS = ("text", "token_ids")
 _SAMPLING = ("temperature", "top_k", "top_p", "seed")
 
@@ -50,7 +61,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY and manifest["task"] == _TASK, path
-        assert manifest["precision"] == "fp32", path
+        assert manifest["precision"] in _PRECISIONS, path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert manifest["tensor_parallel_size"] == 1, path
         assert manifest["bundle"] == f"{manifest['name']}.bundle", path
@@ -61,6 +72,9 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
             assert source in case and {"prompt", "filler"} - {source} - set(case), case["name"]
             sampling = case["oracle"] == "sampling_support"
             assert all((name in case) == sampling for name in _SAMPLING), case["name"]
+            forced = case["oracle"] == "teacher_forced"
+            assert all((name in case) == forced for name in _TEACHER_FORCED), case["name"]
+            assert forced or manifest["precision"] == "fp32", case["name"]
             assert case["name"] not in cases, case["name"]
             cases[case["name"]] = (manifest, case)
     assert cases, f"{_FAMILY} has no E2E cases"
@@ -179,6 +193,7 @@ def _bundle(bundles: dict, manifest: dict, model_dir: Path) -> Path:
             task=_TASK,
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
+            quantization=manifest.get("quantization"),
         )
     )
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle
@@ -320,6 +335,91 @@ def _sampling_support(model, prompt_ids: list[int], native_ids: list[int], case:
     return allowed
 
 
+def _greedy_reference_logits(model, prompt_ids: list[int], count: int, eos_ids: set[int], torch):
+    """Float32 transformers greedy tokens and the float32 logits row that chose each of them."""
+    seq, tokens, rows = list(prompt_ids), [], []
+    with torch.inference_mode():
+        for _ in range(count):
+            logits = model(torch.tensor([seq], device="cuda"), use_cache=False).logits[0, -1]
+            rows.append(logits.double().cpu().numpy())
+            tokens.append(int(logits.argmax().item()))
+            if tokens[-1] in eos_ids:
+                break
+            seq.append(tokens[-1])
+    return tokens, rows
+
+
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        section = json.loads(built.read(header_size))["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_rows(bundle: Path, prompt_ids: list[int], forced: list[int], torch) -> list[np.ndarray]:
+    """Logits of the bundle's engine for ``prompt_ids`` then each of ``forced[:-1]``, one token
+    per decode step, with the native runtime's KV-row buckets."""
+    import tensorrt as trt
+
+    runtime = json.loads(_read_section(bundle, "runtime.json"))
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(
+        _read_section(bundle, "engine.plan")
+    )
+    assert engine is not None
+    stream = torch.cuda.Stream()
+    contexts = [engine.create_execution_context() for _ in range(2)]
+    for profile, context in enumerate(contexts):
+        assert context.set_optimization_profile_async(profile, stream.cuda_stream)
+    capacity = runtime["max_cache_length"]
+    shape = (1, runtime["num_attention_heads"], capacity, runtime["head_dim"])
+    caches = [torch.zeros(shape, device="cuda") for _ in range(2 * runtime["num_hidden_layers"])]
+    key_positions = torch.arange(capacity, dtype=torch.int32, device="cuda")
+    logits = torch.empty((1, runtime["vocab_size"]), device="cuda")
+
+    def launch(context, tokens: list[int], start: int) -> np.ndarray:
+        valid = start + len(tokens)
+        active = min(capacity, -(-valid // _ACTIVE_ROW_BUCKET) * _ACTIVE_ROW_BUCKET)
+        bound = {
+            "token_id": torch.tensor(tokens, dtype=torch.int32, device="cuda"),
+            "position_id": torch.arange(start, valid, dtype=torch.int32, device="cuda"),
+            "cache_write_indices": torch.tensor([start], dtype=torch.int32, device="cuda"),
+            "key_value_lengths": torch.tensor([valid], dtype=torch.int32, device="cuda"),
+        }
+        for name in ("token_id", "position_id"):
+            assert context.set_input_shape(name, (len(tokens),))
+        assert context.set_input_shape("key_positions", (active,))
+        for name, tensor in bound.items():
+            context.set_tensor_address(name, tensor.data_ptr())
+        context.set_tensor_address("key_positions", key_positions.data_ptr())
+        context.set_tensor_address("logits", logits.data_ptr())
+        for layer in range(runtime["num_hidden_layers"]):
+            for index, stem in enumerate(("k", "v")):
+                pointer = caches[2 * layer + index].data_ptr()
+                context.set_tensor_address(f"cache_{stem}_{layer}", pointer)
+                context.set_tensor_address(f"present_{stem}_{layer}", pointer)
+        stream.wait_stream(torch.cuda.current_stream())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        return logits[0].double().cpu().numpy()
+
+    rows = [launch(contexts[0], prompt_ids, 0)]
+    for offset, token in enumerate(forced[:-1]):
+        rows.append(launch(contexts[1], [token], len(prompt_ids) + offset))
+    return rows
+
+
+def _teacher_forced_scores(reference_rows, engine_rows) -> tuple[list[bool], list[float]]:
+    agree, kl = [], []
+    for expected, actual in zip(reference_rows, engine_rows):
+        target = expected - np.logaddexp.reduce(expected)
+        log_q = actual - np.logaddexp.reduce(actual)
+        agree.append(bool(np.argmax(actual) == np.argmax(expected)))
+        kl.append(float(np.sum(np.exp(target) * (target - log_q))))
+    return agree, kl
+
+
 def _artifact(path: Path, value: dict) -> Path:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=1), encoding="utf-8")
     return path
@@ -457,7 +557,78 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles, _reference_model
     native_file = _artifact(
         tmp_path / "native.json", {"token_ids": native_ids, "text": native["text"]}
     )
-    if case["oracle"] == "token_exact":
+    if case["oracle"] == "teacher_forced":
+        with evidence_stage("reference"):
+            reference_ids, reference_rows = _greedy_reference_logits(
+                model, prompt_ids, case["max_new_tokens"], eos_ids, torch
+            )
+            engine_rows = _engine_rows(bundle, prompt_ids, reference_ids, torch)
+            native_rows = _engine_rows(bundle, prompt_ids, native_ids, torch)
+        agree, kl = _teacher_forced_scores(reference_rows, engine_rows)
+        top1, kl_mean = sum(agree) / len(agree), sum(kl) / len(kl)
+        native_argmax = [int(np.argmax(row)) for row in native_rows]
+        print(
+            f"{case_name} teacher-forced over {len(kl)} steps: top-1 {top1:.4f}, "
+            f"KL mean {kl_mean:.3g} max {max(kl):.3g}"
+        )
+        reference_text = _decode_bytes(reference_ids, eos_ids)
+        record_evidence(
+            "reference",
+            {
+                "reference_ids": reference_ids,
+                "reference_text": reference_text,
+                "teacher_forced_top1": top1,
+                "teacher_forced_kl_mean": kl_mean,
+                "teacher_forced_kl_max": max(kl),
+                "native_engine_argmax": native_argmax,
+            },
+        )
+        checks = [
+            {
+                "name": "teacher_forced_top1",
+                "label": "Teacher-forced steps where the engine picks the float32 token",
+                "scope": "independent_reference",
+                "actual": top1,
+                "operator": ">=",
+                "expected": case["teacher_forced_top1_min"],
+                "passed": top1 >= case["teacher_forced_top1_min"],
+            },
+            {
+                "name": "teacher_forced_kl_mean",
+                "label": "Mean teacher-forced KL(float32 transformers || engine)",
+                "scope": "independent_reference",
+                "actual": kl_mean,
+                "operator": "<=",
+                "expected": case["teacher_forced_kl_mean"],
+                "passed": kl_mean <= case["teacher_forced_kl_mean"],
+            },
+            _check(
+                "native_is_engine_argmax",
+                "Native greedy tokens equal to the engine argmax along them (1 = equal)",
+                int(native_argmax == native_ids),
+                1,
+                "contract",
+            ),
+        ]
+        reference_file = _artifact(
+            tmp_path / "reference.json",
+            {"token_ids": reference_ids, "text": reference_text, "kl": kl, "top1": agree},
+        )
+        record_evidence(
+            "reference_comparison",
+            {
+                "label": "Teacher-forced engine vs float32 transformers ReformerModelWithLMHead",
+                "scope": "independent_reference",
+                "enforced": True,
+                "native": native_file,
+                "reference": reference_file,
+                "checks": checks,
+            },
+        )
+        with evidence_stage("assert"):
+            assert reference_text.strip(), "The reference completion must contain visible text"
+            assert all(check["passed"] for check in checks), checks
+    elif case["oracle"] == "token_exact":
         with evidence_stage("reference"):
             reference_ids = _greedy_reference(model, prompt_ids, case["max_new_tokens"], eos_ids, torch)
         reference_text = _decode_bytes(reference_ids, eos_ids)

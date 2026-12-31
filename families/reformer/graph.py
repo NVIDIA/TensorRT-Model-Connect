@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly-typed FP32 TensorRT graph for ``ReformerModelWithLMHead``.
+"""Strongly-typed TensorRT graph for ``ReformerModelWithLMHead``.
 
-One FP32 engine carries two optimization profiles over the same weights: profile 0
+One engine carries two optimization profiles over the same weights: profile 0
 prefills a prefix of up to ``max_cache_length`` tokens in one launch, and profile 1
 decodes one token at a time. Tensor contract (``Sq`` = tokens in the launch, ``C`` =
 cache capacity):
@@ -21,6 +21,14 @@ Local layers apply exact causal chunk-local masking over
 local_attn_chunk_length), q_pos]``. LSH layers run up to ``lsh_attn_chunk_length``,
 where ``transformers`` executes exact shared-QK causal attention with length-and-dim
 key normalization (``eps=1e-6``) and diagonal self-mask ``-1e5``. TF32 is disabled.
+
+Precision: ``fp16`` (the default build) stores the projection weights and the LM head in fp16
+and runs those GEMMs in fp16 with fp32 results; ``fp32`` keeps every GEMM in fp32. In both,
+the embeddings, layer norms, attention, the two residual streams, the KV cache and the logits
+are fp32, so the runtime tensors are the same. The shared query-key projection of the LSH
+layers stays an fp32 GEMM in the fp16 build: with it in fp16 (or bf16), TensorRT 11.5 gives
+the ``google/reformer-enwik8`` engine wrong LSH attention (teacher-forced KL 0.10 against
+``transformers``, where the same rounding in PyTorch changes nothing).
 """
 
 from __future__ import annotations
@@ -39,13 +47,20 @@ ACTIVE_KEY_ROWS_OPTIMUM = 128
 _CAUSAL_MASK_VALUE = -1.0e9
 _SELF_MASK_VALUE = -1.0e5
 _LEN_NORM_EPS = 1.0e-6
+PRECISIONS = ("fp16", "fp32")
 
 
 class _Network:
-    """Float32 TensorRT graph helpers that pin host weight buffers until serialization."""
+    """TensorRT graph helpers that pin host weight buffers until serialization.
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    ``gemm_dtype`` is the type of the projection GEMMs (fp16 or fp32); every other tensor is fp32.
+    """
+
+    def __init__(
+        self, network: trt.INetworkDefinition, gemm_dtype: trt.DataType = trt.float32
+    ) -> None:
         self.network = network
+        self.gemm_dtype = gemm_dtype
         self._arrays: list[np.ndarray] = []
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -84,12 +99,33 @@ class _Network:
         return layer.get_output(0)
 
     def linear(
-        self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray | None = None
+        self,
+        tensor: trt.ITensor,
+        weight: np.ndarray,
+        bias: np.ndarray | None = None,
+        *,
+        fp32: bool = False,
     ) -> trt.ITensor:
-        """PyTorch ``nn.Linear``: ``tensor @ weight.T (+ bias)`` for ``[out, in]`` weight."""
-        out = self.network.add_matrix_multiply(
-            tensor, trt.MatrixOperation.NONE, self.constant(weight), trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        """PyTorch ``nn.Linear``: ``tensor @ weight.T (+ bias)`` for ``[out, in]`` weight.
+
+        The GEMM runs in ``gemm_dtype`` unless ``fp32``; the result and the bias add are fp32.
+        """
+        if fp32 or self.gemm_dtype == trt.float32:
+            out = self.network.add_matrix_multiply(
+                tensor,
+                trt.MatrixOperation.NONE,
+                self.constant(weight),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
+        else:
+            half = self.constant(np.asarray(weight, dtype=np.float16))
+            out = self.network.add_matrix_multiply(
+                self.network.add_cast(tensor, trt.float16).get_output(0),
+                trt.MatrixOperation.NONE,
+                half,
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
+            out = self.network.add_cast(out, trt.float32).get_output(0)
         if bias is not None:
             out = self.add(out, self.constant(bias, (1, -1)))
         return out
@@ -273,7 +309,10 @@ def _reversible_block(
         key = net.div(key, net.scalar_f32(math.sqrt(head_dim), 4))
     else:
         assert layer.query_key_weight is not None
-        qk = _rows_to_heads(net, net.linear(normed, layer.query_key_weight), heads, head_dim)
+        # fp32 in every build: TensorRT 11.5 computes wrong LSH attention from an fp16 query-key.
+        qk = _rows_to_heads(
+            net, net.linear(normed, layer.query_key_weight, fp32=True), heads, head_dim
+        )
         query = qk
         key = _len_and_dim_norm(net, qk, head_dim)
 
@@ -316,8 +355,11 @@ def build_engine(
     *,
     max_cache_length: int,
     verbose: bool,
+    precision: str = "fp32",
 ) -> bytes:
-    """Serialize the FP32 prefill/decode engine for a cache of ``max_cache_length`` rows."""
+    """Serialize the prefill/decode engine for a cache of ``max_cache_length`` rows."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"Reformer precision must be one of {PRECISIONS}, got {precision!r}")
     max_allowed = config.max_supported_sequence_length
     if not 1 <= max_cache_length <= max_allowed:
         raise ValueError(f"Reformer max_cache_length must be in [1, {max_allowed}]")
@@ -327,7 +369,7 @@ def build_engine(
     builder_config = builder.create_builder_config()
     builder_config.builder_optimization_level = 3
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network)
+    net = _Network(network, trt.float16 if precision == "fp16" else trt.float32)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -393,7 +435,7 @@ def build_engine(
 
     if verbose:
         print(
-            f"[trtmc build] reformer fp32 engine: layers={config.num_hidden_layers} "
+            f"[trtmc build] reformer {precision} engine: layers={config.num_hidden_layers} "
             f"hidden={config.hidden_size} cache={max_cache_length}",
             file=sys.stderr,
         )
