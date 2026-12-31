@@ -17,7 +17,7 @@ def test_video_classification_owner():
     family, support = resolve_family(metadata)
     assert family == "timesformer"
     assert support.tasks == ("video_classification",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_base_checkpoint_is_not_claimed():
@@ -97,6 +97,18 @@ def test_model_configuration_uses_pinned_reference_defaults():
     validate_config(abbreviated)
     with pytest.raises(ValueError, match="num_frames"):
         validate_config({**abbreviated, "num_frames": None})
+
+
+def test_rejects_unsupported_precision(tmp_path):
+    from tensorrt_model_connect import BuildRequest
+
+    from families.timesformer.model import build
+
+    request = BuildRequest(
+        tmp_path, tmp_path / "model.bundle", "timesformer", "video_classification", "bf16"
+    )
+    with pytest.raises(ValueError, match="FP16 or FP32"):
+        build(request, None)
 
 
 @pytest.mark.parametrize(("field", "value"), [("max_batch_size", True), ("image_height", 224.0)])

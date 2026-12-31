@@ -11,7 +11,9 @@ from families.timesformer.model import CONFIG, weight_shapes
 
 @pytest.mark.gpu
 @pytest.mark.trt
-def test_divided_space_time_graph_matches_transformers():
+# fp16: largest error 4.7e-4 to 1.7e-3 in four builds; the reversed clip moves the logits 0.014.
+@pytest.mark.parametrize(("precision", "atol", "rtol"), [("fp32", 1e-5, 1e-5), ("fp16", 5e-3, 0.0)])
+def test_divided_space_time_graph_matches_transformers(precision, atol, rtol):
     import tensorrt as trt
     import torch
     from transformers import TimesformerConfig, TimesformerForVideoClassification
@@ -42,11 +44,11 @@ def test_divided_space_time_graph_matches_transformers():
     with torch.inference_mode():
         expected = reference(pixels.unsqueeze(0)).logits.numpy()
         reversed_reference = reference(pixels.flip(0).unsqueeze(0)).logits.numpy()
-    assert np.max(np.abs(expected - reversed_reference)) > 1e-3
+    assert np.max(np.abs(expected - reversed_reference)) > max(1e-3, 2 * atol)
 
     logger = trt.Logger(trt.Logger.ERROR)
     runtime = trt.Runtime(logger)
-    engine = runtime.deserialize_cuda_engine(compile_engine(config, weights))
+    engine = runtime.deserialize_cuda_engine(compile_engine(config, weights, precision=precision))
     assert engine is not None
     context = engine.create_execution_context()
     output = torch.empty((1, classes), dtype=torch.float32, device="cuda")
@@ -55,4 +57,4 @@ def test_divided_space_time_graph_matches_transformers():
         assert context.set_tensor_address("pixel_values", device_pixels.data_ptr())
         assert context.set_tensor_address("logits", output.data_ptr())
         assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
-        np.testing.assert_allclose(output.cpu().numpy(), target, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(output.cpu().numpy(), target, atol=atol, rtol=rtol)

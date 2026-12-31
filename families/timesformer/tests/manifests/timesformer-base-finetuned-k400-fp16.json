@@ -1,0 +1,22 @@
+{
+  "name": "timesformer-base-finetuned-k400-fp16",
+  "hf_id": "facebook/timesformer-base-finetuned-k400",
+  "hf_revision": "8aaf40ea7d3d282dcb0a5dea01a198320d15d6c0",
+  "family": "timesformer",
+  "task": "video_classification",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "timesformer-base-finetuned-k400-fp16.bundle",
+  "testcases": [
+    {
+      "name": "timesformer-base-finetuned-k400-fp16",
+      "inputs": {"frame_paths": ["data/poi-01.png", "data/poi-02.png", "data/poi-03.png", "data/poi-04.png", "data/poi-05.png", "data/poi-06.png", "data/poi-07.png", "data/poi-08.png"]},
+      "reference_precision": "fp32",
+      "premerge": true,
+      "max_logits_abs_error": 0.03,
+      "max_probability_abs_error": 0.0006,
+      "negative_control": ["logits"]
+    }
+  ]
+}

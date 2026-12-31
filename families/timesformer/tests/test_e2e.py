@@ -20,9 +20,14 @@ from families.timesformer.reference.adapter import fp32_cuda
 
 
 HERE = Path(__file__).parent
-MANIFEST = json.loads((HERE / "manifests/timesformer-base-finetuned-k400.json").read_text())
-CASE = MANIFEST["testcases"][0]
-FAMILY = MANIFEST["family"]
+FAMILY = "timesformer"
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((HERE / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+assert all(manifest["family"] == FAMILY for manifest in MANIFESTS)
+assert len(CASES) == sum(len(manifest["testcases"]) for manifest in MANIFESTS)
 
 
 def _values(config, option):
@@ -45,30 +50,35 @@ def pytest_generate_tests(metafunc):
             if line.strip() and not line.lstrip().startswith("#")
         )
     cases = _values(metafunc.config, "--e2e-testcase")
-    name = CASE["name"]
-    own_model = bool(models & {FAMILY, MANIFEST["name"], name})
-    if cases and name in cases and (own_model or not models):
-        parameter = pytest.param(name)
-    elif cases and (own_model or not models or name in cases):
-        parameter = pytest.param(None, id="unmatched")
-    elif own_model:
-        parameter = pytest.param(name)
-    else:
-        parameter = pytest.param(
-            name, marks=pytest.mark.skip(reason="TimeSformer E2E not selected")
-        )
-    metafunc.parametrize("case_name", [parameter])
+    selected, skipped, unmatched = [], [], False
+    for name, (manifest, _) in CASES.items():
+        own_model = bool(models & {FAMILY, manifest["name"], name})
+        if cases and name in cases and (own_model or not models):
+            selected.append(pytest.param(name, id=name))
+        elif cases and (own_model or not models or name in cases):
+            unmatched = True
+        elif own_model:
+            selected.append(pytest.param(name, id=name))
+        else:
+            skipped.append(
+                pytest.param(
+                    name, id=name, marks=pytest.mark.skip(reason="TimeSformer E2E not selected")
+                )
+            )
+    if unmatched and not selected:
+        selected.append(pytest.param(None, id="unmatched"))
+    metafunc.parametrize("case_name", selected + skipped)
 
 
-def checkpoint():
+def checkpoint(manifest):
     from huggingface_hub import hf_hub_download
 
     paths = [
         Path(
             hf_hub_download(
-                repo_id=MANIFEST["hf_id"],
+                repo_id=manifest["hf_id"],
                 filename=filename,
-                revision=MANIFEST["hf_revision"],
+                revision=manifest["hf_revision"],
                 local_files_only=True,
             )
         )
@@ -79,7 +89,7 @@ def checkpoint():
     return paths[0].parent
 
 
-def reference(root, frames):
+def reference(root, frames, manifest):
     import torch
     from transformers import TimesformerForVideoClassification, VideoMAEImageProcessor
 
@@ -87,7 +97,7 @@ def reference(root, frames):
     model, info = TimesformerForVideoClassification.from_pretrained(
         root,
         local_files_only=True,
-        trust_remote_code=MANIFEST["trust_remote_code"],
+        trust_remote_code=manifest["trust_remote_code"],
         use_safetensors=False,
         dtype=torch.float32,
         output_loading_info=True,
@@ -130,27 +140,29 @@ def test_checkpoint_e2e(case_name, request, tmp_path):
             pytest.skip("selected E2E case belongs to another family")
         pytest.fail("the selected --e2e-testcase matches no collected E2E case")
 
-    assert CASE["reference_precision"] == "fp32"
-    root = checkpoint()
+    manifest, case = CASES[case_name]
+    assert case["reference_precision"] == "fp32"
+    root = checkpoint(manifest)
     frames = [HERE / "data" / f"poi-{index:02}.png" for index in range(1, 9)]
     assert len({path.read_bytes() for path in frames}) == 8
     record_evidence("inputs", {f"Frame {i + 1}": path for i, path in enumerate(frames)})
     record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+        "checkpoint", {"hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"]}
     )
     assert resolve_family(load_model_metadata(root))[0] == FAMILY
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("reference"):
-        reference_logits, labels = reference(root, frames)
+        reference_logits, labels = reference(root, frames, manifest)
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
                 FAMILY,
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     with evidence_stage("native"):
@@ -165,6 +177,9 @@ def test_checkpoint_e2e(case_name, request, tmp_path):
     probability_error = abs(float(native["top_score"]) - reference_top_score)
     # One labeled clip and its reversed-order control. CPU reference deltas were
     # 0.079920 for logits and 0.000509 for confidence. Require separation on GPU.
+    # fp16 (B200, B300, TensorRT 11.5): logits 0.0083 to 0.0096, probability 8e-5
+    # to 2.8e-4; its reversed clip 0.083 to 0.085 and 5.6e-4 to 7.9e-4, so the fp16
+    # case checks the control on the logits only.
     reversed_logits = np.asarray(reversed_native["logits"], dtype=np.float32)
     assert reversed_logits.shape == reference_logits.shape and np.isfinite(reversed_logits).all()
     reversed_error = float(np.max(np.abs(reversed_logits - reference_logits)))
@@ -199,14 +214,14 @@ def test_checkpoint_e2e(case_name, request, tmp_path):
             "Maximum absolute logit error",
             error,
             "<=",
-            CASE["max_logits_abs_error"],
+            case["max_logits_abs_error"],
         ),
         (
             "probability_abs",
             "Absolute probability error",
             probability_error,
             "<=",
-            CASE["max_probability_abs_error"],
+            case["max_probability_abs_error"],
         ),
         ("top_class", "Top class equality", native["top_class"], "==", reference_top_class),
     )
@@ -234,7 +249,12 @@ def test_checkpoint_e2e(case_name, request, tmp_path):
     assert native["top_class"] == int(native_logits.argmax())
     assert labels[reference_top_class] == "spinning poi"
     assert native["top_class"] == reference_top_class
-    assert error <= CASE["max_logits_abs_error"]
-    assert probability_error <= CASE["max_probability_abs_error"]
-    assert reversed_error > CASE["max_logits_abs_error"]
-    assert reversed_probability_error > CASE["max_probability_abs_error"]
+    assert error <= case["max_logits_abs_error"]
+    assert probability_error <= case["max_probability_abs_error"]
+    # The reversed clip must break the bounds the case names; FP8 bounds are wider
+    # than the order sensitivity of this clip, so its control is only recorded.
+    controls = case.get("negative_control", ["logits", "probability"])
+    if "logits" in controls:
+        assert reversed_error > case["max_logits_abs_error"]
+    if "probability" in controls:
+        assert reversed_probability_error > case["max_probability_abs_error"]
