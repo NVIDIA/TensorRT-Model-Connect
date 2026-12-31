@@ -44,6 +44,24 @@ _TRACKING = frozenset(
     }
 )
 _POSE = frozenset({"crop_pose_tracking", "pose_hypotheses_crops_to_refined_poses"})
+_AUDIO_TEXT_TASKS = frozenset(
+    {
+        "audio_to_audio",
+        "audio_to_frame_features",
+        "audio_to_speaker_embedding",
+        "context_question_answering",
+        "protein_text_to_text",
+        "text_encoder_decoder_hidden_states",
+    }
+)
+_CONDITIONED_MEDIA = frozenset(
+    {
+        "class_id_to_image",
+        "embedding_to_image",
+        "video_text_to_future_video",
+        "audio_image_text_to_video",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -131,6 +149,12 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "streaming_text_to_speech": ("generate_audio", 1, 10),
     "speech_to_speech_response": ("speak", 1, 10),
     "speech_transcription": ("transcribe", 1, 10),
+    "audio_to_audio": ("transform_audio", 10, 100),
+    "audio_to_frame_features": ("encode_audio_frames", 10, 100),
+    "audio_to_speaker_embedding": ("embed_speaker", 10, 100),
+    "context_question_answering": ("answer_context", 5, 50),
+    "protein_text_to_text": ("generate_protein_text", 1, 10),
+    "text_encoder_decoder_hidden_states": ("encode_decode_states", 10, 100),
     "speech_translation": ("transcribe", 1, 10),
     "streaming_speech_transcription": ("transcribe", 1, 10),
     "batch_speech_transcription": ("transcribe", 1, 10),
@@ -139,6 +163,12 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "text_generation": ("generate", 5, 50),
     "vision_language_generation": ("generate", 1, 10),
     "image_generation": ("generate_image", 1, 5),
+    "class_id_to_image": ("generate_image", 1, 5),
+    "embedding_to_image": ("generate_image", 1, 5),
+    "video_text_to_future_video": ("generate_image", 1, 5),
+    "audio_image_text_to_video": ("generate_image", 1, 5),
+    "text_to_mesh": ("generate_mesh", 1, 5),
+    "text_video_to_temporal_span": ("ground_video", 3, 20),
     "image_edit": ("generate_image", 1, 5),
     "image_generation_batch": ("generate_image", 1, 5),
     "world_model_generation": ("generate_image", 1, 5),
@@ -158,6 +188,12 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "image_features": ("extract_features", 50, 500),
     "stereo_disparity": ("disparity", 3, 100),
     "time_series_forecast": ("solve", 50, 500),
+    "conditional_time_series_forecast": ("solve", 50, 500),
+    "audio_diffusion_generation": ("generate_audio", 1, 10),
+    "audio_features": ("extract_audio_features", 10, 100),
+    "audio_video_text_embedding": ("embed_audio_video", 10, 100),
+    "keypoint_detection": ("detect_points", 10, 100),
+    "multi_vector_retrieval": ("embed_multi_vector", 10, 100),
     "robot_control": ("control", 2, 10),
     "audio_to_class_scores": ("classify_audio", 50, 500),
     "audio_to_timed_labels": ("diarize", 1, 10),
@@ -171,6 +207,13 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "text_prediction_positions_to_token_scores": ("masked_positions", 10, 100),
     "masked_text_to_token_scores": ("token_scores", 50, 500),
     "image_to_relative_depth": ("depth", 50, 500),
+    "image_to_embedding": ("embed_image", 50, 500),
+    "image_text_to_embedding": ("embed_image", 50, 500),
+    "images_to_keypoint_matches": ("match_keypoints", 10, 100),
+    "image_mask_exemplar_to_semantic_segmentation": ("segment_exemplar", 10, 100),
+    "text_region_features_to_pretraining_scores": ("region_pretraining_scores", 50, 500),
+    "frames_points_to_mask_tracks": ("track_points", 1, 5),
+    "trajectory_to_control_predictions": ("predict_trajectory", 50, 500),
     "monocular_depth": ("depth", 50, 500),
     "points_to_semantic_segmentation": ("segment_points", 50, 500),
     "points_to_embedding": ("embed_points", 10, 100),
@@ -188,6 +231,19 @@ _ALLOWED_OPERATIONS: dict[str, frozenset[str]] = {
 _ALLOWED_OPERATIONS["embedding"] = frozenset({"embed", "encode"})
 _ALLOWED_OPERATIONS["text_to_embedding"] = frozenset({"embed", "encode"})
 _ALLOWED_OPERATIONS["image_points_to_masks"] = frozenset({"segment", "segment_prompted"})
+# A text-only case of an image embedding bundle runs the bundle's text_to_embedding Task.
+_ALLOWED_OPERATIONS["image_to_embedding"] = frozenset({"embed_image", "embed"})
+_PERCEPTION_TASKS = frozenset(
+    {
+        "image_to_embedding",
+        "image_text_to_embedding",
+        "images_to_keypoint_matches",
+        "image_mask_exemplar_to_semantic_segmentation",
+        "text_region_features_to_pretraining_scores",
+        "frames_points_to_mask_tracks",
+        "trajectory_to_control_predictions",
+    }
+)
 
 _SEMANTIC_REMAINING = frozenset(
     {
@@ -255,6 +311,9 @@ def resolve_task_case(
     except KeyError as error:
         raise BenchmarkError(f"task {task!r} has no benchmark implementation") from error
     selected_operation = operation or default_operation
+    embedding_task = _image_embedding_task(testcase) if task == "image_to_embedding" else None
+    if operation is None and embedding_task == "text_to_embedding":
+        selected_operation = "embed"
     if selected_operation not in _ALLOWED_OPERATIONS[task]:
         allowed = ", ".join(sorted(_ALLOWED_OPERATIONS[task]))
         raise BenchmarkError(
@@ -265,7 +324,15 @@ def resolve_task_case(
         if (task == "text_to_embedding" and selected_operation == "encode")
         else task
     )
-    request = _request(request_task, testcase, model_root)
+    if embedding_task is not None:
+        if (embedding_task == "text_to_embedding") != (selected_operation == "embed"):
+            raise BenchmarkError("embed runs only a text case; embed_image needs an image")
+        request_task = embedding_task
+    request = (
+        _embedding_text_request(testcase)
+        if embedding_task == "text_to_embedding"
+        else _request(request_task, testcase, model_root)
+    )
     text_source = _operand_source(testcase, None, *_PROMPT_SOURCES, "token_ids")
     if _explicit(text_source, "token_ids") is not _MISSING and "token_ids" not in request:
         raise BenchmarkError(f"token_ids is not accepted by {request_task}")
@@ -318,6 +385,8 @@ def resolve_task_case(
                 "streaming_speech_transcription",
                 "document_tokens_to_token_and_pooled_features",
             }
+            and task not in _AUDIO_TEXT_TASKS
+            and task not in _PERCEPTION_TASKS
         ):
             raise BenchmarkError("family Config requires a semantic Task benchmark")
         if not isinstance(testcase["config"], Mapping):
@@ -437,6 +506,8 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
                     )
                 result[name] = [[str(_asset(p, root)) for p in frames] for frames in paths]
         return result
+    if task in _PERCEPTION_TASKS:
+        return _perception_request(task, case, root)
     if task in _TRACKING:
         source = _operand_source(case, "frame_paths", "frame_paths", "frames")
         frames = _explicit(source, "frame_paths", "frames")
@@ -518,6 +589,8 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         elif any(_explicit(case, name) is not _MISSING for name in tool_fields):
             raise BenchmarkError("tool definitions and preset replies require tool_speech_dialogue")
         return request
+    if task in _AUDIO_TEXT_TASKS:
+        return _audio_text_request(task, case, root)
     if task in {"audio_to_class_scores", "audio_to_timed_labels"}:
         return {
             "audio_path": _semantic_asset(case, root, "audio_path", "audio", "test_input_audio")
@@ -573,6 +646,14 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         return {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
     if task == "images_state_text_to_action_chunk":
         return _action_chunk_request(case, root)
+    if task in _CONDITIONED_MEDIA:
+        return _conditioned_media_request(task, case, root)
+    if task == "text_to_mesh":
+        request = {"prompt": _semantic_prompt(case, root)}
+        _copy_explicit(request, case, "seed", "guidance_scale")
+        return request
+    if task == "text_video_to_temporal_span":
+        return _temporal_span_request(case, root)
     if task == "initial_image_text_to_video":
         return _initial_image_video_request(case, root)
     if task == "text_to_audio_video":
@@ -987,6 +1068,8 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
                 raise BenchmarkError("forecast frequency must be an integer")
             request["frequency"] = frequency
         return request
+    if task in _LEGACY_REQUESTS:
+        return _LEGACY_REQUESTS[task](case, root)
     if task == "robot_control":
         return {
             "image_path": _input_asset(case, root, "image_path", "image", "observation image"),
@@ -1915,6 +1998,115 @@ def _world_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     return request
 
 
+def _float_vector(value: Any, name: str) -> list[float]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(
+            isinstance(item, bool)
+            or not isinstance(item, (int, float))
+            or not math.isfinite(item)
+            for item in value
+        )
+    ):
+        raise BenchmarkError(f"{name} must be a nonempty array of finite numbers")
+    return [float(item) for item in value]
+
+
+def _embedding_inputs(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    request: dict[str, Any] = {}
+    for name in ("embedding", "negative_embedding"):
+        values = _explicit(case, name)
+        path = _explicit(case, f"{name}_path")
+        if values is not _MISSING and path is not _MISSING:
+            raise BenchmarkError(f"provide {name} or {name}_path, not both")
+        if path is not _MISSING:
+            request[f"{name}_path"] = _semantic_asset(case, root, f"{name}_path")
+        elif values is not _MISSING:
+            request[name] = _float_vector(values, name)
+    if "embedding" in request or "embedding_path" in request:
+        return request
+    phase = _explicit(case, "embedding_phase")
+    if phase is _MISSING:
+        raise BenchmarkError("embedding_to_image requires embedding, embedding_path or embedding_phase")
+    if isinstance(phase, bool) or not isinstance(phase, (int, float)) or not math.isfinite(phase):
+        raise BenchmarkError("embedding_phase must be a finite number")
+    # The E2E manifest names the family test's synthetic 1280-wide image embedding by its phase
+    # and the optional fixed negative embedding by a flag.
+    size = _explicit(case, "embedding_size")
+    size = 1280 if size is _MISSING else size
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        raise BenchmarkError("embedding_size must be a positive integer")
+    request["embedding"] = [0.5 * math.sin(i * 0.013 + phase) for i in range(size)]
+    negative = _explicit(case, "negative")
+    if negative is not _MISSING and not isinstance(negative, bool):
+        raise BenchmarkError("negative must be a boolean")
+    if negative is True and not {"negative_embedding", "negative_embedding_path"} & request.keys():
+        request["negative_embedding"] = [0.3 * math.cos(i * 0.021) for i in range(size)]
+    return request
+
+
+def _conditioned_media_request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    media = "video" if task in {"video_text_to_future_video", "audio_image_text_to_video"} else "image"
+    supplied_media = _explicit(case, "media_type")
+    if supplied_media is not _MISSING and supplied_media != media:
+        raise BenchmarkError(f"{task} requires media_type={media}")
+    request: dict[str, Any] = {"media_type": media, "batch_size": 1}
+    if task == "class_id_to_image":
+        class_id = _explicit(case, "class_id")
+        if isinstance(class_id, bool) or not isinstance(class_id, int) or class_id < 0:
+            raise BenchmarkError("class_id_to_image requires a non-negative integer class_id")
+        request["class_id"] = class_id
+        _copy_explicit(request, case, "seed")
+    elif task == "embedding_to_image":
+        request.update(_embedding_inputs(case, root))
+        _copy_explicit(request, case, "seed", "guidance_scale")
+    elif task == "video_text_to_future_video":
+        request["prompt"] = _semantic_prompt(case, root)
+        history = _video_inputs(task, case, root, 33)
+        if "frame_paths" not in history and "image_path" not in history:
+            raise BenchmarkError("video_text_to_future_video requires frame_paths or image_path")
+        request.update(history)
+        _copy_explicit(request, case, "seed", "guidance_scale", "negative_prompt")
+    else:
+        request["prompt"] = _semantic_prompt(case, root)
+        request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
+        request["audio_path"] = _semantic_asset(case, root, "audio_path", "audio", "test_input_audio")
+        _copy_explicit(request, case, "seed", "guidance_scale", "fps")
+    if task != "class_id_to_image":
+        steps = _explicit(case, *_MEDIA_STEP_SOURCES)
+        if steps is not _MISSING:
+            request["num_steps"] = steps
+    if task in {"class_id_to_image", "embedding_to_image"} and (
+        _explicit(case, "initial_latents_path") is not _MISSING
+    ):
+        request["initial_latents_path"] = _semantic_asset(case, root, "initial_latents_path")
+    return request
+
+
+def _temporal_span_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    request = _video_inputs("text_video_to_temporal_span", case, root, 48)
+    if "frame_paths" not in request and "image_path" not in request:
+        raise BenchmarkError("text_video_to_temporal_span requires frame_paths or image_path")
+    query = _explicit(case, "query")
+    if query is _MISSING:
+        # E2E manifests list their grounding queries; the benchmark times the first.
+        query = _first_text(_explicit(case, "queries"))
+    if not isinstance(query, str) or not query:
+        raise BenchmarkError("text_video_to_temporal_span requires a query")
+    request["query"] = query
+    duration = _explicit(case, "duration_seconds")
+    if duration is _MISSING:
+        # The family's E2E samples three frames per second of the source clip.
+        frames = len(request.get("frame_paths", ())) or request["num_frames"]
+        duration = frames / 3.0
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not duration > 0:
+        raise BenchmarkError("duration_seconds must be a positive number")
+    request["duration_seconds"] = float(duration)
+    _copy_explicit(request, case, "timestamps_seconds")
+    return request
+
+
 def _semantic_audio_request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     inputs = _inputs(case)
     request = (
@@ -1964,6 +2156,135 @@ def _audio_generation_request(case: Mapping[str, Any], root: Path) -> dict[str, 
     return request
 
 
+def _first_listed(case: Mapping[str, Any], scalar: tuple[str, ...], listed: str) -> Any:
+    """A scalar control, else the first entry of the E2E testcase's per-request list."""
+    value = _explicit(case, *scalar)
+    if value is not _MISSING:
+        return value
+    values = _explicit(case, listed)
+    if values is _MISSING:
+        return _MISSING
+    if not isinstance(values, list) or not values:
+        raise BenchmarkError(f"{listed} must be a nonempty array")
+    return values[0]
+
+
+def _audio_diffusion_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    request: dict[str, Any] = {"prompt": _prompt(case, root)}
+    for target, scalar, listed in (
+        ("negative_prompt", ("negative_prompt",), "negative_prompts"),
+        ("num_steps", ("num_steps", "num_inference_steps"), "steps"),
+        ("guidance_scale", ("guidance_scale",), "guidance_scales"),
+        ("seed", ("seed",), "seeds"),
+    ):
+        value = _first_listed(case, scalar, listed)
+        if value is not _MISSING:
+            request[target] = value
+    _copy_explicit(request, case, "duration_seconds")
+    if _explicit(case, "initial_latents_path") is not _MISSING:
+        request["initial_latents_path"] = _semantic_asset(case, root, "initial_latents_path")
+    return request
+
+
+def _audio_features_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    return {"audio_path": _audio_path(case, root)}
+
+
+_AUDIO_KEYS = ("audio_path", "test_input_audio", "audio", "speech_source_relative_path")
+
+
+def _audio_video_embedding_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    """Paired audio and frames when the testcase names them, else its first text."""
+    if _explicit(case, *_AUDIO_KEYS) is _MISSING:
+        text = _explicit(case, "text")
+        if text is _MISSING:
+            text = _first_text(_explicit(case, "texts"))
+        if not isinstance(text, str) or not text:
+            raise BenchmarkError("audio-video embedding requires a text or audio_path with frames")
+        return {"text": text}
+    frames = _explicit(case, "frame_paths", "frames")
+    if frames is _MISSING:
+        frames = [_semantic_asset(case, root, "image_path", "image", "test_image")]
+    elif not isinstance(frames, list) or not frames or not all(
+        isinstance(path, str) and path for path in frames
+    ):
+        raise BenchmarkError("frame_paths must be a nonempty list of paths")
+    else:
+        frames = [str(_asset(path, root)) for path in frames]
+    return {"audio_path": _audio_path(case, root), "frame_paths": frames}
+
+
+_CONDITIONAL_FORECAST_FIELDS = (
+    "past_values",
+    "observed_mask",
+    "past_time_features",
+    "future_time_features",
+    "static_categorical_features",
+    "static_real_features",
+)
+
+
+def _conditional_forecast_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    """Inline covariates, or a request JSON file in the CLI's forecast-conditioned format."""
+    if _explicit(case, "input_path", "request_path") is not _MISSING:
+        path = Path(_semantic_asset(case, root, "input_path", "request_path"))
+        try:
+            values = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise BenchmarkError(f"cannot read conditional forecast input {path}: {error}") from error
+        if not isinstance(values, Mapping):
+            raise BenchmarkError("conditional forecast input must be an object")
+    else:
+        values = {
+            name: value
+            for name in _CONDITIONAL_FORECAST_FIELDS
+            if (value := _explicit(case, name)) is not _MISSING
+        }
+    unknown = sorted(set(values) - set(_CONDITIONAL_FORECAST_FIELDS))
+    if unknown:
+        raise BenchmarkError(f"unknown conditional forecast input: {', '.join(unknown)}")
+    for name in ("past_values", "past_time_features", "future_time_features"):
+        if not isinstance(values.get(name), list) or not values[name]:
+            raise BenchmarkError(f"conditional forecast requires nonempty {name}")
+    return {name: deepcopy(values[name]) for name in _CONDITIONAL_FORECAST_FIELDS if name in values}
+
+
+def _keypoint_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    request: dict[str, Any] = {
+        "image_path": _semantic_asset(case, root, "image_path", "image", "test_image")
+    }
+    regions = _explicit(case, "regions")
+    if regions is not _MISSING:
+        if not isinstance(regions, list) or not all(
+            isinstance(region, list) and len(region) == 4 for region in regions
+        ):
+            raise BenchmarkError("keypoint regions must be [left, top, width, height] arrays")
+        request["regions"] = deepcopy(regions)
+    return request
+
+
+def _multi_vector_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    """The document image when the testcase names one (the heavier call), else its query."""
+    if _explicit(case, "image_path", "image", "test_image") is not _MISSING:
+        return {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
+    query = _explicit(case, "query")
+    if query is _MISSING:
+        query = _first_text(_explicit(case, "queries"))
+    if not isinstance(query, str) or not query:
+        raise BenchmarkError("multi-vector retrieval requires an image_path or a query")
+    return {"query": query}
+
+
+_LEGACY_REQUESTS = {
+    "audio_diffusion_generation": _audio_diffusion_request,
+    "audio_features": _audio_features_request,
+    "audio_video_text_embedding": _audio_video_embedding_request,
+    "conditional_time_series_forecast": _conditional_forecast_request,
+    "keypoint_detection": _keypoint_request,
+    "multi_vector_retrieval": _multi_vector_request,
+}
+
+
 def _transcription_request(
     case: Mapping[str, Any], root: Path, *, streaming: bool
 ) -> dict[str, Any]:
@@ -1975,6 +2296,115 @@ def _transcription_request(
     }
     if streaming:
         request["chunk_ms"] = int(case.get("chunk_ms", 160))
+    return request
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise BenchmarkError(f"{name} must be a positive integer")
+    return value
+
+
+def _audio_input(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    """One audio clip: a WAV file (``source_frames``/``max_samples`` keep its first samples) or,
+    for E2E cases that synthesize their signal, a deterministic tone of ``samples``/``sweep_frames``
+    (16000 by default, the length the frame-feature E2E synthesizes). ``sample_rate`` resamples a
+    file or sets the synthetic rate (16 kHz by default)."""
+    request: dict[str, Any] = {}
+    path = _explicit(case, "audio_path", "test_input_audio", "audio")
+    if path is not _MISSING:
+        request["audio_path"] = _semantic_asset(case, root, "audio_path", "test_input_audio", "audio")
+        limit = _explicit(case, "max_samples", "source_frames")
+        if limit is not _MISSING:
+            request["max_samples"] = _positive_int(limit, "max_samples")
+    else:
+        count = _explicit(case, "samples", "sweep_frames")
+        if count is _MISSING and _explicit(case, "signal") is _MISSING:
+            raise BenchmarkError("testcase requires an audio input or a synthetic sample count")
+        request["synthetic_samples"] = _positive_int(16000 if count is _MISSING else count, "samples")
+    rate = _explicit(case, "sample_rate")
+    if rate is not _MISSING:
+        request["sample_rate"] = _positive_int(rate, "sample_rate")
+    elif "synthetic_samples" in request:
+        request["sample_rate"] = 16000
+    return request
+
+
+def _audio_text_request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    if task in {"audio_to_audio", "audio_to_frame_features"}:
+        return _audio_input(case, root)
+    if task == "audio_to_speaker_embedding":
+        clips = _explicit(case, "clips")
+        if clips is _MISSING:
+            return {"clips": [_audio_input(case, root)]}
+        if not isinstance(clips, list) or not clips or not all(isinstance(c, Mapping) for c in clips):
+            raise BenchmarkError("clips must be a nonempty list of objects")
+        result = []
+        for clip in clips:
+            item = {"audio_path": _semantic_asset(clip, root, "path", "audio_path")}
+            if "max_samples" in clip:
+                item["max_samples"] = _positive_int(clip["max_samples"], "max_samples")
+            result.append(item)
+        return {"clips": result}
+    if task == "context_question_answering":
+        question = _explicit(case, "question", "prompt")
+        context = _explicit(case, "context")
+        context_file = _explicit(case, "context_file")
+        if context is not _MISSING and context_file is not _MISSING:
+            raise BenchmarkError("provide context or context_file, not both")
+        if context_file is not _MISSING:
+            context = _asset(str(context_file), root).read_text(encoding="utf-8")
+        if not isinstance(question, str) or not question:
+            raise BenchmarkError("context question answering requires a question or prompt")
+        if not isinstance(context, str) or not context:
+            raise BenchmarkError("context question answering requires a context or context_file")
+        request = {"question": question, "context": context}
+        _copy_explicit(request, case, "max_new_tokens")
+        return request
+    if task == "protein_text_to_text":
+        amino_acids = _explicit(case, "amino_acids")
+        prompt = _explicit(case, "prompt")
+        if not isinstance(amino_acids, str) or not amino_acids:
+            raise BenchmarkError("protein text generation requires amino_acids")
+        if not isinstance(prompt, str) or not prompt:
+            raise BenchmarkError("protein text generation requires a prompt")
+        request = {"amino_acids": amino_acids, "prompt": prompt}
+        _copy_explicit(request, case, "structure_encoding", "structure_tokens", "max_new_tokens")
+        structure = _explicit(case, "structure")
+        if structure is True and "structure_tokens" not in request:
+            # The family E2E pairs the sequence with an all-unknown Foldseek 3Di structure.
+            request["structure_encoding"] = "foldseek-3di"
+            request["structure_tokens"] = "#" * len(amino_acids)
+        elif structure not in (_MISSING, True, False):
+            raise BenchmarkError("structure must be a boolean")
+        if ("structure_tokens" in request) != ("structure_encoding" in request):
+            raise BenchmarkError("structure_tokens and structure_encoding go together")
+        return request
+    # text_encoder_decoder_hidden_states: explicit sequences, an inputs file, or the family E2E
+    # fixture named after the testcase (tests/data/<case>.json).
+    source, decoder = _explicit(case, "source"), _explicit(case, "decoder")
+    if source is _MISSING and decoder is _MISSING:
+        name = _explicit(case, "inputs_file")
+        if name is _MISSING:
+            name = f"{case.get('name', '')}.json"
+        try:
+            data = json.loads(_asset(str(name), root).read_text(encoding="utf-8"))
+        except json.JSONDecodeError as error:
+            raise BenchmarkError(f"invalid encoder-decoder inputs file {name}: {error}") from error
+        if not isinstance(data, Mapping):
+            raise BenchmarkError("encoder-decoder inputs file must be an object")
+        source, decoder = data.get("source", _MISSING), data.get("decoder", _MISSING)
+    request = {}
+    for label, value in (("source", source), ("decoder", decoder)):
+        if not isinstance(value, Mapping) or not isinstance(value.get("token_ids"), list) or not value["token_ids"]:
+            raise BenchmarkError(f"{label} requires a nonempty token_ids list")
+        sequence = {"token_ids": [int(token) for token in value["token_ids"]]}
+        mask = value.get("attention_mask")
+        if mask is not None:
+            if not isinstance(mask, list) or len(mask) != len(sequence["token_ids"]):
+                raise BenchmarkError(f"{label} attention_mask must match token_ids")
+            sequence["attention_mask"] = [int(bit) for bit in mask]
+        request[label] = sequence
     return request
 
 
@@ -2167,3 +2597,203 @@ def _action_chunk_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]
         noise.frombytes(Path(_required_asset(noise_inputs, ("noise",), root, "noise")).read_bytes())
         request["noise"] = [float(value) for value in noise]
     return request
+
+
+_EMBEDDING_IMAGE_KEYS = ("image_path", "image", "test_image")
+_EMBEDDING_TEXT_KEYS = ("text", "caption", "query")
+
+
+def _image_embedding_task(case: Mapping[str, Any]) -> str:
+    """The Task an image embedding bundle runs for this case: image, image plus text, or text."""
+    image = _explicit(case, *_EMBEDDING_IMAGE_KEYS) is not _MISSING
+    text = _explicit(case, *_EMBEDDING_TEXT_KEYS) is not _MISSING
+    if text and not image:
+        return "text_to_embedding"
+    return "image_text_to_embedding" if text else "image_to_embedding"
+
+
+def _embedding_text(case: Mapping[str, Any]) -> str:
+    text = _explicit(case, *_EMBEDDING_TEXT_KEYS)
+    if not isinstance(text, str) or not text:
+        raise BenchmarkError("embedding text must be a nonempty string")
+    return text
+
+
+def _embedding_text_request(case: Mapping[str, Any]) -> dict[str, Any]:
+    role = _explicit(case, "role")
+    if role is _MISSING:
+        # A query spelling (or a query-mode case) selects the query encoder; other text is a document.
+        query = _explicit(case, "query") is not _MISSING or case.get("mode") == "query"
+        role = "query" if query else "document"
+    if role not in ("default", "query", "document"):
+        raise BenchmarkError("embedding role must be default, query, or document")
+    return {"prompt": _embedding_text(case), "role": role}
+
+
+def _int_list(value: Any, name: str) -> list[int]:
+    if not isinstance(value, list) or any(
+        isinstance(item, bool) or not isinstance(item, int) for item in value
+    ):
+        raise BenchmarkError(f"{name} must be an integer array")
+    return list(value)
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise BenchmarkError(f"{name} must be a positive integer")
+    return value
+
+
+def _region_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    tokens = _explicit(case, "token_ids", "input_ids")
+    if not isinstance(tokens, list) or not tokens:
+        raise BenchmarkError("region pretraining scores require nonempty token_ids")
+    request: dict[str, Any] = {"token_ids": _int_list(tokens, "token_ids")}
+    fields = (
+        ("text_attention_mask", ("attention_mask", "text_attention_mask")),
+        ("text_segment_ids", ("token_type_ids", "text_segment_ids")),
+        ("region_attention_mask", ("visual_attention_mask", "region_attention_mask")),
+        ("region_segment_ids", ("visual_token_type_ids", "region_segment_ids")),
+    )
+    for target, names in fields:
+        value = _explicit(case, *names)
+        if value is not _MISSING:
+            request[target] = _int_list(value, target)
+    alignment = _explicit(case, "image_text_alignment", "alignment")
+    if alignment is not _MISSING:
+        if (
+            not isinstance(alignment, list)
+            or not alignment
+            or not all(isinstance(row, list) and len(row) == len(alignment[0]) for row in alignment)
+        ):
+            raise BenchmarkError("image_text_alignment must be a rectangular array")
+        request["alignment"] = [_int_list(row, "image_text_alignment") for row in alignment]
+    count = _positive_int(_explicit(case, "region_count"), "region_count")
+    width = _explicit(case, "region_width", "visual_embedding_dim")
+    if width is _MISSING:
+        raise BenchmarkError("region pretraining scores require region_width")
+    request.update(region_count=count, region_width=_positive_int(width, "region_width"))
+    if _explicit(case, "region_features_path") is not _MISSING:
+        request["region_features_path"] = _semantic_asset(case, root, "region_features_path")
+    else:
+        # The E2E draws standard-normal region features from this seed; the worker draws its own.
+        seed = _explicit(case, "region_seed", "seed")
+        request["region_seed"] = 0 if seed is _MISSING else int(seed)
+    if _explicit(case, "pad_to_limits") is True:
+        # As the E2E: pad the visual operands to region_count, and the text to max_sequence_length.
+        rows = count - len(request.get("region_attention_mask", []))
+        if rows > 0 and "region_attention_mask" in request:
+            request["region_attention_mask"] += [0] * rows
+            if "region_segment_ids" in request:
+                request["region_segment_ids"] += [1] * rows
+            if "alignment" in request:
+                request["alignment"] += [[-1] * len(request["alignment"][0])] * rows
+        limit = _explicit(case, "max_sequence_length")
+        if limit is not _MISSING:
+            pad = _positive_int(limit, "max_sequence_length") - len(request["token_ids"])
+            if pad > 0:
+                request["token_ids"] += [int(case.get("pad_token_id", 0))] * pad
+                for name in ("text_attention_mask", "text_segment_ids"):
+                    if name in request:
+                        request[name] += [0] * pad
+    return request
+
+
+def _trajectory_request(case: Mapping[str, Any]) -> dict[str, Any]:
+    explicit = {name: _explicit(case, name) for name in ("states", "actions", "returns_to_go")}
+    request: dict[str, Any] = {}
+    if any(value is not _MISSING for value in explicit.values()):
+        if any(value is _MISSING for value in explicit.values()):
+            raise BenchmarkError("explicit trajectories require states, actions and returns_to_go")
+        request.update(explicit)
+        timesteps = _explicit(case, "timesteps")
+        if timesteps is _MISSING:
+            raise BenchmarkError("explicit trajectories require timesteps")
+        request["timesteps"] = _int_list(timesteps, "timesteps")
+    else:
+        # The E2E draws a seeded trajectory of this length; the worker draws its own seeded rows.
+        length = _positive_int(_explicit(case, "length"), "length")
+        dims = {name: _explicit(case, name) for name in ("state_dim", "action_dim")}
+        if any(value is _MISSING for value in dims.values()):
+            raise BenchmarkError("a seeded trajectory requires state_dim and action_dim")
+        seed = _explicit(case, "seed")
+        start = _explicit(case, "start_timestep")
+        request.update(
+            length=length,
+            state_dim=_positive_int(dims["state_dim"], "state_dim"),
+            action_dim=_positive_int(dims["action_dim"], "action_dim"),
+            seed=0 if seed is _MISSING else int(seed),
+            start_timestep=0 if start is _MISSING else int(start),
+        )
+    mask = _explicit(case, "attention_mask", "mask")
+    if mask is not _MISSING:
+        request["attention_mask"] = _int_list(mask, "attention_mask")
+    return request
+
+
+def _point_prompts(case: Mapping[str, Any]) -> list[list[float]]:
+    points = _explicit(case, "points", "point")
+    if isinstance(points, list) and points and not isinstance(points[0], (list, Mapping)):
+        points = [points]
+    if not isinstance(points, list) or not points:
+        raise BenchmarkError("point tracking requires points")
+    prepared = []
+    for point in points:
+        if isinstance(point, Mapping):
+            point = [point.get("x"), point.get("y"), 1 if point.get("foreground", True) else 0]
+        if not isinstance(point, list) or len(point) not in (2, 3):
+            raise BenchmarkError("each point must be [x, y] or [x, y, label]")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in point):
+            raise BenchmarkError("point coordinates and labels must be numbers")
+        prepared.append([float(point[0]), float(point[1]), 1.0 if len(point) == 2 else float(point[2])])
+    return prepared
+
+
+def _perception_request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    if task == "image_to_embedding":
+        return {"image_path": _semantic_asset(case, root, *_EMBEDDING_IMAGE_KEYS)}
+    if task == "image_text_to_embedding":
+        return {
+            "image_path": _semantic_asset(case, root, *_EMBEDDING_IMAGE_KEYS),
+            "text": _embedding_text(case),
+        }
+    if task == "images_to_keypoint_matches":
+        pair = _explicit(case, "image_paths")
+        if pair is not _MISSING:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise BenchmarkError("image_paths must name exactly two images")
+            return {
+                "first_image_path": str(_asset(str(pair[0]), root)),
+                "second_image_path": str(_asset(str(pair[1]), root)),
+            }
+        return {
+            "first_image_path": _semantic_asset(case, root, "first_image_path", "first_image"),
+            "second_image_path": _semantic_asset(case, root, "second_image_path", "second_image"),
+        }
+    if task == "image_mask_exemplar_to_semantic_segmentation":
+        return {
+            "image_path": _semantic_asset(case, root, "image_path", "image", "test_image"),
+            "exemplar_image_path": _semantic_asset(
+                case, root, "exemplar_image_path", "exemplar_image"
+            ),
+            "exemplar_mask_path": _semantic_asset(
+                case, root, "exemplar_mask_path", "exemplar_mask", "exemplar_labels"
+            ),
+        }
+    if task == "text_region_features_to_pretraining_scores":
+        return _region_request(case, root)
+    if task == "frames_points_to_mask_tracks":
+        source = _operand_source(case, "frame_paths", "frame_paths", "frames")
+        frames = _explicit(source, "frame_paths", "frames")
+        if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
+            raise BenchmarkError("point tracking requires nonempty frame_paths in clip order")
+        directory = source.directory if isinstance(source, DataFileInputs) else root
+        request = {
+            "frame_paths": [str(_asset(path, directory)) for path in frames],
+            "points": _point_prompts(case),
+        }
+        _copy_explicit(request, case, "frame_index", "object_id", "timestamps_seconds")
+        return request
+    if task == "trajectory_to_control_predictions":
+        return _trajectory_request(case)
+    raise BenchmarkError(f"task {task!r} has no request resolver")

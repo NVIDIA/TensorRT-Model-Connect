@@ -665,6 +665,30 @@ int main(int argc, char** argv) {
         request["request"] = audio_input;
         run(false); // Wrong semantic Task is not adapted or retried.
 
+        bundle(model, "audio_to_audio");
+        request["operation"] = "transform_audio";
+        request["request"] = {{"audio_path", wav.string()}, {"gain", 2.0}};
+        result = run();
+        check(result.at("selected_task") == "audio_to_audio" &&
+                  result.at("output_summary").at("output_frames") == 3 &&
+                  result.at("output_summary").at("channels") == 2 &&
+                  result.at("output_summary").at("input_audio_seconds") == 0.003 &&
+                  result.at("observations").at(0).at("output_audio_seconds") == 3.0 / 24000,
+              "audio-to-audio reports input and output audio per call");
+        request["request"] = {
+            {"audio_path", wav.string()}, {"max_samples", 2}, {"sample_rate", 2000}};
+        result = run();
+        check(result.at("output_summary").at("input_frames") == 4 &&
+                  result.at("output_summary").at("input_sample_rate") == 2000,
+              "audio clip truncation happens before linear resampling");
+        request["request"] = {{"synthetic_samples", 5}, {"sample_rate", 1000}};
+        result = run();
+        check(result.at("output_summary").at("output_frames") == 5 &&
+                  result.at("output_summary").at("channels") == 1,
+              "synthetic audio clip has the requested frame count");
+        request["request"] = {{"synthetic_samples", 5}};
+        run(false);
+
         bundle(model, "speech_transcription");
         request["operation"] = "transcribe";
         request["request"] = audio_input;

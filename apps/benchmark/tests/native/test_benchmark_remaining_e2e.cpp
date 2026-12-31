@@ -6,6 +6,7 @@
 #include "cli/io.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -662,6 +663,120 @@ int main(int argc, char** argv) {
         for (const auto& path : pose_files)
             std::filesystem::remove(path);
 
+        select("image_to_embedding", "features_fixture", "embed_image",
+               {{"image_path", left.string()}});
+        for (const bool include_assets : {true, false}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            const auto receipt = run();
+            check(receipt.at("observations").size() == 2 &&
+                      receipt.at("output_summary").at("embedding_vectors") == 1 &&
+                      receipt.at("output_summary").at("dim") == 2,
+                  "image embedding records each measured call and the embedding");
+        }
+        request["request"]["text"] = "abc";
+        run(false); // Text needs the image-text Task.
+        request["selected_task"] = "image_text_to_embedding";
+        {
+            const auto receipt = run();
+            check(receipt.at("selected_task") == "image_text_to_embedding" &&
+                      receipt.at("output_summary").at("values").back() == 3.0F,
+                  "image-text embedding passes the text with the image");
+        }
+        request.erase("selected_task");
+        const auto keypoint_first = runtime / "benchmark_keypoint_first.ppm";
+        const auto keypoint_second = runtime / "benchmark_keypoint_second.ppm";
+        image(keypoint_first, 5, 128, 4);
+        image(keypoint_second, 5, 0, 4);
+        select("images_to_keypoint_matches", "perception_fixture", "match_keypoints",
+               {{"first_image_path", keypoint_first.string()},
+                {"second_image_path", keypoint_second.string()}});
+        {
+            const auto summary = run().at("output_summary");
+            check(summary.at("image_pairs") == 1 && summary.at("keypoint_matches") == 1 &&
+                      summary.at("first_keypoint_count") == 2 &&
+                      summary.at("second_keypoint_count") == 3 &&
+                      summary.at("matches").at(0).at("second_index") == 2 &&
+                      summary.at("matches").at(0).at("second") == Json::array({4.0F, 3.0F}),
+                  "keypoint matches keep every match of the measured pair");
+        }
+        const auto exemplar_labels = runtime / "benchmark_exemplar_labels.i32";
+        {
+            const std::int32_t labels[2]{3, 7};
+            std::ofstream file(exemplar_labels, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(labels), sizeof(labels));
+        }
+        select("image_mask_exemplar_to_semantic_segmentation", "perception_fixture",
+               "segment_exemplar",
+               {{"image_path", left.string()},
+                {"exemplar_image_path", right.string()},
+                {"exemplar_mask_path", exemplar_labels.string()}});
+        {
+            const auto summary = run().at("output_summary");
+            check(summary.at("segmented_images") == 1 && summary.at("mask_pixels") == 2 &&
+                      summary.at("mask") == Json::array({7, 7}),
+                  "exemplar segmentation reads the int32 exemplar labels");
+        }
+        image(right, 1, 0);
+        run(false); // The labels no longer match the exemplar image size.
+        image(right, 2, 0);
+        std::filesystem::remove(exemplar_labels);
+        const auto region_features = runtime / "benchmark_region_features.f32";
+        {
+            const float values[2]{0.5F, 1.5F};
+            std::ofstream file(region_features, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(values), sizeof(values));
+        }
+        select("text_region_features_to_pretraining_scores", "features_fixture",
+               "region_pretraining_scores",
+               {{"token_ids", {101, 102}},
+                {"text_attention_mask", {1, 1}},
+                {"text_segment_ids", {0, 1}},
+                {"region_attention_mask", {1}},
+                {"region_segment_ids", {1}},
+                {"alignment", {{0, 1}}},
+                {"region_count", 1},
+                {"region_width", 2},
+                {"region_features_path", region_features.string()}});
+        {
+            const auto summary = run().at("output_summary");
+            check(summary.at("scored_sequences") == 1 &&
+                      summary.at("token_logits_shape") == Json::array({3, 2}) &&
+                      summary.at("relation_scores") == Json::array({-1.0F, 3.0F}),
+                  "region pretraining scores pass the text and region operands");
+        }
+        request["request"].erase("region_features_path");
+        request["request"]["region_seed"] = 5;
+        check(run().at("output_summary").at("relation_scores").size() == 2,
+              "seeded region features stand in for an absent feature file");
+        std::filesystem::remove(region_features);
+        select("trajectory_to_control_predictions", "action_fixture", "predict_trajectory",
+               {{"length", 3},
+                {"state_dim", 2},
+                {"action_dim", 1},
+                {"seed", 4},
+                {"start_timestep", 10},
+                {"attention_mask", {0, 1, 1}}});
+        {
+            const auto summary = run().at("output_summary");
+            check(summary.at("trajectory_rows") == 3 &&
+                      summary.at("states_shape") == Json::array({3, 2}) &&
+                      summary.at("actions_shape") == Json::array({3, 1}),
+                  "seeded trajectory keeps every row and component width");
+        }
+        select("frames_points_to_mask_tracks", "tracking_fixture", "track_points",
+               {{"frame_paths", std::vector<std::string>(4, left.string())},
+                {"points", {{1.0, 0.0, 1.0}}},
+                {"object_id", 9}});
+        for (const bool include_assets : {true, false}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            const auto summary = run().at("output_summary");
+            check(summary.at("tracked_frames") == 4 && summary.at("frames").size() == 4 &&
+                      summary.at("frames").at(3).at("frame_index") == 3 &&
+                      summary.at("prompt_snapshot").at("tracked_frames") == 1,
+                  "point tracking propagates the prompt through the whole clip");
+        }
+        request["request"]["frame_index"] = 4;
+        run(false);
         select("image_to_relative_depth", "perception_fixture", "depth",
                {{"image_path", left.string()}});
         for (const bool include_assets : {true, false}) {
@@ -1272,6 +1387,176 @@ int main(int argc, char** argv) {
         request["request"]["camera_intrinsics"] = Json::array({100, 100, 0.5, 0.5});
         request["request"]["action"] = "";
         run(false);
+        // Existing-runtime Tasks: generation, conditioned forecast and audio-video embedding.
+        select("audio_diffusion_generation", "audio_diffusion_fixture", "generate_audio",
+               {{"prompt", "defaults"}});
+        auto diffusion = run();
+        check(diffusion.at("observations").size() == 2 &&
+                  diffusion.at("output_summary").at("output_samples") == 4 &&
+                  diffusion.at("output_summary").contains("audio_artifact"),
+              "audio diffusion uses the generate_audio operation of the diffusion interface");
+        request["request"] = {{"prompt", "defaults"}, {"num_steps", 3}};
+        run(false);
+        select("conditional_time_series_forecast", "conditional_forecast_fixture", "solve",
+               {{"past_values", {1, 2}},
+                {"past_time_features", {{1, 10}, {2, 20}}},
+                {"future_time_features", {{3, 30}}},
+                {"static_categorical_features", {7}}});
+        auto forecast = run();
+        check(forecast.at("observations").size() == 2 &&
+                  forecast.at("observations")[0].at("windows") == 1 &&
+                  forecast.at("output_summary").at("values") ==
+                      Json::array({2, 2, 1, 2, 1, 2, 1, 10, 2, 20, 3, 30, 7}),
+              "conditioned forecast passes past, future and static covariates");
+        request["request"].erase("future_time_features");
+        run(false);
+        select("audio_video_text_embedding", "audio_video_embedding_fixture", "embed_audio_video",
+               {{"text", "abc"}});
+        check(run().at("output_summary").at("values") == Json::array({3, 0.5}),
+              "audio-video embedding times the text tower");
+        const auto av_audio = runtime / "benchmark_remaining_av.wav";
+        const auto av_frame = runtime / "benchmark_remaining_av.ppm";
+        const float av_samples[]{0.25F, 0.5F};
+        trtmc::cli::io::write_wav_interleaved({av_samples, 2}, 16000, 1, av_audio.string());
+        image(av_frame, 1, 255);
+        for (const bool include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            request["request"] = {{"audio_path", av_audio.string()},
+                                  {"frame_paths", {av_frame.string(), av_frame.string()}}};
+            const auto media = run();
+            check(media.at("observations").size() == 2 &&
+                      media.at("output_summary").at("embedding_vectors") == 1 &&
+                      media.at("output_summary").at("values") ==
+                          Json::array({2, 16000, 0.25, 1, 1}),
+                  "audio-video embedding times the paired media tower");
+        }
+        request["measurement"]["asset_loading_included"] = false;
+        request["request"] = {{"text", "abc"}, {"audio_path", av_audio.string()}};
+        run(false);
+
+        // Conditioned image/video generation reuses generate_image and its metrics.
+        select("class_image", "image_fixture", "generate_image",
+               {{"class_id", 51}, {"media_type", "image"}, {"batch_size", 1}});
+        request["selected_task"] = "class_id_to_image";
+        for (const bool include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            const auto receipt = run();
+            summary = receipt.at("output_summary");
+            check(receipt.at("observations").size() == 2 &&
+                      receipt.at("selected_task") == "class_id_to_image" &&
+                      summary.at("generated_images") == 1 && summary.at("media_type") == "image" &&
+                      summary.at("output_elements") == 3 && summary.contains("image_artifacts"),
+                  "class-conditioned image counts one generated image per call");
+        }
+        request["measurement"]["asset_loading_included"] = false;
+        request["request"]["class_id"] = -1;
+        run(false);
+        request["request"] = {{"class_id", 1}, {"prompt", "unused"}};
+        run(false);
+        request["request"] = {{"class_id", 1}, {"media_type", "video"}};
+        run(false);
+        select("embedding_image", "image_fixture", "generate_image",
+               {{"embedding", {0.5, 0.25}}, {"negative_embedding", {0.25, 0.0}}, {"level", 0.5}});
+        request["selected_task"] = "embedding_to_image";
+        summary = run().at("output_summary");
+        check(summary.at("generated_images") == 1 && summary.at("output_elements") == 3,
+              "embedding-conditioned image passes both embeddings and the declared Config");
+        const auto embedding = runtime / "benchmark_remaining_embedding.f32";
+        {
+            const float values[]{0.5F, 0.25F};
+            std::ofstream file(embedding, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(values), sizeof(values));
+        }
+        request["request"] = {{"embedding_path", embedding.string()}};
+        run();
+        request["request"] = {{"embedding", {0.5, 0.25}}, {"embedding_path", embedding.string()}};
+        run(false);
+        request["request"] = {{"negative_embedding", {0.5, 0.25}}};
+        run(false);
+        request.erase("selected_task");
+
+        const auto speech = runtime / "benchmark_remaining_speech.wav";
+        {
+            const float samples[]{0.1F, -0.1F, 0.2F, -0.2F};
+            trtmc::cli::io::write_wav_interleaved({samples, 4}, 16000, 1, speech.string());
+        }
+        select("audio_image_text_to_video", "video_fixture", "generate_image",
+               {{"prompt", "Speak"},
+                {"image_path", one.string()},
+                {"audio_path", speech.string()},
+                {"media_type", "video"},
+                {"gain", 1.0}});
+        for (const bool include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            summary = run().at("output_summary");
+            check(summary.at("generated_images") == 1 && summary.at("media_type") == "video" &&
+                      summary.at("generated_frames").get<int>() > 0 &&
+                      summary.contains("frame_artifacts"),
+                  "audio and portrait conditioned video counts its generated frames");
+        }
+        request["measurement"]["asset_loading_included"] = false;
+        request["request"].erase("audio_path");
+        run(false);
+        select("video_text_to_future_video", "video_fixture", "generate_image",
+               {{"prompt", "Continue"},
+                {"frame_paths", {one.string(), zero.string()}},
+                {"media_type", "video"}});
+        summary = run().at("output_summary");
+        check(summary.at("generated_images") == 1 && summary.at("media_type") == "video" &&
+                  summary.at("conditioned_prefix_frames") == 1,
+              "video continuation reports the generated clip and its conditioned prefix");
+        request["request"] = {
+            {"prompt", "Continue"}, {"image_path", one.string()}, {"num_frames", 3}};
+        run();
+        request["request"] = {{"prompt", "Continue"}};
+        run(false);
+
+        select("text_to_mesh", "point_cloud_fixture", "generate_mesh",
+               {{"prompt", "colored triangle"}});
+        for (const bool include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            const auto receipt = run();
+            summary = receipt.at("output_summary");
+            check(receipt.at("observations").size() == 2 && summary.at("generated_meshes") == 1 &&
+                      summary.at("vertices") == 3 && summary.at("triangles") == 1 &&
+                      summary.at("colored_vertices") == 3,
+                  "mesh generation counts the generated mesh and its geometry");
+        }
+        request["measurement"]["asset_loading_included"] = false;
+        request["request"] = {{"prompt", "invalid index"}};
+        run(false);
+        request["request"] = {{"prompt", "chair"}, {"seed", 1}};
+        run(false);
+
+        select("temporal_span", "video_fixture", "ground_video",
+               {{"frame_paths", {one.string(), zero.string()}},
+                {"query", "find it"},
+                {"duration_seconds", 4.0},
+                {"timestamps_seconds", {0.0, 1.0}}});
+        request["selected_task"] = "text_video_to_temporal_span";
+        for (const bool include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            const auto receipt = run();
+            summary = receipt.at("output_summary");
+            check(receipt.at("observations").size() == 2 && summary.at("grounded_queries") == 1 &&
+                      summary.at("query") == "find it" && summary.at("start_seconds") == 1.0 &&
+                      summary.at("end_seconds") == 3.0,
+                  "video grounding returns the span of one query per call");
+        }
+        request["measurement"]["asset_loading_included"] = false;
+        request["request"] = {{"image_path", one.string()},
+                              {"num_frames", 2},
+                              {"query", "find it"},
+                              {"duration_seconds", 4.0}};
+        summary = run().at("output_summary");
+        check(summary.at("end_seconds") == 4.0, "a repeated still image forms an untimed clip");
+        request["request"]["duration_seconds"] = 0.0;
+        run(false);
+        request["request"].erase("duration_seconds");
+        run(false);
+        request.erase("selected_task");
+        std::filesystem::remove(embedding);
+        std::filesystem::remove(speech);
         unknown_logits_identity(argv[1], runtime);
         std::cout << (failures ? "FAILED\n" : "ALL PASSED\n");
         return failures ? 1 : 0;

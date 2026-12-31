@@ -472,6 +472,52 @@ int main(int argc, char** argv) {
         sdk["request"]["prompt"] = "";
         invoke(false);
 
+        write_bundle(bundle_path, "context_question_answering", "text_fixture");
+        sdk["operation"] = "answer_context";
+        sdk["expected_family"] = "text_fixture";
+        sdk["expected_task"] = "context_question_answering";
+        sdk["request"] = {{"question", "Where?"}, {"context", "Paris."}, {"suffix", "?"}};
+        const auto answered = invoke();
+        check(answered.at("selected_task") == "context_question_answering" &&
+                  answered.at("output_summary").at("text") == "answer:Where?|Paris.?" &&
+                  answered.at("output_summary").at("output_tokens") == 1,
+              "context question answering passes question, context and family Config");
+        sdk["request"] = {{"question", "Where?"}};
+        invoke(false);
+
+        write_bundle(bundle_path, "protein_only", "text_fixture");
+        sdk["operation"] = "generate_protein_text";
+        sdk["expected_task"] = "protein_only";
+        sdk["request"] = {{"amino_acids", "MKV"}, {"prompt", "Function?"}};
+        check(invoke().at("output_summary").at("text") == "MKV|absent|Function?!",
+              "protein text generation without a structure");
+        sdk["request"]["structure_encoding"] = "foldseek-3di";
+        sdk["request"]["structure_tokens"] = "###";
+        const auto protein = invoke();
+        check(protein.at("selected_task") == "protein_text_to_text" &&
+                  protein.at("output_summary").at("text") == "MKV|foldseek-3di:###|Function?!",
+              "protein text generation passes the aligned structure");
+        sdk["request"].erase("structure_encoding");
+        invoke(false);
+
+        write_bundle(bundle_path, "images_text_to_text", "language_fixture");
+        sdk["operation"] = "encode_decode_states";
+        sdk["expected_family"] = "language_fixture";
+        sdk["expected_task"] = "images_text_to_text";
+        sdk["request"] = {{"source", {{"token_ids", {5, 6}}, {"attention_mask", {1, 0}}}},
+                          {"decoder", {{"token_ids", {7}}}}};
+        const auto states = invoke();
+        const auto& state_summary = states.at("output_summary");
+        check(states.at("selected_task") == "text_encoder_decoder_hidden_states" &&
+                  state_summary.at("encoded_pairs") == 1 && state_summary.at("state_tokens") == 3 &&
+                  state_summary.at("encoder").at("shape") == Json::array({2, 2}) &&
+                  state_summary.at("encoder").at("values").at(2) == 1006.0F &&
+                  state_summary.at("decoder").at("shape") == Json::array({1, 3}) &&
+                  state_summary.at("decoder").at("token_ids") == Json::array({7}),
+              "encoder-decoder hidden states keep both token axes and the source mask");
+        sdk["request"]["decoder"] = {{"token_ids", {7}}, {"attention_mask", {1, 1}}};
+        invoke(false);
+
         write_bundle(bundle_path, "text_translation", "text_fixture");
         sdk["operation"] = "translate";
         sdk["expected_family"] = "text_fixture";

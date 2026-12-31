@@ -79,6 +79,27 @@ def _generated_media_metrics(
 
 _OPERATIONS = (
     OperationSpec(name="classify_audio", rate_metrics=(RateMetric("classified_clips", "clips_per_s"),)),
+    OperationSpec(
+        name="extract_audio_features",
+        rate_metrics=(
+            RateMetric("input_audio_seconds", "audio_seconds_per_s", inverse_result_name="realtime_factor"),
+            RateMetric("feature_frames", "feature_frames_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="embed_audio_video",
+        rate_metrics=(
+            RateMetric("embedding_vectors", "embedding_vectors_per_s"),
+            RateMetric("embedding_elements", "embedding_elements_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="embed_multi_vector",
+        rate_metrics=(
+            RateMetric("embedding_vectors", "embedding_vectors_per_s"),
+            RateMetric("embedding_elements", "embedding_elements_per_s"),
+        ),
+    ),
     OperationSpec(name="diarize", rate_metrics=(RateMetric("diarized_clips", "clips_per_s"),)),
     OperationSpec(name="matte", rate_metrics=(RateMetric("matted_images", "images_per_s"),)),
     OperationSpec(
@@ -99,6 +120,47 @@ _OPERATIONS = (
     OperationSpec(name="encode_document", rate_metrics=(RateMetric("encoded_documents", "documents_per_s"),)),
     OperationSpec(name="encode_document_tokens", rate_metrics=(RateMetric("encoded_documents", "documents_per_s"),)),
     OperationSpec(name="relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
+    OperationSpec(
+        name="transform_audio",
+        rate_metrics=(
+            RateMetric("input_audio_seconds", "input_audio_seconds_per_s",
+                       inverse_result_name="input_realtime_factor"),
+            RateMetric("output_audio_seconds", "output_audio_seconds_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="encode_audio_frames",
+        rate_metrics=(
+            RateMetric("input_audio_seconds", "input_audio_seconds_per_s",
+                       inverse_result_name="input_realtime_factor"),
+            RateMetric("feature_frames", "feature_frames_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="embed_speaker",
+        rate_metrics=(
+            RateMetric("embedding_vectors", "embedding_vectors_per_s"),
+            RateMetric("input_audio_seconds", "input_audio_seconds_per_s",
+                       inverse_result_name="input_realtime_factor"),
+        ),
+    ),
+    OperationSpec(
+        name="answer_context",
+        rate_metrics=(RateMetric("output_tokens", "output_tokens_per_s"),),
+        stage_timings=("prefill_ms", "decode_ms"),
+    ),
+    OperationSpec(
+        name="generate_protein_text",
+        rate_metrics=(RateMetric("output_tokens", "output_tokens_per_s"),),
+        stage_timings=("prefill_ms", "decode_ms"),
+    ),
+    OperationSpec(
+        name="encode_decode_states",
+        rate_metrics=(
+            RateMetric("encoded_pairs", "pairs_per_s"),
+            RateMetric("state_tokens", "state_tokens_per_s"),
+        ),
+    ),
     OperationSpec(name="video_relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
     OperationSpec(name="encode_video", rate_metrics=(RateMetric("encoded_videos", "videos_per_s"),)),
     OperationSpec(name="masked_positions", rate_metrics=(RateMetric("scored_sequences", "sequences_per_s"),)),
@@ -108,6 +170,36 @@ _OPERATIONS = (
     OperationSpec(name="embed_points", rate_metrics=(RateMetric("embedded_clouds", "clouds_per_s"),)),
     OperationSpec(name="spatial_scores", rate_metrics=(RateMetric("scored_maps", "maps_per_s"),)),
     OperationSpec(name="rank_structured", rate_metrics=(RateMetric("ranked_batches", "batches_per_s"),)),
+    OperationSpec(
+        name="embed_image",
+        rate_metrics=(
+            RateMetric("embedding_vectors", "embedding_vectors_per_s"),
+            RateMetric("embedding_elements", "embedding_elements_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="match_keypoints",
+        rate_metrics=(RateMetric("image_pairs", "image_pairs_per_s"),
+                      RateMetric("keypoint_matches", "keypoint_matches_per_s")),
+    ),
+    OperationSpec(
+        name="segment_exemplar",
+        rate_metrics=(RateMetric("segmented_images", "images_per_s"),
+                      RateMetric("mask_pixels", "mask_pixels_per_s")),
+    ),
+    OperationSpec(
+        name="region_pretraining_scores",
+        rate_metrics=(RateMetric("scored_sequences", "sequences_per_s"),),
+    ),
+    OperationSpec(
+        name="track_points",
+        rate_metrics=(RateMetric("tracked_frames", "frames_per_s"),
+                      RateMetric("mask_elements", "mask_elements_per_s")),
+    ),
+    OperationSpec(
+        name="predict_trajectory",
+        rate_metrics=(RateMetric("trajectory_rows", "trajectory_rows_per_s"),),
+    ),
     OperationSpec(name="depth", rate_metrics=(RateMetric("depth_images", "images_per_s"),
                                                RateMetric("depth_pixels", "depth_pixels_per_s"))),
     OperationSpec(
@@ -236,6 +328,15 @@ _OPERATIONS = (
     OperationSpec(
         name="predict_structure",
         rate_metrics=(RateMetric("structures", "structures_per_s"),),
+    ),
+    OperationSpec(
+        name="generate_mesh",
+        rate_metrics=(RateMetric("generated_meshes", "meshes_per_s"),
+                      RateMetric("triangles", "triangles_per_s")),
+    ),
+    OperationSpec(
+        name="ground_video",
+        rate_metrics=(RateMetric("grounded_queries", "queries_per_s"),),
     ),
     OperationSpec(
         name="extract_features",
