@@ -74,6 +74,13 @@ def test_dlrmv3_e2e(case_name, dlrm_root, dlrm_bridge_root, tmp_path):
     assert case["reference_precision"] == "fp64"
     record_evidence("external_files", manifest["external_files"])
     record_evidence("artifact", dict(bundle=manifest["bundle"], checkpoint=manifest["checkpoint"]))
+    # One prepared bundle per serving profile and precision, all named model.bundle. Link the
+    # one this case loads under the manifest's bundle name, for tools that find a testcase's
+    # bundle by that name (the run-time benchmark).
+    try:
+        os.link(directory / "model.bundle", tmp_path / manifest["bundle"])
+    except OSError:
+        pass
     record_evidence("inputs", dict(manifest=manifest, case=case, checkpoint_dir=str(directory)))
     record_evidence(
         "checkpoint", json.loads((directory / "checkpoint_provenance.json").read_text())
