@@ -15,7 +15,11 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/mms-tts-eng.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -31,8 +35,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"vits", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"vits", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -41,14 +45,14 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     if value := os.environ.get("TRTMC_VITS_MODEL_DIR"):
         return Path(value)
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
 
@@ -167,14 +171,14 @@ def _reference(root, requests):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
     subprocess.run(
         [sys.executable, "-m", "families.vits.tests.math_check", str(tmp_path)],
         check=True,
         timeout=300,
     )
-    root = _checkpoint()
+    root = _checkpoint(manifest)
     assert resolve_family(load_model_metadata(root))[0] == "vits"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
@@ -185,13 +189,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert (runtime / "libtrtmc_model_vits.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
     _native_helpers(root, native_build, tmp_path)
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(root),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
         },
     )
     with evidence_stage("reference"):
@@ -208,17 +213,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             for i, wave in enumerate(expected)
         ],
     )
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     inputs = tmp_path / "requests.json"
@@ -251,15 +256,27 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", {"argv": command})
     record_evidence("native", [{**item, "file": tmp_path / item["file"]} for item in actual])
     assert len(actual) == len(expected)
-    observed = []
+    observed, snrs, max_errors = [], [], []
     with evidence_stage("compare"):
         for item, reference in zip(actual, expected):
             assert item["sample_rate"] == 16000 and item["channels"] == 1
             waveform = np.fromfile(tmp_path / item["file"], dtype=np.float32)
             assert item["samples"] == len(reference) == len(waveform)
             assert np.isfinite(waveform).all()
-            np.testing.assert_allclose(
-                waveform, reference, atol=case["waveform_atol"], rtol=case["waveform_rtol"]
-            )
+            if "waveform_min_snr_db" in case:
+                # fp16 synthesis: bound the error energy and the largest sample error.
+                error = waveform.astype(np.float64) - reference
+                snr = 10 * np.log10(np.sum(reference.astype(np.float64) ** 2) / np.sum(error**2))
+                snrs.append(float(snr))
+                max_errors.append(float(np.max(np.abs(error))))
+                assert snr >= case["waveform_min_snr_db"], snr
+                assert max_errors[-1] <= case["waveform_atol"], max_errors[-1]
+            else:
+                np.testing.assert_allclose(
+                    waveform, reference, atol=case["waveform_atol"], rtol=case["waveform_rtol"]
+                )
             observed.append(waveform)
+        if snrs:
+            record_evidence("snr_db", snrs)
+            record_evidence("max_abs_error", max_errors)
         np.testing.assert_array_equal(observed[0], observed[-1])
