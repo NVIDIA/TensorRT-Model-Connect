@@ -35,3 +35,20 @@ Install `tests/requirements.txt` in a separate reference environment
 and set `TRTMC_CHRONO_SDNQ_REFERENCE_PYTHON` to its interpreter. The pinned
 Transformers version preserves the published shared UMT5 embedding; the oracle
 verifies the loaded table against the checkpoint before inference.
+
+## FP8 quantization (not shipped)
+
+`--quantization` accepts only `none`, and FP8 was not measured. The checkpoint
+is already quantized: the 40-layer transformer and the UMT5 text encoder are
+stored as SDNQ UINT4 weights with rank-32 SVD residuals, and the family
+reconstructs FP32 matrices from them so that the output matches the
+Diffusers/SDNQ pipeline (PSNR at least 45 dB). FP8 would round these
+reconstructed weights a second time and round the activations as well,
+stacking a new error on top of the 4-bit one, and it would make the engine
+differ from the reference that the published checkpoint defines. No FP8 or
+NVFP4 export of ChronoEdit is published.
+
+The family builds FP32 only, so a 16-bit build is the first step to a faster
+engine. A lower-bit path that fits this checkpoint would read the published
+4-bit weights and low-rank residuals directly, instead of re-quantizing them
+to FP8.
