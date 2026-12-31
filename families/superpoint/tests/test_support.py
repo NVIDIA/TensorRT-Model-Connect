@@ -14,7 +14,8 @@ def test_supported_checkpoint():
     support = describe(metadata)
     assert support.tasks == ("image_to_spatial_features",)
     assert support.default_task == "image_to_spatial_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert [variant.precision for variant in support.variants] == ["fp16", "fp32"]
 
 
 def test_other_architecture_is_not_claimed():

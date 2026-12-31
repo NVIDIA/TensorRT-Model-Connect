@@ -15,14 +15,29 @@ from tools.e2e_evidence import evidence_enabled, evidence_stage, record_allclose
 
 FAMILY = "superpoint"
 TASKS = frozenset({"image_to_spatial_features"})
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests/superpoint-dense-grayscale.json").read_text()
-)
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# FP32 engines match PyTorch FP32 closely; fp16 cases set their own bounds in the manifest.
+FP32_BOUNDS = {"score_atol": 0.001, "descriptor_atol": 0.001, "rtol": 0.0001, "min_descriptor_cosine": None}
+
+
+def _bounds(case):
+    if "score_atol" not in case:
+        return FP32_BOUNDS
+    return {
+        "score_atol": case["score_atol"],
+        "descriptor_atol": case["descriptor_atol"],
+        "rtol": 0.0,
+        "min_descriptor_cosine": case["min_descriptor_cosine"],
+    }
 
 
 def pytest_generate_tests(metafunc):
     if "case_name" in metafunc.fixturenames:
-        metafunc.parametrize("case_name", [MANIFEST["testcases"][0]["name"]])
+        metafunc.parametrize("case_name", sorted(CASES))
 
 
 def _record_native(sample, result):
@@ -44,7 +59,7 @@ def _record_native(sample, result):
     record_evidence("native", {**payload, "sample": sample})
 
 
-def _compare_maps(sample, actual, image_size, heatmap, dense):
+def _compare_maps(sample, actual, image_size, heatmap, dense, bounds=FP32_BOUNDS):
     record_evidence("reference", {
         "sample": sample, "processed_image_height": image_size[1], "processed_image_width": image_size[0],
         "maps": [{"name": name, "shape": list(values.shape), "stride_y": stride, "stride_x": stride}
@@ -53,17 +68,19 @@ def _compare_maps(sample, actual, image_size, heatmap, dense):
     })
     assert (actual["processed_image_height"], actual["processed_image_width"]) == (480, 640)
     assert [m["name"] for m in actual["maps"]] == ["score_map", "descriptors"]
-    for data, expected, stride in zip(actual["maps"], (heatmap, dense), (1, 8)):
+    rtol = bounds["rtol"]
+    for data, expected, stride, atol in zip(
+        actual["maps"], (heatmap, dense), (1, 8), (bounds["score_atol"], bounds["descriptor_atol"])
+    ):
         assert data["shape"] == list(expected.shape)
         assert data["stride_y"] == data["stride_x"] == stride
         predicted = np.asarray(data["values"], dtype=np.float32).reshape(expected.shape)
-        np.testing.assert_allclose(
-            predicted,
-            expected,
-            atol=0.001,
-            rtol=0.0001,
-        )
-        record_allclose_comparison(f"{sample} {data['name']}", predicted, expected, atol=0.001, rtol=0.0001)
+        record_allclose_comparison(f"{sample} {data['name']}", predicted, expected, atol=atol, rtol=rtol)
+        np.testing.assert_allclose(predicted, expected, atol=atol, rtol=rtol)
+        if data["name"] == "descriptors" and bounds["min_descriptor_cosine"] is not None:
+            cosine = float((predicted * expected).sum(0).min())
+            record_evidence("descriptor_cosine", {"sample": sample, "min": cosine})
+            assert cosine >= bounds["min_descriptor_cosine"]
 
 
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
@@ -88,6 +105,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         pytest.skip("select the SuperPoint E2E explicitly")
     if cases and case_name not in cases:
         pytest.skip("another E2E case was selected")
+    manifest, case = CASES[case_name]
+    bounds = _bounds(case)
     import torch
     from PIL import Image
     from torch.nn import functional as F
@@ -99,28 +118,28 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     override = os.environ.get("TRTMC_SUPERPOINT_MODEL_DIR")
     with evidence_stage("checkpoint"):
         root = Path(override) if override else Path(
-            snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True)
+            snapshot_download(manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True)
         )
         assert root.is_dir()
         record_evidence("checkpoint", {
-            "repo_id": MANIFEST["hf_id"],
-            "revision": MANIFEST["hf_revision"],
+            "repo_id": manifest["hf_id"],
+            "revision": manifest["hf_revision"],
             "source": "local_override" if override else "pinned_snapshot",
             "revision_verified": not override,
         })
-    record_evidence("manifest", MANIFEST)
-    record_evidence("thresholds", {"atol": 0.001, "rtol": 0.0001})
+    record_evidence("manifest", manifest)
+    record_evidence("thresholds", bounds)
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     binary = Path(os.environ["TRTMC_BINARY"])
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         request = BuildRequest(
             model_dir=root,
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
             image_height=480,
             image_width=640,
         )
@@ -152,7 +171,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(image_path),
             ],
@@ -175,4 +194,4 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 p=2,
                 dim=1,
             )[0].numpy()
-        _compare_maps(sample, actual, gray.size, heatmap, dense)
+        _compare_maps(sample, actual, gray.size, heatmap, dense, bounds)

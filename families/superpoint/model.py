@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fixed-shape SuperPoint heatmap and dense descriptor graphs."""
+"""Fixed-shape SuperPoint heatmap and dense descriptor graphs (fp16 or FP32)."""
 
 import json
 from pathlib import Path
@@ -10,9 +10,13 @@ import tensorrt as trt
 
 TASK = "image_to_spatial_features"
 NAMES = ("score_map", "descriptors")
+PRECISIONS = ("fp16", "fp32")
 
 
-def build_engine(weights, height, width):
+def build_engine(weights, height, width, precision):
+    """Build the dense engine; fp16 runs the convolutions in fp16 with FP32 I/O."""
+    dtype = {"fp16": trt.float16, "fp32": trt.float32}[precision]
+    weight_dtype = {"fp16": np.float16, "fp32": np.float32}[precision]
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -22,8 +26,8 @@ def build_engine(weights, height, width):
     retained = []
 
     def conv(x, name, relu=False):
-        weight = np.ascontiguousarray(weights[name + ".weight"], dtype=np.float32)
-        bias = np.ascontiguousarray(weights[name + ".bias"], dtype=np.float32)
+        weight = np.ascontiguousarray(weights[name + ".weight"], dtype=weight_dtype)
+        bias = np.ascontiguousarray(weights[name + ".bias"], dtype=weight_dtype)
         retained.extend((weight, bias))
         layer = net.add_convolution_nd(
             x, weight.shape[0], weight.shape[2:], trt.Weights(weight), trt.Weights(bias)
@@ -32,7 +36,10 @@ def build_engine(weights, height, width):
         y = layer.get_output(0)
         return net.add_activation(y, trt.ActivationType.RELU).get_output(0) if relu else y
 
-    x = net.add_input("pixel_values", trt.float32, (1, 1, height, width))
+    def cast(tensor, target):
+        return tensor if tensor.dtype == target else net.add_cast(tensor, target).get_output(0)
+
+    x = cast(net.add_input("pixel_values", trt.float32, (1, 1, height, width)), dtype)
     for i in range(4):
         prefix = f"encoder.conv_blocks.{i}"
         x = conv(x, prefix + ".conv_a", True)
@@ -42,7 +49,11 @@ def build_engine(weights, height, width):
             pool.stride_nd = (2, 2)
             x = pool.get_output(0)
 
-    detector = conv(conv(x, "keypoint_decoder.conv_score_a", True), "keypoint_decoder.conv_score_b")
+    # The 65-way softmax and the descriptor normalization run in FP32.
+    detector = cast(
+        conv(conv(x, "keypoint_decoder.conv_score_a", True), "keypoint_decoder.conv_score_b"),
+        trt.float32,
+    )
     probabilities = net.add_softmax(detector)
     probabilities.axes = 1 << 1
     rows, cols = height // 8, width // 8
@@ -55,9 +66,12 @@ def build_engine(weights, height, width):
     image = net.add_shuffle(spatial.get_output(0))
     image.reshape_dims = (1, 1, height, width)
 
-    descriptors = conv(
-        conv(x, "descriptor_decoder.conv_descriptor_a", True),
-        "descriptor_decoder.conv_descriptor_b",
+    descriptors = cast(
+        conv(
+            conv(x, "descriptor_decoder.conv_descriptor_a", True),
+            "descriptor_decoder.conv_descriptor_b",
+        ),
+        trt.float32,
     )
     squared = net.add_elementwise(
         descriptors, descriptors, trt.ElementWiseOperation.PROD
@@ -83,8 +97,8 @@ def build_engine(weights, height, width):
 def build(request, writer):
     from safetensors.numpy import load_file
 
-    if request.task != TASK or request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("SuperPoint requires the FP32 TensorRT spatial-feature task")
+    if request.task != TASK or request.backend != "trt" or request.precision not in PRECISIONS:
+        raise ValueError("SuperPoint requires the fp16 or FP32 TensorRT spatial-feature task")
     if request.dynamic_kv_cache:
         raise NotImplementedError("superpoint does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -121,5 +135,6 @@ def build(request, writer):
         raise ValueError("SuperPoint image size overrides must match the 480 by 640 checkpoint")
     writer.set_header(family="superpoint", task=request.task, backend=request.backend)
     writer.add_bytes(
-        "model.plan", build_engine(load_file(str(root / "model.safetensors")), height, width)
+        "model.plan",
+        build_engine(load_file(str(root / "model.safetensors")), height, width, request.precision),
     )
