@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a single-GPU segmented BF16 GLM-4 MoE text-continuation bundle."""
+"""Build a single-GPU segmented BF16 (optionally FP8) GLM-4 MoE text-continuation bundle."""
 
 from __future__ import annotations
 
@@ -54,12 +54,10 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         1,
     ):
         raise ValueError("GLM-4 MoE supports one sequence on one GPU")
-    if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
-        or request.graph_transform is not None
-    ):
-        raise ValueError("GLM-4 MoE supports native BF16 weights only")
+    if request.quantization not in (None, "none", "fp8"):
+        raise ValueError("GLM-4 MoE supports quantization 'none' or 'fp8'")
+    if request.fp32_layers or request.graph_transform is not None:
+        raise ValueError("GLM-4 MoE does not support layer overrides or graph transforms")
     if request.dynamic_kv_cache:
         raise NotImplementedError("glm4_moe does not support dynamic_kv_cache")
     for field, value in (
@@ -91,6 +89,12 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     from .graph import build_head_engine, build_layer_engine
 
     with CheckpointWeights(model_dir, config) as weights:
+        quant = None
+        if request.quantization == "fp8":
+            from .quantization import quantize_glm4_moe_fp8
+
+            final_norm = weights.load_head()[0].astype(np.float32)
+            quant = quantize_glm4_moe_fp8(config, final_norm, weights.tensor_names())
         cos_fp32, sin_fp32 = rope_tables(config, cache_length)
         cos_bf16 = cos_fp32.astype(BF16)
         sin_bf16 = sin_fp32.astype(BF16)
@@ -114,7 +118,10 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
                     max_cache_length=cache_length,
                     verbose=bool(request.verbose),
                     section=section,
+                    quant=quant,
                 )
+            if quant is not None:
+                quant.keep_alive.clear()
             del layer_weights
             gc.collect()
 

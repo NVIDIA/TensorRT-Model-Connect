@@ -238,6 +238,10 @@ class CheckpointWeights:
             if tuple(header.get_shape()) != shape or header.get_dtype() not in _FLOAT_DTYPES:
                 raise ValueError(f"GLM-4 MoE {name} must be BF16 or FP32 with shape {shape}")
 
+    def tensor_names(self) -> list[str]:
+        """Names of every tensor in the checkpoint."""
+        return list(self._readers)
+
     def _bf16(self, name: str) -> np.ndarray:
         raw = self._readers[name].get_tensor(name)
         arr = np.ascontiguousarray(raw, dtype=BF16)

@@ -24,8 +24,9 @@ _MM = trt.MatrixOperation
 class _Network:
     """Network-building helpers keeping host constants alive until serialization."""
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    def __init__(self, network: trt.INetworkDefinition, quant=None) -> None:
         self.network = network
+        self.quant = quant
         self._arrays: list[np.ndarray] = []
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -73,6 +74,44 @@ class _Network:
         if bias is not None:
             out = self.add(out, self.constant(bias, (1, bias.shape[0])))
         return out
+
+    def input_scale(self, layer_idx: int, kind: str) -> float | None:
+        """The static FP8 input scale of one projection input; None when unquantized."""
+        return None if self.quant is None else self.quant.input_scale(layer_idx, kind)
+
+    def fp8_input(self, tensor: trt.ITensor, scale: float | None) -> trt.ITensor:
+        """``tensor`` through the static FP8 ``Quantize``/``Dequantize``; as is when unquantized."""
+        if self.quant is None or scale is None:
+            return tensor
+        return self.quant.activation(self.network, tensor, scale)
+
+    def fp8_linear(
+        self,
+        tensor: trt.ITensor,
+        weight: np.ndarray,
+        scale: float | None,
+        bias: np.ndarray | None = None,
+        quantized_input: trt.ITensor | None = None,
+    ) -> trt.ITensor:
+        """A linear layer with FP8 weights and input; the BF16 ``linear`` when unquantized.
+
+        ``quantized_input`` reuses the ``Quantize``/``Dequantize`` output of ``tensor`` when
+        several projections share an input.
+        """
+        if self.quant is None or scale is None:
+            return self.linear(tensor, weight, bias)
+        lhs = quantized_input if quantized_input is not None else self.fp8_input(tensor, scale)
+        rhs = self.quant.weight(self.network, weight, trt.bfloat16)
+        out = self.network.add_matrix_multiply(lhs, _MM.NONE, rhs, _MM.TRANSPOSE).get_output(0)
+        if bias is not None:
+            out = self.add(out, self.constant(bias, (1, bias.shape[0])))
+        return out
+
+    def swiglu_bf16(self, gate: trt.ITensor, up: trt.ITensor) -> trt.ITensor:
+        """``silu(gate) * up`` evaluated in FP32 and rounded once to BF16 (FP8 down input)."""
+        g = self.cast(gate, trt.float32)
+        sig = self.network.add_activation(g, trt.ActivationType.SIGMOID).get_output(0)
+        return self.cast(self.mul(self.mul(g, sig), self.cast(up, trt.float32)), trt.bfloat16)
 
     def rms_norm(
         self, tensor: trt.ITensor, weight: np.ndarray, eps: float, axis: int
@@ -268,15 +307,18 @@ def _attention(
     max_cache_length: int,
     *,
     mask_shift: int = 0,
+    layer_idx: int = 0,
 ) -> tuple[trt.ITensor, trt.ITensor, trt.ITensor]:
     heads = config.num_attention_heads
     kv_heads = config.num_key_value_heads
     head_dim = config.head_dim
     groups = heads // kv_heads
 
-    q = net.linear(normed, layer.q_proj, layer.q_bias)
-    k = net.linear(normed, layer.k_proj, layer.k_bias)
-    v = net.linear(normed, layer.v_proj, layer.v_bias)
+    qkv_scale = net.input_scale(layer_idx, "qkv")
+    normed_in = net.fp8_input(normed, qkv_scale)
+    q = net.fp8_linear(normed, layer.q_proj, qkv_scale, layer.q_bias, normed_in)
+    k = net.fp8_linear(normed, layer.k_proj, qkv_scale, layer.k_bias, normed_in)
+    v = net.fp8_linear(normed, layer.v_proj, qkv_scale, layer.v_bias, normed_in)
 
     if config.use_qk_norm:
         assert layer.q_norm is not None and layer.k_norm is not None
@@ -331,14 +373,27 @@ def _attention(
         _MM.NONE,
     ).get_output(0)
     attended = net.reshape(net.cast(context, trt.bfloat16), (1, config.attention_size))
-    return net.linear(attended, layer.o_proj), updates[0], updates[1]
+    o_scale = net.input_scale(layer_idx, "o")
+    return net.fp8_linear(attended, layer.o_proj, o_scale), updates[0], updates[1]
 
 
-def _dense_mlp(net: _Network, normed: trt.ITensor, mlp: MlpWeights) -> trt.ITensor:
-    gate = net.linear(normed, mlp.gate_proj)
-    up = net.linear(normed, mlp.up_proj)
-    down = net._swiglu_down_fp32(gate, up, net.constant(mlp.down_proj), axis=1)
-    return net.cast(down, trt.bfloat16)
+def _dense_mlp(
+    net: _Network,
+    normed: trt.ITensor,
+    mlp: MlpWeights,
+    scales: tuple[float | None, float | None] = (None, None),
+    quantized_input: trt.ITensor | None = None,
+) -> trt.ITensor:
+    """SwiGLU MLP; ``scales`` are the FP8 gate/up and down input scales, if quantized."""
+    gate_up_scale, down_scale = scales
+    if gate_up_scale is not None and quantized_input is None:
+        quantized_input = net.fp8_input(normed, gate_up_scale)
+    gate = net.fp8_linear(normed, mlp.gate_proj, gate_up_scale, None, quantized_input)
+    up = net.fp8_linear(normed, mlp.up_proj, gate_up_scale, None, quantized_input)
+    if net.quant is None or down_scale is None:
+        down = net._swiglu_down_fp32(gate, up, net.constant(mlp.down_proj), axis=1)
+        return net.cast(down, trt.bfloat16)
+    return net.fp8_linear(net.swiglu_bf16(gate, up), mlp.down_proj, down_scale)
 
 
 def _route_tokens(
@@ -401,6 +456,80 @@ def _route_tokens(
     return topk_indices, net.reshape(topk_weights, (top_k, 1, 1))
 
 
+def _selected_experts(
+    net: _Network, stack: trt.ITensor, topk_indices: trt.ITensor, top_k: int
+) -> trt.ITensor:
+    """The selected experts ``[top_k, out, in]`` of a constant stack, one dynamic slice each."""
+    zeros = net.constant(np.zeros(2, dtype=np.int32))
+    picks = []
+    for index in range(top_k):
+        expert = net.network.add_slice(topk_indices, (index,), (1,), (1,)).get_output(0)
+        pick = net.network.add_slice(stack, (0, 0, 0), (1, *stack.shape[1:]), (1, 1, 1))
+        concat = net.network.add_concatenation([expert, zeros])
+        concat.axis = 0
+        pick.set_input(1, concat.get_output(0))
+        picks.append(pick.get_output(0))
+    layer = net.network.add_concatenation(picks)
+    layer.axis = 0
+    return layer.get_output(0)
+
+
+def _moe_mlp_fp8(
+    net: _Network,
+    config: Glm4MoeConfig,
+    normed: trt.ITensor,
+    moe: MoeWeights,
+    layer_idx: int,
+) -> trt.ITensor:
+    """Routed experts as FP8 GEMMs over the selected FP8 experts, plus the shared expert."""
+    top_k = config.num_experts_per_tok
+    inter = config.moe_intermediate_size
+    hidden = config.hidden_size
+    quant = net.quant
+    gate_up_scale = net.input_scale(layer_idx, "gate_up")
+    down_scale = net.input_scale(layer_idx, "experts_down")
+
+    topk_indices, topk_weights = _route_tokens(net, config, normed, moe)
+    normed_in = net.fp8_input(normed, gate_up_scale)
+    grid, weight_scale = quant.expert_grid(net.network, moe.experts_gate_up)
+    sel_gate_up = quant.dequantize_experts(
+        net.network, _selected_experts(net, grid, topk_indices, top_k), weight_scale, trt.bfloat16
+    )
+    projected = net.network.add_matrix_multiply(
+        net.reshape(normed_in, (1, 1, hidden)), _MM.NONE, sel_gate_up, _MM.TRANSPOSE
+    ).get_output(0)
+    gate = net.network.add_slice(projected, (0, 0, 0), (top_k, 1, inter), (1, 1, 1)).get_output(0)
+    up = net.network.add_slice(projected, (0, 0, inter), (top_k, 1, inter), (1, 1, 1)).get_output(0)
+    if down_scale is None:
+        sel_down = net.network.add_gather(
+            net.constant(moe.experts_down), topk_indices, 0
+        ).get_output(0)
+        expert_out = net._swiglu_down_fp32(gate, up, sel_down, axis=2)
+    else:
+        grid, weight_scale = quant.expert_grid(net.network, moe.experts_down)
+        sel_down = quant.dequantize_experts(
+            net.network,
+            _selected_experts(net, grid, topk_indices, top_k),
+            weight_scale,
+            trt.bfloat16,
+        )
+        expert_out = net.network.add_matrix_multiply(
+            net.fp8_input(net.swiglu_bf16(gate, up), down_scale), _MM.NONE, sel_down, _MM.TRANSPOSE
+        ).get_output(0)
+        expert_out = net.cast(expert_out, trt.float32)
+    weighted = net.mul(expert_out, topk_weights)
+    routed = net.cast(
+        net.network.add_reduce(
+            weighted, trt.ReduceOperation.SUM, 1 << 0, keep_dims=False
+        ).get_output(0),
+        trt.bfloat16,
+    )
+    if moe.shared_experts is not None:
+        scales = (gate_up_scale, net.input_scale(layer_idx, "down"))
+        return net.add(routed, _dense_mlp(net, normed, moe.shared_experts, scales, normed_in))
+    return routed
+
+
 def _moe_mlp(
     net: _Network, config: Glm4MoeConfig, normed: trt.ITensor, moe: MoeWeights
 ) -> trt.ITensor:
@@ -432,7 +561,9 @@ def _moe_mlp(
     return routed
 
 
-def _make_builder(verbose: bool) -> tuple[trt.Builder, trt.INetworkDefinition, trt.IBuilderConfig]:
+def _make_builder(
+    verbose: bool, quantized: bool = False
+) -> tuple[trt.Builder, trt.INetworkDefinition, trt.IBuilderConfig]:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -440,6 +571,8 @@ def _make_builder(verbose: bool) -> tuple[trt.Builder, trt.INetworkDefinition, t
     builder_config.builder_optimization_level = 1
     builder_config.clear_flag(trt.BuilderFlag.TF32)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, WORKSPACE_BYTES)
+    if quantized:
+        builder_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     return builder, network, builder_config
 
 
@@ -454,6 +587,7 @@ def build_layer_engine(
     verbose: bool,
     section=None,
     _mask_shift: int = 0,
+    quant=None,
 ) -> trt.IHostMemory | None:
     """Build one single-token BF16 decoder layer engine with in-place KV cache.
 
@@ -461,8 +595,8 @@ def build_layer_engine(
     """
     if not 1 <= max_cache_length <= config.max_position_embeddings:
         raise ValueError("GLM-4 MoE cache capacity must be within max_position_embeddings")
-    builder, network, builder_config = _make_builder(verbose)
-    net = _Network(network)
+    builder, network, builder_config = _make_builder(verbose, quant is not None)
+    net = _Network(network, quant)
 
     hidden = network.add_input("hidden", trt.bfloat16, (1, config.hidden_size))
     position_id = network.add_input("position_id", trt.int32, (1,))
@@ -486,15 +620,20 @@ def build_layer_engine(
         sin,
         max_cache_length,
         mask_shift=_mask_shift,
+        layer_idx=layer_idx,
     )
     hidden = net.add(hidden, attn_out)
 
     normed = net.rms_norm(hidden, layer_weights.post_attention_norm, config.rms_norm_eps, axis=1)
     if layer_weights.dense_mlp is not None:
-        mlp_out = _dense_mlp(net, normed, layer_weights.dense_mlp)
+        scales = (net.input_scale(layer_idx, "gate_up"), net.input_scale(layer_idx, "down"))
+        mlp_out = _dense_mlp(net, normed, layer_weights.dense_mlp, scales)
     else:
         assert layer_weights.moe is not None
-        mlp_out = _moe_mlp(net, config, normed, layer_weights.moe)
+        if quant is None:
+            mlp_out = _moe_mlp(net, config, normed, layer_weights.moe)
+        else:
+            mlp_out = _moe_mlp_fp8(net, config, normed, layer_weights.moe, layer_idx)
     hidden_out = net.add(hidden, mlp_out)
 
     hidden_out.name = "hidden_out"

@@ -1,0 +1,32 @@
+{
+  "name": "glm-4.5-air-fp8",
+  "bundle": "glm-4.5-air-fp8.bundle",
+  "hf_id": "zai-org/GLM-4.5-Air",
+  "hf_revision": "a24ceef6ce4f3536971efe9b778bdaa1bab18daa",
+  "family": "glm4_moe",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 2048,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "glm-4.5-air-fp8-english",
+      "premerge": true,
+      "prompt": "The equation 6 × 7 =",
+      "expected_answer": "42",
+      "answer_stop": " ",
+      "max_new_tokens": 8,
+      "reference_precision": "bf16",
+      "oracle": "teacher_forced",
+      "teacher_forced_tokens": 32,
+      "teacher_forced_prompts": [
+        "Explain why the sky is blue in three sentences.",
+        "请用中文介绍一下长城的历史。",
+        "Write a short Python function that checks whether a number is prime."
+      ],
+      "teacher_forced_top1_min": 0.94,
+      "teacher_forced_kl_mean": 0.008
+    }
+  ]
+}

@@ -10,18 +10,26 @@ import json
 import os
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.variant_coverage import covers_variant
 
 _FAMILY = "glm4_moe"
 _MANIFEST = json.loads(
     (Path(__file__).parent / "manifests" / "glm-4.5-air.json").read_text(encoding="utf-8")
 )
+_FP8_MANIFEST = json.loads(
+    (Path(__file__).parent / "manifests" / "glm-4.5-air-fp8.json").read_text(encoding="utf-8")
+)
 _CASES = {case["name"]: case for case in _MANIFEST["testcases"]}
+_FP8_CASES = {case["name"]: case for case in _FP8_MANIFEST["testcases"]}
+_ALL_CASES = {**_CASES, **_FP8_CASES}
+_MANIFEST_NAMES = {_MANIFEST["name"], _FP8_MANIFEST["name"]}
 
 
 def _name_set(values: list[str]) -> set[str]:
@@ -38,12 +46,18 @@ def _require_selected(case_name: str, request: pytest.FixtureRequest) -> None:
         models |= _name_set([line for line in lines if not line.lstrip().startswith("#")])
     if not models and not cases and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("set TRTMC_E2E=1 or select a GLM-4 MoE testcase")
-    family_targets = {_FAMILY, _MANIFEST["name"], *_CASES}
+    family_targets = {_FAMILY, *_MANIFEST_NAMES, *_ALL_CASES}
     if models and models.isdisjoint(family_targets):
         pytest.skip(f"{_FAMILY} was not selected")
-    model_selected_cases = (
-        set(_CASES) if models & {_FAMILY, _MANIFEST["name"]} else (models & set(_CASES))
-    )
+    model_selected_cases = set()
+    if _FAMILY in models:
+        model_selected_cases = set(_ALL_CASES)
+    else:
+        if _MANIFEST["name"] in models:
+            model_selected_cases |= set(_CASES)
+        if _FP8_MANIFEST["name"] in models:
+            model_selected_cases |= set(_FP8_CASES)
+        model_selected_cases |= models & set(_ALL_CASES)
     collected = {
         item.callspec.params["case_name"]
         for item in request.session.items
@@ -56,7 +70,7 @@ def _require_selected(case_name: str, request: pytest.FixtureRequest) -> None:
     if cases:
         if unknown := cases - collected:
             pytest.fail(f"No collected E2E testcase matches {sorted(unknown)}")
-        if models and cases.isdisjoint(_CASES):
+        if models and cases.isdisjoint(_ALL_CASES):
             pytest.fail(f"No GLM-4 MoE testcase matches {sorted(cases)}")
         if model_selected_cases and model_selected_cases.isdisjoint(cases):
             pytest.fail(
@@ -66,7 +80,7 @@ def _require_selected(case_name: str, request: pytest.FixtureRequest) -> None:
         if case_name not in cases:
             pytest.skip(f"{case_name} was not selected")
     if model_selected_cases:
-        if model_selected_cases.isdisjoint(collected & set(_CASES)):
+        if model_selected_cases.isdisjoint(collected & set(_ALL_CASES)):
             pytest.fail(
                 f"No collected GLM-4 MoE testcase matches --e2e-model {sorted(model_selected_cases)}"
             )
@@ -321,3 +335,103 @@ def test_glm4_moe_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: 
             assert sdk_out["text"] == native_text, f"{key} text mismatch"
         assert native_ids == reference_ids
         assert native_text == reference_text
+
+
+def _teacher_forced_reference(
+    checkpoint: Path, prompts: list[str], tokens: int, tmp_path: Path
+) -> list[dict]:
+    """Transformers BF16 references, computed in a child process.
+
+    The child process exits before the engine runs, so all of its GPU memory, including the
+    reference weights and the allocator cache, is returned to the driver.
+    """
+    import torch
+
+    spec = tmp_path / "reference.json"
+    output = tmp_path / "reference.pt"
+    spec.write_text(
+        json.dumps(
+            {
+                "checkpoint": str(checkpoint),
+                "prompts": prompts,
+                "tokens": tokens,
+                "output": str(output),
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join(path for path in sys.path if path),
+        PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
+    )
+    command = [sys.executable, "-m", "families.glm4_moe.tests.teacher_forced", str(spec)]
+    record_evidence("commands", {"reference_argv": command})
+    subprocess.run(command, check=True, env=env, timeout=4 * 3600)
+    return torch.load(output)
+
+
+@covers_variant(precision="bf16", quantization="fp8")
+@pytest.mark.parametrize("case_name", list(_FP8_CASES))
+def test_glm4_moe_fp8_e2e(case_name: str, request: pytest.FixtureRequest, tmp_path: Path) -> None:
+    """FP8 bundle: the native answer, then teacher-forced scores against Transformers BF16.
+
+    The Transformers BF16 greedy tokens of the case prompt and the teacher-forced prompts are
+    fed through the bundle's layer plans one token at a time; every generated step is scored
+    by top-1 agreement and KL(Transformers || engine).
+    """
+    _require_selected(case_name, request)
+    from families.glm4_moe.tests.teacher_forced import LayerPlans, scores
+
+    manifest = _FP8_MANIFEST
+    case = _FP8_CASES[case_name]
+    assert case["reference_precision"] == "bf16" and case["oracle"] == "teacher_forced"
+    input_file = tmp_path / "prompt.txt"
+    input_file.write_text(case["prompt"], encoding="utf-8")
+    record_evidence("inputs", {"manifest": manifest, "case": case, "prompt": case["prompt"]})
+    checkpoint = request.getfixturevalue("_checkpoint")
+    with evidence_stage("reference"):
+        references = _teacher_forced_reference(
+            checkpoint, case["teacher_forced_prompts"], case["teacher_forced_tokens"], tmp_path
+        )
+        record_evidence(
+            "reference", {"greedy_token_ids": [r["ids"][r["start"] :] for r in references]}
+        )
+    bundle = tmp_path / manifest["bundle"]
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                model_dir=checkpoint,
+                output_path=bundle,
+                family=_FAMILY,
+                task=manifest["task"],
+                precision=manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                quantization=manifest["quantization"],
+            )
+        )
+    with evidence_stage("native"):
+        native = _run_native(bundle, input_file, case["max_new_tokens"])
+        record_evidence("native", {"token_ids": native["token_ids"], "text": native["text"]})
+    assert _check_expected_answer(native["text"], case), native["text"]
+    with evidence_stage("teacher_forced"):
+        plans = LayerPlans(bundle)
+        agree, kl, finite = [], [], True
+        for reference in references:
+            step_agree, step_kl, step_finite = scores(
+                reference["logits"], plans.run(reference["ids"], reference["start"])
+            )
+            agree += step_agree
+            kl += step_kl
+            finite = finite and step_finite
+        del plans
+    top1 = sum(agree) / len(agree)
+    kl_mean = sum(kl) / len(kl)
+    record_evidence(
+        "teacher_forced", {"steps": len(kl), "top1": top1, "kl_mean": kl_mean, "finite": finite}
+    )
+    print(f"GLM-4 MoE fp8 teacher-forced over {len(kl)} steps: top-1 {top1:.4f}, KL {kl_mean:.5f}")
+    assert finite, "the FP8 engine produced non-finite logits"
+    assert top1 >= case["teacher_forced_top1_min"], f"top-1 agreement {top1:.4f}"
+    assert kl_mean <= case["teacher_forced_kl_mean"], f"KL mean {kl_mean:.5f}"
