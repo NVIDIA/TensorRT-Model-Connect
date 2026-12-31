@@ -235,6 +235,7 @@ class UnitTestRunner:
             "Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DTRTMC_BUILD_TESTS=ON",
+            "-DTRTMC_REQUIRE_LIBJPEG=ON",
         ]
         if self.context.env.get("CCACHE_DIR"):
             configure.extend(

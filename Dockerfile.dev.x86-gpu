@@ -27,6 +27,7 @@ RUN apt-get update && \
       git \
       ninja-build \
       nlohmann-json3-dev \
+      libjpeg-turbo8-dev \
       libicu-dev \
       patchelf \
       pkg-config \

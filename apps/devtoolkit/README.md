@@ -98,7 +98,11 @@ Local preparation intentionally does not install generic C++ or checkout
 Python build dependencies. The host must provide CMake, a C++ compiler,
 Ninja or Make, and nlohmann-json 3.11 or newer. Builds that include GIT,
 including the default all-family build, also require ICU development files
-(for example, `libicu-dev` on Ubuntu). The current top-level CMake
+(for example, `libicu-dev` on Ubuntu). Native wheel builds (`python -m pip
+install -e .`) and Pillow-matched CLI JPEG decoding also require static
+`libjpeg` development files (for example, `libjpeg-turbo8-dev` on Ubuntu;
+direct CMake builds fall back to `stb_image` when `libjpeg` is absent unless
+`-DTRTMC_REQUIRE_LIBJPEG=ON` is passed). The current top-level CMake
 configuration also imports Torch for the SANA-WM family even when the example
 does not build that family. Select an interpreter containing Torch when needed:
 

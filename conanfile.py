@@ -79,6 +79,8 @@ class TensorRTModelConnectConan(ConanFile):
         toolchain.cache_variables["TRTMC_BUILD_TESTS"] = False
         # A wheel must not ship without the optional family plugin libraries that bundles need.
         toolchain.cache_variables["TRTMC_REQUIRE_NATIVE_PLUGINS"] = True
+        toolchain.cache_variables["TRTMC_USE_STATIC_JPEG"] = True
+        toolchain.cache_variables["TRTMC_REQUIRE_LIBJPEG"] = True
         for name in (
             "TRT_ROOT",
             "CMAKE_CUDA_ARCHITECTURES",
@@ -219,6 +221,15 @@ class TensorRTModelConnectConan(ConanFile):
         for executable in (native, native_server, benchmark_worker, dataset_benchmark):
             _make_executable(executable)
             _set_runpath(executable, "$ORIGIN")
+            unbundled_jpeg = [
+                dependency
+                for dependency in _needed_libraries(executable)
+                if dependency.startswith("libjpeg.so")
+            ]
+            if unbundled_jpeg:
+                raise ConanException(
+                    f"{executable.name} has unbundled JPEG runtime dependency: {unbundled_jpeg}"
+                )
         for library in shared_runtime:
             _set_runpath(library, "$ORIGIN:/usr/local/cuda/lib64")
         _set_runpath(

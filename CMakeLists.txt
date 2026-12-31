@@ -352,6 +352,323 @@ foreach(_trtmc_description IN LISTS _trtmc_cli_descriptions)
     DESTINATION "${CMAKE_INSTALL_DATADIR}/trtmc/families/${_trtmc_description_family}")
 endforeach()
 
+option(TRTMC_USE_STATIC_JPEG
+  "Link static libjpeg so packaged binaries do not depend on a system libjpeg SONAME" ON)
+option(TRTMC_REQUIRE_LIBJPEG
+  "Fail configuration if system libjpeg is not found instead of falling back to stb_image" OFF)
+# Keep auto-discovered JPEG paths in private _TRTMC_AUTO_JPEG_* cache entries so
+# explicit -DJPEG_INCLUDE_DIR / -DJPEG_LIBRARY* user overrides are never confused
+# with earlier search results or discarded when TRTMC_USE_STATIC_JPEG changes.
+if(TRTMC_USE_STATIC_JPEG)
+  set(_trtmc_jpeg_link_mode "STATIC")
+else()
+  set(_trtmc_jpeg_link_mode "AUTO")
+endif()
+if(DEFINED _TRTMC_CACHED_JPEG_LINK_MODE AND
+   NOT _TRTMC_CACHED_JPEG_LINK_MODE STREQUAL _trtmc_jpeg_link_mode)
+  unset(_TRTMC_AUTO_JPEG_INCLUDE_DIR CACHE)
+  unset(_TRTMC_AUTO_JPEG_LIBRARY_RELEASE CACHE)
+  unset(_TRTMC_AUTO_JPEG_LIBRARY_DEBUG CACHE)
+  unset(FIND_PACKAGE_MESSAGE_DETAILS_JPEG CACHE)
+endif()
+set(_TRTMC_CACHED_JPEG_LINK_MODE "${_trtmc_jpeg_link_mode}" CACHE INTERNAL
+  "Last JPEG linkage mode used for JPEG discovery")
+unset(_trtmc_jpeg_link_mode)
+
+set(_trtmc_jpeg_user_include OFF)
+if(DEFINED CACHE{JPEG_INCLUDE_DIR} AND JPEG_INCLUDE_DIR)
+  set(_trtmc_jpeg_user_include ON)
+endif()
+set(_trtmc_jpeg_user_library OFF)
+foreach(_trtmc_jpeg_var IN ITEMS JPEG_LIBRARY JPEG_LIBRARY_RELEASE JPEG_LIBRARY_DEBUG)
+  if(DEFINED CACHE{${_trtmc_jpeg_var}} AND ${_trtmc_jpeg_var})
+    set(_trtmc_jpeg_user_library ON)
+  endif()
+endforeach()
+
+set(JPEG_FOUND FALSE)
+if(NOT CMAKE_DISABLE_FIND_PACKAGE_JPEG)
+  set(_trtmc_jpeg_have_include "${_trtmc_jpeg_user_include}")
+  if(NOT _trtmc_jpeg_user_include)
+    find_path(_TRTMC_AUTO_JPEG_INCLUDE_DIR jpeglib.h)
+    mark_as_advanced(_TRTMC_AUTO_JPEG_INCLUDE_DIR)
+    if(_TRTMC_AUTO_JPEG_INCLUDE_DIR)
+      set(JPEG_INCLUDE_DIR "${_TRTMC_AUTO_JPEG_INCLUDE_DIR}")
+      set(_trtmc_jpeg_have_include ON)
+    endif()
+  endif()
+  set(_trtmc_jpeg_have_library "${_trtmc_jpeg_user_library}")
+  if(NOT _trtmc_jpeg_user_library)
+    set(_trtmc_jpeg_names ${JPEG_NAMES} jpeg jpeg-static libjpeg libjpeg-static)
+    set(_trtmc_jpeg_names_debug)
+    foreach(_trtmc_jpeg_name IN LISTS _trtmc_jpeg_names)
+      list(APPEND _trtmc_jpeg_names_debug "${_trtmc_jpeg_name}d")
+    endforeach()
+    if(TRTMC_USE_STATIC_JPEG)
+      set(_trtmc_saved_find_library_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+      set(CMAKE_FIND_LIBRARY_SUFFIXES "${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    endif()
+    find_library(_TRTMC_AUTO_JPEG_LIBRARY_RELEASE NAMES ${_trtmc_jpeg_names} NAMES_PER_DIR)
+    find_library(_TRTMC_AUTO_JPEG_LIBRARY_DEBUG NAMES ${_trtmc_jpeg_names_debug} NAMES_PER_DIR)
+    mark_as_advanced(_TRTMC_AUTO_JPEG_LIBRARY_RELEASE _TRTMC_AUTO_JPEG_LIBRARY_DEBUG)
+    if(TRTMC_USE_STATIC_JPEG)
+      set(CMAKE_FIND_LIBRARY_SUFFIXES "${_trtmc_saved_find_library_suffixes}")
+      unset(_trtmc_saved_find_library_suffixes)
+    endif()
+    if(_TRTMC_AUTO_JPEG_LIBRARY_RELEASE)
+      set(JPEG_LIBRARY_RELEASE "${_TRTMC_AUTO_JPEG_LIBRARY_RELEASE}")
+    endif()
+    if(_TRTMC_AUTO_JPEG_LIBRARY_DEBUG)
+      set(JPEG_LIBRARY_DEBUG "${_TRTMC_AUTO_JPEG_LIBRARY_DEBUG}")
+    endif()
+    if(_TRTMC_AUTO_JPEG_LIBRARY_RELEASE AND _TRTMC_AUTO_JPEG_LIBRARY_DEBUG AND
+       NOT _TRTMC_AUTO_JPEG_LIBRARY_RELEASE STREQUAL _TRTMC_AUTO_JPEG_LIBRARY_DEBUG)
+      set(JPEG_LIBRARY
+        optimized "${_TRTMC_AUTO_JPEG_LIBRARY_RELEASE}"
+        debug "${_TRTMC_AUTO_JPEG_LIBRARY_DEBUG}")
+      set(_trtmc_jpeg_have_library ON)
+    elseif(_TRTMC_AUTO_JPEG_LIBRARY_RELEASE)
+      set(JPEG_LIBRARY "${_TRTMC_AUTO_JPEG_LIBRARY_RELEASE}")
+      set(_trtmc_jpeg_have_library ON)
+    elseif(_TRTMC_AUTO_JPEG_LIBRARY_DEBUG)
+      set(JPEG_LIBRARY "${_TRTMC_AUTO_JPEG_LIBRARY_DEBUG}")
+      set(_trtmc_jpeg_have_library ON)
+    endif()
+  endif()
+  if(_trtmc_jpeg_have_include AND _trtmc_jpeg_have_library)
+    if(TRTMC_USE_STATIC_JPEG)
+      set(_trtmc_saved_find_library_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+      set(CMAKE_FIND_LIBRARY_SUFFIXES "${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    endif()
+    find_package(JPEG)
+    if(TRTMC_USE_STATIC_JPEG)
+      set(CMAKE_FIND_LIBRARY_SUFFIXES "${_trtmc_saved_find_library_suffixes}")
+      unset(_trtmc_saved_find_library_suffixes)
+    endif()
+  endif()
+endif()
+set(_trtmc_jpeg_is_static OFF)
+set(_trtmc_jpeg_resolved_libs)
+if(JPEG_FOUND)
+  if(TARGET JPEG::JPEG)
+    get_target_property(_trtmc_jpeg_configs JPEG::JPEG IMPORTED_CONFIGURATIONS)
+    set(_trtmc_jpeg_loc_props IMPORTED_LOCATION)
+    if(_trtmc_jpeg_configs)
+      foreach(_trtmc_jpeg_cfg IN LISTS _trtmc_jpeg_configs)
+        list(APPEND _trtmc_jpeg_loc_props "IMPORTED_LOCATION_${_trtmc_jpeg_cfg}")
+      endforeach()
+    endif()
+    list(APPEND _trtmc_jpeg_loc_props
+      IMPORTED_LOCATION_RELEASE
+      IMPORTED_LOCATION_DEBUG
+      IMPORTED_LOCATION_RELWITHDEBINFO
+      IMPORTED_LOCATION_MINSIZEREL)
+    list(REMOVE_DUPLICATES _trtmc_jpeg_loc_props)
+    foreach(_trtmc_jpeg_prop IN LISTS _trtmc_jpeg_loc_props)
+      get_target_property(_trtmc_jpeg_loc JPEG::JPEG "${_trtmc_jpeg_prop}")
+      if(_trtmc_jpeg_loc)
+        list(APPEND _trtmc_jpeg_resolved_libs "${_trtmc_jpeg_loc}")
+      endif()
+    endforeach()
+  endif()
+  foreach(_trtmc_jpeg_lib IN LISTS JPEG_LIBRARIES)
+    if(NOT _trtmc_jpeg_lib MATCHES "^(optimized|debug|general)$")
+      list(APPEND _trtmc_jpeg_resolved_libs "${_trtmc_jpeg_lib}")
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _trtmc_jpeg_resolved_libs)
+  if(NOT _trtmc_jpeg_resolved_libs AND TRTMC_USE_STATIC_JPEG)
+    message(FATAL_ERROR
+      "TRTMC_USE_STATIC_JPEG=ON requires a static libjpeg archive, but no library path was resolved")
+  endif()
+  foreach(_trtmc_jpeg_lib IN LISTS _trtmc_jpeg_resolved_libs)
+    set(_trtmc_jpeg_lib_is_archive OFF)
+    if(EXISTS "${_trtmc_jpeg_lib}" AND NOT IS_DIRECTORY "${_trtmc_jpeg_lib}")
+      file(READ "${_trtmc_jpeg_lib}" _trtmc_jpeg_magic LIMIT 8 HEX)
+      if(_trtmc_jpeg_magic STREQUAL "213c617263683e0a" OR
+         _trtmc_jpeg_magic STREQUAL "213c7468696e3e0a")
+        set(_trtmc_jpeg_lib_is_archive ON)
+      endif()
+    endif()
+    if(_trtmc_jpeg_lib_is_archive)
+      set(_trtmc_jpeg_is_static ON)
+    elseif(TRTMC_USE_STATIC_JPEG)
+      message(FATAL_ERROR
+        "TRTMC_USE_STATIC_JPEG=ON requires a static libjpeg archive, but resolved: ${_trtmc_jpeg_lib}")
+    endif()
+  endforeach()
+
+  # Pair auto-discovered headers with the selected library's installation prefix
+  # so a shared-only prefix ahead in search order cannot pair mismatched headers
+  # with a static archive from another installation.
+  set(_trtmc_jpeg_primary_lib "")
+  if(TARGET JPEG::JPEG AND CMAKE_BUILD_TYPE)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _trtmc_jpeg_build_upper)
+    get_target_property(_trtmc_jpeg_primary_lib JPEG::JPEG
+      "IMPORTED_LOCATION_${_trtmc_jpeg_build_upper}")
+  endif()
+  if(NOT _trtmc_jpeg_primary_lib AND _trtmc_jpeg_resolved_libs)
+    list(GET _trtmc_jpeg_resolved_libs 0 _trtmc_jpeg_primary_lib)
+  endif()
+  if(_trtmc_jpeg_primary_lib)
+    get_filename_component(_trtmc_jpeg_lib_dir "${_trtmc_jpeg_primary_lib}" DIRECTORY)
+    get_filename_component(_trtmc_jpeg_arch_dir "${_trtmc_jpeg_lib_dir}" NAME)
+    get_filename_component(_trtmc_jpeg_prefix1 "${_trtmc_jpeg_lib_dir}" DIRECTORY)
+    get_filename_component(_trtmc_jpeg_prefix2 "${_trtmc_jpeg_prefix1}" DIRECTORY)
+    if(NOT _trtmc_jpeg_user_include)
+      get_filename_component(_trtmc_jpeg_cur_inc_real "${JPEG_INCLUDE_DIR}" REALPATH)
+      set(_trtmc_jpeg_paired_inc "")
+      foreach(_trtmc_jpeg_cand_prefix IN ITEMS "${_trtmc_jpeg_prefix1}" "${_trtmc_jpeg_prefix2}")
+        set(_trtmc_jpeg_cand_inc "${_trtmc_jpeg_cand_prefix}/include")
+        if(EXISTS "${_trtmc_jpeg_cand_inc}/jpeglib.h")
+          get_filename_component(_trtmc_jpeg_cand_inc_real "${_trtmc_jpeg_cand_inc}" REALPATH)
+          if(NOT _trtmc_jpeg_cand_inc_real STREQUAL _trtmc_jpeg_cur_inc_real)
+            set(_trtmc_jpeg_paired_inc "${_trtmc_jpeg_cand_inc}")
+          endif()
+          break()
+        endif()
+      endforeach()
+      if(_trtmc_jpeg_paired_inc)
+        set(_TRTMC_AUTO_JPEG_INCLUDE_DIR "${_trtmc_jpeg_paired_inc}" CACHE PATH
+          "Auto-discovered JPEG include directory" FORCE)
+        set(JPEG_INCLUDE_DIR "${_trtmc_jpeg_paired_inc}")
+        set(JPEG_INCLUDE_DIRS "${JPEG_INCLUDE_DIR}")
+      endif()
+    endif()
+    set(_trtmc_jpeg_iface_incs "${JPEG_INCLUDE_DIR}")
+    if(NOT EXISTS "${JPEG_INCLUDE_DIR}/jconfig.h" AND
+       NOT "${JPEG_INCLUDE_DIR}" STREQUAL "/usr/include")
+      foreach(_trtmc_jpeg_inc_sub IN ITEMS
+          "${CMAKE_LIBRARY_ARCHITECTURE}"
+          "${_trtmc_jpeg_arch_dir}")
+        if(_trtmc_jpeg_inc_sub AND
+           EXISTS "${JPEG_INCLUDE_DIR}/${_trtmc_jpeg_inc_sub}/jconfig.h")
+          list(APPEND _trtmc_jpeg_iface_incs "${JPEG_INCLUDE_DIR}/${_trtmc_jpeg_inc_sub}")
+          break()
+        endif()
+      endforeach()
+    endif()
+    set(JPEG_INCLUDE_DIRS "${_trtmc_jpeg_iface_incs}")
+    if(TARGET JPEG::JPEG)
+      set_target_properties(JPEG::JPEG PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${_trtmc_jpeg_iface_incs}")
+    endif()
+  endif()
+
+  # Verify that the selected JPEG headers match every distinct resolved library
+  # path (JPEG_LIB_VERSION, sizeof(jpeg_decompress_struct), 8-bit sample
+  # decoding, and byte-exact Pillow parity on a 4:4:0 color fixture that
+  # distinguishes libjpeg-turbo from IJG libjpeg 8b). Re-run on every configure
+  # so in-place library/symlink updates are never masked by stale cache entries.
+  set(_trtmc_jpeg_abi_src "${CMAKE_BINARY_DIR}/CMakeFiles/trtmc_check_jpeg_abi.cpp")
+  file(WRITE "${_trtmc_jpeg_abi_src}"
+    "#include <cstdint>\n"
+    "#include <cstdio>\n"
+    "#include <cstdlib>\n"
+    "#include <jpeglib.h>\n"
+    "static_assert(BITS_IN_JSAMPLE == 8 && sizeof(JSAMPLE) == 1,\n"
+    "              \"TRTMC requires an 8-bit libjpeg decoder\");\n"
+    "static void trtmc_jpeg_abi_error_exit(j_common_ptr) { std::exit(1); }\n"
+    "int main(int argc, char** argv) {\n"
+    "  if (argc != 2) return 2;\n"
+    "  std::FILE* file = std::fopen(argv[1], \"rb\");\n"
+    "  if (!file) return 3;\n"
+    "  jpeg_decompress_struct cinfo{};\n"
+    "  jpeg_error_mgr jerr{};\n"
+    "  cinfo.err = jpeg_std_error(&jerr);\n"
+    "  jerr.error_exit = trtmc_jpeg_abi_error_exit;\n"
+    "  jpeg_create_decompress(&cinfo);\n"
+    "  jpeg_stdio_src(&cinfo, file);\n"
+    "  if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) std::exit(4);\n"
+    "  cinfo.out_color_space = JCS_RGB;\n"
+    "  cinfo.dct_method = JDCT_ISLOW;\n"
+    "  cinfo.do_fancy_upsampling = TRUE;\n"
+    "  jpeg_start_decompress(&cinfo);\n"
+    "  if (cinfo.data_precision != 8 || cinfo.output_width != 37 ||\n"
+    "      cinfo.output_height != 29 || cinfo.output_components != 3) std::exit(5);\n"
+    "  const JDIMENSION stride = cinfo.output_width * cinfo.output_components;\n"
+    "  JSAMPARRAY row = (*cinfo.mem->alloc_sarray)(\n"
+    "      reinterpret_cast<j_common_ptr>(&cinfo), JPOOL_IMAGE, stride, 1);\n"
+    "  std::uint64_t hash = 14695981039346656037ULL;\n"
+    "  while (cinfo.output_scanline < cinfo.output_height) {\n"
+    "    if (jpeg_read_scanlines(&cinfo, row, 1) != 1) std::exit(6);\n"
+    "    for (JDIMENSION i = 0; i < stride; ++i) {\n"
+    "      hash ^= static_cast<std::uint8_t>(row[0][i]);\n"
+    "      hash *= 1099511628211ULL;\n"
+    "    }\n"
+    "  }\n"
+    "  jpeg_finish_decompress(&cinfo);\n"
+    "  jpeg_destroy_decompress(&cinfo);\n"
+    "  std::fclose(file);\n"
+    "  return hash == 0x7c53b1c5f2e24582ULL ? 0 : 7;\n"
+    "}\n")
+  set(_trtmc_jpeg_abi_ok ON)
+  set(_trtmc_jpeg_abi_failed_lib "")
+  if(NOT _trtmc_jpeg_resolved_libs)
+    set(_trtmc_jpeg_abi_ok OFF)
+    set(_trtmc_jpeg_abi_failed_lib "<empty>")
+  endif()
+  set(_trtmc_jpeg_probe_idx 0)
+  foreach(_trtmc_jpeg_probe_lib IN LISTS _trtmc_jpeg_resolved_libs)
+    math(EXPR _trtmc_jpeg_probe_idx "${_trtmc_jpeg_probe_idx} + 1")
+    set(_trtmc_jpeg_probe_target "_trtmc_jpeg_abi_probe_${_trtmc_jpeg_probe_idx}")
+    if(NOT TARGET "${_trtmc_jpeg_probe_target}")
+      add_library("${_trtmc_jpeg_probe_target}" UNKNOWN IMPORTED)
+    endif()
+    set_target_properties("${_trtmc_jpeg_probe_target}" PROPERTIES
+      IMPORTED_LOCATION "${_trtmc_jpeg_probe_lib}"
+      INTERFACE_INCLUDE_DIRECTORIES "${JPEG_INCLUDE_DIRS}")
+    unset(_trtmc_jpeg_abi_run CACHE)
+    unset(_trtmc_jpeg_abi_compiled CACHE)
+    unset(_trtmc_jpeg_abi_run)
+    unset(_trtmc_jpeg_abi_compiled)
+    if(CMAKE_CROSSCOMPILING)
+      try_compile(_trtmc_jpeg_abi_compiled
+        "${CMAKE_BINARY_DIR}/CMakeFiles/trtmc_jpeg_abi_${_trtmc_jpeg_probe_idx}"
+        "${_trtmc_jpeg_abi_src}"
+        LINK_LIBRARIES "${_trtmc_jpeg_probe_target}")
+      if(NOT _trtmc_jpeg_abi_compiled)
+        set(_trtmc_jpeg_abi_ok OFF)
+        set(_trtmc_jpeg_abi_failed_lib "${_trtmc_jpeg_probe_lib}")
+        break()
+      endif()
+    else()
+      try_run(_trtmc_jpeg_abi_run _trtmc_jpeg_abi_compiled
+        "${CMAKE_BINARY_DIR}/CMakeFiles/trtmc_jpeg_abi_${_trtmc_jpeg_probe_idx}"
+        "${_trtmc_jpeg_abi_src}"
+        LINK_LIBRARIES "${_trtmc_jpeg_probe_target}"
+        ARGS "${PROJECT_SOURCE_DIR}/apps/cli/tests/data/jpeg/rgb-440.jpg")
+      if(NOT _trtmc_jpeg_abi_compiled OR NOT _trtmc_jpeg_abi_run EQUAL 0)
+        set(_trtmc_jpeg_abi_ok OFF)
+        set(_trtmc_jpeg_abi_failed_lib "${_trtmc_jpeg_probe_lib}")
+        break()
+      endif()
+    endif()
+  endforeach()
+  unset(_trtmc_jpeg_abi_run CACHE)
+  unset(_trtmc_jpeg_abi_compiled CACHE)
+  if(NOT _trtmc_jpeg_abi_ok)
+    if(TRTMC_REQUIRE_LIBJPEG OR _trtmc_jpeg_user_include OR _trtmc_jpeg_user_library)
+      message(FATAL_ERROR
+        "Selected JPEG headers (${JPEG_INCLUDE_DIRS}) and library "
+        "(${_trtmc_jpeg_abi_failed_lib}) failed 8-bit Pillow-parity ABI verification")
+    else()
+      message(WARNING
+        "Selected JPEG headers (${JPEG_INCLUDE_DIRS}) and library "
+        "(${_trtmc_jpeg_abi_failed_lib}) failed 8-bit Pillow-parity ABI verification; "
+        "falling back to stb_image")
+      set(JPEG_FOUND FALSE)
+      set(_trtmc_jpeg_is_static OFF)
+    endif()
+  endif()
+endif()
+if(TRTMC_REQUIRE_LIBJPEG AND NOT JPEG_FOUND)
+  message(FATAL_ERROR
+    "TRTMC_REQUIRE_LIBJPEG=ON requires libjpeg (install libjpeg-turbo8-dev on Ubuntu or "
+    "libjpeg62-turbo-dev on Debian; TRTMC_USE_STATIC_JPEG=ON requires libjpeg.a), "
+    "but find_package(JPEG) did not find it")
+endif()
+
 add_library(trtmc_media_io STATIC apps/cli/io.cpp)
 target_include_directories(trtmc_media_io PRIVATE
   ${PROJECT_SOURCE_DIR}/apps
@@ -359,6 +676,12 @@ target_include_directories(trtmc_media_io PRIVATE
 )
 target_include_directories(trtmc_media_io SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
 target_compile_options(trtmc_media_io PRIVATE -Wall -Wextra -Wpedantic)
+if(JPEG_FOUND)
+  target_link_libraries(trtmc_media_io PRIVATE JPEG::JPEG)
+  target_compile_definitions(trtmc_media_io PRIVATE TRTMC_HAVE_LIBJPEG=1)
+else()
+  message(STATUS "libjpeg not found; CLI JPEG decoding will fall back to stb_image")
+endif()
 
 add_library(trtmc_cli STATIC
   apps/cli/cli.cpp
@@ -683,15 +1006,42 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME family_cli COMMAND test_family_cli $<TARGET_FILE:trtmc_test_cli_fixture>)
   set_tests_properties(family_cli PROPERTIES LABELS cpu)
 
-  add_executable(test_audio_io apps/cli/tests/test_audio_io.cpp apps/cli/io.cpp)
+  add_executable(test_audio_io apps/cli/tests/test_audio_io.cpp)
   target_include_directories(test_audio_io PRIVATE
     ${PROJECT_SOURCE_DIR}/core/runtime/include
     ${PROJECT_SOURCE_DIR}/apps
-    ${PROJECT_SOURCE_DIR}/third_party/stb
   )
+  target_link_libraries(test_audio_io PRIVATE trtmc_media_io)
   target_compile_options(test_audio_io PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME audio_io COMMAND test_audio_io)
   set_tests_properties(audio_io PROPERTIES LABELS "cpu")
+
+  add_executable(test_media_io apps/cli/tests/test_media_io.cpp)
+  target_include_directories(test_media_io PRIVATE
+    ${PROJECT_SOURCE_DIR}/core/runtime/include
+    ${PROJECT_SOURCE_DIR}/apps
+  )
+  target_include_directories(test_media_io SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
+  target_link_libraries(test_media_io PRIVATE trtmc_media_io)
+  if(JPEG_FOUND)
+    target_link_libraries(test_media_io PRIVATE JPEG::JPEG)
+    target_compile_definitions(test_media_io PRIVATE TRTMC_HAVE_LIBJPEG=1)
+  endif()
+  if(TRTMC_REQUIRE_LIBJPEG)
+    target_compile_definitions(test_media_io PRIVATE TRTMC_REQUIRE_LIBJPEG=1)
+  endif()
+  if(UNIX AND NOT APPLE AND _trtmc_jpeg_is_static)
+    target_compile_definitions(test_media_io PRIVATE TRTMC_WRAP_MALLOC_TEST=1)
+    target_link_options(test_media_io PRIVATE
+      -Wl,--wrap=malloc
+      -Wl,--wrap=calloc
+      -Wl,--wrap=realloc
+      -Wl,--wrap=free
+    )
+  endif()
+  target_compile_options(test_media_io PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME media_io COMMAND test_media_io "${PROJECT_SOURCE_DIR}/apps/cli/tests/data/jpeg")
+  set_tests_properties(media_io PROPERTIES LABELS "cpu")
 
   set(_trtmc_test_runtime_root "${CMAKE_BINARY_DIR}/tests/runtime")
   add_library(trtmc_test_backend_fake SHARED core/runtime/tests/fake_backend.cpp)
@@ -1407,6 +1757,12 @@ endif()
 if(TRTMC_BUILD_EXAMPLES)
   install(TARGETS trtmc_benchmark_worker trtmc_dataset_benchmark
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  )
+endif()
+if(_trtmc_jpeg_is_static)
+  install(FILES apps/cli/NOTICE
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/trtmc"
+    RENAME NOTICE.libjpeg-turbo
   )
 endif()
 install(DIRECTORY core/runtime/include/
