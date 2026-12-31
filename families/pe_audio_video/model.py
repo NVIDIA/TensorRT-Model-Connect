@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Perception encoder audio-video and text TensorRT graphs."""
+"""Perception encoder audio-video and text TensorRT graphs.
+
+With ``quantization="fp8"`` (FP16 only) the projections of the audio, vision, video and
+fusion engines run as FP8 GEMMs; the text engine is unchanged. See ``quantization.py``.
+"""
 
 import json
 import math
@@ -14,9 +18,11 @@ from .audio import AudioGraph
 from .vision import vision
 from .temporal import video, fusion
 from .text import text
+from .quantization import quantize
 
 
 PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16}
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
 
 
 def compile_engine(
@@ -29,6 +35,7 @@ def compile_engine(
     debug=False,
     verbose=False,
     precision="fp32",
+    quant=None,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -38,6 +45,12 @@ def compile_engine(
     dtype = PRECISIONS[precision]
     # TF32 stays off: the DAC convolutions with TF32 inputs change a pure tone by about 20%.
     options.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if _DUAL_GEMM_KNOB in getattr(options, "all_build_routes", ""):
+            # The fused gate/up dual-GEMM kernel does not take FP8 Q/DQ inputs.
+            options.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     av = c["audio_video_config"]
     if mode == "audio":
         audio_weights = {
@@ -46,11 +59,17 @@ def compile_engine(
             if k.startswith("audio_model.audio_encoder.")
         }
         g = AudioGraph(
-            n, dict(audio_config=av["audio_config"]), audio_weights, samples, debug, dtype
+            n,
+            dict(audio_config=av["audio_config"]),
+            audio_weights,
+            samples,
+            debug,
+            dtype,
+            None if quant is None else quant.strip("audio_model."),
         )
         g.build()
     else:
-        g = Graph(n, weights, dtype)
+        g = Graph(n, weights, dtype, None if mode == "text" else quant)
         if mode == "vision":
             vision(g, av["video_config"]["vision_config"], frames, debug)
         elif mode == "video":
@@ -90,14 +109,12 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("pe_audio_video supports one clip without parallel sharding")
-    if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
-        or request.mtp_seq_len is not None
-    ):
-        raise NotImplementedError(
-            "pe_audio_video does not support quantization, precision overrides or MTP"
-        )
+    if request.fp32_layers or request.mtp_seq_len is not None:
+        raise NotImplementedError("pe_audio_video does not support precision overrides or MTP")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("pe_audio_video supports quantization fp8 or none")
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("pe_audio_video FP8 quantization needs precision fp16")
     if request.max_sequence_length not in (None, 64):
         raise ValueError("pe_audio_video requires a 64-token text profile")
     if (
@@ -192,11 +209,19 @@ def build(request, writer):
     ):
         raise ValueError("pe_audio_video requires the published byte BPE tokenizer")
     weights = load_file(str(root / "model.safetensors"))
+    quant = quantize(weights, c) if request.quantization == "fp8" else None
     writer.set_header(family="pe_audio_video", task=request.task, backend=request.backend)
     for mode in ("audio", "vision", "video", "fusion", "text"):
         writer.add_bytes(
             mode + ".plan",
-            compile_engine(weights, c, mode, verbose=request.verbose, precision=request.precision),
+            compile_engine(
+                weights,
+                c,
+                mode,
+                verbose=request.verbose,
+                precision=request.precision,
+                quant=quant,
+            ),
         )
     writer.add_json("tokenizer.json", description)
     writer.add_json(

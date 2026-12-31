@@ -20,10 +20,11 @@ class Graph:
     """Network builder whose floating tensors use ``dtype``; statistics of the normalizations
     are taken in FP32 and the engine inputs and outputs stay FP32."""
 
-    def __init__(self, network, weights, dtype=trt.float32):
+    def __init__(self, network, weights, dtype=trt.float32, quant=None):
         self.n = network
         self.w = weights
         self.dtype = dtype
+        self.quant = quant
         self.storage = []
 
     def weight(self, name):
@@ -102,11 +103,13 @@ class Graph:
         return self.n.add_slice(x, tuple(start), tuple(size), (1,) * len(size)).get_output(0)
 
     def linear(self, x, name, bias=True):
-        weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        y = self.quant.matmul(self.n, x, name) if self.quant is not None else None
+        if y is None:
+            weight = self.weight(name + ".weight")
+            w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         if bias:
             y = self.add(
                 y,

@@ -33,8 +33,8 @@ The manifest pins the checkpoint revision. Validation compares all five
 small-model mathematical paths against FP32, including padded text attention,
 reversed frames, and the trained heads. Full-checkpoint tests cover real speech,
 synthetic audio, silence, both RGB formats, repeated requests, invalid-request
-recovery, and both CLI input forms. Quantization, parallel sharding, and KV caching
-are unsupported.
+recovery, and both CLI input forms. FP8 quantization is described below; other
+quantization modes, parallel sharding, and KV caching are unsupported.
 
 ## Precision
 
@@ -67,6 +67,34 @@ most of the FP16 time.
 
 The FP16 E2E case bounds the cosine similarity and the relative error of each
 media and text embedding instead of every value.
+
+## Quantization
+
+`--precision fp16 --quantization fp8` runs every projection of the four media
+engines as FP8 (e4m3) GEMMs: the query, key, value, output, gate, up and down
+projections of the audio (28 layers), video (4 layers) and fusion (6 layers)
+transformers and the qkv, output, fc1 and fc2 projections of the 24 vision
+blocks. There is no FP8 checkpoint of PE-AV; the build quantizes the original
+checkpoint: one weight scale per projection (`max|w| / 448`) and one static input
+scale per projection, calibrated once with ModelOpt `FP8_DEFAULT_CFG` (max
+calibration) on 96 clips with two COCO validation images each, and stored in
+`fp8_activation_scales.json` for this model config. Another model config raises
+and names the calibration tool (`calibrate_fp8_scales.py`). The text engine
+stays FP16: its MLP output projections have input scales up to 150 times the
+median of their kind, and FP8 text has a 7% relative error even with those kept
+FP16. Measured with TensorRT 11.5 (median engine time, all five engines):
+
+| GPU | FP16 (default) | FP8 | Speedup | Plan size |
+|---|---|---|---|---|
+| B200 | 9.34 ms | 8.49 ms | 1.10x | 4344 -> 2662 MiB |
+| B300 | 9.35 ms | 8.34 ms | 1.12x | 4348 -> 2665 MiB |
+
+Against the FP32 PyTorch model on the 96 held-out items, FP8 keeps the lowest
+audiovisual-embedding cosine similarity at 0.9993 (relative error 2.1%), leaves
+the text embeddings at the FP16 values, and the top-1 text-to-media match is the
+same for 95 of the 96 texts, with no non-finite value. The FP8 E2E case bounds
+each media embedding's cosine similarity (at least 0.99) and relative error (at
+most 10%); a build with every input scale multiplied by 0.1 or 0.3 fails it.
 
 For the E2E test, cache the pinned checkpoint or set
 `TRTMC_PE_AUDIO_VIDEO_MODEL_DIR` to its local directory. Set
