@@ -5,11 +5,19 @@
 import numpy as np
 import tensorrt as trt
 
+from .quantization import (
+    FP8_BLOCK,
+    check_fp8_codes,
+    dequantize_fp8,
+    fp8_scale_blocks,
+)
+
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, quantization=None):
         self.n = network
         self.weights = weights
+        self.quantization = quantization
         self.storage = []
 
     def cast(self, value, dtype):
@@ -29,9 +37,34 @@ class Graph:
     def raw_array(self, name):
         _, _, _, entry = self.weights.describe(name)
         with self.weights.view(name) as view:
-            dtype = np.uint16 if entry["dtype"] == "BF16" else np.float32
+            dtype = {"BF16": np.uint16, "F8_E4M3": np.uint8}.get(entry["dtype"], np.float32)
             result = np.frombuffer(view, dtype=dtype).copy()
         return result.reshape(entry["shape"]), entry["dtype"]
+
+    def float_array(self, name):
+        array, dtype = self.raw_array(name)
+        if dtype == "BF16":
+            return (array.astype(np.uint32) << 16).view(np.float32)
+        if dtype != "F32":
+            raise ValueError(f"Qwen3-Next expected a floating point tensor: {name}")
+        return array
+
+    def fp8_array(self, name):
+        """Return the original E4M3 bytes and the block-128 inverse scale."""
+        codes, dtype = self.raw_array(name)
+        if dtype != "F8_E4M3" or self.quantization != "fp8":
+            raise ValueError(f"Qwen3-Next FP8 weights require --quantization fp8: {name}")
+        check_fp8_codes(codes, name)
+        scale = fp8_scale_blocks(self.float_array(name + "_scale_inv"), codes.shape)
+        return codes, scale
+
+    def blockwise(self, values, scale, block):
+        """Multiply [..., out, in] values by [..., out/b, in/b] scales."""
+        *lead, rows, columns = values.shape
+        lead = tuple(lead)
+        blocks = self.reshape(values, lead + (rows // block, block, columns // block, block))
+        scale = self.reshape(scale, lead + (rows // block, 1, columns // block, 1))
+        return self.reshape(self.mul(blocks, scale), lead + (rows, columns))
 
     def bf16_constant(self, array):
         array = np.ascontiguousarray(array, dtype=np.uint16)
@@ -40,6 +73,12 @@ class Graph:
         return self.n.add_constant(array.shape, weights).get_output(0)
 
     def weight(self, name, dtype=trt.bfloat16, shape=None):
+        if self.weights.describe(name)[3]["dtype"] == "F8_E4M3":
+            if shape is not None:
+                raise ValueError(f"Qwen3-Next FP8 weight cannot be reshaped: {name}")
+            # Dense projections run as FP32 GEMVs. Their exact FP32 product
+            # of E4M3 code and BF16 block scale is formed once while building.
+            return self.constant(dequantize_fp8(*self.fp8_array(name)), dtype)
         array, storage_dtype = self.raw_array(name)
         if shape is not None:
             array = array.reshape(shape)
@@ -330,24 +369,46 @@ class Graph:
         )
         return selected, probabilities
 
+    def gather(self, bank, ids):
+        return self.n.add_gather(bank, ids, 0).get_output(0)
+
+    def experts(self, prefix, projection, ids, c):
+        """Return the selected [top_k, out, in] routed expert weights."""
+        names = [f"{prefix}.experts.{e}.{projection}.weight" for e in range(c.num_experts)]
+        if self.quantization == "fp8":
+            arrays = [self.fp8_array(name) for name in names]
+            codes = np.ascontiguousarray(np.stack([codes for codes, _ in arrays]))
+            self.storage.append(codes)
+            bank = self.n.add_constant(
+                codes.shape, trt.Weights(trt.fp8, codes.ctypes.data, codes.size)
+            ).get_output(0)
+            # A unit-scale Dequantize keeps the bank in E4M3. TensorRT fuses
+            # it with the expert Gather, so only selected rows are widened.
+            values = self.n.add_dequantize(bank, self.constant(np.ones(())), trt.float32)
+            scales = self.constant(np.stack([scale for _, scale in arrays]))
+            return self.blockwise(
+                self.gather(values.get_output(0), ids), self.gather(scales, ids), FP8_BLOCK
+            )
+        values = []
+        for name in names:
+            array, dtype = self.raw_array(name)
+            if dtype != "BF16":
+                raise ValueError("Qwen3-Next routed experts must use BF16 checkpoint storage")
+            values.append(array)
+        return self.gather(self.bf16_constant(np.stack(values)), ids)
+
     def moe(self, value, prefix, c):
         scores = self.n.add_softmax(self.linear(value, prefix + ".gate.weight"))
         scores.axes = 1 << 1
         selected, probabilities = self.routing(scores.get_output(0), c)
-        # Keep the full expert bank in checkpoint precision and widen only
-        # the selected weights. Expert rounding propagates to later routers.
+        # Keep the full expert bank in checkpoint precision (BF16 or E4M3)
+        # and widen only the selected weights. Expert rounding propagates to
+        # later routers.
         ids = self.reshape(selected, (c.num_experts_per_tok,))
-        projections = []
-        for projection in ("gate_proj", "up_proj", "down_proj"):
-            values = []
-            for expert in range(c.num_experts):
-                array, dtype = self.raw_array(f"{prefix}.experts.{expert}.{projection}.weight")
-                if dtype != "BF16":
-                    raise ValueError("Qwen3-Next routed experts must use BF16 checkpoint storage")
-                values.append(array)
-            packed = self.bf16_constant(np.stack(values))
-            gathered = self.n.add_gather(packed, ids, 0).get_output(0)
-            projections.append(self.cast(gathered, value.dtype))
+        projections = [
+            self.cast(self.experts(prefix, projection, ids, c), value.dtype)
+            for projection in ("gate_proj", "up_proj", "down_proj")
+        ]
         expanded = self.reshape(value, (1, 1, c.hidden_size))
         gate = self.silu(self.mm(expanded, projections[0]))
         up = self.mm(expanded, projections[1])
@@ -364,8 +425,8 @@ class Graph:
         return self.add(total, shared)
 
 
-def layer_network(network, weights, config, index):
-    g = Graph(network, weights)
+def layer_network(network, weights, config, index, quantization=None):
+    g = Graph(network, weights, quantization)
     # Preserve the residual stream across both the token mixer and experts.
     value = network.add_input("hidden", trt.float32, (1, config.hidden_size))
     prefix = f"model.layers.{index}"

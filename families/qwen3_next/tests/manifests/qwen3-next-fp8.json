@@ -1,0 +1,22 @@
+{
+  "name": "qwen3-next-fp8",
+  "hf_id": "Qwen/Qwen3-Coder-Next-FP8",
+  "hf_revision": "da6e2ed27304dd39abadd9c82ef50e8de67bdd4c",
+  "family": "qwen3_next",
+  "task": "text_generation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "bundle": "qwen3-coder-next-fp8.bundle",
+  "max_sequence_length": 1024,
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "testcases": [
+    {
+      "name": "qwen3-next-fp8-logits",
+      "premerge": true,
+      "prompt": "def add(a, b):\n    return",
+      "max_new_tokens": 4,
+      "reference_precision": "fp32"
+    }
+  ]
+}

@@ -13,8 +13,14 @@ def manifest():
     return json.loads((Path(__file__).parent / "manifests/qwen3-next-bf16.json").read_text())
 
 
+def checkpoint_variable(selected=None):
+    """Environment override for the manifest's checkpoint (BF16 or FP8)."""
+    quantized = selected is not None and selected.get("quantization") == "fp8"
+    return "TRTMC_QWEN3_NEXT_FP8_CHECKPOINT" if quantized else "TRTMC_QWEN3_NEXT_CHECKPOINT"
+
+
 def resolve_checkpoint(selected=None, *, local_files_only=True, allow_patterns=None):
-    if path := os.environ.get("TRTMC_QWEN3_NEXT_CHECKPOINT"):
+    if path := os.environ.get(checkpoint_variable(selected)):
         return Path(path)
     from huggingface_hub import snapshot_download
 

@@ -18,10 +18,19 @@ from families.qwen3_next.tests.native import native_test_binary
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 
-@pytest.mark.parametrize("case_name", ["qwen3-next-bf16-logits"])
+# The FP8 case reuses the published block-128 FP8 checkpoint. Its FP32 oracle
+# runs the upstream layers on those exact dequantized weights.
+CASES = {
+    "qwen3-next-bf16-logits": ("qwen3-next-bf16.json", 150_000_000_000, None),
+    "qwen3-next-fp8-logits": ("qwen3-next-fp8.json", 75_000_000_000, 100_000_000_000),
+}
+
+
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
     directory = Path(__file__).parent
-    manifest = json.loads((directory / "manifests/qwen3-next-bf16.json").read_text())
+    manifest_name, minimum_bytes, maximum_bytes = CASES[case_name]
+    manifest = json.loads((directory / "manifests" / manifest_name).read_text())
     case = manifest["testcases"][0]
     assert case["name"] == case_name
     values = (request.config.getoption("--e2e-model", default=[]) or []) + (
@@ -66,7 +75,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     assert family == "qwen3_next" and support.default_task == manifest["task"]
     # An explicitly supplied prebuilt artifact is validated below through its
     # provenance. Otherwise this direct E2E owns the complete public build call.
-    supplied = os.environ.get("TRTMC_QWEN3_NEXT_BUNDLE")
+    quantization = manifest.get("quantization")
+    supplied = os.environ.get(
+        "TRTMC_QWEN3_NEXT_FP8_BUNDLE" if quantization == "fp8" else "TRTMC_QWEN3_NEXT_BUNDLE"
+    )
     bundle = Path(supplied) if supplied else tmp_path / manifest["bundle"]
     if not supplied:
         with evidence_stage("build"):
@@ -77,16 +89,22 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                     family=family,
                     task=manifest["task"],
                     precision=manifest["precision"],
+                    quantization=manifest.get("quantization"),
                     max_sequence_length=manifest["max_sequence_length"],
                 )
             )
-    assert bundle.is_file() and bundle.stat().st_size > 150_000_000_000
+    assert bundle.is_file() and bundle.stat().st_size > minimum_bytes
+    # FP8 routed experts must stay 8-bit inside the engines.
+    assert maximum_bytes is None or bundle.stat().st_size < maximum_bytes
     inspected = subprocess.run(
         [str(binary), "inspect", str(bundle)], check=True, capture_output=True, text=True
     )
     info = json.loads(inspected.stdout)
     assert info["family"] == "qwen3_next" and info["task"] == "text_generation"
     assert info["provenance"]["build"]["precision"] == manifest["precision"]
+    assert info["provenance"]["build"]["quantization"] in (
+        {None, "none"} if quantization is None else {quantization}
+    )
     assert info["provenance"]["build"]["max_sequence_length"] == manifest["max_sequence_length"]
     assert info["provenance"]["build"]["tensor_parallel_size"] == manifest["tensor_parallel_size"]
     if supplied:

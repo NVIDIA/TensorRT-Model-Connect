@@ -10,18 +10,19 @@ import tensorrt as trt
 from .checkpoint_files import open_checkpoint_file
 from .cli import coerce_request
 from .config import Config
+from .quantization import resolve_quantization
 from .weights import Weights
 from .graph import head_network, layer_network
 
 
-def engine(weights, config, layer, limit, verbose=False):
+def engine(weights, config, layer, limit, verbose=False, quantization=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     graph = (
         head_network(network, weights, config)
         if layer is None
-        else layer_network(network, weights, config, layer)
+        else layer_network(network, weights, config, layer, quantization)
     )
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
@@ -49,6 +50,7 @@ def build(request, writer):
     request = coerce_request(request)
     directory = Path(request.model_dir).resolve(strict=True)
     config = Config.load(directory)
+    quantization = resolve_quantization(request.quantization, config.checkpoint_quantization)
     limit = request.max_sequence_length
     if limit > config.max_position_embeddings:
         raise ValueError("Qwen3-Next context exceeds checkpoint capacity")
@@ -57,11 +59,12 @@ def build(request, writer):
     writer.add_json(
         "runtime.json",
         {
-            **asdict(config),
+            **{k: v for k, v in asdict(config).items() if k != "checkpoint_quantization"},
             "layer_types": config.layer_types,
             "conv_dim": config.conv_dim,
             "max_sequence_length": limit,
             "precision": request.precision,
+            "quantization": quantization or "none",
             "mixer_precision": "fp32",
             "routing_contract": "reference_topk_retry_v1",
         },
@@ -84,7 +87,8 @@ def build(request, writer):
     for layer in range(config.num_hidden_layers):
         print(f"Building Qwen3-Next layer {layer + 1}/{config.num_hidden_layers}", flush=True)
         writer.add_bytes(
-            f"layers/{layer}.plan", engine(weights, config, layer, limit, request.verbose)
+            f"layers/{layer}.plan",
+            engine(weights, config, layer, limit, request.verbose, quantization),
         )
     writer.add_bytes("head.plan", engine(weights, config, None, limit, request.verbose))
     weights.finish()
