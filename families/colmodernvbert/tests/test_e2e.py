@@ -13,10 +13,13 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT=Path(__file__).parent
-MANIFEST=json.loads((ROOT/"manifests/colmodernvbert-fp32.json").read_text())
+MANIFESTS=[json.loads(path.read_text()) for path in sorted((ROOT/"manifests").glob("*.json"))]
+MANIFEST=MANIFESTS[0]
+CASES={case["name"]:(manifest,case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def selected(config, case):
+    manifest = CASES[case["name"]][0]
     names = set()
     for option in ("--e2e-model", "--e2e-testcase"):
         for raw in config.getoption(option) or []:
@@ -26,7 +29,7 @@ def selected(config, case):
         names.update(line.strip() for line in Path(models_file).read_text().splitlines()
                      if line.strip() and not line.lstrip().startswith("#"))
     return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]})
+        names & {manifest["family"], manifest["name"], case["name"]})
 
 
 @pytest.fixture(scope="module")
@@ -39,12 +42,18 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint,tmp_path_factory):
-    target=tmp_path_factory.mktemp("colmodernvbert")/MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(BuildRequest(model_dir=checkpoint,output_path=target,family=MANIFEST["family"],
-            task=MANIFEST["task"],precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
-    return target
+def bundles(checkpoint,tmp_path_factory):
+    built={}
+    def bundle(manifest):
+        if manifest["name"] not in built:
+            target=tmp_path_factory.mktemp("colmodernvbert")/manifest["bundle"]
+            with evidence_stage("build"):
+                build(BuildRequest(model_dir=checkpoint,output_path=target,family=manifest["family"],
+                    task=manifest["task"],precision=manifest["precision"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"]))
+            built[manifest["name"]]=target
+        return built[manifest["name"]]
+    return bundle
 
 
 @pytest.fixture(scope="module")
@@ -55,21 +64,21 @@ def reference(checkpoint):
 
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    manifest, case = CASES[case_name]
     if not selected(request.config,case):
         pytest.skip("real E2E requires an explicit selection")
     directory=request.getfixturevalue("checkpoint")
-    target=request.getfixturevalue("bundle")
+    target=request.getfixturevalue("bundles")(manifest)
     model=request.getfixturevalue("reference")
     image=Image.open(ROOT/"fixtures"/case["fixture"]).convert("RGB")
     pixels=tmp_path/"pixels.u8"
     pixels.write_bytes(np.asarray(image,dtype=np.uint8).tobytes())
     source,destination=tmp_path/"input.json",tmp_path/"output.json"
     source.write_text(json.dumps({"pixels_file":str(pixels),"height":image.height,"width":image.width,"query":case["query"]}))
-    record_evidence("inputs",{"manifest":MANIFEST,"case":case})
-    record_evidence("checkpoint",{"model_dir":str(directory),"hf_id":MANIFEST["hf_id"],"hf_revision":MANIFEST["hf_revision"]})
+    record_evidence("inputs",{"manifest":manifest,"case":case})
+    record_evidence("checkpoint",{"model_dir":str(directory),"hf_id":manifest["hf_id"],"hf_revision":manifest["hf_revision"]})
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
     assert (runtime / "libtrtmc_model_colmodernvbert.so").is_file(), runtime
     native = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
@@ -89,12 +98,14 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         documents=next(model.embed_image([image],batch_size=1))
         expected=(queries@documents.T).max(axis=1).sum().item()
         expected_pixels=np.stack(model.processor([image])[0])
-    record_evidence("thresholds",{"absolute_score_error":0.01})
+    # FP32 matches the publisher within 0.01; FP16 cases state their own bound.
+    bound=case.get("max_score_error",0.01)
+    record_evidence("thresholds",{"absolute_score_error":bound})
     with evidence_stage("compare"):
         actual_pixels=np.fromfile(str(destination)+".pixels.f32",dtype=np.float32).reshape(17,3,512,512)
         np.testing.assert_allclose(actual_pixels,expected_pixels,atol=2/255+1e-6,rtol=0)
         assert actual["kind"]==3
         assert np.isfinite(actual["score"]) and np.isfinite(expected)
-        assert abs(actual["score"]-expected)<=0.01
+        assert abs(actual["score"]-expected)<=bound
     record_evidence("native",actual)
     record_evidence("reference",{"score":expected})

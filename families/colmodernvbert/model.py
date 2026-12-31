@@ -10,14 +10,14 @@ import tempfile
 def build(request, writer):
     if request.task != "text_image_to_relevance":
         raise ValueError("colmodernvbert supports text_image_to_relevance")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("colmodernvbert builds backend=trt with precision=fp32")
+    if request.backend != "trt" or request.precision not in ("fp16","fp32"):
+        raise NotImplementedError("colmodernvbert builds backend=trt with precision fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("colmodernvbert does not support dynamic_kv_cache")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1 or request.max_batch_size != 1:
         raise NotImplementedError("colmodernvbert builds one document on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("colmodernvbert builds unquantized FP32")
+        raise NotImplementedError("colmodernvbert builds unquantized engines")
     if (request.video_num_frames is not None or request.mtp_seq_len is not None
             or request.image_height is not None or request.image_width is not None):
         raise NotImplementedError("colmodernvbert accepts document relevance requests")
@@ -54,7 +54,7 @@ def build(request, writer):
     with tempfile.TemporaryDirectory(prefix="colmodernvbert-") as temporary:
         for mode in ("query","image"):
             writer.add_bytes(mode+".plan",graph.build_plan(source,mode,document_ids,
-                Path(temporary)/mode,verbose=bool(request.verbose)))
+                Path(temporary)/mode,verbose=bool(request.verbose),precision=request.precision))
     writer.add_bytes("tokenizer.json",tokenizer.to_str().encode())
     writer.add_json("runtime.json",{"document_tokens":len(document_ids),"max_query_length":512,
         "query_prefix":"","query_suffix":"<end_of_utterance>"*10})
