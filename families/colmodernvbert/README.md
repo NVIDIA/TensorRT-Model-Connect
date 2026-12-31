@@ -18,3 +18,33 @@ Measured with TensorRT 11.5 at batch 1 (engine time; a document runs the 17-tile
 | FP16 (default) | 6.0 / 0.72 ms | 5.7 / 0.95 ms | 0.75 GiB | 0.021 (0.2%) | 98.0% | 0.523 |
 
 The FP16 build is 15x faster per document on both GPUs and 2.3x (B300) to 3.0x (B200) faster per query. Running only the SigLIP tower in FP16 gives 14.5 ms per document on B200 with nDCG@5 0.527.
+
+
+## FP8 quantization study (not shipped)
+
+`--quantization fp8` is not offered. FP8 was studied on top of the FP16 build
+with TensorRT 11.5: per-tensor FP8 weights (max(abs(weight)) / 448) and static
+per-tensor activation scales (max over 32 DocVQA pages and queries, disjoint from
+the evaluation pages) as Quantize/Dequantize pairs in front of the projection
+MatMuls, everything else FP16. Measured on 48 `vidore/docvqa_test_subsampled`
+pages and queries against the FP32 build (document engine time):
+
+| FP8 projections | B200 document | B300 document | Document token cosine (mean) | Score error (mean) | Same top-1 page |
+|---|---|---|---|---|---|
+| None (FP16 default) | 5.94 ms | 5.67 ms | 0.9993 | 0.027 | 96% |
+| SigLIP: all 72 and the connector | 5.09 ms (1.17x) | 4.84 ms (1.17x) | 0.960 | 0.26 | 60% |
+| SigLIP: all but fc2 (60) | 5.85 ms (1.02x) | 5.62 ms (1.01x) | 0.967 | 0.24 | 67% |
+| SigLIP: q/k/v and fc1 (48) | 5.96 ms (1.00x) | - | 0.975 | 0.21 | 75% |
+| SigLIP: q/k/v (36) | 5.69 ms (1.04x) | - | 0.986 | 0.16 | 79% |
+| SigLIP: fc1 (12) | 6.12 ms (0.97x) | - | 0.988 | 0.15 | 85% |
+| SigLIP and ModernBERT (251) | 5.04 ms (1.18x) | - | 0.942 | 0.35 | 54% |
+
+Not shipped: only the builds with FP8 on every SigLIP projection are faster
+(1.17x to 1.18x), and they move the document token embeddings far from FP32 and
+change the top-1 page for 40% to 46% of the queries. Smaller subsets gain at most 4% and still
+lose quality. Projection GEMMs are 42% of the FP16 document time; attention, the patch convolution and
+elementwise kernels make up the rest. The ModernBERT projections add no speed
+and have activation outliers (largest input amax 4983 against a median of 12).
+This matches the ColPali study, where FP8 in the SigLIP tower lowered the
+document token cosine from 0.955 to 0.885. NVFP4 is not built: it is lossier than
+FP8 and the projections are a minority of the time.
