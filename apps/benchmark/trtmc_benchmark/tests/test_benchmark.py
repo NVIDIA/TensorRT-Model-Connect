@@ -1560,6 +1560,88 @@ def test_service_runs_worker_and_writes_reports(tmp_path: Path) -> None:
     assert (output / "report.html").is_file()
 
 
+def _time_limited_worker(tmp_path: Path, *, limited: bool) -> Path:
+    path = tmp_path / "limited-worker"
+    path.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+request = json.load(open(sys.argv[sys.argv.index('--request') + 1]))
+output = sys.argv[sys.argv.index('--output') + 1]
+json.dump({{
+  'schema_version': 'trtmc.benchmark-worker-result/v2',
+  'status': 'completed',
+  'case_name': request['case_name'],
+  'operation': request['operation'],
+  'timing_scope': 'public_task_call_wall',
+  'asset_loading_included': False,
+  'time_budget_s': request['measurement']['time_budget_s'],
+  'warmup': 1,
+  'iterations': 2,
+  'time_limited': {limited!r},
+  'observations': [
+    {{'runtime_e2e_wall_ms': ms, 'output_tokens': 3, 'prefill_ms': 0.5, 'decode_ms': 1.0}}
+    for ms in (5.0, 7.0)
+  ],
+  'output_summary': {{}},
+}}, open(output, 'w'))
+"""
+    )
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize("limited", [True, False])
+def test_service_keeps_the_calls_a_time_budget_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limited: bool
+) -> None:
+    model = ManifestCatalog(REPO / "families").resolve("distilgpt2")
+    bundle = tmp_path / "model.bundle"
+    bundle.write_bytes(b"bundle")
+    case = resolve_case(
+        model,
+        bundle,
+        overrides={"measurement.warmup": 5, "measurement.iterations": 10, "telemetry.gpu": "off"},
+    ).with_values(runtime_root=tmp_path)
+    monkeypatch.setenv("TRTMC_BENCH_WORKER_TIMEOUT_S", "1000")
+    result = BenchmarkService(_time_limited_worker(tmp_path, limited=limited)).run(
+        (case,), tmp_path / "results"
+    )
+    cell = result["cells"][0]
+    if not limited:
+        # Without the time limit, fewer calls than requested is a worker error.
+        assert cell["status"] == "failed"
+        assert "measurement.iterations" in cell["error"]
+        return
+    assert cell["status"] == "completed"
+    assert cell["samples_ms"] == [5.0, 7.0]
+    assert (cell["warmup"], cell["iterations"], cell["time_limited"]) == (1, 2, True)
+    request = json.loads((tmp_path / "results" / cell["artifact_dir"] / "resolved-case.json").read_text())
+    assert request["measurement"]["iterations"] == 10
+
+
+def test_worker_request_carries_the_time_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trtmc_benchmark.worker as worker_module
+
+    model = ManifestCatalog(REPO / "families").resolve("distilgpt2")
+    case = resolve_case(model, tmp_path / "model.bundle").with_values(runtime_root=tmp_path)
+    seen = {}
+
+    def invoke(command, **kwargs):
+        seen.update(json.loads(Path(command[command.index("--request") + 1]).read_text()))
+        seen["timeout"] = kwargs["timeout"]
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setenv("TRTMC_BENCH_WORKER_TIMEOUT_S", "1800")
+    monkeypatch.setattr(worker_module.subprocess, "run", invoke)
+    with pytest.raises(BenchmarkError, match="timed out after 1800s"):
+        worker_module.run_worker(case, tmp_path, Path("unused-worker"))
+    # The calls must end before the kill, with time left to write the result.
+    assert seen["timeout"] == 1800
+    assert seen["measurement"]["time_budget_s"] == pytest.approx(1530.0)
+
+
 def test_case_resolution_rejects_unknown_telemetry_override(tmp_path: Path) -> None:
     model = ManifestCatalog(REPO / "families").resolve("distilgpt2")
 

@@ -197,3 +197,60 @@ def test_e2e_manifest_top_level_audio(tmp_path):
     audio.write_bytes(b"wav")
     request = resolve_task_case("speech_transcription", {"audio": "speech.wav"}, tmp_path).request
     assert request["audio_path"] == str(audio)
+
+
+@pytest.mark.parametrize("task", ["text_continuation", "text_to_token_features"])
+def test_testcase_input_selects_ids_or_text(tmp_path, task):
+    # E2E testcases keep the text they tokenize next to the IDs they send.
+    case = {"prompt": "hello", "token_ids": [1, 2]}
+    assert resolve_task_case(task, {**case, "input": "token_ids"}, tmp_path).request == {
+        "token_ids": [1, 2]
+    }
+    assert resolve_task_case(task, {**case, "input": "text"}, tmp_path).request == {"prompt": "hello"}
+
+
+def test_masked_token_scores_accept_checkpoint_token_ids(tmp_path):
+    case = {"prompt": "Je voudrais un <special1>.", "input": "token_ids", "token_ids": [0, 9, 5, 1]}
+    resolved = resolve_task_case("masked_text_to_token_scores", case, tmp_path)
+    assert resolved.request == {"token_ids": [0, 9, 5, 1]}
+    assert resolve_task_case(
+        "masked_text_to_token_scores", {"prompt": "x"}, tmp_path
+    ).request == {"prompt": "x"}
+
+
+def test_translation_reads_the_languages_of_the_first_e2e_pair(tmp_path):
+    case = {
+        "max_new_tokens": 64,
+        "inputs": [
+            {"text": "My name is Sarah.", "source": "eng", "target": "fra"},
+            {"text": "Beijing.", "source": "cmn", "target": "eng"},
+        ],
+    }
+    assert resolve_task_case("text_translation", case, tmp_path).request == {
+        "source_text": "My name is Sarah.",
+        "max_new_tokens": 64,
+        "source_language": "eng",
+        "target_language": "fra",
+    }
+
+
+def test_forecast_sends_other_inputs_as_task_config(tmp_path):
+    inputs = {"past_values": [1.0, 2.0], "observed_mask": [0, 1], "series_id": 182, "last_month": 2}
+    resolved = resolve_task_case("series_to_point_forecast", {"inputs": inputs}, tmp_path)
+    assert resolved.request == {
+        "past_values": [1.0, 2.0], "observed_mask": [0.0, 1.0], "series_id": 182, "last_month": 2,
+    }
+
+
+def test_recorded_frame_reads_a_testcase_camera_list(tmp_path):
+    frame = tmp_path / "frame"
+    frame.mkdir()
+    (frame / "observation.json").write_text('{"state": [0.5], "task": "pick"}')
+    for name in ("image", "wrist_image"):
+        (frame / f"{name}.png").write_bytes(b"png")
+    case = {"cameras": ["image", "wrist_image"], "inputs": {"frame": str(frame)}}
+    request = resolve_task_case("images_state_text_to_action_chunk", case, tmp_path).request
+    assert request["images"] == [
+        {"name": "image", "image_path": str(frame / "image.png")},
+        {"name": "wrist_image", "image_path": str(frame / "wrist_image.png")},
+    ]

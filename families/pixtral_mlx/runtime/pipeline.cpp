@@ -93,10 +93,28 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
             throw std::invalid_argument("pixtral_mlx accepts image and text parts");
         }
     }
-    if (!image || !has_text || image->format != internal::ImageFormat::UInt8 ||
-        image->height != 512 || image->width != 512 || image->channels != 3 ||
-        image->byte_size != 512 * 512 * 3 || !image->data)
-        throw std::invalid_argument("pixtral_mlx requires contiguous 512x512 UInt8 RGB pixels");
+    constexpr size_t kValues = 512 * 512 * 3;
+    const bool bytes =
+        image && image->format == internal::ImageFormat::UInt8 && image->byte_size == kValues;
+    const bool floats = image && image->format == internal::ImageFormat::Float32 &&
+                        image->byte_size == kValues * sizeof(float);
+    if (!image || !has_text || !(bytes || floats) || image->height != 512 || image->width != 512 ||
+        image->channels != 3 || !image->data)
+        throw std::invalid_argument(
+            "pixtral_mlx requires contiguous 512x512 RGB pixels (UInt8, or Float32 in [0, 1])");
+    // The normalization table is indexed by byte value; Float32 pixels in [0, 1]
+    // are decoded bytes divided by 255, so rounding recovers the bytes.
+    std::vector<uint8_t> converted;
+    if (floats) {
+        const auto* values = static_cast<const float*>(image->data);
+        converted.resize(kValues);
+        for (size_t index = 0; index < kValues; ++index) {
+            const float value = values[index];
+            if (!(value >= 0.0f && value <= 1.0f))
+                throw std::invalid_argument("pixtral_mlx Float32 pixels must be in [0, 1]");
+            converted[index] = static_cast<uint8_t>(std::lround(value * 255.0f));
+        }
+    }
     formatted += config_.prompt_suffix;
     auto ids = tokenizer_->encode(formatted);
     if (ids.size() < 1059 || ids.size() > 1920)
@@ -109,7 +127,7 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
             indices[i] = slot++;
     if (slot != 1024)
         throw std::invalid_argument("pixtral_mlx image token count is invalid");
-    const auto* pixels = static_cast<const uint8_t*>(image->data);
+    const auto* pixels = floats ? converted.data() : static_cast<const uint8_t*>(image->data);
     std::vector<float> normalized(3 * 512 * 512);
     for (size_t channel = 0; channel < 3; ++channel)
         for (size_t pixel = 0; pixel < 512 * 512; ++pixel)
