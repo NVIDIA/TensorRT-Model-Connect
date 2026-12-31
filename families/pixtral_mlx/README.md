@@ -20,3 +20,20 @@ separate interpreter and set `TRTMC_PIXTRAL_MLX_REFERENCE_PYTHON`.
 `TRTMC_PIXTRAL_MLX_REFERENCE_LIBRARY_PATH` optionally selects that interpreter's
 CUDA library search path. The live replay must match the recorded token IDs
 and text.
+
+## FP8 quantization (not shipped)
+
+`--quantization` accepts only `none`, and FP8 was not measured. The checkpoint
+is already quantized: every projection is stored as MLX affine UINT4 groups of
+64 values (a scale and a bias per group). The builder decodes them into FP16
+weight constants, and the E2E test requires the generated token IDs to match
+the recorded MLX reference. FP8 would round these decoded weights a second
+time (with one FP8 scale per tensor or per channel, the 16 levels of each
+group are not FP8 values) and round the activations as well, stacking a new
+error on top of the 4-bit one. No FP8 or NVFP4 export of this checkpoint is
+published.
+
+A lower-bit path that fits this checkpoint would read the published 4-bit
+groups directly with a 4-bit weight-only GEMM, which keeps the published
+weights exact and stores about a quarter of the FP16 weight bytes, instead of
+re-quantizing them to FP8.
