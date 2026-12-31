@@ -14,6 +14,7 @@ from typing import Any, Iterable, Mapping
 from tensorrt_model_connect import family_cli
 
 from .task_adapters import ExternalRecordCase, default_operation, resolve_task_case, supported_tasks
+from .text_tokens import TOKENIZER_SOURCE, tokenized_testcase
 from .types import BenchmarkError, MeasurementSpec, ModelDescriptor, ResolvedCase
 
 
@@ -338,8 +339,13 @@ def resolve_case(
     a testcase that is not a request trtmc-bench can build still resolves, with ``request_error`` set."""
     testcase = _select_testcase(model, case_name)
     task = selected_task_for_case(model, case_name, selected_task=selected_task)
-    request_case = ExternalRecordCase(testcase, external_request) if external_request is not None else testcase
+    request_case: Mapping[str, Any] = testcase
+    tokenized: tuple[str, ...] = ()
     try:
+        # Checkpoint-tokenizer IDs are made here, before the worker and its timed calls.
+        request_case, tokenized = tokenized_testcase(model, testcase, model.manifest_path.parent.parent)
+        if external_request is not None:
+            request_case = ExternalRecordCase(request_case, external_request)
         resolution = resolve_task_case(
             task,
             request_case,
@@ -381,6 +387,7 @@ def resolve_case(
             request["media_type"] = "video"
     measurement = resolution.measurement
     sources = dict(resolution.sources)
+    sources.update({name: TOKENIZER_SOURCE for name in tokenized if name in request})
     resolved = ResolvedCase(
         name=str(testcase["name"]),
         model=model,

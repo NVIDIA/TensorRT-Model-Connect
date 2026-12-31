@@ -9,6 +9,7 @@
   "testcases": [
     {
       "name": "cwm-32b-greedy",
+      "inputs": {"tokenize": true},
       "premerge": false,
       "prompts": [
         "def square(number):\n    return",

@@ -1575,6 +1575,10 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
                 continue
             if value is _MISSING:
                 raise BenchmarkError(f"text_prediction_positions_to_token_scores requires {key}")
+            if key == "blocked_attention" and value == "none":
+                # No blocked pair: the worker sends an all-zero [L, L] matrix, as E2E tests do.
+                req[key] = value
+                continue
             if not isinstance(value, list) or any(type(item) is not int for item in value):
                 raise BenchmarkError(f"{key} must be an array of integers")
             req[key] = value

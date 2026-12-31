@@ -11,11 +11,13 @@
   "testcases": [
     {
       "name": "flaubert-base-uncased-single-mask",
+      "inputs": {"tokenize": true},
       "premerge": true,
       "prompt": "Je voudrais un verre d’<special1>, s’il vous plaît."
     },
     {
       "name": "flaubert-base-uncased-two-masks",
+      "inputs": {"tokenize": true},
       "premerge": true,
       "prompt": "L’été, Alice boit de l’<special1> et mange des <special1>."
     }
