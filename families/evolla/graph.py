@@ -29,8 +29,9 @@ class Attention(nn.Module):
         self.v_proj = model.v_proj
         self.o_proj = model.o_proj
         self.head_dim = model.head_dim
-        self.heads = self.q_proj.weight.shape[0] // self.head_dim
-        self.kv_heads = self.k_proj.weight.shape[0] // self.head_dim
+        # ``out_features``, not the weight shape: an FP8 projection stores its weight transposed.
+        self.heads = self.q_proj.out_features // self.head_dim
+        self.kv_heads = self.k_proj.out_features // self.head_dim
 
     def forward(self, hidden_states, position_embeddings, attention_mask, **kwargs):
         # The caller builds the mask in the body type, so scores, mask and values share one type.
@@ -115,7 +116,9 @@ class LanguageGraph(nn.Module):
         return self.head(self.norm(hidden[:, input_ids.shape[1] - 1, :])).float()
 
 
-def export_plan(module, inputs, names, output, directory, language=False, verbose=False):
+def export_plan(
+    module, inputs, names, output, directory, language=False, verbose=False, detailed=False
+):
     import tensorrt as trt
 
     directory = Path(directory)
@@ -148,6 +151,9 @@ def export_plan(module, inputs, names, output, directory, language=False, verbos
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if detailed:
+        # Quantized builds keep per-layer names in the plan to check the FP8 kernels.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     if language:
         profile = builder.create_optimization_profile()
         for name in ("input_ids",):

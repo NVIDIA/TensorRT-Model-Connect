@@ -10,6 +10,8 @@ import tempfile
 
 # Precision of the two component engines; their inputs and outputs stay FP32.
 PRECISIONS = ("fp16", "fp32")
+# FP8 quantizes the language-model projections of the fp16 build (see quantization.py).
+QUANTIZATIONS = ("fp8",)
 
 
 def build(request, writer):
@@ -26,8 +28,11 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("evolla builds one protein question on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("evolla builds unquantized components")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, *QUANTIZATIONS) or request.fp32_layers:
+        raise NotImplementedError("evolla supports --quantization none or fp8")
+    if quantization is not None and precision != "fp16":
+        raise NotImplementedError("evolla FP8 builds with --precision fp16")
     if (
         request.video_num_frames is not None
         or request.mtp_seq_len is not None
@@ -75,6 +80,12 @@ def build(request, writer):
         raise NotImplementedError("evolla requires the published language and SaProt geometry")
     model.eval()
     model.set_attn_implementation("sdpa")
+    if quantization is not None:
+        from .quantization import quantize_model
+
+        # The language-model projections are quantized from the original checkpoint with the
+        # stored activation scales; FP8 weights are never stored.
+        quantize_model(model)
     processor = EvollaProcessor.from_pretrained(directory, local_files_only=True)
     tokenizer = processor.tokenizer
     if model.generation_config.eos_token_id != 128009 or tokenizer.eos_token_id != 128009:
@@ -121,6 +132,7 @@ def build(request, writer):
                 root / "language",
                 language=True,
                 verbose=bool(request.verbose),
+                detailed=quantization is not None,
             ),
         )
     backend = json.loads(tokenizer.backend_tokenizer.to_str())
