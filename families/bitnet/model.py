@@ -7,7 +7,10 @@ The default BF16 build stores the ternary weights and the tied embedding in
 BF16 and multiplies them with the integer activation codes, which BF16 holds
 exactly; norms, attention, cache storage and the per-token rescale stay FP32.
 The FP32 build keeps all arithmetic in FP32. Both preserve the checkpoint's
-native W1.58A8 quantization semantics. TensorRT owns all graph lowering.
+native W1.58A8 quantization semantics. The ``fp8`` quantization of the BF16
+build stores the ternary projections as FP8 (exact) and feeds the integer codes
+through FP8 GEMMs; codes above 16 round to the E4M3 grid. TensorRT owns all
+graph lowering.
 """
 
 from __future__ import annotations
@@ -100,16 +103,22 @@ def load_weights(root, config):
 
 
 PRECISIONS = ("bf16", "fp32")
+QUANTIZATIONS = ("fp8",)
+# Activation codes are integers in [-128, 127]. One fixed step maps that range
+# onto the E4M3 range (448), so FP8 needs no calibrated activation scales.
+FP8_CODE_STEP = 128.0 / 448.0
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity, precision="fp32"):
+    def __init__(self, network, config, weights, capacity, precision="fp32", quantization=None):
         if precision not in PRECISIONS:
             raise ValueError(f"bitnet precision must be one of {PRECISIONS}")
+        if quantization is not None and (quantization not in QUANTIZATIONS or precision != "bf16"):
+            raise ValueError("bitnet quantization=fp8 requires precision=bf16")
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.constants = []
         self.dim, _ = geometry(config)
-        self.precision = precision
+        self.precision, self.quantization = precision, quantization
         self.embedding = None
         # q/k/v and gate/up read one normalized input: quantize it once.
         self.codes = {}
@@ -120,7 +129,8 @@ class Graph:
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
 
     def typed_constant(self, value, dtype):
-        value = np.ascontiguousarray(value, dtype={trt.bfloat16: ml_dtypes.bfloat16}[dtype])
+        value = np.ascontiguousarray(value, dtype={trt.bfloat16: ml_dtypes.bfloat16,
+                                                   trt.fp8: ml_dtypes.float8_e4m3fn}[dtype])
         self.constants.append(value)
         weights = trt.Weights(dtype, value.ctypes.data, value.size)
         return self.n.add_constant(value.shape, weights).get_output(0)
@@ -179,7 +189,18 @@ class Graph:
             return self.cast(logits, trt.float32)
         codes, scale = self.activation_codes(x)
         weight_scale = self.w[name + ".weight_scale"].reshape(1, 1)
-        codes, weight = self.cast(codes, trt.bfloat16), self.typed_constant(self.w[name + ".weight"], trt.bfloat16)
+        if self.quantization == "fp8":
+            # Ternary weights are exact in E4M3; the checkpoint scale is the
+            # weight Dequantize scale. BF16 Dequantize outputs keep the GEMM
+            # output range (FP16 overflows here).
+            step = self.constant([FP8_CODE_STEP])
+            codes = self.n.add_quantize(codes, step, trt.fp8).get_output(0)
+            codes = self.n.add_dequantize(codes, step, trt.bfloat16).get_output(0)
+            weight = self.n.add_dequantize(self.typed_constant(self.w[name + ".weight"], trt.fp8),
+                                           self.constant(weight_scale.reshape(1)), trt.bfloat16).get_output(0)
+            weight_scale = np.ones((1, 1), dtype=np.float32)
+        else:
+            codes, weight = self.cast(codes, trt.bfloat16), self.typed_constant(self.w[name + ".weight"], trt.bfloat16)
         out = self.n.add_matrix_multiply(codes, trt.MatrixOperation.NONE, weight,
                                          trt.MatrixOperation.TRANSPOSE).get_output(0)
         out = self.binary(self.cast(out, trt.float32), self.constant(weight_scale), trt.ElementWiseOperation.PROD)
@@ -264,14 +285,17 @@ class Graph:
         self.n.mark_output(logits)
 
 
-def compile_engine(config, weights, capacity, verbose=False, precision="fp32"):
+def compile_engine(config, weights, capacity, verbose=False, precision="fp32", quantization=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity, precision)
+    if quantization is not None:
+        # Keep kernel names in the plan so FP8 GEMMs can be checked.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, capacity, precision, quantization)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -295,8 +319,9 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"bitnet does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("bitnet does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and (quantization not in QUANTIZATIONS or request.precision != "bf16"):
+        raise NotImplementedError("bitnet supports quantization=fp8 with precision=bf16 only")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     _, kv_width = geometry(config)
@@ -313,7 +338,8 @@ def build(request, writer):
         raise ValueError("bitnet requires a valid BOS label")
     weights = load_weights(root, config)
     writer.set_header(family="bitnet", task=request.task, backend=request.backend)
-    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose, request.precision))
+    writer.add_bytes("decoder.plan", compile_engine(config, weights, capacity, request.verbose, request.precision,
+                                                    quantization))
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())
     writer.add_json("runtime.json", {"schema_version": 1, "vocab_size": config["vocab_size"],
         "num_layers": config["num_hidden_layers"], "key_width": kv_width, "value_width": kv_width, "max_sequence_length": capacity,
