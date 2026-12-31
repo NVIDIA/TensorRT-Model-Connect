@@ -249,9 +249,31 @@ def _streaming_completion_response(
     )
 
 
+# Routes that count a 429 for a saturated model, by the capability they serve.
+_SATURATION_ROUTES = {
+    "text_generation": ("/v1/completions", "/v1/chat/completions", "/v1/responses"),
+    "vision_language_generation": ("/v1/chat/completions",),
+    "embeddings": ("/v1/embeddings",),
+    "reranking": ("/v1/ranking",),
+    "object_detection": ("/v1/infer",),
+    "audio_transcription": ("/v1/audio/transcriptions",),
+    "image_generation": ("/v1/images/generations",),
+    "image_edit": ("/v1/images/edits",),
+}
+
+
 def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
     metrics = Metrics()
     records = RequestRecords(config.records)
+
+    def reject(route: str, status: int, model: str | None) -> None:
+        # Drop unregistered names so request input cannot create metric series.
+        try:
+            if model is not None:
+                registry.supports(model, "text_generation")
+        except ModelNotFoundError:
+            model = None
+        metrics.reject(route, status, model=model)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -311,8 +333,17 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             model["ready_replicas"] - model["idle_replicas"]
             for model in status["models"].values()
         )
+        saturation_routes = {
+            name: [
+                route
+                for capability, routes in _SATURATION_ROUTES.items()
+                if registry.supports(name, capability)
+                for route in routes
+            ]
+            for name in status["models"]
+        }
         return PlainTextResponse(
-            metrics.render(ready=status["ready"], busy=busy),
+            metrics.render(ready=status["ready"], busy=busy, saturation_routes=saturation_routes),
             media_type="text/plain; version=0.0.4",
         )
 
@@ -333,10 +364,10 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
         context.update(prompt_sha256=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
                        prompt_bytes=len(prompt.encode("utf-8")))
         if request.n != 1:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(400, "unsupported_parameter", "n must be 1", param="n")
         if request.stream_options is not None and not request.stream:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(
                 400,
                 "invalid_request",
@@ -344,14 +375,14 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
                 param="stream_options",
             )
         if request.stop is not None:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(
                 400, "unsupported_parameter", "stop is not supported", param="stop"
             )
         input_bytes = (sum(len(message["content"].encode("utf-8")) for message in messages) if messages is not None
                        else len(prompt.encode("utf-8")) + len(system_prompt.encode("utf-8")))
         if input_bytes > config.max_prompt_bytes:
-            metrics.reject(route, 413)
+            reject(route, 413, request.model)
             return error_response(
                 413, "content_too_large", "prompt exceeds the server limit", param="input" if responses else "prompt"
             )
@@ -359,11 +390,11 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
         try:
             default_tokens = registry.max_tokens(request.model, config.max_generation_tokens)
         except ModelNotFoundError as error:
-            metrics.reject(route, 404)
+            reject(route, 404, request.model)
             return error_response(404, error.code, str(error), param="model")
         if messages is not None:
             if request.stream or not registry.supports(request.model, "text_conversation"):
-                metrics.reject(route, 400)
+                reject(route, 400, request.model)
                 return error_response(400, "unsupported_parameter", "this model requires nonstreaming native conversation support for history",
                                       param="stream" if request.stream else "messages")
             encoded = json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -371,7 +402,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
                            conversation_messages=len(messages), conversation_roles=[message["role"] for message in messages])
         max_tokens = requested_tokens or default_tokens
         if max_tokens > config.max_generation_tokens:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(
                 400,
                 "max_tokens_exceeded",
@@ -383,17 +414,17 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
         try:
             session = registry.acquire(request.model)
         except ModelNotFoundError as error:
-            metrics.reject(route, 404)
+            reject(route, 404, request.model)
             return error_response(404, error.code, str(error), param="model")
         except WorkerSaturatedError:
-            metrics.reject(route, 429)
+            reject(route, 429, request.model)
             response = error_response(
                 429, "server_busy", "all model worker replicas are busy", request_id=request_id
             )
             response.headers["Retry-After"] = "1"
             return response
         except RuntimeError:
-            metrics.reject(route, 503)
+            reject(route, 503, request.model)
             return error_response(
                 503, "server_draining", "server is not accepting requests", request_id=request_id
             )
@@ -427,6 +458,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             metrics.finish(
                 route,
                 499,
+                model=request.model,
                 queue_seconds=queue_seconds,
                 inference_seconds=time.monotonic() - inference_started,
             )
@@ -435,6 +467,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             metrics.finish(
                 route,
                 504,
+                model=request.model,
                 queue_seconds=queue_seconds,
                 inference_seconds=time.monotonic() - inference_started,
             )
@@ -443,6 +476,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             metrics.finish(
                 route,
                 503,
+                model=request.model,
                 queue_seconds=queue_seconds,
                 inference_seconds=time.monotonic() - inference_started,
             )
@@ -454,6 +488,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             metrics.finish(
                 route,
                 status,
+                model=request.model,
                 queue_seconds=queue_seconds,
                 inference_seconds=time.monotonic() - inference_started,
             )
@@ -464,6 +499,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             metrics.finish(
                 route,
                 413,
+                model=request.model,
                 queue_seconds=queue_seconds,
                 inference_seconds=time.monotonic() - inference_started,
             )
@@ -477,6 +513,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             metrics.finish(
                 route,
                 502,
+                model=request.model,
                 queue_seconds=queue_seconds,
                 inference_seconds=time.monotonic() - inference_started,
             )
@@ -491,6 +528,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
         metrics.finish(
             route,
             200,
+            model=request.model,
             queue_seconds=queue_seconds,
             inference_seconds=inference_seconds,
             timings=timings,
@@ -552,15 +590,15 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
     async def responses(http_request: Request, request: ResponsesRequest) -> Any:
         try:
             if not registry.supports(request.model, "text_generation"):
-                metrics.reject("/v1/responses", 400)
+                reject("/v1/responses", 400, request.model)
                 return error_response(400, "unsupported_task", "model does not support text generation", param="model")
         except ModelNotFoundError as error:
-            metrics.reject("/v1/responses", 404)
+            reject("/v1/responses", 404, request.model)
             return error_response(404, error.code, str(error), param="model")
         try:
             generation, prompt = generation_input(request)
         except ValueError as error:
-            metrics.reject("/v1/responses", 400)
+            reject("/v1/responses", 400, request.model)
             return error_response(400, "unsupported_parameter", str(error), param="input")
         return await execute("/v1/responses", generation, prompt,
             request_id=http_request.state.request_id, context=http_request.state.timing,
@@ -593,21 +631,21 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
         admitted_ok = False
         try:
             if not registry.supports(model, capability):
-                metrics.reject(route, 400)
+                reject(route, 400, model)
                 return error_response(400, "unsupported_task", "model does not support this endpoint", param="model")
             if session is None:
                 session = registry.acquire(model)
             admitted_ok = True
         except ModelNotFoundError as error:
-            metrics.reject(route, 404)
+            reject(route, 404, model)
             return error_response(404, error.code, str(error), param="model")
         except WorkerSaturatedError:
-            metrics.reject(route, 429)
+            reject(route, 429, model)
             response = error_response(429, "server_busy", "all model worker replicas are busy")
             response.headers["Retry-After"] = "1"
             return response
         except RuntimeError:
-            metrics.reject(route, 503)
+            reject(route, 503, model)
             return error_response(503, "server_draining", "server is not accepting requests")
         finally:
             if not admitted_ok:
@@ -641,7 +679,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
         finally:
             elapsed = time.monotonic() - started
             context["worker_roundtrip_ms"] = elapsed * 1000
-            metrics.finish(route, status, queue_seconds=queue_seconds, inference_seconds=elapsed)
+            metrics.finish(route, status, model=model, queue_seconds=queue_seconds, inference_seconds=elapsed)
 
     async def render_image(http_request: Request, request: ImageGenerationRequest, *,
                            reference: tuple[bytes, str, dict[str, Any]] | None = None) -> Any:
@@ -745,10 +783,10 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
         if isinstance(value, list) and len(value) == 1:
             value = value[0]
         if not isinstance(value, str) or not value:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(400, "unsupported_parameter", "input must be one non-empty string", param="input")
         if len(value.encode("utf-8")) > config.max_prompt_bytes:
-            metrics.reject(route, 413)
+            reject(route, 413, request.model)
             return error_response(413, "content_too_large", "input exceeds the server limit", param="input")
         result = await execute_task(http_request, request.model, "embeddings", "embed",
                                     {"input": value}, extract_embedding)
@@ -771,7 +809,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
                        passage_bytes=[len(text.encode("utf-8")) for text in documents])
         size = context["query_bytes"] + sum(context["passage_bytes"])
         if size > config.max_prompt_bytes:
-            metrics.reject(route, 413)
+            reject(route, 413, request.model)
             return error_response(413, "content_too_large", "query and passages exceed the server limit")
         result = await execute_task(http_request, request.model, "reranking", "rerank",
                                     {"query": request.query.text, "documents": documents},
@@ -793,15 +831,15 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             context.update(metadata)
         except ImagePixelLimitError as error:
             context.update(error.metadata)
-            metrics.reject(route, 413)
+            reject(route, 413, request.model)
             return error_response(413, "content_too_large", str(error))
         except ValueError as error:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(400, "invalid_request", str(error))
         try:
             model = request.model if request.model is not None else registry.default_model("object_detection")
         except ValueError as error:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(400, "model_required", str(error), param="model")
         context["model"] = model
         media = await create_uploaded_input(data, suffix)
@@ -827,20 +865,20 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             context.update(wav_metadata(data))
             request = TranscriptionRequest.model_validate(fields)
         except ValueError as error:
-            metrics.reject(route, 400)
+            reject(route, 400, context.get("model"))
             return error_response(400, "invalid_request", str(error))
         if context["audio_duration_seconds"] > config.max_audio_seconds:
-            metrics.reject(route, 413)
+            reject(route, 413, request.model)
             return error_response(413, "content_too_large", "audio duration exceeds the server limit")
         if request.max_output_tokens is not None and request.max_output_tokens > config.max_generation_tokens:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(400, "unsupported_parameter", "max_output_tokens exceeds the server limit")
         max_output_tokens = request.max_output_tokens
         if max_output_tokens is None:
             try:
                 default_tokens = registry.transcription_token_default(request.model)
             except ModelNotFoundError as error:
-                metrics.reject(route, 404)
+                reject(route, 404, request.model)
                 return error_response(404, error.code, str(error), param="model")
             if default_tokens is not None and default_tokens > config.max_generation_tokens:
                 max_output_tokens = config.max_generation_tokens
@@ -866,33 +904,33 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
         context.update(model=request.model, input_items=1)
         if (request.stream or request.stream_options is not None or request.n != 1 or
                 request.stop is not None or request.enable_thinking is not None):
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(400, "unsupported_parameter",
                                   "image chat supports one nonstreaming answer without stop or thinking controls")
         if not prompt.strip():
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(400, "invalid_request", "image chat requires a text prompt", param="text")
         if len(prompt.encode("utf-8")) > config.max_prompt_bytes:
-            metrics.reject(route, 413)
+            reject(route, 413, request.model)
             return error_response(413, "content_too_large", "prompt exceeds the server limit")
         try:
             default_tokens = registry.max_tokens(request.model, config.max_generation_tokens)
         except ModelNotFoundError as error:
-            metrics.reject(route, 404)
+            reject(route, 404, request.model)
             return error_response(404, error.code, str(error), param="model")
         max_tokens = request.max_completion_tokens or request.max_tokens or default_tokens
         if max_tokens > config.max_generation_tokens:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(400, "max_tokens_exceeded", "requested generation exceeds the server limit")
         try:
             data, suffix, metadata = await asyncio.to_thread(image_upload, image_url, config.max_image_pixels)
             context.update(metadata)
         except ImagePixelLimitError as error:
             context.update(error.metadata)
-            metrics.reject(route, 413)
+            reject(route, 413, request.model)
             return error_response(413, "content_too_large", str(error))
         except ValueError as error:
-            metrics.reject(route, 400)
+            reject(route, 400, request.model)
             return error_response(400, "invalid_request", str(error))
 
         worker_config = generation_config(request, max_tokens)
@@ -921,10 +959,10 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             image_url = chat_image(request)
             prompt, system_prompt = chat_prompt(request)
         except ValueError as error:
-            metrics.reject("/v1/chat/completions", 400)
+            reject("/v1/chat/completions", 400, request.model)
             return error_response(400, "invalid_request", str(error), param="messages")
         if request.max_tokens is not None and request.max_completion_tokens is not None:
-            metrics.reject("/v1/chat/completions", 400)
+            reject("/v1/chat/completions", 400, request.model)
             return error_response(
                 400,
                 "invalid_request",
@@ -1022,7 +1060,7 @@ async def incremental_response(session: WorkerSession, payload: dict[str, Any], 
                 await asyncio.shield(asyncio.to_thread(stream.cancel))
         else:
             session.close()
-        metrics.finish(route, 499, queue_seconds=queue_seconds,
+        metrics.finish(route, 499, model=model, queue_seconds=queue_seconds,
                        inference_seconds=time.monotonic() - started)
         raise
     except (WorkerTimeoutError, WorkerCrashedError, WorkerProtocolError, WorkerRemoteError,
@@ -1032,7 +1070,7 @@ async def incremental_response(session: WorkerSession, payload: dict[str, Any], 
                    and error.details.get("type") == "invalid_request_error")
         status = (400 if invalid else 504 if isinstance(error, WorkerTimeoutError)
                   else 503 if isinstance(error, WorkerCrashedError) else 502)
-        metrics.finish(route, status, queue_seconds=queue_seconds,
+        metrics.finish(route, status, model=model, queue_seconds=queue_seconds,
                        inference_seconds=time.monotonic() - started)
         return error_response(status, error.code, public_worker_error(error), request_id=request_id)
 
@@ -1090,7 +1128,7 @@ async def incremental_response(session: WorkerSession, payload: dict[str, Any], 
             else:
                 session.close()
             context.setdefault("terminal_status", status)
-            metrics.finish(route, status, queue_seconds=queue_seconds,
+            metrics.finish(route, status, model=model, queue_seconds=queue_seconds,
                            inference_seconds=time.monotonic() - started, timings=timings)
 
     body = events()
@@ -1113,7 +1151,7 @@ async def incremental_response(session: WorkerSession, payload: dict[str, Any], 
                     else:
                         session.close()
                     context["terminal_status"] = 499
-                    metrics.finish(route, 499, queue_seconds=queue_seconds,
+                    metrics.finish(route, 499, model=model, queue_seconds=queue_seconds,
                                    inference_seconds=time.monotonic() - started)
 
     return LeasedResponse(body, media_type="text/event-stream", headers={
