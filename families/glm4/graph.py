@@ -25,9 +25,11 @@ _MASKED_SCORE = float("-inf")
 class _Network:
     """Network-building helpers; keeps every host constant alive until serialization."""
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    def __init__(self, network: trt.INetworkDefinition, quant=None) -> None:
         self.network = network
         self._arrays: list[np.ndarray] = []
+        # Quantized decoder projections (``quantization.QuantContext``) or None.
+        self.quant = quant
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
         # np.ascontiguousarray would turn a 0-d shape input into shape (1,); copy only if needed.
@@ -68,7 +70,12 @@ class _Network:
         layer.reshape_dims = dims
         return layer.get_output(0)
 
-    def linear(self, tensor: trt.ITensor, weight: np.ndarray) -> trt.ITensor:
+    def linear(
+        self, tensor: trt.ITensor, weight: np.ndarray, name: str | None = None
+    ) -> trt.ITensor:
+        """``tensor @ weight.T``; FP8 when ``name`` is a quantized projection."""
+        if self.quant is not None and self.quant.quantized(name):
+            return self.quant.project(self.network, tensor, weight, name)
         rhs = self.constant(weight)
         return self.network.add_matrix_multiply(
             tensor, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.TRANSPOSE
@@ -261,6 +268,7 @@ def _rope(
 def _decoder_layer(
     net: _Network,
     config: Glm4Config,
+    index: int,
     layer: LayerWeights,
     hidden: trt.ITensor,
     caches: tuple[trt.ITensor, trt.ITensor],
@@ -270,9 +278,16 @@ def _decoder_layer(
     heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
 
     normed = net.rms_norm(hidden, layer.input_norm, eps, axis=1)
-    query = _rows_to_heads(net, net.linear(normed, layer.q_proj), heads, head_dim)
-    key = _rows_to_heads(net, net.linear(normed, layer.k_proj), kv_heads, head_dim)
-    value = _rows_to_heads(net, net.linear(normed, layer.v_proj), kv_heads, head_dim)
+    prefix = f"layer.{index}."
+    query = _rows_to_heads(
+        net, net.linear(normed, layer.q_proj, prefix + "q_proj"), heads, head_dim
+    )
+    key = _rows_to_heads(
+        net, net.linear(normed, layer.k_proj, prefix + "k_proj"), kv_heads, head_dim
+    )
+    value = _rows_to_heads(
+        net, net.linear(normed, layer.v_proj, prefix + "v_proj"), kv_heads, head_dim
+    )
     cos, sin, positions = io["rope_cos"], io["rope_sin"], io["rope_positions"]
     query = _rope(net, query, cos, sin, positions, config.rotary_dim)
     key = _rope(net, key, cos, sin, positions, config.rotary_dim)
@@ -287,11 +302,15 @@ def _decoder_layer(
     active = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
     context = _attention(net, config, query, active[0], active[1], io["masks"])
     attended = _heads_to_rows(net, context, config.attention_size)
-    projected = net.linear(attended, layer.o_proj)
+    projected = net.linear(attended, layer.o_proj, prefix + "o_proj")
     hidden = net.add(hidden, net.rms_norm(projected, layer.attn_output_norm, eps, axis=1))
     normed = net.rms_norm(hidden, layer.mlp_input_norm, eps, axis=1)
-    activated = _swiglu(net, net.linear(normed, layer.gate_up_proj), config.intermediate_size)
-    projected = net.linear(activated, layer.down_proj)
+    activated = _swiglu(
+        net,
+        net.linear(normed, layer.gate_up_proj, prefix + "gate_up_proj"),
+        config.intermediate_size,
+    )
+    projected = net.linear(activated, layer.down_proj, prefix + "down_proj")
     hidden = net.add(hidden, net.rms_norm(projected, layer.mlp_output_norm, eps, axis=1))
     return hidden, updates[0], updates[1]
 
@@ -312,8 +331,12 @@ def build_engine(
     *,
     max_cache_length: int,
     verbose: bool,
+    quant=None,
 ) -> trt.IHostMemory:
-    """Serialize one BF16 engine with native KV cache and two profiles."""
+    """Serialize one BF16 engine with native KV cache and two profiles.
+
+    ``quant`` (``quantization.QuantContext``) makes the listed decoder projections FP8.
+    """
     if not 1 <= max_cache_length <= config.max_position_embeddings:
         raise ValueError("GLM4 cache capacity must be within max_position_embeddings")
     dtype = trt.bfloat16
@@ -324,7 +347,9 @@ def build_engine(
     builder_config.builder_optimization_level = 3
     builder_config.clear_flag(trt.BuilderFlag.TF32)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, WORKSPACE_BYTES)
-    net = _Network(network)
+    net = _Network(network, quant)
+    if quant is not None:
+        quant.configure(builder_config)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -366,8 +391,10 @@ def build_engine(
     embedding = net.constant(weights.embedding.astype(BF16, copy=False))
     hidden = network.add_gather(embedding, token_id, 0).get_output(0)
     presents = []
-    for layer, layer_caches in zip(weights.layers, caches, strict=True):
-        hidden, present_k, present_v = _decoder_layer(net, config, layer, hidden, layer_caches, io)
+    for index, (layer, layer_caches) in enumerate(zip(weights.layers, caches, strict=True)):
+        hidden, present_k, present_v = _decoder_layer(
+            net, config, index, layer, hidden, layer_caches, io
+        )
         presents.append((present_k, present_v))
     hidden = net.rms_norm(
         _last_row(net, hidden, config.hidden_size), weights.final_norm, config.rms_norm_eps, axis=1
@@ -382,8 +409,11 @@ def build_engine(
         network.mark_output(present_v)
 
     if verbose:
+        kind = (
+            "unquantized" if quant is None else f"{len(quant.input_scales)} quantized projections"
+        )
         print(
-            f"[trtmc build] glm4 BF16 engine: layers={config.num_hidden_layers} "
+            f"[trtmc build] glm4 BF16 engine ({kind}): layers={config.num_hidden_layers} "
             f"hidden={config.hidden_size} cache={max_cache_length} prefill_chunk={chunk}",
             file=sys.stderr,
         )
