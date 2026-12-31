@@ -196,14 +196,6 @@ def _asset(raw: str) -> Path:
     return path
 
 
-def _decoded_fixture(image: Path, output: Path) -> Path:
-    build_dir = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
-    target = "metaclip_2_decode_fixture"
-    subprocess.run(["cmake", "--build", str(build_dir), "--target", target], check=True)
-    subprocess.run([str(build_dir / target), str(image), str(output)], check=True)
-    return output
-
-
 def _reference(model_dir, image, queries):
     import torch
     from PIL import Image
@@ -250,10 +242,9 @@ def test_metaclip_2_e2e(case_name, tmp_path, request):
     image = _asset(case["test_image"])
     queries = case["queries"]
     _build(model_dir, bundle, manifest)
-    # Use the CLI's vendored decoder on both sides. The native CLI still
-    # reads the original fixture, which is the file recorded in the report.
-    reference_image = _decoded_fixture(image, tmp_path / "decoded-input.png")
-    reference = _reference(model_dir, reference_image, queries)
+    # The native CLI decodes JPEG with libjpeg like Pillow, so both sides
+    # read the same fixture file.
+    reference = _reference(model_dir, image, queries)
 
     native = []
     for query in queries:
@@ -277,8 +268,9 @@ def test_metaclip_2_e2e(case_name, tmp_path, request):
     assert reference[0] > reference[1]
 
     # This bound is on logits before softmax. It preserves the checkpoint's
-    # learned temperature and checks both matched and mismatched pairs.
-    tolerance = 0.02
+    # learned temperature and checks both matched and mismatched pairs. A
+    # testcase may set its own bound (the fp16 case does).
+    tolerance = float(case.get("absolute_logit_error", 0.02))
     record_evidence("inputs", {"image": image, "query": queries[0], "negative_query": queries[1]})
     record_evidence("native", {"queries": queries, "logits": native, "top_class": queries[0]})
     record_evidence("reference", {"queries": queries, "logits": reference, "top_class": queries[0]})

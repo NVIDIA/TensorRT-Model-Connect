@@ -12,6 +12,8 @@ def test_model_type_resolves_relevance():
     assert support is not None
     assert support.tasks == ("text_image_to_relevance",)
     assert support.default_task == "text_image_to_relevance"
+    assert support.default_precision == "fp16"
+    assert {variant.precision for variant in support.variants} == {"fp16", "fp32"}
 
 
 def test_architecture_resolves_relevance():
