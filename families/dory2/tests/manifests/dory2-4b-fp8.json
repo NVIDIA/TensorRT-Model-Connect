@@ -1,0 +1,24 @@
+{
+  "name": "dory2-4b-fp8",
+  "hf_id": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+  "hf_revision": "9707c00c3ead134b9aa301a8ee568b03607e25a3",
+  "bundle": "dory2-4b-fp8.bundle",
+  "family": "dory2",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "dory2-4b-fp8-months-l4",
+      "premerge": true,
+      "prompt_file": "months.txt",
+      "max_new_tokens": 8,
+      "num_loops": 4,
+      "expected_answer": "March, April, May, June,",
+      "teacher_forced_prompt": "The history of astronomy is one of the oldest of the natural sciences. Early civilizations",
+      "teacher_forced_tokens": 96
+    }
+  ]
+}

@@ -188,9 +188,10 @@ def precompute_loop_tables(cfg: Dory2Config, weights: dict[str, np.ndarray]) -> 
 
 
 class Graph:
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    def __init__(self, network: trt.INetworkDefinition, quant=None) -> None:
         self.net = network
         self.constants: list[np.ndarray] = []
+        self.quant = quant
 
     def const(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
         array = np.ascontiguousarray(values)
@@ -248,6 +249,15 @@ class Graph:
         if bias is not None:
             out = self.ew(out, self.const(bias, (1, bias.shape[0])), _EW.SUM)
         return out
+
+    def projection(
+        self, x: trt.ITensor, weights: dict[str, np.ndarray], module: str
+    ) -> trt.ITensor:
+        """A checkpoint projection ``module``: an FP8 GEMM when the recipe quantizes it."""
+        weight = weights[f"{module}.weight"]
+        if self.quant is not None and self.quant.quantized(module):
+            return self.quant.linear(self.net, x, weight, module)
+        return self.linear(x, weight)
 
     def gather_row(self, table: np.ndarray, row_idx: trt.ITensor) -> trt.ITensor:
         return self.net.add_gather(self.const(table), row_idx, 0).get_output(0)
@@ -331,8 +341,8 @@ def _attention_dynamic(
 ) -> tuple[trt.ITensor, trt.ITensor, trt.ITensor]:
     """NoPE GQA attention with native TensorRT KV cache update and compact KV heads."""
 
-    def weight(name: str) -> np.ndarray:
-        return weights[f"{prefix}.{name}.weight"]
+    def project(tensor: trt.ITensor, name: str) -> trt.ITensor:
+        return g.projection(tensor, weights, f"{prefix}.{name}")
 
     def heads_4d(tensor: trt.ITensor, num_heads: int) -> trt.ITensor:
         layer = g.net.add_shuffle(tensor)
@@ -340,9 +350,9 @@ def _attention_dynamic(
         layer.second_transpose = (0, 2, 1, 3)
         return layer.get_output(0)
 
-    q_4d = heads_4d(g.linear(hidden, weight("q_proj")), cfg.num_attention_heads)
-    k_4d = heads_4d(g.linear(hidden, weight("k_proj")), cfg.num_key_value_heads)
-    v_4d = heads_4d(g.linear(hidden, weight("v_proj")), cfg.num_key_value_heads)
+    q_4d = heads_4d(project(hidden, "q_proj"), cfg.num_attention_heads)
+    k_4d = heads_4d(project(hidden, "k_proj"), cfg.num_key_value_heads)
+    v_4d = heads_4d(project(hidden, "v_proj"), cfg.num_key_value_heads)
 
     update_k = g.net.add_kv_cache_update(cache_k, k_4d, cache_write_idx, trt.KVCacheMode.LINEAR)
     update_v = g.net.add_kv_cache_update(cache_v, v_4d, cache_write_idx, trt.KVCacheMode.LINEAR)
@@ -370,7 +380,7 @@ def _attention_dynamic(
     softmax.axes = 1 << 4
     attended = g.cast(g.mm(softmax.get_output(0), v_5d), _BF16)
     mixed = g.reshape(attended, (-1, cfg.q_width), (0, 3, 1, 2, 4))
-    return g.linear(mixed, weight("o_proj")), cache_k_out, cache_v_out
+    return project(mixed, "o_proj"), cache_k_out, cache_v_out
 
 
 def _linear_attention_dynamic(
@@ -388,10 +398,10 @@ def _linear_attention_dynamic(
     def weight(name: str) -> np.ndarray:
         return weights[f"{prefix}.{name}"]
 
-    gate = g.linear(hidden, weight("z_proj.weight"))
-    v_raw = g.linear(hidden, weight("v_proj.weight"))
-    k_raw = g.linear(hidden, weight("k_proj.weight"))
-    q_raw = g.linear(hidden, weight("q_proj.weight"))
+    gate = g.projection(hidden, weights, f"{prefix}.z_proj")
+    v_raw = g.projection(hidden, weights, f"{prefix}.v_proj")
+    k_raw = g.projection(hidden, weights, f"{prefix}.k_proj")
+    q_raw = g.projection(hidden, weights, f"{prefix}.q_proj")
     mixed = g.concat([v_raw, k_raw, q_raw], 1)
     b_raw = g.linear(hidden, weight("b_proj.weight"))
     a_raw = g.linear(hidden, weight("a_proj.weight"))
@@ -423,15 +433,15 @@ def _linear_attention_dynamic(
         max_tokens=max_chunk,
         norm_eps=cfg.rms_norm_eps,
     )
-    return g.linear(gated, weight("out_proj.weight")), conv_out, state_out
+    return g.projection(gated, weights, f"{prefix}.out_proj"), conv_out, state_out
 
 
 def _mlp(g: Graph, weights: dict[str, np.ndarray], prefix: str, hidden: trt.ITensor) -> trt.ITensor:
     """Squared-ReLU MLP: down_proj(relu(up_proj(x)) ** 2)."""
-    up = g.linear(hidden, weights[f"{prefix}.up_proj.weight"])
+    up = g.projection(hidden, weights, f"{prefix}.up_proj")
     act = g.net.add_activation(up, trt.ActivationType.RELU).get_output(0)
     squared = g.ew(act, act, _EW.PROD)
-    return g.linear(squared, weights[f"{prefix}.down_proj.weight"])
+    return g.projection(squared, weights, f"{prefix}.down_proj")
 
 
 def _run_segment(
@@ -521,9 +531,10 @@ def define_input_network(
     weights: dict[str, np.ndarray],
     max_cache: int,
     max_chunk: int,
+    quant=None,
 ) -> Graph:
     """Build the input block network: embed_tokens + layers 0..n_input_layers-1."""
-    g = Graph(network)
+    g = Graph(network, quant)
     token = network.add_input("token_id", _I32, (-1,))
     has_attn = _has_full_attention(cfg, cfg.input_layer_range)
     cache_write_idx = network.add_input("cache_write_idx", _I32, (1,)) if has_attn else None
@@ -564,9 +575,10 @@ def define_recurrent_network(
     max_cache: int,
     max_chunk: int,
     tables: LoopTables,
+    quant=None,
 ) -> Graph:
     """Build the shared recurrent-loop network executed 1..n_recurrent_loops times per step."""
-    g = Graph(network)
+    g = Graph(network, quant)
     state = network.add_input("state", _BF16, (-1, cfg.hidden_size))
     input_h = network.add_input("input_h", _BF16, (-1, cfg.hidden_size))
     cond_row = network.add_input("cond_row", _I32, (1,))
@@ -643,9 +655,10 @@ def define_output_network(
     max_cache: int,
     max_chunk: int,
     tables: LoopTables,
+    quant=None,
 ) -> Graph:
     """Build the output block network: output layers + final RMSNorm + last-token LM head."""
-    g = Graph(network)
+    g = Graph(network, quant)
     state = network.add_input("state", _BF16, (-1, cfg.hidden_size))
     cond_row = network.add_input("cond_row", _I32, (1,))
 

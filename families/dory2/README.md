@@ -102,3 +102,58 @@ HF_HUB_OFFLINE=1 \
 PYTHONPATH=core/builder:apps/benchmark:. \
   python3 -m pytest families/dory2/tests --e2e-model dory2 -v
 ```
+
+## Quantization
+
+`quantization="fp8"` quantizes the BF16 checkpoint while the engines are built
+(W8A8, per-tensor scales, see `quantization.py`). FP8 GEMMs replace the z, v, k,
+q and output projections of the 23 Gated DeltaProduct layers, the q, k, v and o
+projections of the 6 attention layers, and the up and down projections of the 23
+MLP layers (185 projections). The recurrent block keeps one set of weights for
+all loops, so each of its projections has one static activation scale that
+covers every loop and every `num_loops`. The `a_proj` / `b_proj` gate
+projections, the depthwise convolution, the recurrence and its FP32 state, the
+loop-conditioning adapters and tables, the state update, the embedding, the
+language-model head and the norms stay as in the default build. The activation
+scales come from `fp8_activation_scales.json` (`calibrate_scales.py`, max
+calibration through the PyTorch BF16 reference over 256 text samples of up to
+512 tokens: 192 code, math and STEM chats of Nemotron-Post-Training-Dataset-v1
+and 64 CNN/DailyMail articles, with `num_loops` cycling over 1 to 4; no input has
+an outlier above 20 times the median of its kind). Other checkpoints and
+model configs are refused until they get their own scales. The default build
+stays unquantized.
+
+The published `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4` checkpoint is not
+used: it stores weight-only NVFP4 and MXFP8 tensors (chosen per matrix, BF16
+activations, no activation scales), a format this family's TensorRT path does
+not read.
+
+TensorRT 11.5, `max_sequence_length` 4096, `num_loops` 4, median of 5 requests
+through the C++ SDK (128 new tokens after a 19-token prompt; prefill of a 560-token prompt in
+two chunks):
+
+| GPU | Build | Decode (ms/token) | Prefill (560 tokens) | Bundle |
+|---|---|---:|---:|---:|
+| B200 | default (BF16) | 12.97 | 373 ms | 7.53 GiB |
+| B200 | FP8 | 11.53 (1.12x) | 371 ms | 4.64 GiB |
+| B300 | default (BF16) | 13.29 | 760 ms | 7.53 GiB |
+| B300 | FP8 | 11.67 (1.14x) | 758 ms | 4.64 GiB |
+
+Quality against the PyTorch BF16 reference on 24 held-out WikiText-2 passages
+(32-token prompt, 160 teacher-forced tokens each, `num_loops` 4):
+
+| Build | Mean KL | Top-1 agreement | Perplexity |
+|---|---:|---:|---:|
+| PyTorch BF16 reference | 0 | 100% | 11.10 |
+| default (BF16) engine | 0.0008 | 98.7% | 11.10 |
+| FP8 engine | 0.0120 | 94.5% | 11.18 |
+
+The FP8 premerge case checks the answer of both SDKs, the BF16 logit gap of each
+generated token and the KL along a teacher-forced continuation.
+
+NVFP4 is not offered. With the MLP up and down projections in NVFP4 (block-16
+FP4 weights and activations, the other projections FP8) the bundle is 3.93 GiB,
+but decode is slower than FP8 (11.73 ms/token on B200, 11.85 ms/token on B300;
+0.98x of FP8), the KL to BF16 is 0.185 on B200 (15 times the FP8 KL, top-1
+agreement 82.7%) and 5.2 on B300, and greedy answers to the E2E prompts become
+unreadable.
