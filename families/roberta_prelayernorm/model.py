@@ -51,8 +51,22 @@ def validate_config(config: dict, sequence_length: int) -> None:
         raise ValueError(f"sequence length must be in [2, {capacity}]")
 
 
-def build_engine(weights: dict, cfg: dict, sequence_length: int, *, verbose=False) -> bytes:
-    """Build the published computation using strongly typed FP32 operations."""
+PRECISIONS = ("fp16", "fp32")
+
+
+def build_engine(
+    weights: dict, cfg: dict, sequence_length: int, *, precision: str = "fp16", verbose=False
+) -> bytes:
+    """Build the published computation as a strongly typed fp16 or FP32 network.
+
+    In fp16 the weights, embeddings, residual stream, attention and GEMMs are float16 and
+    every layer norm takes its statistics in float32. The logits leave the engine as
+    float32 in both precisions.
+    """
+    if precision not in PRECISIONS:
+        raise ValueError(f"roberta_prelayernorm builds {PRECISIONS}, got {precision!r}")
+    np_type = np.float16 if precision == "fp16" else np.float32
+    trt_type = trt.float16 if precision == "fp16" else trt.float32
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -71,9 +85,16 @@ def build_engine(weights: dict, cfg: dict, sequence_length: int, *, verbose=Fals
             raise ValueError(f"{name} has shape {value.shape}, expected {shape}")
         return value
 
-    def constant(values):
-        values = np.ascontiguousarray(values)
+    # trt.Weights points at the array memory; keep every array alive until the build ends.
+    keep_alive = []
+
+    def constant(values, dtype=np_type):
+        values = np.ascontiguousarray(values, dtype=dtype)
+        keep_alive.append(values)
         return network.add_constant(values.shape, trt.Weights(values)).get_output(0)
+
+    def cast(value, dtype):
+        return value if value.dtype == dtype else network.add_cast(value, dtype).get_output(0)
 
     def add(left, right):
         return network.add_elementwise(left, right, trt.ElementWiseOperation.SUM).get_output(0)
@@ -93,11 +114,12 @@ def build_engine(weights: dict, cfg: dict, sequence_length: int, *, verbose=Fals
         return add(result, constant(tensor(name + ".bias").reshape(1, -1)))
 
     def norm(value, name):
-        gamma = constant(tensor(name + ".weight", (width,)).reshape(1, width))
-        beta = constant(tensor(name + ".bias", (width,)).reshape(1, width))
-        layer = network.add_normalization(value, gamma, beta, 1 << 1)
+        # Statistics in float32 for both precisions; the result returns to the network type.
+        gamma = constant(tensor(name + ".weight", (width,)).reshape(1, width), np.float32)
+        beta = constant(tensor(name + ".bias", (width,)).reshape(1, width), np.float32)
+        layer = network.add_normalization(cast(value, trt.float32), gamma, beta, 1 << 1)
         layer.epsilon = eps
-        return layer.get_output(0)
+        return cast(layer.get_output(0), trt_type)
 
     def gelu(value):
         return network.add_activation(value, trt.ActivationType.GELU_ERF).get_output(0)
@@ -112,13 +134,13 @@ def build_engine(weights: dict, cfg: dict, sequence_length: int, *, verbose=Fals
     token_types = tensor(root + "embeddings.token_type_embeddings.weight")
     hidden = add(hidden, constant(token_types[:1]))
     hidden = norm(hidden, root + "embeddings.LayerNorm")
-    mask_float = network.add_cast(mask, trt.float32).get_output(0)
+    mask_float = network.add_cast(mask, trt_type).get_output(0)
     dropped = network.add_elementwise(
-        constant(np.ones((sequence_length,), np.float32)), mask_float,
+        constant(np.ones((sequence_length,))), mask_float,
         trt.ElementWiseOperation.SUB,
     ).get_output(0)
     penalty = network.add_elementwise(
-        dropped, constant(np.full((1,), -1e4, np.float32)), trt.ElementWiseOperation.PROD
+        dropped, constant(np.full((1,), -1e4)), trt.ElementWiseOperation.PROD
     ).get_output(0)
     penalty = reshape(penalty, (1, 1, sequence_length))
 
@@ -132,7 +154,7 @@ def build_engine(weights: dict, cfg: dict, sequence_length: int, *, verbose=Fals
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         scores = network.add_elementwise(
-            scores, constant(np.full((1, 1, 1), head_width ** -0.5, np.float32)),
+            scores, constant(np.full((1, 1, 1), head_width ** -0.5)),
             trt.ElementWiseOperation.PROD,
         ).get_output(0)
         probabilities = network.add_softmax(add(scores, penalty))
@@ -164,9 +186,11 @@ def build_engine(weights: dict, cfg: dict, sequence_length: int, *, verbose=Fals
     ).get_output(0)
     bias_name = "lm_head.bias" if "lm_head.bias" in weights else "lm_head.decoder.bias"
     logits = add(logits, constant(tensor(bias_name, (int(cfg["vocab_size"]),)).reshape(1, -1)))
+    logits = cast(logits, trt.float32)
     logits.name = "logits"
     network.mark_output(logits)
     plan = builder.build_serialized_network(network, build_config)
+    keep_alive.clear()
     if plan is None:
         raise RuntimeError("roberta_prelayernorm engine build failed")
     return bytes(plan)
@@ -190,8 +214,9 @@ def checkpoint_vocabulary_id(directory: Path, config: dict) -> str:
 def build(request, writer) -> None:
     if request.task != "masked_text_to_token_scores":
         raise ValueError("roberta_prelayernorm implements masked_text_to_token_scores")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("roberta_prelayernorm builds backend=trt, precision=fp32")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in PRECISIONS:
+        raise NotImplementedError("roberta_prelayernorm builds backend=trt, precision=fp16 or fp32")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise NotImplementedError("roberta_prelayernorm builds one sequence on one GPU")
     if request.dynamic_kv_cache:
@@ -215,6 +240,7 @@ def build(request, writer) -> None:
         raise ValueError("roberta_prelayernorm requires its byte-level BPE tokenizer")
     writer.set_header(family="roberta_prelayernorm", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", build_engine(load_weights(directory), cfg, sequence_length,
+                                               precision=precision,
                                                verbose=bool(request.verbose)))
     writer.add_json("tokenizer.json", token_json)
     writer.add_json("runtime.json", {
