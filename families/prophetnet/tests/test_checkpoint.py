@@ -126,3 +126,21 @@ def test_build_rejects_duplicate_checkpoint_config_fields(tmp_path):
     )
     with pytest.raises(ValueError, match="Duplicate.*config.json.*hidden_size"):
         model.build(request, None)
+
+
+@pytest.mark.parametrize("change", [{"precision": "bf16"}, {"quantization": "fp8"}])
+def test_build_rejects_unsupported_precision_and_quantization(tmp_path, change):
+    request = BuildRequest(
+        **{
+            "model_dir": tmp_path,
+            "output_path": tmp_path / "unused.bundle",
+            "family": "prophetnet",
+            "task": "conditional_text_generation",
+            "backend": "trt",
+            "precision": "fp16",
+            "max_sequence_length": 128,
+        }
+        | change
+    )
+    with pytest.raises(ValueError, match="ProphetNet requires"):
+        model.build(request, None)

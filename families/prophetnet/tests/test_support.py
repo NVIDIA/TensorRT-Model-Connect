@@ -13,7 +13,8 @@ def test_support_owns_only_the_conditional_head():
     assert family is not None
     assert family.default_task == "conditional_text_generation"
     assert family.tasks == ("conditional_text_generation",)
-    assert family.default_precision == "fp32"
+    assert family.default_precision == "fp16"
+    assert [variant.precision for variant in family.variants] == ["fp16", "fp32"]
     assert (
         describe(
             ModelMetadata(
