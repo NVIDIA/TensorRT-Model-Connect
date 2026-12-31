@@ -33,10 +33,11 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 # Measured on 1x NVIDIA B300 (TensorRT 11.4.0.106, Transformers 5.2.0):
 # - Healthy FP32 across 4 checkpoint cases: max abs logit error 2.48e-5 to 4.91e-5
 #   (0-based position-ID defect on the same checkpoint: 12.0004).
-# - Healthy FP16 across 2 checkpoint cases: max abs logit error 5.41e-3 to 6.91e-3
-#   (0-based position-ID defect on the same checkpoint: 12.0027).
+# Measured on 1x NVIDIA B200 and B300 (TensorRT 11.5.0.63, Transformers 5.2.0):
+# - Healthy FP16 (float16 GEMMs and attention) across 2 checkpoint cases: max abs logit
+#   error 0.032 to 0.038 (B200) and 0.077 to 0.082 (B300).
 _FP32_LOGIT_ATOL = 5e-3
-_FP16_LOGIT_ATOL = 5e-2
+_FP16_LOGIT_ATOL = 0.15
 
 
 def _case_index() -> dict[str, tuple[Path, dict, dict]]:

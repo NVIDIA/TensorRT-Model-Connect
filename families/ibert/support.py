@@ -27,6 +27,6 @@ def describe(metadata: ModelMetadata) -> FamilySupport | None:
     return FamilySupport(
         tasks=(_TASK,),
         default_task=_TASK,
-        default_precision="fp32",
-        variants=(Variant("fp32"), Variant("fp16")),
+        default_precision="fp16",
+        variants=(Variant("fp16"), Variant("fp32")),
     )

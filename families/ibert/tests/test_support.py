@@ -98,8 +98,8 @@ def test_support_matches_ibert_masked_lm_only() -> None:
     assert sup is not None
     assert sup.tasks == ("masked_text_to_token_scores",)
     assert sup.default_task == "masked_text_to_token_scores"
-    assert sup.default_precision == "fp32"
-    assert [v.precision for v in sup.variants] == ["fp32", "fp16"]
+    assert sup.default_precision == "fp16"
+    assert [v.precision for v in sup.variants] == ["fp16", "fp32"]
 
     assert describe(ModelMetadata(config={"model_type": "roberta", "architectures": ["RobertaForMaskedLM"]}, model_index={})) is None
     assert describe(ModelMetadata(config={"model_type": "ibert", "architectures": ["IBertForSequenceClassification"]}, model_index={})) is None
