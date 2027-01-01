@@ -24,6 +24,10 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
            const std::function<void(int, const std::vector<float>&)>& observer = {});
 
   private:
+    class Feed;
+    void project(Feed&, const std::string& input, const std::string& prefix, int n, int k);
+    void dense(Feed&, const std::string& input, const std::string& prefix, int n, int k,
+               const std::string& dtype);
     std::vector<float> step(const std::string&, const std::vector<float>&, const std::string&,
                             int n, int intermediate);
     TextResult generate_ids(std::vector<int32_t>, int count);
@@ -31,6 +35,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     std::unique_ptr<ITokenizer> tokenizer_;
     std::map<std::string, std::unique_ptr<ITrtModule>> modules_;
     int capacity_;
+    bool packed_;
     std::vector<int32_t> eos_;
 };
 } // namespace trtmc::minimax_m2

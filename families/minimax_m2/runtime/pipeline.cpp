@@ -37,6 +37,25 @@ std::vector<float> output(const TensorMap& values, const std::string& name, std:
     return result;
 }
 } // namespace
+// Owns host copies until the synchronous forward returns.
+class Pipeline::Feed {
+  public:
+    void values(const std::string& name, std::vector<float> value, std::vector<int64_t> shape) {
+        auto owned = std::make_shared<std::vector<float>>(std::move(value));
+        inputs_[name] = tensor(*owned, std::move(shape));
+        floats_.push_back(std::move(owned));
+    }
+    void raw(const std::string& name, Weights::Raw value) {
+        inputs_[name] = value.tensor;
+        bytes_.push_back(std::move(value.owner));
+    }
+    const TensorMap& inputs() const { return inputs_; }
+
+  private:
+    TensorMap inputs_;
+    std::vector<std::shared_ptr<std::vector<float>>> floats_;
+    std::vector<std::shared_ptr<std::vector<char>>> bytes_;
+};
 Pipeline::Pipeline(BundleReader reader, IBackend& backend) : weights_(reader) {
     auto raw = reader.read_section("runtime.json");
     const auto config = nlohmann::json::parse(raw.begin(), raw.end());
@@ -45,9 +64,13 @@ Pipeline::Pipeline(BundleReader reader, IBackend& backend) : weights_(reader) {
     if (capacity_ < 2 || capacity_ > 128 || config.at("num_layers") != 62 ||
         config.at("hidden_size") != 3072 || config.at("vocab_size") != 200064 ||
         config.at("precision") != "fp32" ||
-        config.at("weight_semantics") != "fp8_e4m3_128x128_dequantized_fp32" || eos_.empty() ||
+        (config.at("weight_semantics") != "fp8_e4m3_128x128_dequantized_fp32" &&
+         config.at("weight_semantics") != "fp8_e4m3_128x128_tensorrt_dequantized_fp32") ||
+        eos_.empty() ||
         !std::all_of(eos_.begin(), eos_.end(), [](int id) { return id >= 0 && id < 200064; }))
         throw std::runtime_error("minimax_m2 bundle contract mismatch");
+    // Earlier bundles expand weights on the host; current bundles let TensorRT expand them.
+    packed_ = config.at("weight_semantics") == "fp8_e4m3_128x128_tensorrt_dequantized_fp32";
     raw = reader.read_section("tokenizer.json");
     tokenizer_ = CreateBpeTokenizer(raw.data(), raw.size(), false);
     if (!tokenizer_)
@@ -63,16 +86,29 @@ Pipeline::Pipeline(BundleReader reader, IBackend& backend) : weights_(reader) {
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
     return {internal::bind<internal::ITextContinuation>(*this, {fields, 1})};
 }
+void Pipeline::project(Feed& feed, const std::string& input, const std::string& prefix, int n,
+                       int k) {
+    if (!packed_)
+        return feed.values(input, weights_.projection(prefix, n, k), {n, k});
+    auto [weight, scale] = weights_.packed_projection(prefix, n, k);
+    feed.raw(input, std::move(weight));
+    feed.raw(input + "_scale", std::move(scale));
+}
+void Pipeline::dense(Feed& feed, const std::string& input, const std::string& prefix, int n, int k,
+                     const std::string& dtype) {
+    if (!packed_)
+        return feed.values(input, weights_.projection(prefix, n, k), {n, k});
+    feed.raw(input, weights_.raw(prefix + ".weight", dtype, {n, k}));
+}
 std::vector<float> Pipeline::step(const std::string& engine, const std::vector<float>& hidden,
                                   const std::string& prefix, int n, int intermediate) {
-    auto gate = weights_.projection(prefix + ".w1", intermediate, 3072);
-    auto up = weights_.projection(prefix + ".w3", intermediate, 3072);
-    auto down = weights_.projection(prefix + ".w2", 3072, intermediate);
-    return output(modules_.at(engine)->forward({{"hidden", tensor(hidden, {n, 3072})},
-                                                {"gate", tensor(gate, {intermediate, 3072})},
-                                                {"up", tensor(up, {intermediate, 3072})},
-                                                {"down", tensor(down, {3072, intermediate})}}),
-                  "result", static_cast<std::size_t>(n) * 3072);
+    Feed feed;
+    feed.values("hidden", hidden, {n, 3072});
+    project(feed, "gate", prefix + ".w1", intermediate, 3072);
+    project(feed, "up", prefix + ".w3", intermediate, 3072);
+    project(feed, "down", prefix + ".w2", 3072, intermediate);
+    return output(modules_.at(engine)->forward(feed.inputs()), "result",
+                  static_cast<std::size_t>(n) * 3072);
 }
 std::vector<float>
 Pipeline::logits(const std::vector<int32_t>& ids,
@@ -83,44 +119,38 @@ Pipeline::logits(const std::vector<int32_t>& ids,
     const int n = static_cast<int>(ids.size());
     std::vector<float> hidden;
     {
-        auto embedding = weights_.projection("model.embed_tokens", 200064, 3072);
-        Tensor token_ids{const_cast<int32_t*>(ids.data()), {n}, DType::kInt32};
-        hidden = output(
-            modules_.at("embedding")
-                ->forward({{"ids", token_ids}, {"weight", tensor(embedding, {200064, 3072})}}),
-            "result", static_cast<std::size_t>(n) * 3072);
+        Feed feed;
+        dense(feed, "weight", "model.embed_tokens", 200064, 3072, "bfloat16");
+        auto inputs = feed.inputs();
+        inputs["ids"] = Tensor{const_cast<int32_t*>(ids.data()), {n}, DType::kInt32};
+        hidden = output(modules_.at("embedding")->forward(inputs), "result",
+                        static_cast<std::size_t>(n) * 3072);
     }
     for (int layer = 0; layer < 62; ++layer) {
         const auto prefix = "model.layers." + std::to_string(layer);
         {
-            const auto norm = weights_.values(prefix + ".input_layernorm.weight");
-            const auto qnorm = weights_.values(prefix + ".self_attn.q_norm.weight");
-            const auto knorm = weights_.values(prefix + ".self_attn.k_norm.weight");
-            const auto q = weights_.projection(prefix + ".self_attn.q_proj", 6144, 3072);
-            const auto k = weights_.projection(prefix + ".self_attn.k_proj", 1024, 3072);
-            const auto v = weights_.projection(prefix + ".self_attn.v_proj", 1024, 3072);
-            const auto o = weights_.projection(prefix + ".self_attn.o_proj", 3072, 6144);
-            hidden = output(modules_.at("attention")
-                                ->forward({{"hidden", tensor(hidden, {n, 3072})},
-                                           {"norm", tensor(norm, {1, 3072})},
-                                           {"qnorm", tensor(qnorm, {1, 6144})},
-                                           {"knorm", tensor(knorm, {1, 1024})},
-                                           {"query", tensor(q, {6144, 3072})},
-                                           {"key", tensor(k, {1024, 3072})},
-                                           {"value", tensor(v, {1024, 3072})},
-                                           {"output", tensor(o, {3072, 6144})}}),
-                            "result", static_cast<std::size_t>(n) * 3072);
+            Feed feed;
+            feed.values("hidden", hidden, {n, 3072});
+            feed.values("norm", weights_.values(prefix + ".input_layernorm.weight"), {1, 3072});
+            feed.values("qnorm", weights_.values(prefix + ".self_attn.q_norm.weight"), {1, 6144});
+            feed.values("knorm", weights_.values(prefix + ".self_attn.k_norm.weight"), {1, 1024});
+            project(feed, "query", prefix + ".self_attn.q_proj", 6144, 3072);
+            project(feed, "key", prefix + ".self_attn.k_proj", 1024, 3072);
+            project(feed, "value", prefix + ".self_attn.v_proj", 1024, 3072);
+            project(feed, "output", prefix + ".self_attn.o_proj", 3072, 6144);
+            hidden = output(modules_.at("attention")->forward(feed.inputs()), "result",
+                            static_cast<std::size_t>(n) * 3072);
         }
         const auto moe = prefix + ".block_sparse_moe";
         TensorMap routed;
         {
-            const auto norm = weights_.values(prefix + ".post_attention_layernorm.weight");
-            const auto router = weights_.projection(moe + ".gate", 256, 3072);
-            const auto bias = weights_.values(moe + ".e_score_correction_bias");
-            routed = modules_.at("route")->forward({{"hidden", tensor(hidden, {n, 3072})},
-                                                    {"norm", tensor(norm, {1, 3072})},
-                                                    {"router", tensor(router, {256, 3072})},
-                                                    {"bias", tensor(bias, {1, 256})}});
+            Feed feed;
+            feed.values("hidden", hidden, {n, 3072});
+            feed.values("norm", weights_.values(prefix + ".post_attention_layernorm.weight"),
+                        {1, 3072});
+            dense(feed, "router", moe + ".gate", 256, 3072, "float32");
+            feed.values("bias", weights_.values(moe + ".e_score_correction_bias"), {1, 256});
+            routed = modules_.at("route")->forward(feed.inputs());
         }
         const auto normalized = output(routed, "normalized", static_cast<std::size_t>(n) * 3072);
         const auto routing_weights = output(routed, "weights", static_cast<std::size_t>(n) * 8);
@@ -158,12 +188,11 @@ Pipeline::logits(const std::vector<int32_t>& ids,
         if (observer)
             observer(layer, hidden);
     }
-    const auto norm = weights_.values("model.norm.weight");
-    const auto head = weights_.projection("lm_head", 200064, 3072);
-    return output(modules_.at("head")->forward({{"hidden", tensor(hidden, {n, 3072})},
-                                                {"norm", tensor(norm, {1, 3072})},
-                                                {"weight", tensor(head, {200064, 3072})}}),
-                  "logits", 200064);
+    Feed feed;
+    feed.values("hidden", hidden, {n, 3072});
+    feed.values("norm", weights_.values("model.norm.weight"), {1, 3072});
+    dense(feed, "weight", "lm_head", 200064, 3072, "bfloat16");
+    return output(modules_.at("head")->forward(feed.inputs()), "logits", 200064);
 }
 TextResult Pipeline::generate_ids(std::vector<int32_t> ids, int count) {
     if (ids.empty() || count < 1 || ids.size() > static_cast<std::size_t>(capacity_) ||

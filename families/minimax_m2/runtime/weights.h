@@ -4,10 +4,12 @@
  */
 #pragma once
 #include "trtmc/bundle.h"
+#include "trtmc/runtime/tensor.h"
 
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace trtmc::minimax_m2 {
@@ -16,6 +18,14 @@ class Weights {
     explicit Weights(BundleReader reader);
     std::vector<float> values(const std::string& name);
     std::vector<float> projection(const std::string& prefix, int n, int k);
+    // A checkpoint tensor as stored, for engines that expand it themselves.
+    struct Raw {
+        std::shared_ptr<std::vector<char>> owner;
+        Tensor tensor;
+    };
+    Raw raw(const std::string& name, const std::string& dtype, const std::vector<int64_t>& shape);
+    // Validated E4M3 payload and its FP32 128x128 block scales, neither expanded on the host.
+    std::pair<Raw, Raw> packed_projection(const std::string& prefix, int n, int k);
 
   private:
     struct Bytes {

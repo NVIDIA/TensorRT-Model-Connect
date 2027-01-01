@@ -100,4 +100,33 @@ std::vector<float> Weights::projection(const std::string& prefix, int n, int k) 
     }
     return result;
 }
+Weights::Raw Weights::raw(const std::string& name, const std::string& dtype,
+                          const std::vector<int64_t>& expected) {
+    shape(name, expected);
+    if (metadata_.at(name).at("dtype") != dtype)
+        throw std::runtime_error("minimax_m2 checkpoint dtype mismatch: " + name);
+    const auto type = dtype == "float32"    ? DType::kFloat32
+                      : dtype == "bfloat16" ? DType::kBFloat16
+                      : dtype == "float8_e4m3fn"
+                          ? DType::kFloat8E4M3
+                          : throw std::runtime_error("minimax_m2 unsupported raw dtype: " + name);
+    auto payload = bytes(name);
+    Tensor tensor{const_cast<unsigned char*>(payload.data), expected, type};
+    if (tensor.nbytes() != payload.size)
+        throw std::runtime_error("minimax_m2 weight payload size mismatch: " + name);
+    return {std::move(payload.owner), std::move(tensor)};
+}
+std::pair<Weights::Raw, Weights::Raw> Weights::packed_projection(const std::string& prefix, int n,
+                                                                 int k) {
+    const auto scale_name = prefix + ".weight_scale_inv";
+    if (!metadata_.contains(scale_name))
+        throw std::runtime_error("minimax_m2 FP8 weight/scale pair mismatch: " + prefix);
+    auto weight = raw(prefix + ".weight", "float8_e4m3fn", {n, k});
+    auto scale = raw(scale_name, "float32", {(n + 127) / 128, (k + 127) / 128});
+    const auto* values = static_cast<const float*>(scale.tensor.data);
+    if (!std::all_of(values, values + scale.tensor.numel(),
+                     [](float v) { return std::isfinite(v) && v > 0; }))
+        throw std::runtime_error("minimax_m2 FP8 scales must be positive");
+    return {std::move(weight), std::move(scale)};
+}
 } // namespace trtmc::minimax_m2
