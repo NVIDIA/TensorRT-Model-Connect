@@ -3,7 +3,8 @@
 """Raw CLAP, T5, projection and GPT-2 conditioning comparisons."""
 
 
-def check_text():
+def check_text(precision="fp32"):
+    """Compare tiny engines with upstream modules; 16-bit builds use a relative bound."""
     import torch
     import tensorrt as trt
     from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -18,7 +19,7 @@ def check_text():
     from diffusers.models.condition_embedders.condition_embedder_audioldm2 import (
         AudioLDM2ProjectionModel,
     )
-    from families.audioldm2.model import compile_engine
+    from families.audioldm2.model import compile_engine, component_precision
 
     torch.set_num_threads(8)
     torch.manual_seed(437)
@@ -62,7 +63,14 @@ def check_text():
         config = dict(model.config) if mode == "projection" else configs[mode].to_dict()
         weights = {k: v.detach().numpy().copy() for k, v in model.state_dict().items()}
         engine = runtime.deserialize_cuda_engine(
-            compile_engine(weights, config, mode, capacity=16, debug=True)
+            compile_engine(
+                weights,
+                config,
+                mode,
+                capacity=16,
+                debug=True,
+                precision=component_precision(mode, precision),
+            )
         )
         assert engine is not None
         engines[mode] = engine, engine.create_execution_context()
@@ -85,6 +93,12 @@ def check_text():
         return {k: v.cpu() for k, v in outputs.items()}
 
     def compare(name, actual, expected):
+        if precision != "fp32":
+            expected = expected.cpu()
+            error = float((actual - expected).norm() / expected.norm().clamp_min(1e-12))
+            assert error <= 2e-2, (name, error)
+            print(name, error, flush=True)
+            return
         torch.testing.assert_close(actual, expected.cpu(), atol=5e-5, rtol=5e-5)
         print(name, float((actual - expected.cpu()).abs().max()))
 

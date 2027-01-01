@@ -3,13 +3,14 @@
 """Raw diffusion, VAE, vocoder and DDIM comparisons against upstream modules."""
 
 
-def check_audio():
+def check_audio(precision="fp32"):
+    """Compare tiny engines with upstream modules; 16-bit builds use a relative bound."""
     import torch
     import tensorrt as trt
     from torch.nn.attention import sdpa_kernel, SDPBackend
     from diffusers import AudioLDM2UNet2DConditionModel, AutoencoderKL, DDIMScheduler
     from transformers import SpeechT5HifiGan, SpeechT5HifiGanConfig
-    from families.audioldm2.model import compile_engine, time_exponents
+    from families.audioldm2.model import compile_engine, component_precision, time_exponents
 
     torch.set_num_threads(8)
     torch.manual_seed(437)
@@ -65,6 +66,7 @@ def check_audio():
             width=8 if mode == "unet" else 4,
             frames=16,
             debug=True,
+            precision=component_precision(mode, precision),
         )
         e = runtime.deserialize_cuda_engine(plan)
         assert e is not None
@@ -90,6 +92,12 @@ def check_audio():
         return {k: v.cpu() for k, v in outputs.items()}
 
     def compare(name, actual, expected):
+        if precision != "fp32":
+            expected = expected.cpu()
+            error = float((actual - expected).norm() / expected.norm().clamp_min(1e-12))
+            assert error <= 2e-2, (name, error)
+            print(name, error, flush=True)
+            return
         torch.testing.assert_close(actual, expected.cpu(), atol=5e-5, rtol=5e-5)
         print(name, float((actual - expected.cpu()).abs().max()), flush=True)
 

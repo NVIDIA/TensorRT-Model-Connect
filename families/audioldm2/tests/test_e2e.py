@@ -16,7 +16,11 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/audioldm2.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -32,29 +36,29 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"audioldm2", MANIFEST["name"], case["name"]}):
+    for case_name, (manifest, case) in CASES.items():
+        if models and not models.intersection({"audioldm2", manifest["name"], case_name}):
             continue
         if cases and case["name"] not in cases:
             continue
         marks = [] if selected else [pytest.mark.skip(reason="select AudioLDM2 E2E explicitly")]
-        parameters.append(pytest.param(case["name"], id=case["name"], marks=marks))
+        parameters.append(pytest.param(case_name, id=case_name, marks=marks))
     metafunc.parametrize("case_name", parameters)
 
 
-def checkpoint():
+def checkpoint(manifest):
     if path := os.environ.get("TRTMC_AUDIOLDM2_MODEL_DIR"):
         return Path(path)
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
 
 
-def check_tokenizers(root, native_build, tmp_path):
+def check_tokenizers(manifest, root, native_build, tmp_path):
     from transformers import AutoTokenizer
     from families.audioldm2.tokenizers import t5_model
 
@@ -83,7 +87,7 @@ def check_tokenizers(root, native_build, tmp_path):
     expected = {}
     for name, folder in (("clap", "tokenizer"), ("t5", "tokenizer_2")):
         tokenizer = AutoTokenizer.from_pretrained(
-            root / folder, local_files_only=True, trust_remote_code=MANIFEST["trust_remote_code"]
+            root / folder, local_files_only=True, trust_remote_code=manifest["trust_remote_code"]
         )
         description = json.loads(tokenizer.backend_tokenizer.to_str())
         path = tmp_path / (name + "-tokenizer.json")
@@ -104,7 +108,7 @@ def check_tokenizers(root, native_build, tmp_path):
     assert json.loads(result.stdout) == expected
 
 
-def reference(root, case, initial, tmp_path):
+def reference(manifest, root, case, initial, tmp_path):
     import torch
     import diffusers
     import transformers
@@ -112,8 +116,8 @@ def reference(root, case, initial, tmp_path):
     from transformers.generation.utils import GenerationMixin
     from torch.nn.attention import sdpa_kernel, SDPBackend
 
-    assert diffusers.__version__ == MANIFEST["diffusers_version"]
-    assert transformers.__version__ == MANIFEST["transformers_version"]
+    assert diffusers.__version__ == manifest["diffusers_version"]
+    assert transformers.__version__ == manifest["transformers_version"]
     torch.set_num_threads(8)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -180,20 +184,41 @@ def reference(root, case, initial, tmp_path):
     return results
 
 
-def check_small_math():
+def log_spectrum(wave):
+    frames = np.lib.stride_tricks.sliding_window_view(np.pad(wave, 512), 1024)[::256]
+    power = np.abs(np.fft.rfft(frames * np.hanning(1024), axis=-1)) ** 2
+    return 10 * np.log10(power + 1e-8)
+
+
+def compare_waveform(wave, ref, case):
+    """Sample bounds for FP32 cases; spectral distance and SNR bounds for 16-bit cases."""
+    if "waveform_atol" in case:
+        np.testing.assert_allclose(
+            wave, ref, atol=case["waveform_atol"], rtol=case["waveform_rtol"]
+        )
+        return {}
+    error = wave.astype(np.float64) - ref
+    snr = float(10 * np.log10((ref.astype(np.float64) ** 2).sum() / (error**2).sum()))
+    distance = float(np.sqrt(((log_spectrum(wave) - log_spectrum(ref)) ** 2).mean(-1)).mean())
+    assert distance <= case["max_log_spectral_distance_db"], distance
+    assert snr >= case["min_snr_db"], snr
+    return dict(log_spectral_distance_db=distance, snr_db=snr)
+
+
+def check_small_math(precision):
     from families.audioldm2.tests.text_check import check_text
     from families.audioldm2.tests.audio_check import check_audio
 
-    check_text()
-    check_audio()
+    check_text(precision)
+    check_audio(precision)
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
     import soundfile as sf
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32_with_fp64_unet"
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    root, runtime = checkpoint(manifest), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "audioldm2"
     assert (runtime / "libtrtmc_model_audioldm2.so").is_file()
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
@@ -202,35 +227,35 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
     with evidence_stage("reference_math"):
-        check_small_math()
+        check_small_math(manifest["precision"])
     with evidence_stage("tokenizer"):
-        check_tokenizers(root, native_build, tmp_path)
+        check_tokenizers(manifest, root, native_build, tmp_path)
     initial = [
         np.random.default_rng(seed).standard_normal((1, 8, 64, 16)).astype(np.float32)
         for seed in case["seeds"]
     ]
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case))
+    record_evidence("inputs", dict(manifest=manifest, case=case))
     record_evidence(
         "checkpoint",
-        dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
+        dict(model_dir=str(root), hf_id=manifest["hf_id"], hf_revision=manifest["hf_revision"]),
     )
     with evidence_stage("reference"):
-        expected = reference(root, case, initial, tmp_path)
+        expected = reference(manifest, root, case, initial, tmp_path)
     np.testing.assert_array_equal(
         np.fromfile(expected[0], np.float32), np.fromfile(expected[-1], np.float32)
     )
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
             )
         )
     requests = []
@@ -260,15 +285,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
     assert len(actual) == len(expected)
-    observed = []
+    observed, quality = [], []
     for item, path in zip(actual, expected):
         assert item["sample_rate"] == 16000 and item["channels"] == 1 and item["samples"] == 40960
         wave, ref = np.fromfile(tmp_path / item["file"], np.float32), np.fromfile(path, np.float32)
         assert wave.shape == ref.shape == (40960,) and np.isfinite(wave).all()
-        np.testing.assert_allclose(
-            wave, ref, atol=case["waveform_atol"], rtol=case["waveform_rtol"]
-        )
+        quality.append(compare_waveform(wave, ref, case))
         observed.append(wave)
+    record_evidence("quality", quality)
     np.testing.assert_array_equal(observed[0], observed[-1])
     with evidence_stage("cli"):
         output = tmp_path / "audio.wav"
@@ -305,11 +329,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         wave, rate = sf.read(output, dtype="float32")
         assert rate == 16000 and wave.shape == (40960,)
         np.testing.assert_array_equal(wave, observed[0])
-        np.testing.assert_allclose(
-            wave,
-            np.fromfile(expected[0], np.float32),
-            atol=case["waveform_atol"],
-            rtol=case["waveform_rtol"],
-        )
+        compare_waveform(wave, np.fromfile(expected[0], np.float32), case)
         record_evidence("commands", dict(argv=command))
     record_evidence("native", actual)

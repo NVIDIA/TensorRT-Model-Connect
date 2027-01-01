@@ -16,7 +16,8 @@ def test_published_pipeline_resolves(tmp_path):
     family, support = resolve_family(load_model_metadata(tmp_path))
     assert family == "audioldm2"
     assert support.default_task == "audio_diffusion_generation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert {v.precision for v in support.variants} == {"fp16", "fp32"}
 
 
 def test_other_pipelines_are_not_claimed():
@@ -33,7 +34,7 @@ def test_unsupported_builds_fail_before_reading_assets(tmp_path):
     cases = [
         dict(dynamic_kv_cache=True),
         dict(task="audio_generation"),
-        dict(precision="fp16"),
+        dict(precision="bf16"),
         dict(backend="trt_rtx"),
         dict(max_batch_size=2),
         dict(tensor_parallel_size=2),
@@ -49,3 +50,13 @@ def test_unsupported_builds_fail_before_reading_assets(tmp_path):
     for changes in cases:
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **changes), None)
+
+
+def test_component_precisions():
+    from families.audioldm2.model import component_precision
+
+    modes = ("clap", "t5", "projection", "language", "unet", "vae", "vocoder", "step")
+    assert {m: component_precision(m, "fp32") for m in modes} == dict.fromkeys(modes, "fp32")
+    assert {m: component_precision(m, "fp16") for m in modes} == dict(
+        dict.fromkeys(modes, "fp16"), t5="bf16", step="fp32"
+    )
