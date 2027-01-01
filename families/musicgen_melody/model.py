@@ -14,6 +14,8 @@ FP16 and the MLP (``fc1 -> GELU -> fc2``) in BF16 for layers outside
 ``TF32_LAYERS``. Attention scores/masks/softmax, LayerNorms, residual additions,
 embeddings, logits, T5, and EnCodec stay in FP32.
 ``precision="fp32"`` builds an all-FP32 decoder without TF32.
+``quantization="fp8"`` (with ``precision="fp16"``) stores the decoder MLP weights
+as FP8 (see ``quantization.py``).
 """
 
 import json
@@ -23,6 +25,7 @@ from pathlib import Path
 import ml_dtypes
 import numpy as np
 
+from .quantization import PROJECTIONS, QUANTIZATIONS, fp8_weight_linear
 from .support import describe
 
 
@@ -320,14 +323,21 @@ def select_tail(graph, audio_mask, audio_emb, text_padded):
     return graph.net.add_select(is_audio, audio_emb, text_padded).get_output(0)
 
 
-def build_decoder(state, config, length, verbose, precision="fp16"):
+def build_decoder(state, config, length, verbose, precision="fp16", quantization=None):
     import tensorrt as trt
     from .graph import Graph
 
     if precision not in PRECISIONS:
         raise ValueError(f"Unsupported MusicGen Melody precision: {precision}")
+    if quantization is not None and (quantization not in QUANTIZATIONS or precision != "fp16"):
+        raise ValueError("MusicGen Melody supports quantization=fp8 with precision=fp16 only")
     half = precision == "fp16"
-    g = Graph(verbose, tf32=half, optimization_level=3 if half else 1)
+    g = Graph(
+        verbose,
+        tf32=half,
+        optimization_level=3 if half else 1,
+        detailed=quantization is not None,
+    )
     n = g.net
     c = config["decoder"]
     h = _field_or_default(c, "hidden_size", 1024)
@@ -418,9 +428,15 @@ def build_decoder(state, config, length, verbose, precision="fp16"):
             state[p + ".final_layer_norm.bias"],
             epsilon=1e-5,
         )
-        y = g.linear(y, state[p + ".fc1.weight"], dtype=mlp_dtype)
-        y = n.add_activation(y, trt.ActivationType.GELU_ERF).get_output(0)
-        y = g.linear(y, state[p + ".fc2.weight"], dtype=mlp_dtype)
+        for key in ("fc1", "fc2"):
+            weight = state[p + f".{key}.weight"]
+            if quantization == "fp8" and key in PROJECTIONS:
+                # FP8 weight, BF16 activation and math in every layer (edge layers included).
+                y = fp8_weight_linear(g, y, weight)
+            else:
+                y = g.linear(y, weight, dtype=mlp_dtype)
+            if key == "fc1":
+                y = n.add_activation(y, trt.ActivationType.GELU_ERF).get_output(0)
         x = g.op(x, g.cast(y, trt.float32))
 
     x = g.norm(
@@ -529,8 +545,12 @@ def validate_request(
         raise NotImplementedError("musicgen_melody does not support dynamic_kv_cache")
     if max_batch_size != 1:
         raise ValueError("MusicGen Melody supports batch size one with a bounded causal sequence")
-    if quantization not in (None, "none") or fp32_layers or mtp_seq_len is not None:
-        raise ValueError("MusicGen Melody does not support quantization, mixed precision, or MTP")
+    if quantization not in (None, "none") and (
+        quantization not in QUANTIZATIONS or precision != "fp16"
+    ):
+        raise ValueError("MusicGen Melody supports quantization=fp8 with precision=fp16 only")
+    if fp32_layers or mtp_seq_len is not None:
+        raise ValueError("MusicGen Melody does not support mixed precision or MTP")
     if any(value is not None for value in (image_height, image_width, video_num_frames)):
         raise ValueError("MusicGen Melody does not accept image or video build options")
     if max_sequence_length is None:
@@ -724,10 +744,12 @@ def build(request, writer):
     vocab_size = _field_or_default(d, "vocab_size", 2048)
     pad_token_id = _field_or_default(d, "pad_token_id", 2048)
 
+    quantization = None if request.quantization in (None, "none") else request.quantization
     writer.set_header(family="musicgen_melody", task=request.task, backend=request.backend)
+    decoder_options = {"precision": request.precision, "quantization": quantization}
     for name, function, args, options in (
         ("text.plan", build_text, (), {}),
-        ("decoder.plan", build_decoder, (length,), {"precision": request.precision}),
+        ("decoder.plan", build_decoder, (length,), decoder_options),
         ("codec.plan", build_codec, (length - codebooks,), {}),
     ):
         print(f"[musicgen_melody] Building {name}", flush=True)

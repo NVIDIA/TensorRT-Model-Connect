@@ -52,6 +52,53 @@ from 4.4 to 2.8 GiB. No output was non-finite. An FP16 MLP ran at the same speed
 with more error (KL 0.00078 vs 0.00045 at length 54 on B300), and BF16 attention
 projections added error (KL 0.0010 to 0.0044) without a speed gain.
 
+## FP8 quantization
+
+`quantization="fp8"` (with the default `precision="fp16"`) stores the `fc1` and
+`fc2` weights of all 48 decoder layers as FP8 (e4m3) with one per-tensor scale,
+`max(abs(weight)) / 448`, computed from the original checkpoint on every build;
+FP8 weights are never stored. Each of these projections runs as
+`FP8 weight -> Dequantize (BF16) -> MatMul` with the BF16 activation
+(weight-only, W8A16), so no activation is quantized and nothing is calibrated or
+stored. The edge-layer MLPs also run in BF16 in this build. The attention
+projections, attention, norms, embeddings, codebook heads, the T5 text encoder
+and EnCodec stay as in the `fp16` build. No FP8 or NVFP4 checkpoint of MusicGen
+Melody exists.
+
+TensorRT 11.5, measured as in the precision table:
+
+| GPU | `max_sequence_length` | Step, `fp16` | Step, FP8 | Speed | KL `fp16` / FP8 | Top-1 `fp16` / FP8 |
+|---|---|---|---|---|---|---|
+| B200 | 54 | 6.35 ms | 7.00 ms | 0.91x | 0.00054 / 0.0016 | 99.7% / 99.0% |
+| B200 | 256 | 11.59 ms | 12.46 ms | 0.93x | 0.00055 / 0.0017 | 99.7% / 99.5% |
+| B300 | 54 | 7.08 ms | 7.59 ms | 0.93x | 0.00045 / 0.0021 | 99.4% / 98.8% |
+| B300 | 256 | 12.77 ms | 13.71 ms | 0.93x | 0.00037 / 0.0039 | 99.8% / 99.5% |
+
+The decoder plan shrinks from 2.8 to 1.9 GiB. The step is 7% to 10% slower:
+TensorRT dequantizes the FP8 weights in their own kernels before the BF16 GEMMs.
+No output was non-finite. The FP8 E2E case bounds the teacher-forced KL mean at
+0.01 (measured 0.0023 on B200, 0.0022 on B300) and top-1 agreement at 95%
+(98.75%, 98.5%); with the weight Dequantize scales multiplied by 0.1 or 0.3 the
+KL mean is 7.3 or 6.5 and the case fails.
+
+Not used (measured on the same data):
+
+| Variant | Step vs `fp16` (B200 / B300, length 54 and 256) | KL | Top-1 |
+|---|---|---|---|
+| FP8 activations and weights (W8A8), `fc1` + `fc2` | 1.06x, 1.06x / 1.25x, 1.22x | 0.026 to 0.038 | 94.5% to 97.8% |
+| W8A8, `fc1` only | not timed against `fp16` | 0.011 to 0.019 | 96.1% to 98.5% |
+| W8A8, attention output only | not timed against `fp16` | 0.008 to 0.014 | 97.6% to 98.9% |
+| W8A8, q/k/v (length 54, B300) | not timed against `fp16` | 0.34 | 89.5% |
+| W8A16, all decoder projections | 0.73x, 0.81x / 0.76x, 0.84x | 0.0053 to 0.0075 | 98.1% to 99.1% |
+
+W8A8 used static per-tensor input scales, `max(abs(input)) / 448` over 16
+calibration prompts measured during the build. A fake-quantized PyTorch model
+gives the same losses (MLP input rounding alone KL 0.040, q/k/v input rounding
+0.55, MLP or q/k/v weights alone 0.0014 to 0.0018), so the loss comes from
+rounding the activations to FP8, not from the scales or from TensorRT. NVFP4
+was not built: fake-quantized NVFP4 MLP weights alone give KL 0.018 (10x the
+FP8 weight-only build) and NVFP4 MLP activations and weights 0.42.
+
 ## Build and Run
 
 ```python

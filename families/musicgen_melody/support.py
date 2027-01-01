@@ -3,7 +3,7 @@
 
 """Ownership of mono T5-conditioned MusicGen Melody checkpoints."""
 
-from tensorrt_model_connect.model_support import FamilySupport
+from tensorrt_model_connect.model_support import FamilySupport, Variant
 
 
 def _field_or_default(mapping, key, default):
@@ -70,4 +70,13 @@ def describe(metadata):
         and _is_int(_field_or_default(a, "codebook_size", 1024), 2048)
     ):
         return None
-    return FamilySupport(("text_to_audio",), "text_to_audio", "fp16")
+    return FamilySupport(
+        ("text_to_audio",),
+        "text_to_audio",
+        "fp16",
+        variants=(
+            Variant(precision="fp16"),
+            Variant(precision="fp32"),
+            Variant(precision="fp16", quantization="fp8"),
+        ),
+    )

@@ -143,6 +143,7 @@ def _valid_config():
         {"max_batch_size": 2},
         {"task": "text_to_speech"},
         {"quantization": "fp8"},
+        {"quantization": "nvfp4", "precision": "fp16"},
         {"fp32_layers": (0,)},
         {"mtp_seq_len": 2},
         {"image_height": 32},
@@ -430,6 +431,29 @@ def test_bundle_provenance_verifies_precision_and_length(tmp_path):
     )
     writer.finish()
     verify_bundle_provenance(fp16_bundle, manifest)
+
+    # The unquantized bundle must fail an FP8 manifest, and an FP8 bundle passes it.
+    with pytest.raises(ValueError, match="quantization"):
+        verify_bundle_provenance(fp16_bundle, {**manifest, "quantization": "fp8"})
+    fp8_bundle = tmp_path / "fp8.bundle"
+    writer = BundleWriter(fp8_bundle)
+    writer.set_header(family="musicgen_melody", task="text_to_audio", backend="trt")
+    writer.add_json("runtime.json", {"sequence_length": 54, "audio_frames": 50})
+    writer.record_build(
+        BuildRequest(
+            model_dir=tmp_path,
+            output_path=fp8_bundle,
+            family="musicgen_melody",
+            task="text_to_audio",
+            precision="fp16",
+            max_sequence_length=54,
+            quantization="fp8",
+        )
+    )
+    writer.finish()
+    verify_bundle_provenance(fp8_bundle, {**manifest, "quantization": "fp8"})
+    with pytest.raises(ValueError, match="quantization"):
+        verify_bundle_provenance(fp8_bundle, manifest)
 
 
 def test_session_selection_skips_other_family_testcase_and_fails_empty():

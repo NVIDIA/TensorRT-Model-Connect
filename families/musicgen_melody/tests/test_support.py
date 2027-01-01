@@ -56,6 +56,11 @@ def test_exact_owner_and_task():
     assert support.tasks == ("text_to_audio",)
     assert support.default_task == "text_to_audio"
     assert support.default_precision == "fp16"
+    assert {(v.precision, v.quantization) for v in support.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+        ("fp16", "fp8"),
+    }
 
 
 def test_omitted_fields_matching_reference_defaults_are_accepted():

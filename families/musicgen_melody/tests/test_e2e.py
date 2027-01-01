@@ -3,8 +3,8 @@
 
 """Prompt -> family bundle -> public Task CLI & SDK -> official MusicGen Melody waveform.
 
-The FP32 case reproduces the official FP32 greedy waveform. The FP16 case scores
-the bundle's text and decoder engines under teacher forcing on the official greedy
+The FP32 case reproduces the official FP32 greedy waveform. The FP16 and FP8 cases
+score the bundle's text and decoder engines under teacher forcing on the official greedy
 tokens (KL and top-1 of guided scores, attached to score artifacts), verifies the
 FP16 bundle's EnCodec engine against the official reference on identical greedy
 codes, and checks that free-running native audio is finite, audible, and prompt
@@ -170,6 +170,12 @@ def verify_bundle_provenance(bundle, manifest):
         raise ValueError(
             f"Bundle precision {actual_precision!r} does not match manifest "
             f"precision {manifest['precision']!r}"
+        )
+    actual_quantization = build_info.get("quantization") or "none"
+    if actual_quantization != (manifest.get("quantization") or "none"):
+        raise ValueError(
+            f"Bundle quantization {actual_quantization!r} does not match manifest "
+            f"quantization {manifest.get('quantization')!r}"
         )
     actual_seq = build_info.get("max_sequence_length")
     if actual_seq is not None and actual_seq != manifest["max_sequence_length"]:
@@ -436,6 +442,7 @@ def test_musicgen_melody_e2e(case_name, request, tmp_path):
                 precision=manifest["precision"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
                 max_sequence_length=manifest["max_sequence_length"],
+                quantization=manifest.get("quantization"),
             )
         )
         verify_bundle_provenance(bundle, manifest)
