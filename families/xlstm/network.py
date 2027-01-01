@@ -5,7 +5,9 @@
 
 Norms, gates, the recurrence and the residual stream always run in FP32. ``precision``
 sets the type of the projection GEMMs: FP32, or bf16 inputs and weights with the result
-cast back to FP32.
+cast back to FP32. With ``input_scales`` the listed projection inputs and their weights
+run as FP8 GEMMs (see ``quantization.py``); ``observe`` adds one output per quantizable
+projection input that reports its largest absolute value, for calibration.
 """
 
 from contextlib import ExitStack
@@ -45,14 +47,19 @@ class Checkpoint:
 
 
 GEMM_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+AMAX_PREFIX = "amax:"
 
 
 class Graph:
-    def __init__(self, network, checkpoint=None, *, precision="fp32"):
+    def __init__(
+        self, network, checkpoint=None, *, precision="fp32", input_scales=None, observe=False
+    ):
         self.network = network
         self.checkpoint = checkpoint
         self.constants = []
         self.gemm_type = GEMM_TYPES[precision]
+        self.input_scales = input_scales or {}
+        self.observe = observe
         self.inputs = {}
 
     def constant(self, value, shape):
@@ -109,7 +116,19 @@ class Graph:
         if name is None:
             return self.cast(x, self.gemm_type)
         if name not in self.inputs:
-            self.inputs[name] = self.cast(x, self.gemm_type)
+            if self.observe:
+                peak = self.network.add_reduce(
+                    self.unary(x, "ABS"), trt.ReduceOperation.MAX, (1 << len(x.shape)) - 1, True
+                ).get_output(0)
+                peak.name = AMAX_PREFIX + name
+                self.network.mark_output(peak)
+            scale = self.input_scales.get(name)
+            if scale is None:
+                self.inputs[name] = self.cast(x, self.gemm_type)
+            else:
+                from .quantization import quantize_input
+
+                self.inputs[name] = quantize_input(self, x, scale)
         return self.inputs[name]
 
     def linear(self, x, prefix, rows, bias=False, *, input_name=None):
@@ -118,6 +137,14 @@ class Graph:
             # The tiny gate projections stay in FP32.
             w = self.weight(prefix + ".weight", shape)
             y = self.matmul(x, w, transpose=True)
+        elif input_name in self.input_scales:
+            from .quantization import quantized_weight
+
+            y = self.matmul(
+                self.gemm_input(x, input_name),
+                quantized_weight(self, prefix + ".weight", shape),
+                transpose=True,
+            )
         else:
             w = self.gemm_weight(prefix + ".weight", shape)
             y = self.matmul(self.gemm_input(x, input_name), w, transpose=True)
@@ -222,7 +249,20 @@ class Graph:
         return self.combine(residual, down, "SUM")
 
 
-def build_plan(directory, config, verbose, *, precision="fp32"):
+# Projection inputs of one block that can be quantized: the mLSTM input (q, k, v and
+# output gate), the mLSTM output projection, the FFN input (proj_up_gate and proj_up)
+# and the FFN down projection.
+INPUT_KINDS = ("mlstm_layer.in", "mlstm_layer.out_proj", "ffn.in", "ffn.proj_down")
+
+
+def input_names(config):
+    """Every projection input that can be quantized, in graph order."""
+    return tuple(
+        f"backbone.blocks.{layer}.{kind}" for layer in range(config.layers) for kind in INPUT_KINDS
+    )
+
+
+def build_plan(directory, config, verbose, *, precision="fp32", input_scales=None, observe=False):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -231,7 +271,13 @@ def build_plan(directory, config, verbose, *, precision="fp32"):
     settings.clear_flag(trt.BuilderFlag.TF32)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 1024**3)
     with ExitStack() as stack:
-        graph = Graph(network, Checkpoint(stack, directory), precision=precision)
+        graph = Graph(
+            network,
+            Checkpoint(stack, directory),
+            precision=precision,
+            input_scales=input_scales,
+            observe=observe,
+        )
         token = network.add_input("token_id", trt.int32, (1,))
         shape = (config.vocab, config.hidden)
         table = graph.gemm_weight("backbone.embeddings.weight", shape)

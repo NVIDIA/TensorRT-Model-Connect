@@ -25,7 +25,6 @@ def build(request, writer):
         any(
             value is not None
             for value in (
-                request.quantization,
                 request.image_height,
                 request.image_width,
                 request.video_num_frames,
@@ -35,6 +34,11 @@ def build(request, writer):
         or request.fp32_layers
     ):
         raise ValueError("xlstm does not support the supplied build options")
+    if request.quantization not in (None, "none", "fp8"):
+        raise ValueError("xlstm builds unquantized or with --quantization fp8")
+    quantized = request.quantization == "fp8"
+    if quantized and request.precision != "bf16":
+        raise ValueError("xlstm FP8 quantization builds with --precision bf16")
     if request.dynamic_kv_cache:
         raise NotImplementedError("xlstm does not support dynamic_kv_cache")
     limit = request.max_sequence_length if request.max_sequence_length is not None else 2048
@@ -63,5 +67,12 @@ def build(request, writer):
         },
     )
     writer.add_bytes("tokenizer.json", tokenizer)
-    plan = build_plan(directory, config, request.verbose, precision=request.precision)
+    input_scales = None
+    if quantized:
+        from .quantization import calibrate
+
+        input_scales = calibrate(directory, config)
+    plan = build_plan(
+        directory, config, request.verbose, precision=request.precision, input_scales=input_scales
+    )
     writer.add_bytes("engine.plan", plan)

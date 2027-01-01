@@ -366,6 +366,7 @@ def _reference_pair(_checkpoint):
 
 @covers_variant(precision="fp32")
 @covers_variant(precision="bf16")
+@covers_variant(precision="bf16", quantization="fp8")
 @pytest.mark.gpu
 @pytest.mark.parametrize("case_name", sorted(_CASES))
 def test_e2e(case_name, request, tmp_path):
