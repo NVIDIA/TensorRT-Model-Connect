@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact token IDs -> bundle -> native dynamic encoder -> reference features."""
+"""Exact token IDs -> bundle -> native dynamic encoder -> reference features.
+
+The FP32 bundle must match the FP32 reference within ``atol=0.001`` and
+``rtol=0.0001``. A testcase with a ``tolerance`` (fp16 or quantized bundles)
+bounds the relative L2 error of each request and the cosine of each token row
+against the same FP32 reference instead.
+"""
 
 import json
 import os
@@ -16,7 +22,11 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "kolors"
 TASKS = frozenset({"text_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/kolors.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 # The first request reads and deserializes the complete FP32 engine.
 BUNDLE_RUN_TIMEOUT_SECONDS = 600
 
@@ -50,7 +60,7 @@ def _selected(config, case_name):
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select kolors with an explicit E2E selector")
@@ -58,27 +68,30 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from diffusers.pipelines.kolors.text_encoder import ChatGLMConfig, ChatGLMModel
     from safetensors import safe_open
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    manifest, case = CASES[case_name]
+    tolerance = case.get("tolerance")
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_KOLORS_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_kolors.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             Path(model_dir),
             bundle,
             FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            manifest["task"],
+            manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
+            quantization=manifest.get("quantization"),
         )
     )
     component = Path(model_dir) / "text_encoder"
@@ -92,16 +105,17 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
-    requests = []
-    for length in (1, 5, 13, 32, 64, 5):
-        ids = [int((index * 71 + 2) % cfg.vocab_size) for index in range(length)]
-        if length > 1:
-            ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
-        requests.append(ids)
+    requests = [list(ids) for ids in case["inputs"].get("token_id_batches", [])]
+    if not requests:
+        for length in (1, 5, 13, 32, 64, 5):
+            ids = [int((index * 71 + 2) % cfg.vocab_size) for index in range(length)]
+            if length > 1:
+                ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+            requests.append(ids)
     record_evidence("inputs", {"token_id_batches": requests})
 
     def run_cli(ids):
@@ -174,4 +188,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("native", native)
         record_evidence("reference", expected)
         assert np.isfinite(expected).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        if tolerance is None:
+            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+            continue
+        relative = float(np.linalg.norm(native - expected) / np.linalg.norm(expected))
+        cosine = (native * expected).sum(-1) / (
+            np.linalg.norm(native, axis=-1) * np.linalg.norm(expected, axis=-1)
+        )
+        record_evidence(
+            "compare",
+            {"relative_l2": relative, "min_token_cosine": float(cosine.min()), "bounds": tolerance},
+        )
+        assert relative <= tolerance["max_relative_l2"], relative
+        assert cosine.min() >= tolerance["min_token_cosine"], float(cosine.min())
