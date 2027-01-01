@@ -12,7 +12,7 @@ def test_base_model_resolves_to_both_hidden_state_axes():
     assert family == "nllb_moe"
     assert support.default_task == "text_encoder_decoder_hidden_states"
     assert support.tasks == (support.default_task,)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_conditional_generation_head_is_not_owned():
