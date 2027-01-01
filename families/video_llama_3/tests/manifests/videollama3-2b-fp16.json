@@ -1,0 +1,19 @@
+{
+  "name": "videollama3-2b-image-features-fp16",
+  "hf_id": "lkhl/VideoLLaMA3-2B-Image-HF",
+  "hf_revision": "8694f8ccf5df92ac306ed46149e1e96cb319d90e",
+  "family": "video_llama_3",
+  "task": "image_to_spatial_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "videollama3-2b-image-features-fp16.bundle",
+  "testcases": [
+    {
+      "name": "videollama3-2b-image-features-fp16",
+      "inputs": {"image_path": "../../idefics/tests/data/stop.png"},
+      "premerge": true,
+      "min_cosine": 0.995,
+      "max_relative_l2": 0.12
+    }
+  ]
+}
