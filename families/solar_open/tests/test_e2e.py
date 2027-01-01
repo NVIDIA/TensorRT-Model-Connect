@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned BF16 Solar generation through the public build, Task and CLI."""
+"""Pinned BF16 Solar generation through the public build, Task and CLI.
+
+An unquantized bundle must reproduce the Transformers BF16 greedy tokens and text
+exactly. A quantized bundle (``quantization`` in its manifest) is checked against
+the same Transformers BF16 reference: the native tokens may leave the reference
+only at a near tie (``near_tie_logit_tolerance``), and the bundle's teacher-forced
+KL on a fixed text stays below ``teacher_forced_kl_mean`` (``thresholds/<case>.json``).
+"""
 
 import gc
 import json
@@ -14,7 +21,14 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/solar-open-100b.json").read_text())
+TESTS = Path(__file__).parent
+MANIFEST = json.loads((TESTS / "manifests/solar-open-100b.json").read_text())
+QUANTIZED = json.loads((TESTS / "manifests/solar-open-100b-fp8.json").read_text())
+CASES = {
+    case["name"]: (manifest, case)
+    for manifest in (MANIFEST, QUANTIZED)
+    for case in manifest["testcases"]
+}
 
 
 def pytest_generate_tests(metafunc):
@@ -30,8 +44,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"solar_open", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if models and not models.intersection({"solar_open", manifest["name"], case["name"]}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -110,7 +124,7 @@ def check_tokenizer(root, native_build, tmp_path):
     assert json.loads(result.stdout) == expected
 
 
-def reference(root, case):
+def reference(root, case, forced_text=None):
     import torch
     import transformers
     from transformers import AutoTokenizer, SolarOpenForCausalLM
@@ -140,7 +154,7 @@ def reference(root, case):
     assert model.config.get_text_config()._experts_implementation == "grouped_mm"
     model.eval()
     tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
-    results = []
+    results, steps, forced = [], [], None
     with torch.inference_mode():
         for i, prompt in enumerate(case["prompts"]):
             if case["use_chat_template"][i]:
@@ -167,15 +181,117 @@ def reference(root, case):
                 use_cache=False,
                 eos_token_id=[2, 24, 25],
                 pad_token_id=2,
+                output_logits=True,
+                return_dict_in_generate=True,
             )
-            tokens = output[0, ids.shape[1] :].cpu().tolist()
+            tokens = output.sequences[0, ids.shape[1] :].cpu().tolist()
             results.append(
                 dict(token_ids=tokens, text=tokenizer.decode(tokens, skip_special_tokens=True))
             )
+            steps.append([row[0].float().cpu() for row in output.logits])
+        if forced_text is not None:
+            forced = tokenizer(forced_text, return_tensors="pt").input_ids
+            assert 2 <= forced.shape[1] <= 64
+            logits = model(forced.to(model.device), use_cache=False).logits[0].float()
+            forced = dict(ids=forced[0].tolist(), log_probs=torch.log_softmax(logits, -1).cpu())
     del model
     gc.collect()
     torch.cuda.empty_cache()
-    return results
+    if forced_text is None:
+        return results
+    return results, steps, forced
+
+
+def bundle_log_probs(bundle, ids):
+    """Log-probabilities of every position, running the bundle's plans like the runtime."""
+    import struct
+
+    import tensorrt as trt
+    import torch
+
+    from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
+
+    def section(name):
+        with bundle.open("rb") as stream:
+            assert stream.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+            (size,) = struct.unpack("<Q", stream.read(8))
+            entry = json.loads(stream.read(size))["sections"][name]
+            stream.seek(len(BUNDLE_MAGIC) + 8 + size + entry["offset"])
+            return stream.read(entry["length"])
+
+    runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+    dtypes = {trt.float32: torch.float32, trt.bfloat16: torch.bfloat16, trt.int32: torch.int32}
+
+    def run(name, inputs):
+        engine = runtime.deserialize_cuda_engine(section(name))
+        context = engine.create_execution_context()
+        outputs = {}
+        for key, value in inputs.items():
+            assert context.set_input_shape(key, tuple(value.shape))
+            assert context.set_tensor_address(key, value.data_ptr())
+        for i in range(engine.num_io_tensors):
+            key = engine.get_tensor_name(i)
+            if engine.get_tensor_mode(key) == trt.TensorIOMode.OUTPUT:
+                value = torch.empty(
+                    tuple(context.get_tensor_shape(key)),
+                    device="cuda",
+                    dtype=dtypes[engine.get_tensor_dtype(key)],
+                )
+                assert context.set_tensor_address(key, value.data_ptr())
+                outputs[key] = value
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        return outputs
+
+    n = len(ids)
+    with torch.inference_mode():
+        hidden = run(
+            "embedding.plan", dict(input_ids=torch.tensor([ids], dtype=torch.int32).cuda())
+        )
+        hidden = hidden["hidden"]
+        positions = torch.arange(n, dtype=torch.int32).reshape(1, n).cuda()
+        mask = torch.full((n, n), -torch.finfo(torch.bfloat16).max).triu(1)
+        mask = mask.to(torch.bfloat16).reshape(1, 1, n, n).cuda()
+        for layer in range(48):
+            inputs = dict(hidden=hidden, positions=positions, attention_bias=mask)
+            hidden = run(f"decoder_{layer}.plan", inputs)["next_hidden"]
+        engine = runtime.deserialize_cuda_engine(section("head.plan"))
+        logits = []
+        for i in range(n):
+            context = engine.create_execution_context()
+            row = hidden[:, i : i + 1].contiguous()
+            value = torch.empty((1, 1, 196608), device="cuda", dtype=torch.float32)
+            token = torch.empty((1, 1, 1), device="cuda", dtype=torch.int32)
+            assert context.set_input_shape("hidden", tuple(row.shape))
+            for key, tensor in (("hidden", row), ("logits", value), ("token", token)):
+                assert context.set_tensor_address(key, tensor.data_ptr())
+            assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+            torch.cuda.synchronize()
+            logits.append(value[0, 0].clone())
+        return torch.log_softmax(torch.stack(logits), -1).cpu()
+
+
+def check_quantized(case, bundle, expected, steps, forced, actual):
+    """Near-tie departures from the BF16 tokens and the teacher-forced KL of the bundle."""
+    import torch
+
+    thresholds = json.loads((TESTS / "thresholds" / f"{case['name']}.json").read_text())
+    thresholds = thresholds["threshold_overrides"]
+    gaps = []
+    for reference, logits, native in zip(expected, steps, actual):
+        for step, token in enumerate(native["token_ids"]):
+            if step >= len(reference["token_ids"]) or token == reference["token_ids"][step]:
+                continue
+            # The prefixes agree up to the first departure; later steps have other prefixes.
+            gaps.append(float(logits[step].max() - logits[step][token]))
+            break
+    log_probs = bundle_log_probs(bundle, forced["ids"])
+    assert torch.isfinite(log_probs).all()
+    expected_log_probs = forced["log_probs"]
+    kl = float((expected_log_probs.exp() * (expected_log_probs - log_probs)).sum(-1)[:-1].mean())
+    record_evidence("teacher_forced", dict(kl_mean=kl, gaps=gaps))
+    assert max(gaps, default=0.0) <= thresholds["near_tie_logit_tolerance"], gaps
+    assert kl <= thresholds["teacher_forced_kl_mean"], kl
 
 
 def check_small_math():
@@ -185,15 +301,20 @@ def check_small_math():
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
+    quantization = manifest.get("quantization")
     assert case["reference_precision"] == "bf16"
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "solar_open"
     assert (runtime / "libtrtmc_model_solar_open.so").is_file()
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     helper_build = [
-        "cmake", "--build", str(native_build), "--target",
-        "solar_open_tokenizer", "solar_open_e2e",
+        "cmake",
+        "--build",
+        str(native_build),
+        "--target",
+        "solar_open_tokenizer",
+        "solar_open_e2e",
     ]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
@@ -202,26 +323,30 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         check_small_math()
     with evidence_stage("tokenizer"):
         check_tokenizer(root, native_build, tmp_path)
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case))
+    record_evidence("inputs", dict(manifest=manifest, case=case))
     record_evidence(
         "checkpoint",
         dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
     )
     with evidence_stage("reference"):
-        expected = reference(root, case)
+        if quantization:
+            expected, steps, forced = reference(root, case, case["teacher_forced_text"])
+        else:
+            expected = reference(root, case)
     assert expected[0] == expected[-1]
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                quantization=quantization,
             )
         )
     requests = [
@@ -230,11 +355,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             max_new_tokens=case["max_new_tokens"][i],
             use_chat_template=case["use_chat_template"][i],
             system_prompt=case["system_prompts"][i],
-            expected_token_ids=expected[i]["token_ids"],
-            expected_text=expected[i]["text"],
         )
         for i, prompt in enumerate(case["prompts"])
     ]
+    if not quantization:
+        for i, request in enumerate(requests):
+            request.update(
+                expected_token_ids=expected[i]["token_ids"], expected_text=expected[i]["text"]
+            )
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests, ensure_ascii=False))
     with evidence_stage("native"):
@@ -243,7 +371,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=7200)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
-    assert actual == expected
+    if quantization:
+        with evidence_stage("quality"):
+            check_quantized(case, bundle, expected, steps, forced, actual)
+    else:
+        assert actual == expected
     with evidence_stage("cli"):
         command = [
             os.environ["TRTMC_BINARY"],
@@ -262,6 +394,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         ]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=1200)
         cli = json.loads(result.stdout.strip().splitlines()[-1])
-        assert cli["text"] == expected[0]["text"] and cli["token_ids"] == expected[0]["token_ids"]
+        assert cli["text"] == actual[0]["text"] and cli["token_ids"] == actual[0]["token_ids"]
         record_evidence("commands", dict(argv=command))
     record_evidence("native", actual)

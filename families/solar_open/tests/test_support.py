@@ -39,7 +39,7 @@ def test_unsupported_builds_fail_before_reading_assets(tmp_path):
         dict(max_batch_size=2),
         dict(tensor_parallel_size=2),
         dict(context_parallel_size=2),
-        dict(quantization="fp8"),
+        dict(quantization="nvfp4"),
         dict(fp32_layers=(0,)),
         dict(mtp_seq_len=2),
         dict(max_sequence_length=320),
