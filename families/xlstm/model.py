@@ -5,15 +5,16 @@ import json
 
 from .config import Config
 
+PRECISIONS = ("bf16", "fp32")
+
 
 def build(request, writer):
-    if (request.family, request.task, request.backend, request.precision) != (
+    if (request.family, request.task, request.backend) != (
         "xlstm",
         "text_continuation",
         "trt",
-        "fp32",
-    ):
-        raise ValueError("xlstm builds FP32 TensorRT bundles for text_continuation")
+    ) or request.precision not in PRECISIONS:
+        raise ValueError("xlstm builds bf16 or FP32 TensorRT bundles for text_continuation")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -62,4 +63,5 @@ def build(request, writer):
         },
     )
     writer.add_bytes("tokenizer.json", tokenizer)
-    writer.add_bytes("engine.plan", build_plan(directory, config, request.verbose))
+    plan = build_plan(directory, config, request.verbose, precision=request.precision)
+    writer.add_bytes("engine.plan", plan)

@@ -1,12 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare FP32 TextContinuation with the Transformers native recurrence."""
+"""Compare TextContinuation with the FP32 Transformers native recurrence.
+
+FP32 manifests must reproduce the reference greedy tokens and text exactly. A manifest
+with ``thresholds`` (bf16 and FP8 builds) instead bounds (1) the FP32 model's logit gap
+between its own best token and each native token, teacher-forced along the native tokens
+(``max_logit_margin``), and (2) the mean KL from FP32 Transformers to the bundle's engine,
+teacher-forced along the prefix and the reference tokens (``max_engine_kl``).
+"""
 
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 
 import pytest
@@ -15,10 +23,20 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
-_MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests" / "nx-ai-xlstm-7b.json").read_text(encoding="utf-8")
-)
-_CASES = {case["name"]: case for case in _MANIFEST["testcases"]}
+_MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+}
+# The FP32 manifest pins the checkpoint; every manifest uses the same one.
+_MANIFEST = _MANIFESTS["nx-ai-xlstm-7b"]
+_CASES = {
+    case["name"]: (manifest, case)
+    for manifest in _MANIFESTS.values()
+    for case in manifest["testcases"]
+}
 
 
 def _csv(values):
@@ -39,8 +57,12 @@ def _require_selected(case_name, request):
     testcases = _csv(request.config.getoption("--e2e-testcase") or [])
     if not (models or testcases or os.environ.get("TRTMC_E2E") == "1"):
         pytest.skip("select an xLSTM E2E case or set TRTMC_E2E=1")
-    family_aliases = {"xlstm", _MANIFEST["name"]}
-    applicable = set(_CASES) if not models or family_aliases & models else set(_CASES) & models
+    if not models or "xlstm" in models:
+        applicable = set(_CASES)
+    else:
+        applicable = {
+            name for name, (manifest, _) in _CASES.items() if {name, manifest["name"]} & models
+        }
     if models and not applicable:
         pytest.skip("xLSTM was not selected")
     if testcases:
@@ -64,6 +86,11 @@ def _require_selected(case_name, request):
 def _checkpoint():
     from huggingface_hub import snapshot_download
 
+    assert all(
+        (manifest["hf_id"], manifest["hf_revision"])
+        == (_MANIFEST["hf_id"], _MANIFEST["hf_revision"])
+        for manifest in _MANIFESTS.values()
+    )
     return Path(
         snapshot_download(
             _MANIFEST["hf_id"],
@@ -74,21 +101,30 @@ def _checkpoint():
 
 
 @pytest.fixture(scope="session")
-def _bundle(_checkpoint, tmp_path_factory):
-    path = tmp_path_factory.mktemp("xlstm-bundle") / _MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=_checkpoint,
-            output_path=path,
-            family=_MANIFEST["family"],
-            task=_MANIFEST["task"],
-            precision=_MANIFEST["precision"],
-            max_sequence_length=_MANIFEST["max_sequence_length"],
-            tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
-        )
-    )
-    assert path.is_file()
-    return path
+def _bundles(_checkpoint, tmp_path_factory):
+    """One bundle per manifest, built on first use."""
+    built = {}
+
+    def get(manifest):
+        if manifest["name"] not in built:
+            path = tmp_path_factory.mktemp("xlstm-bundle") / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=_checkpoint,
+                    output_path=path,
+                    family=manifest["family"],
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    quantization=manifest.get("quantization"),
+                    max_sequence_length=manifest["max_sequence_length"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            assert path.is_file()
+            built[manifest["name"]] = path
+        return built[manifest["name"]]
+
+    return get
 
 
 def _native(bundle, prompt_file, count, *, token_ids=False):
@@ -111,7 +147,7 @@ def _native(bundle, prompt_file, count, *, token_ids=False):
     return json.loads(result.stdout)
 
 
-def _reference(checkpoint, prompt_ids, count):
+def _reference_model(checkpoint):
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -134,6 +170,12 @@ def _reference(checkpoint, prompt_ids, count):
         .eval()
         .to("cuda")
     )
+    return model, config
+
+
+def _reference(model, config, prompt_ids, count):
+    import torch
+
     continuation = []
     old_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -158,7 +200,108 @@ def _reference(checkpoint, prompt_ids, count):
     return continuation
 
 
-def _record_comparison(tmp_path, case_name, native, reference, raw):
+def _forced_logits(model, ids):
+    """FP32 Transformers logits at every position of ``ids`` (one full-sequence pass)."""
+    import torch
+
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        with torch.inference_mode():
+            token = torch.tensor([ids], dtype=torch.long, device="cuda")
+            return model(input_ids=token).logits[0].float()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+
+
+def _read_section(bundle, name):
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_logits(bundle, ids):
+    """The bundle engine's logits after each token of ``ids``, from a zero state."""
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(
+        _read_section(bundle, "engine.plan")
+    )
+    context = engine.create_execution_context()
+    stream = torch.cuda.Stream()
+    token = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    logits = torch.empty((1, config["vocab"]), dtype=torch.float32, device="cuda")
+    assert context.set_tensor_address("token_id", token.data_ptr())
+    assert context.set_tensor_address("logits", logits.data_ptr())
+    heads, query, value = config["heads"], config["query_head"], config["value_head"]
+    shapes = {"c": (heads, query, value), "n": (heads, query, 1), "m": (heads, 1, 1)}
+    banks = [
+        (
+            f"{kind}_{layer}",
+            f"present_{kind}_{layer}",
+            [torch.zeros(shape, device="cuda") for _ in range(2)],
+        )
+        for layer in range(config["layers"])
+        for kind, shape in shapes.items()
+    ]
+    rows = []
+    for step, value_id in enumerate(ids):
+        token.fill_(value_id)
+        for name, present, pair in banks:
+            assert context.set_tensor_address(name, pair[step % 2].data_ptr())
+            assert context.set_tensor_address(present, pair[1 - step % 2].data_ptr())
+        torch.cuda.synchronize()
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        rows.append(logits[0].clone())
+    return torch.stack(rows)
+
+
+def _bounds(model, bundle, prompt_ids, native, reference, thresholds):
+    """Logit gap of the native tokens and engine KL, against FP32 Transformers."""
+    import torch
+
+    native_ids, reference_ids = native["token_ids"], reference["token_ids"]
+    start = len(prompt_ids) - 1
+    logits = _forced_logits(model, prompt_ids + native_ids[:-1])[start:]
+    chosen = torch.tensor(native_ids, device=logits.device)
+    gaps = logits.max(-1).values - logits.gather(1, chosen[:, None])[:, 0]
+    sequence = prompt_ids + reference_ids[:-1]
+    expected = torch.log_softmax(_forced_logits(model, sequence)[start:], -1)
+    actual = _engine_logits(bundle, sequence)[start:]
+    finite = bool(torch.isfinite(actual).all())
+    actual = torch.log_softmax(actual.float(), -1)
+    divergence = float((expected.exp() * (expected - actual)).sum(-1).mean())
+    largest_gap = float(gaps.max())
+    print(f"xLSTM gap {largest_gap:.4g}, engine KL {divergence:.4g}")
+    return [
+        ("finite", "Engine logits are finite", int(finite), "==", 1, finite),
+        (
+            "logit_gap",
+            "FP32 logit gap of the native tokens",
+            largest_gap,
+            "<=",
+            thresholds["max_logit_margin"],
+            largest_gap <= thresholds["max_logit_margin"],
+        ),
+        (
+            "engine_kl",
+            "Mean KL from FP32 Transformers to the engine",
+            divergence,
+            "<=",
+            thresholds["max_engine_kl"],
+            divergence <= thresholds["max_engine_kl"],
+        ),
+    ]
+
+
+def _record_comparison(tmp_path, case_name, native, reference, raw, bounds=None):
     artifacts = []
     for label, payload in (("native", native), ("reference", reference)):
         path = tmp_path / f"{label}.json"
@@ -167,19 +310,29 @@ def _record_comparison(tmp_path, case_name, native, reference, raw):
             encoding="utf-8",
         )
         artifacts.append(path)
-    checks = [
-        (
-            "tokens",
-            "Greedy token IDs match Transformers",
-            native["token_ids"] == reference["token_ids"],
-        ),
-        ("text", "Continuation text matches Transformers", native["text"] == reference["text"]),
-        (
-            "token_prefix",
-            "Explicit prefix IDs match text-prefix continuation",
-            (raw["token_ids"], raw["text"]) == (reference["token_ids"], reference["text"]),
-        ),
-    ]
+    prefix_check = (
+        "token_prefix",
+        "Explicit prefix IDs match text-prefix continuation",
+        (raw["token_ids"], raw["text"]) == (native["token_ids"], native["text"]),
+    )
+    if bounds is None:
+        checks = [
+            (
+                "tokens",
+                "Greedy token IDs match Transformers",
+                native["token_ids"] == reference["token_ids"],
+            ),
+            (
+                "text",
+                "Continuation text matches Transformers",
+                native["text"] == reference["text"],
+            ),
+            prefix_check,
+        ]
+        bounds = [(key, label, int(passed), "==", 1, passed) for key, label, passed in checks]
+    else:
+        key, label, passed = prefix_check
+        bounds = [(key, label, int(passed), "==", 1, passed), *bounds]
     record_evidence(
         "reference_comparison",
         {
@@ -193,27 +346,33 @@ def _record_comparison(tmp_path, case_name, native, reference, raw):
                     "name": key,
                     "label": label,
                     "scope": "independent_reference",
-                    "actual": int(passed),
-                    "operator": "==",
-                    "expected": 1,
+                    "actual": actual,
+                    "operator": operator,
+                    "expected": expected,
                     "passed": passed,
                 }
-                for key, label, passed in checks
+                for key, label, actual, operator, expected, passed in bounds
             ],
         },
     )
-    for _, label, passed in checks:
-        assert passed, label
+    for _, label, actual, _, expected, passed in bounds:
+        assert passed, f"{label}: {actual} vs {expected}"
+
+
+@pytest.fixture(scope="session")
+def _reference_pair(_checkpoint):
+    return _reference_model(_checkpoint)
 
 
 @covers_variant(precision="fp32")
+@covers_variant(precision="bf16")
 @pytest.mark.gpu
 @pytest.mark.parametrize("case_name", sorted(_CASES))
 def test_e2e(case_name, request, tmp_path):
     _require_selected(case_name, request)
     from transformers import AutoTokenizer
 
-    case = _CASES[case_name]
+    manifest, case = _CASES[case_name]
     checkpoint = request.getfixturevalue("_checkpoint")
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     config = json.loads((checkpoint / "config.json").read_text(encoding="utf-8"))
@@ -240,13 +399,14 @@ def test_e2e(case_name, request, tmp_path):
         "checkpoint", {"hf_id": _MANIFEST["hf_id"], "hf_revision": _MANIFEST["hf_revision"]}
     )
     with evidence_stage("build"):
-        bundle = request.getfixturevalue("_bundle")
+        bundle = request.getfixturevalue("_bundles")(manifest)
     with evidence_stage("native"):
         native = _native(bundle, prompt_file, count)
         record_evidence("native", native)
         raw = _native(bundle, prefix_file, count, token_ids=True)
     with evidence_stage("reference"):
-        ids = _reference(checkpoint, prompt_ids, count)
+        model, model_config = request.getfixturevalue("_reference_pair")
+        ids = _reference(model, model_config, prompt_ids, count)
         reference = {
             "token_ids": ids,
             "text": tokenizer.decode(
@@ -255,4 +415,10 @@ def test_e2e(case_name, request, tmp_path):
         }
         record_evidence("reference", reference)
     with evidence_stage("compare"):
-        _record_comparison(tmp_path, case_name, native, reference, raw)
+        thresholds = manifest.get("thresholds")
+        bounds = None
+        if thresholds is not None:
+            # A bf16 or FP8 build may pick another token where the FP32 model is nearly
+            # tied; bound how far each native token is from the FP32 best one instead.
+            bounds = _bounds(model, bundle, prompt_ids, native, reference, thresholds)
+        _record_comparison(tmp_path, case_name, native, reference, raw, bounds)

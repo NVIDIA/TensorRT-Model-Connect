@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the FP32 one-token xLSTM graph and explicit per-layer recurrence."""
+"""Build the one-token xLSTM graph and explicit per-layer recurrence.
+
+Norms, gates, the recurrence and the residual stream always run in FP32. ``precision``
+sets the type of the projection GEMMs: FP32, or bf16 inputs and weights with the result
+cast back to FP32.
+"""
 
 from contextlib import ExitStack
 import json
@@ -39,11 +44,16 @@ class Checkpoint:
         return tensor
 
 
+GEMM_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+
+
 class Graph:
-    def __init__(self, network, checkpoint=None):
+    def __init__(self, network, checkpoint=None, *, precision="fp32"):
         self.network = network
         self.checkpoint = checkpoint
         self.constants = []
+        self.gemm_type = GEMM_TYPES[precision]
+        self.inputs = {}
 
     def constant(self, value, shape):
         weights = np.ascontiguousarray(value, dtype=np.float32).reshape(shape)
@@ -80,9 +90,38 @@ class Graph:
         right = trt.MatrixOperation.TRANSPOSE if transpose else identity
         return self.network.add_matrix_multiply(lhs, identity, rhs, right).get_output(0)
 
-    def linear(self, x, prefix, rows, bias=False):
-        w = self.weight(prefix + ".weight", (rows, x.shape[-1]))
-        y = self.matmul(x, w, transpose=True)
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.network.add_cast(x, dtype).get_output(0)
+
+    def gemm_weight(self, key, shape):
+        if self.gemm_type == trt.float32:
+            return self.weight(key, shape)
+        import torch
+
+        value = torch.from_numpy(np.ascontiguousarray(self.checkpoint.get(key, shape)))
+        value = value.to(torch.bfloat16).contiguous()
+        self.constants.append(value)
+        weights = trt.Weights(trt.bfloat16, value.data_ptr(), value.numel())
+        return self.network.add_constant(shape, weights).get_output(0)
+
+    def gemm_input(self, x, name):
+        """The GEMM operand of input ``name``; projections that share an input share it."""
+        if name is None:
+            return self.cast(x, self.gemm_type)
+        if name not in self.inputs:
+            self.inputs[name] = self.cast(x, self.gemm_type)
+        return self.inputs[name]
+
+    def linear(self, x, prefix, rows, bias=False, *, input_name=None):
+        shape = (rows, x.shape[-1])
+        if bias:
+            # The tiny gate projections stay in FP32.
+            w = self.weight(prefix + ".weight", shape)
+            y = self.matmul(x, w, transpose=True)
+        else:
+            w = self.gemm_weight(prefix + ".weight", shape)
+            y = self.matmul(self.gemm_input(x, input_name), w, transpose=True)
+        y = self.cast(y, trt.float32)
         if bias:
             y = self.combine(y, self.weight(prefix + ".bias", (rows,), (1, rows)), "SUM")
         return y
@@ -127,9 +166,13 @@ class Graph:
 
     def mlstm(self, x, weights, config, state):
         heads, qdim, vdim = config.heads, config.query_head, config.value_head
-        q = self.reshape(self.linear(x, weights + ".q", heads * qdim), (heads, 1, qdim))
-        k = self.reshape(self.linear(x, weights + ".k", heads * qdim), (heads, qdim, 1))
-        v = self.reshape(self.linear(x, weights + ".v", heads * vdim), (heads, 1, vdim))
+        name = weights + ".in"
+        q = self.linear(x, weights + ".q", heads * qdim, input_name=name)
+        k = self.linear(x, weights + ".k", heads * qdim, input_name=name)
+        v = self.linear(x, weights + ".v", heads * vdim, input_name=name)
+        q = self.reshape(q, (heads, 1, qdim))
+        k = self.reshape(k, (heads, qdim, 1))
+        v = self.reshape(v, (heads, 1, vdim))
         i = self.linear(x, weights + ".igate_preact", heads, bias=True)
         f = self.linear(x, weights + ".fgate_preact", heads, bias=True)
         i = self.reshape(self.soft_cap(i, config.gate_cap), (heads, 1, 1))
@@ -140,9 +183,13 @@ class Graph:
             weights + ".multihead_norm.weight", (heads * vdim,), (1, heads * vdim)
         )
         norm = self.combine(norm, norm_weight, "PROD")
-        gate = self.activate(self.linear(x, weights + ".ogate_preact", heads * vdim), "SIGMOID")
+        gate = self.linear(x, weights + ".ogate_preact", heads * vdim, input_name=name)
+        gate = self.activate(gate, "SIGMOID")
         return self.linear(
-            self.combine(norm, gate, "PROD"), weights + ".out_proj", config.hidden
+            self.combine(norm, gate, "PROD"),
+            weights + ".out_proj",
+            config.hidden,
+            input_name=weights + ".out_proj",
         ), present
 
     def block(self, x, layer, config):
@@ -160,16 +207,22 @@ class Graph:
 
         residual = self.combine(x, update, "SUM")
         norm = self.rms_weighted(residual, weights + ".norm_ffn.weight", config.norm_eps)
-        gate = self.linear(norm, weights + ".ffn.proj_up_gate", config.intermediate)
+        name = weights + ".ffn.in"
+        gate = self.linear(
+            norm, weights + ".ffn.proj_up_gate", config.intermediate, input_name=name
+        )
         silu = self.combine(gate, self.activate(gate, "SIGMOID"), "PROD")
-        up = self.linear(norm, weights + ".ffn.proj_up", config.intermediate)
+        up = self.linear(norm, weights + ".ffn.proj_up", config.intermediate, input_name=name)
         down = self.linear(
-            self.combine(up, silu, "PROD"), weights + ".ffn.proj_down", config.hidden
+            self.combine(up, silu, "PROD"),
+            weights + ".ffn.proj_down",
+            config.hidden,
+            input_name=weights + ".ffn.proj_down",
         )
         return self.combine(residual, down, "SUM")
 
 
-def build_plan(directory, config, verbose):
+def build_plan(directory, config, verbose, *, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -178,10 +231,11 @@ def build_plan(directory, config, verbose):
     settings.clear_flag(trt.BuilderFlag.TF32)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 1024**3)
     with ExitStack() as stack:
-        graph = Graph(network, Checkpoint(stack, directory))
+        graph = Graph(network, Checkpoint(stack, directory), precision=precision)
         token = network.add_input("token_id", trt.int32, (1,))
-        table = graph.weight("backbone.embeddings.weight", (config.vocab, config.hidden))
-        x = network.add_gather(table, token, 0).get_output(0)
+        shape = (config.vocab, config.hidden)
+        table = graph.gemm_weight("backbone.embeddings.weight", shape)
+        x = graph.cast(network.add_gather(table, token, 0).get_output(0), trt.float32)
         for layer in range(config.layers):
             x = graph.block(x, layer, config)
         x = graph.rms_weighted(x, "backbone.out_norm.weight", config.norm_eps)
