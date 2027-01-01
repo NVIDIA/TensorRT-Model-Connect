@@ -14,15 +14,17 @@ profile. Greedy generation returns generated token IDs and decoded text.
 
 Build with `task=conditional_text_generation`, `backend=trt`, `precision=fp32`,
 batch size one and one GPU. Every learned language parameter participates.
-Published BF16 weights are retained losslessly in the bundle and expanded to
-FP32 for computation. Three TensorRT engines handle embedding, a parameterized
-decoder layer reused for all 36 layers, and the final norm/head. This avoids
-serializing multiple copies of the expert topology or retaining the entire
-expanded model on the GPU. Native execution retains the original BF16 weights
-in host memory and streams each expanded FP32 layer to the GPU. Host memory
-must accommodate approximately 168 GB of weights plus working buffers. It
-recomputes the prefix and has no KV cache. Multimodal inputs, reasoning mode,
-parallelism and additional quantization are unsupported in this profile.
+Published BF16 weights are retained losslessly in the bundle, passed to the
+engines as BF16 inputs and widened to FP32 inside the engines for computation.
+Three TensorRT engines handle embedding, a parameterized decoder layer reused
+for all 36 layers, and the final norm/head. This avoids serializing multiple
+copies of the expert topology or retaining the entire expanded model on the
+GPU. Native execution retains the original BF16 weights in host memory, checks
+them once when they are first loaded, and streams each BF16 layer to the GPU
+without host-side expansion. Host memory must accommodate approximately 168 GB
+of weights plus working buffers. It recomputes the prefix and has no KV cache.
+Multimodal inputs, reasoning mode, parallelism and additional quantization are
+unsupported in this profile.
 
 The E2E tests compare the public C++ Task API against the complete unmodified
 source model with official CPU offload and FP32 layerwise casting. A separate

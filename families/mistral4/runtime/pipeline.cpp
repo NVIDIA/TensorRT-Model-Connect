@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -70,28 +69,23 @@ std::vector<internal::TaskInstance> Pipeline::task_bindings() {
 }
 std::vector<float> Pipeline::forward(ITrtModule& engine, const std::vector<Weight>& weights,
                                      TensorMap inputs, const char* name, size_t elements) {
-    std::vector<std::vector<float>> buffers;
-    buffers.reserve(weights.size());
     for (const auto& weight : weights) {
         auto found_weight = weights_.find(weight.section);
-        if (found_weight == weights_.end())
-            found_weight =
-                weights_.emplace(weight.section, reader_.read_section(weight.section)).first;
-        const auto& raw = found_weight->second;
-        buffers.emplace_back(count(weight));
-        auto& buffer = buffers.back();
-        uint32_t invalid = 0;
-        for (size_t i = 0; i < buffer.size(); ++i) {
-            uint32_t value =
-                (static_cast<uint32_t>(static_cast<unsigned char>(raw[2 * i])) |
-                 (static_cast<uint32_t>(static_cast<unsigned char>(raw[2 * i + 1])) << 8));
-            invalid |= static_cast<uint32_t>((value & 0x7f80) == 0x7f80);
-            value <<= 16;
-            std::memcpy(&buffer[i], &value, sizeof(value));
+        if (found_weight == weights_.end()) {
+            auto raw = reader_.read_section(weight.section);
+            uint32_t invalid = 0;
+            for (size_t i = 0; i + 1 < raw.size(); i += 2) {
+                const uint32_t value =
+                    (static_cast<uint32_t>(static_cast<unsigned char>(raw[i])) |
+                     (static_cast<uint32_t>(static_cast<unsigned char>(raw[i + 1])) << 8));
+                invalid |= static_cast<uint32_t>((value & 0x7f80) == 0x7f80);
+            }
+            if (invalid)
+                throw std::runtime_error("mistral4 nonfinite weight");
+            found_weight = weights_.emplace(weight.section, std::move(raw)).first;
         }
-        if (invalid)
-            throw std::runtime_error("mistral4 nonfinite weight");
-        inputs.emplace(weight.input, Tensor{buffer.data(), weight.shape, DType::kFloat32});
+        inputs.emplace(weight.input,
+                       Tensor{found_weight->second.data(), weight.shape, DType::kBFloat16});
     }
     const auto outputs = engine.forward(inputs);
     const auto found = outputs.find(name);
