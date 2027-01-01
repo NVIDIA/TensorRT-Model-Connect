@@ -27,6 +27,7 @@ def test_ijepa_model_owns_image_feature_tasks():
     assert [(variant.precision, variant.quantization) for variant in support.variants] == [
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     ]
 
 

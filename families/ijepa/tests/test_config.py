@@ -168,6 +168,7 @@ def test_build_rejects_unsupported_options(tmp_path: Path):
     )
     for overrides in (
         {"precision": "bf16"},
+        {"precision": "fp16", "quantization": "nvfp4"},
         {"task": "image_to_class_scores"},
         {"backend": "trt_rtx"},
         {"max_batch_size": 2},
