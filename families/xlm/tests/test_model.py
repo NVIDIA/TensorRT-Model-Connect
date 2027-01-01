@@ -94,6 +94,7 @@ def test_unsupported_topology_is_rejected(tmp_path, changes):
         {"task": "text_generation"},
         {"max_batch_size": 2},
         {"quantization": "fp8"},
+        {"quantization": "nvfp4"},
         {"dynamic_kv_cache": True},
         {"image_height": 224},
     ],

@@ -21,7 +21,8 @@ Other XLM checkpoint geometries are rejected.
 The default dynamic profile covers 1–64 tokens and can be increased at build
 time through `max_sequence_length` up to the 512-position checkpoint capacity.
 Inputs without a mask, invalid IDs, out-of-profile lengths, causal generation,
-adaptive softmax, multilingual checkpoints, and quantization are rejected.
+adaptive softmax, multilingual checkpoints, and quantizations other than FP8 on fp16 are
+rejected.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
@@ -53,3 +54,46 @@ masks at up to 512 tokens), the fp16 engine ranks the same top token at 98.7% to
 the masks, the mean KL is at most 2e-4, the largest logit difference is 0.51, and the
 masked-token accuracy stays within 0.2 points of FP32 (59.3% and 52.1%). No output was
 non-finite.
+
+## Quantization
+
+`--quantization fp8` (with the fp16 default) builds an FP8 engine; the default stays
+`--quantization none`. No FP8 or NVFP4 checkpoint of this model exists, and no scale is
+stored in the repository: every scale is computed from the checkpoint while the engine
+is built. The FP8 build needs `sacremoses` (`requirements.txt`) for the checkpoint's
+tokenizer.
+
+- Quantized: the attention output projection and both feed-forward projections of all
+  12 layers: FP8 e4m3 weights with one per-tensor scale (`amax / 448`) and static
+  per-tensor input scales; the Dequantize writes fp16.
+- Kept fp16: embeddings, the query, key and value projections (quantizing them raised the
+  mean KL against FP32 from 0.011 to 0.018 at 64 tokens and gave no speed), attention,
+  layer norms, GELU and the vocabulary head.
+- Input scales: the build first compiles the fp16 engine with one extra output per
+  quantized projection input (its largest magnitude) and runs it on the English passages
+  of `calibration_text.py`, tokenized with the checkpoint's tokenizer: each passage alone,
+  its first 14 tokens, the passages joined to the full profile length, and copies of all
+  of these with every seventh token masked. Each scale is the largest magnitude over these
+  runs divided by 448. This more than doubles the build time (B200 33 -> 75 s, B300 57 ->
+  122 s at 64 tokens).
+
+TensorRT 11.5.0.63, engine GPU time per call (median), one sequence:
+
+| Sequence | B200 fp16 | B200 FP8 | B300 fp16 | B300 FP8 |
+|---|---|---|---|---|
+| 64 tokens (default profile) | 0.58 ms | 0.50 ms | 0.68 ms | 0.48 ms |
+| 512 tokens | 1.48 ms | 1.28 ms | 2.26 ms | 1.23 ms |
+
+The plan shrinks from 1392 to 962 MiB (36 FP8 GEMMs). Against the FP32 Transformers model
+on the held-out WikiText-2 test passages of the Precision section, the FP8 engine ranks the
+same top token at 91.8% to 95.9% of the masks, the mean KL is 0.012 to 0.017, the largest
+logit difference is 9.5, and the masked-token accuracy stays within 0.5 points of FP32
+(58.8% to 59.2% at up to 64 tokens, 52.2% to 52.4% at up to 512). No output was
+non-finite.
+
+NVFP4 is not offered (B200, same self-quantization with E2M1 weights, e4m3 block scales
+and dynamic FP4 activations): with NVFP4 on the attention output projection alone the
+mean KL was 0.019, 7 times the FP8 value of that projection, and the engine was slower
+than fp16; with NVFP4 on both feed-forward projections TensorRT 11.5 returned wrong logits
+(the FP32 top token at 2% of the masks at up to 64 tokens, KL 0.13 at up to 512 tokens),
+and the 64-token engine was slower than FP8 (0.85 ms against 0.50 ms).
