@@ -29,15 +29,22 @@ projection rounding error over the repeated denoising steps.
 
 ```bash
 trtmc build stabilityai/stable-audio-open-1.0 --revision f21265c1e2710b3bd2386596943f0007f55f802e \
-  --precision fp16 -o stable-audio-open-1.0.bundle
+  -o stable-audio-open-1.0.bundle
 trtmc generate-audio stable-audio-open-1.0.bundle --prompt "The sound of a hammer hitting a wooden surface." \
   --set "negative_prompt=Low quality." --set audio_end_in_s=10 --set num_inference_steps=100 --seed 0 \
   --output hammer.wav
 ```
 
-Build options: `--precision fp32|fp16`, backend `trt`. The text length is the
+Build options: `--precision fp16|fp32` (default `fp16`), backend `trt`. The text length is the
 tokenizer's padded length (128 for this checkpoint); quantization, batching, tensor or
 context parallelism and KV-cache options are rejected.
+
+The default is `fp16`. With TensorRT 11.5.0.63, one request with the default 100 steps and
+guidance (two conditioner calls, 100 denoiser calls at batch 2 and the decoder, GPU time)
+takes 3.94 s on B200 and 3.63 s on B300 with `fp16`, against 10.31 s and 9.92 s with
+`fp32` (2.6x and 2.7x). On 10 prompts (the E2E cases plus 7 others) the `fp16` audio is
+48 to 49 dB from the official FP32 pipeline driven by the same noise on average (worst
+prompt 34 dB); the official FP16 pipeline is 28 to 29 dB from it.
 
 ## Request options
 
