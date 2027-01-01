@@ -1,0 +1,47 @@
+{
+  "name": "roc-bert-base-zh-fp16",
+  "family": "roc_bert",
+  "hf_id": "weiweishi/roc-bert-base-zh",
+  "hf_revision": "0348c672af2fc2aea383cd1275e43398e7a1ebd1",
+  "bundle": "roc-bert-base-zh-fp16.bundle",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "thresholds": {
+    "max_logit_abs_diff": 0.25,
+    "max_relative_l2": 0.03,
+    "min_cosine": 0.9995,
+    "min_top1_agreement": 0.95,
+    "max_contrastive_cosine_drift": 0.002
+  },
+  "testcases": [
+    {
+      "name": "roc-bert-base-zh-fp16-adversarial-fill-mask",
+      "premerge": true,
+      "prompt": "ba黎系[MASK]国的首都",
+      "expected_top1": [
+        "法"
+      ],
+      "contrastive_triplet": [
+        "ba黎系法国的首都",
+        "巴黎是法国的首都",
+        "今天天气真好，适合去公园散步。"
+      ]
+    },
+    {
+      "name": "roc-bert-base-zh-fp16-two-masks-capital",
+      "premerge": true,
+      "prompt": "中国的首都是[MASK][MASK]。",
+      "expected_top1": [
+        "北",
+        "京"
+      ]
+    },
+    {
+      "name": "roc-bert-base-zh-fp16-unmasked-multilingual",
+      "premerge": true,
+      "prompt": "Café naïve 99.5% — RoCBert 鲁棒中文预训练模型验证！"
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 TensorRT graph builder for RoCBertForPreTraining."""
+"""Strongly typed fp16 or FP32 TensorRT graph builder for RoCBertForPreTraining."""
 
 from __future__ import annotations
 
@@ -12,24 +12,46 @@ import numpy as np
 from .config import RoCBertConfig
 
 _OPT_SEQUENCE_LENGTH = 64
+PRECISIONS = ("fp16", "fp32")
 
 
 class _GraphBuilder:
     """Construct the RoCBert embeddings, bidirectional encoder, pooler, and MLM head."""
 
-    def __init__(self, trt_mod, network, cfg: RoCBertConfig, weights: dict[str, np.ndarray]):
+    def __init__(
+        self,
+        trt_mod,
+        network,
+        cfg: RoCBertConfig,
+        weights: dict[str, np.ndarray],
+        precision: str = "fp32",
+    ):
         self.trt = trt_mod
         self.network = network
         self.cfg = cfg
         self.weights = weights
         self.constants: list[np.ndarray] = []
+        # Network precision: weights, activations, attention and GEMMs. Layer norms take
+        # their statistics in float32 and every output leaves the engine as float32.
+        self.np_dtype = np.float16 if precision == "fp16" else np.float32
+        self.dtype = trt_mod.float16 if precision == "fp16" else trt_mod.float32
 
-    def f32_const(self, values, *, rank: int = 0):
+    def _const(self, values, dtype, rank: int):
         arr = np.asarray(values, dtype=np.float32)
         shape = (1,) * max(0, rank - arr.ndim) + arr.shape
-        buf = np.ascontiguousarray(arr.reshape(shape), dtype=np.float32)
+        buf = np.ascontiguousarray(arr.reshape(shape), dtype=dtype)
         self.constants.append(buf)
         return self.network.add_constant(shape, buf).get_output(0)
+
+    def f32_const(self, values, *, rank: int = 0):
+        return self._const(values, np.float32, rank)
+
+    def const(self, values, *, rank: int = 0):
+        """Constant in the network precision."""
+        return self._const(values, self.np_dtype, rank)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.network.add_cast(x, dtype).get_output(0)
 
     def i64_const(self, values: list[int] | tuple[int, ...]):
         buf = np.ascontiguousarray(np.asarray(values, dtype=np.int64))
@@ -55,8 +77,8 @@ class _GraphBuilder:
     ):
         w_arr = self.weights[f"{prefix}.weight"] if weight_override is None else weight_override
         b_arr = self.weights[bias_key if bias_key is not None else f"{prefix}.bias"]
-        w = self.f32_const(w_arr)
-        b = self.f32_const(b_arr, rank=2)
+        w = self.const(w_arr)
+        b = self.const(b_arr, rank=2)
         mm = self.network.add_matrix_multiply(
             x, self.trt.MatrixOperation.NONE, w, self.trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
@@ -65,6 +87,7 @@ class _GraphBuilder:
     def layer_norm(self, x, prefix: str):
         trt = self.trt
         ops = trt.ElementWiseOperation
+        x = self.cast(x, trt.float32)
         mean = self.network.add_reduce(x, trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
         centered = self.eltwise(x, mean, ops.SUB)
         sq = self.mul(centered, centered)
@@ -75,17 +98,18 @@ class _GraphBuilder:
         ).get_output(0)
         normed = self.eltwise(centered, denom, ops.DIV)
         scaled = self.mul(normed, self.f32_const(self.weights[f"{prefix}.weight"], rank=2))
-        return self.add(scaled, self.f32_const(self.weights[f"{prefix}.bias"], rank=2))
+        shifted = self.add(scaled, self.f32_const(self.weights[f"{prefix}.bias"], rank=2))
+        return self.cast(shifted, self.dtype)
 
     def exact_gelu(self, x):
         trt = self.trt
-        inv_sqrt2 = self.f32_const(1.0 / math.sqrt(2.0), rank=2)
+        inv_sqrt2 = self.const(1.0 / math.sqrt(2.0), rank=2)
         erf = self.network.add_unary(self.mul(x, inv_sqrt2), trt.UnaryOperation.ERF).get_output(0)
-        gate = self.add(self.f32_const(1.0, rank=2), erf)
-        return self.mul(self.mul(x, self.f32_const(0.5, rank=2)), gate)
+        gate = self.add(self.const(1.0, rank=2), erf)
+        return self.mul(self.mul(x, self.const(0.5, rank=2)), gate)
 
     def embeddings(self, input_ids, input_shape_ids, input_pron_ids, has_aux_ids):
-        word_table = self.f32_const(self.weights["roc_bert.embeddings.word_embeddings.weight"])
+        word_table = self.const(self.weights["roc_bert.embeddings.word_embeddings.weight"])
         word_emb = self.network.add_gather(word_table, input_ids, 0).get_output(0)
 
         # TensorRT add_shape() outputs INT64; concatenate with INT64 hidden_size for add_slice.
@@ -94,7 +118,7 @@ class _GraphBuilder:
             [seq_len, self.i64_const([self.cfg.hidden_size])]
         )
         slice_size.axis = 0
-        pos_table = self.f32_const(self.weights["roc_bert.embeddings.position_embeddings.weight"])
+        pos_table = self.const(self.weights["roc_bert.embeddings.position_embeddings.weight"])
         pos_slice = self.network.add_slice(
             pos_table,
             start=(0, 0),
@@ -104,17 +128,17 @@ class _GraphBuilder:
         pos_slice.set_input(2, slice_size.get_output(0))
         pos_emb = pos_slice.get_output(0)
 
-        type_row0 = self.f32_const(
+        type_row0 = self.const(
             self.weights["roc_bert.embeddings.token_type_embeddings.weight"][0:1, :]
         )
 
         if self.cfg.concat_input:
             parts = [word_emb]
             if self.cfg.enable_shape:
-                shape_table = self.f32_const(self.weights["roc_bert.embeddings.shape_embed.weight"])
+                shape_table = self.const(self.weights["roc_bert.embeddings.shape_embed.weight"])
                 parts.append(self.network.add_gather(shape_table, input_shape_ids, 0).get_output(0))
             if self.cfg.enable_pronunciation:
-                pron_table = self.f32_const(
+                pron_table = self.const(
                     self.weights["roc_bert.embeddings.pronunciation_embed.weight"]
                 )
                 parts.append(self.network.add_gather(pron_table, input_pron_ids, 0).get_output(0))
@@ -135,15 +159,13 @@ class _GraphBuilder:
         acc = base
         denom = 1
         if self.cfg.enable_shape:
-            shape_table = self.f32_const(self.weights["roc_bert.embeddings.shape_embed.weight"])
+            shape_table = self.const(self.weights["roc_bert.embeddings.shape_embed.weight"])
             acc = self.add(
                 acc, self.network.add_gather(shape_table, input_shape_ids, 0).get_output(0)
             )
             denom += 1
         if self.cfg.enable_pronunciation:
-            pron_table = self.f32_const(
-                self.weights["roc_bert.embeddings.pronunciation_embed.weight"]
-            )
+            pron_table = self.const(self.weights["roc_bert.embeddings.pronunciation_embed.weight"])
             acc = self.add(
                 acc, self.network.add_gather(pron_table, input_pron_ids, 0).get_output(0)
             )
@@ -151,7 +173,7 @@ class _GraphBuilder:
         if denom == 1:
             return base
 
-        with_aux = self.mul(acc, self.f32_const(1.0 / float(denom), rank=2))
+        with_aux = self.mul(acc, self.const(1.0 / float(denom), rank=2))
         aux_bool = self.network.add_cast(has_aux_ids, self.trt.bool).get_output(0)
         cond_shuf = self.network.add_shuffle(aux_bool)
         cond_shuf.reshape_dims = (1, 1)
@@ -171,8 +193,9 @@ class _GraphBuilder:
             qkv.append(shuf.get_output(0))
         q, k, v = qkv
 
-        # Pre-scale Q before Q @ K^T and mask padded keys with finite float32 min (never -inf).
-        q_scaled = self.mul(q, self.f32_const(1.0 / math.sqrt(float(head_dim)), rank=3))
+        # Pre-scale Q before Q @ K^T and mask padded keys with the finite minimum of the
+        # network type (never -inf).
+        q_scaled = self.mul(q, self.const(1.0 / math.sqrt(float(head_dim)), rank=3))
         scores = self.network.add_matrix_multiply(
             q_scaled,
             self.trt.MatrixOperation.NONE,
@@ -182,7 +205,7 @@ class _GraphBuilder:
         masked_scores = self.network.add_select(
             key_mask,
             scores,
-            self.f32_const(float(np.finfo(np.float32).min), rank=3),
+            self.const(float(np.finfo(self.np_dtype).min), rank=3),
         ).get_output(0)
         softmax = self.network.add_softmax(masked_scores)
         softmax.axes = 1 << 2
@@ -243,6 +266,9 @@ class _GraphBuilder:
             bias_key="cls.predictions.decoder.bias",
         )
 
+        logits = self.cast(logits, trt.float32)
+        hidden = self.cast(hidden, trt.float32)
+        pooled = self.cast(pooled, trt.float32)
         logits.name = "prediction_logits"
         hidden.name = "last_hidden_state"
         pooled.name = "pooler_output"
@@ -321,11 +347,14 @@ def build_engine(
     weights: dict[str, np.ndarray],
     *,
     max_sequence_length: int,
+    precision: str = "fp32",
     verbose: bool = False,
 ) -> bytes:
-    """Serialize a strongly typed FP32 TensorRT plan with TF32 disabled."""
+    """Serialize a strongly typed fp16 or FP32 TensorRT plan with TF32 disabled."""
     import tensorrt as trt
 
+    if precision not in PRECISIONS:
+        raise ValueError(f"roc_bert builds precision {PRECISIONS}, got {precision!r}")
     cfg.validate_profile_volumes(max_sequence_length)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -334,7 +363,7 @@ def build_engine(
     builder_cfg.builder_optimization_level = 3
     builder_cfg.clear_flag(trt.BuilderFlag.TF32)
 
-    graph = _GraphBuilder(trt, network, cfg, weights)
+    graph = _GraphBuilder(trt, network, cfg, weights, precision)
     graph.build_outputs()
 
     profile = builder.create_optimization_profile()

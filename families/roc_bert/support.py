@@ -22,8 +22,8 @@ _ROC_BERT = family_support(
     architectures=(ARCHITECTURE,),
     tasks=TASKS,
     default_task=DEFAULT_TASK,
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )
 
 

@@ -136,8 +136,7 @@ def _disable_tf32():
     [
         ({"task": "text_continuation"}, ValueError, "supports only tasks"),
         ({"backend": "trt_rtx"}, ValueError, "trt backend"),
-        ({"precision": "fp16"}, ValueError, "fp32"),
-        ({"precision": "bf16"}, ValueError, "fp32"),
+        ({"precision": "bf16"}, ValueError, "fp16 or fp32"),
         ({"quantization": "fp8"}, ValueError, "quantization"),
         ({"fp32_layers": (0,)}, ValueError, "fp32_layers"),
         ({"dynamic_kv_cache": True}, NotImplementedError, "dynamic_kv_cache"),
@@ -1069,6 +1068,53 @@ def test_trt_graph_matches_transformers_across_profile_lengths_and_raw_ids(tmp_p
     np.testing.assert_allclose(trt_raw_logits, ref_raw_l, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(trt_raw_hidden, ref_raw_h, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(trt_raw_pool, ref_raw_p, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@covers_variant(precision="fp16")
+def test_fp16_graph_tracks_transformers_and_keeps_fp32_outputs(tmp_path):
+    torch = pytest.importorskip("torch")
+    trt = pytest.importorskip("tensorrt")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for TensorRT graph test")
+
+    hf_model = _write_tiny_checkpoint(tmp_path)
+    cfg = config.load_config(tmp_path)
+    weights = checkpoint.load_weights(tmp_path, cfg)
+    plan = graph.build_engine(cfg, weights, max_sequence_length=16, precision="fp16")
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(plan)
+    for name in ("prediction_logits", "last_hidden_state", "pooler_output"):
+        assert engine.get_tensor_dtype(name) == trt.float32
+
+    ids = [2, 5, 6, 4, 3, 7, 9]
+    shapes = [2, 3, 4, 1, 2, 5, 6]
+    prons = [2, 6, 7, 1, 2, 3, 4]
+    mask = [1, 1, 1, 1, 1, 0, 0]
+    trt_logits, trt_hidden, trt_pool = _run_trt_plan(plan, ids, shapes, prons, mask=mask, has_aux=1)
+    with _disable_tf32(), torch.no_grad():
+        t_in = {
+            "input_ids": torch.tensor([ids], dtype=torch.long),
+            "input_shape_ids": torch.tensor([shapes], dtype=torch.long),
+            "input_pronunciation_ids": torch.tensor([prons], dtype=torch.long),
+            "attention_mask": torch.tensor([mask], dtype=torch.long),
+        }
+        base = hf_model.roc_bert(**t_in)
+        ref_logits = hf_model(**t_in).logits[0].numpy()
+    ref_hidden = base.last_hidden_state[0].numpy()
+    ref_pool = base.pooler_output[0].numpy()
+
+    for actual, expected in (
+        (trt_logits[:5], ref_logits[:5]),
+        (trt_hidden[:5], ref_hidden[:5]),
+        (trt_pool.reshape(1, -1), ref_pool.reshape(1, -1)),
+    ):
+        assert np.isfinite(actual).all()
+        cosine = (actual * expected).sum(-1) / (
+            np.linalg.norm(actual, axis=-1) * np.linalg.norm(expected, axis=-1)
+        )
+        assert cosine.min() > 0.9999
+        assert np.abs(actual - expected).max() <= 0.02 * np.abs(expected).max()
 
 
 @pytest.mark.gpu
