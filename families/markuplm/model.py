@@ -12,6 +12,9 @@ import tensorrt as trt
 
 from . import graph as g
 
+# Graph precision -> NumPy and TensorRT types of the work tensors.
+WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
 
 def resolve(root, max_sequence_length=None):
     cfg = json.loads((Path(root) / "config.json").read_text())
@@ -78,7 +81,9 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, precision="fp32", verbose=False):
+    """Serialize the encoder plan; ``precision`` is the graph type, the output stays float32."""
+    work_np = WORK_TYPES[precision][0]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -106,14 +111,16 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], work_np
+        )
 
     def embed(source, prefix, rows):
         table = weights[prefix + ".weight"]
         if table.shape != (rows, width):
             raise ValueError(f"markuplm invalid embedding shape: {prefix}")
         return network.add_gather(
-            g.add_constant(network, table.shape, table), source, 0
+            g.add_constant(network, table.shape, table, work_np), source, 0
         ).get_output(0)
 
     def split_heads(source):
@@ -131,7 +138,7 @@ def build_engine(weights, cfg, *, verbose=False):
         hidden,
         embed(positions, "embeddings.position_embeddings", cfg["max_position_embeddings"]),
     )
-    hidden = g.add_sum(network, hidden, g.add_constant(network, (1, 1, width), types[0]))
+    hidden = g.add_sum(network, hidden, g.add_constant(network, (1, 1, width), types[0], work_np))
     prefix = "embeddings.xpath_embeddings"
     tags = np.concatenate(
         [
@@ -150,8 +157,8 @@ def build_engine(weights, cfg, *, verbose=False):
         raise ValueError("markuplm XPath embedding width disagrees with metadata")
     xpath = g.add_sum(
         network,
-        g.add_constant(network, (1, 1, dimension), tags),
-        g.add_constant(network, (1, 1, dimension), subs),
+        g.add_constant(network, (1, 1, dimension), tags, work_np),
+        g.add_constant(network, (1, 1, dimension), subs, work_np),
     )
     xpath = linear(xpath, prefix + ".xpath_unitseq2_inner")
     xpath = network.add_activation(xpath, trt.ActivationType.RELU).get_output(0)
@@ -170,7 +177,7 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(math.sqrt(head_dim)))
+        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(math.sqrt(head_dim)), work_np)
         scores = network.add_elementwise(scores, scale, trt.ElementWiseOperation.DIV).get_output(0)
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
@@ -182,9 +189,12 @@ def build_engine(weights, cfg, *, verbose=False):
         combined.reshape_dims = (0, 0, width)
         attention = linear(combined.get_output(0), prefix + ".attention.output.dense")
         hidden = norm(g.add_sum(network, hidden, attention), prefix + ".attention.output.LayerNorm")
-        inner = g.add_gelu(network, linear(hidden, prefix + ".intermediate.dense"))
+        inner = g.add_gelu(network, linear(hidden, prefix + ".intermediate.dense"), work_np)
         inner = linear(inner, prefix + ".output.dense")
         hidden = norm(g.add_sum(network, hidden, inner), prefix + ".output.LayerNorm")
+    if hidden.dtype != trt.float32:
+        # A 16-bit graph returns float32 features, so the runtime contract is unchanged.
+        hidden = network.add_cast(hidden, trt.float32).get_output(0)
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
     plan = builder.build_serialized_network(network, settings)
@@ -196,8 +206,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("markuplm supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("markuplm supports unquantized fp32")
+    if request.precision not in WORK_TYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("markuplm supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -232,7 +242,10 @@ def build(request, writer):
     if not weights:
         raise ValueError("markuplm checkpoint has no encoder weights")
     writer.set_header(family="markuplm", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+    )
     writer.add_json(
         "runtime.json",
         {key: cfg[key] for key in ("hidden_size", "vocab_size", "max_sequence_length")},
