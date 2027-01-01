@@ -21,6 +21,7 @@ Key differences from BERT:
 from __future__ import annotations
 
 import json
+import zipfile
 from typing import TYPE_CHECKING
 
 from pathlib import Path
@@ -50,20 +51,21 @@ def _detect_prefix(readers) -> str:
 
 
 class _TorchReader:
-    """Tensor-only reader for the original Data2VecText PyTorch checkpoint."""
+    """Tensor-only reader for original PyTorch encoder checkpoints."""
 
     def __init__(self, path: Path):
         import torch
         from packaging.version import Version
 
         if Version(torch.__version__) < Version("2.10"):
-            raise RuntimeError("Data2VecText .bin checkpoints require PyTorch 2.10 or newer")
-        self.state = torch.load(path, map_location="cpu", weights_only=True)
+            raise RuntimeError("RoBERTa .bin checkpoints require PyTorch 2.10 or newer")
+        # Note (Jiaxin Deng): Mapping zip checkpoints avoids retaining a second full copy during conversion.
+        self.state = torch.load(path, map_location="cpu", weights_only=True, mmap=zipfile.is_zipfile(path))
         if not isinstance(self.state, dict) or not all(
             isinstance(key, str) and isinstance(value, torch.Tensor)
             for key, value in self.state.items()
         ):
-            raise ValueError("Data2VecText checkpoint must be a tensor state dictionary")
+            raise ValueError("RoBERTa checkpoint must be a tensor state dictionary")
 
     def keys(self):
         return self.state.keys()
@@ -73,7 +75,7 @@ class _TorchReader:
 
 
 def _checkpoint_readers(model_dir: Path, config: ModelConfig):
-    if (config.model_type == "data2vec-text"
+    if (config.model_type in {"data2vec-text", "xlm-roberta"}
             and not (model_dir / "model.safetensors").is_file()
             and not (model_dir / "model.safetensors.index.json").is_file()
             and (model_dir / "pytorch_model.bin").is_file()):
@@ -337,6 +339,12 @@ def _native_tokenizer_json(model_dir: Path) -> bytes:
         model["type"] = model_type
     elif declared_type != model_type:
         raise ValueError("RoBERTa tokenizer.json model.type does not match model.vocab")
+    if model_type == "Unigram" and (payload.get("pre_tokenizer") or {}).get("type") == "Metaspace":
+        # Note (Jiaxin Deng): Transformers can normalize legacy Metaspace behavior when loading.
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True, use_fast=True)
+        payload = json.loads(tokenizer.backend_tokenizer.to_str())
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
