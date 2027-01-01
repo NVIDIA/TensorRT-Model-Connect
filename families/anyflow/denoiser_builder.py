@@ -22,6 +22,7 @@ _LATENT_CHANNELS = 16
 _PATCH_WIDTH = 4 * _LATENT_CHANNELS
 _EPSILON = 1e-6
 _GATE = np.float32(0.25)
+_BIAS_COLUMNS = 8
 
 
 def _rope(grid: tuple[int, int, int]) -> tuple[np.ndarray, np.ndarray]:
@@ -80,20 +81,36 @@ class _Graph:
     def linear(self, values, name, in_features, out_features, *, fp32=False, weight_shape=None):
         weights = self.weights(f"{name}.weight", weight_shape or (out_features, in_features))
         bias = self.weights(f"{name}.bias", (out_features,))
-        storage = np.float32 if fp32 else ml_dtypes.bfloat16
-        rhs = self.const(weights.reshape(out_features, in_features), dtype=storage)
-        if not fp32:
-            values = self.cast(values, trt.bfloat16)
-        # Keep the GEMM accumulator and bias in FP32 until the joint result
-        # reaches the same BF16 rounding boundary as the reference linear.
-        product = self.network.add_matrix_multiply(
-            self.cast(values, trt.float32),
+        weights = weights.reshape(out_features, in_features)
+        if fp32:
+            product = self.network.add_matrix_multiply(
+                self.cast(values, trt.float32),
+                trt.MatrixOperation.NONE,
+                self.const(weights),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
+            return self.add(product, self.const(bias.reshape(1, -1)))
+        # Run a BF16 tensor-core GEMM with the bias folded into it: the input
+        # gets a column of ones (padded to 8 columns for alignment) and the
+        # weight the bias column. The FP32 accumulator then holds the product
+        # plus the bias and is rounded to BF16 once, as in the reference
+        # linear. FP32 operands select FP32 FFMA GEMMs, about 10x slower.
+        rows = values.shape[0]
+        ones = np.zeros((rows, _BIAS_COLUMNS), dtype=np.float32)
+        ones[:, 0] = 1.0
+        augmented = self.network.add_concatenation(
+            [self.cast(values, trt.bfloat16), self.const(ones, dtype=ml_dtypes.bfloat16)]
+        )
+        augmented.axis = 1
+        rhs = np.zeros((out_features, in_features + _BIAS_COLUMNS), dtype=np.float32)
+        rhs[:, :in_features] = weights
+        rhs[:, in_features] = bias
+        return self.network.add_matrix_multiply(
+            augmented.get_output(0),
             trt.MatrixOperation.NONE,
-            self.cast(rhs, trt.float32),
+            self.const(rhs, dtype=ml_dtypes.bfloat16),
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
-        affine = self.add(product, self.const(bias.reshape(1, -1)))
-        return affine if fp32 else self.cast(affine, trt.bfloat16)
 
     def silu(self, values):
         full = self.cast(values, trt.float32)
