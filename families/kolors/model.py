@@ -7,6 +7,9 @@ The default fp16 build stores the weights in fp16 (the checkpoint's own
 values) and runs the projections, rotary positions, attention and SwiGLU in
 fp16. The residual stream and the RMS normalizations stay FP32, and the engine
 returns FP32 features. The FP32 build keeps all arithmetic in FP32.
+``quantization="fp8"`` (fp16 only) runs the encoder projections as FP8 GEMMs
+with weight and activation scales computed during the build
+(``quantization.py``).
 """
 
 import json
@@ -15,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 import tensorrt as trt
+
+from .quantization import QUANTIZATIONS, encoder_quantization
 
 PRECISIONS = ("fp16", "fp32")
 # fp16 attention scores take a finite causal-mask value: the FP32 minimum
@@ -84,7 +89,7 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, precision="fp32", verbose=False):
+def build_engine(weights, cfg, *, precision="fp32", quant=None, verbose=False):
     if precision not in PRECISIONS:
         raise ValueError(f"kolors precision must be one of {PRECISIONS}")
     compute, stored = (
@@ -96,6 +101,8 @@ def build_engine(weights, cfg, *, precision="fp32", verbose=False):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(settings)
     maximum, width, heads, kv_heads, head_dim, rotary_dim = (
         cfg[k]
         for k in (
@@ -148,10 +155,13 @@ def build_engine(weights, cfg, *, precision="fp32", verbose=False):
     def linear(source, prefix):
         weight = weights[prefix + ".weight"]
         rank = len(source.shape)
-        table = tensor(weight.reshape((1,) * (rank - 2) + weight.shape))
-        result = network.add_matrix_multiply(
-            source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if quant is not None and quant.quantized(prefix):
+            result = quant.linear(network, source, weight, prefix)
+        else:
+            table = tensor(weight.reshape((1,) * (rank - 2) + weight.shape))
+            result = network.add_matrix_multiply(
+                source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         bias = weights.get(prefix + ".bias")
         if bias is not None:
             result = add(result, tensor(bias.reshape((1,) * (rank - 1) + (-1,))))
@@ -278,11 +288,34 @@ def build_engine(weights, cfg, *, precision="fp32", verbose=False):
     return bytes(plan)
 
 
+def split_attention(weights, cfg):
+    """Split each fused ``query_key_value`` into q/k/v and rename ``dense`` to ``o_proj``, in place."""
+    width, kv_width = cfg["hidden_size"], cfg["num_key_value_heads"] * cfg["head_dim"]
+    for layer in range(cfg["num_layers"]):
+        prefix = f"encoder.layers.{layer}.self_attention"
+        for suffix in ("weight", "bias"):
+            packed = weights.pop(prefix + ".query_key_value." + suffix)
+            if packed.shape[0] != width + 2 * kv_width:
+                raise ValueError("kolors fused QKV dimensions disagree with metadata")
+            for name, start, length in (
+                ("q", 0, width),
+                ("k", width, kv_width),
+                ("v", width + kv_width, kv_width),
+            ):
+                weights[prefix + f".{name}_proj." + suffix] = packed[start : start + length]
+        weights[prefix + ".o_proj.weight"] = weights.pop(prefix + ".dense.weight")
+
+
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("kolors supports text_to_token_features on TensorRT")
-    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
-        raise NotImplementedError("kolors supports unquantized fp16 and fp32")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if request.precision not in PRECISIONS:
+        raise NotImplementedError("kolors supports fp16 and fp32")
+    if quantization is not None and (
+        quantization not in QUANTIZATIONS or request.precision != "fp16"
+    ):
+        raise NotImplementedError("kolors supports quantization=fp8 with precision=fp16 only")
     if request.dynamic_kv_cache:
         raise NotImplementedError("kolors does not support dynamic_kv_cache")
     if (
@@ -318,24 +351,14 @@ def build(request, writer):
                     name.startswith("encoder.") or name == "embedding.word_embeddings.weight"
                 ):
                     weights[name] = stream.get_tensor(name).float().numpy()
-    width, kv_width = cfg["hidden_size"], cfg["num_key_value_heads"] * cfg["head_dim"]
-    for layer in range(cfg["num_layers"]):
-        prefix = f"encoder.layers.{layer}.self_attention"
-        for suffix in ("weight", "bias"):
-            packed = weights.pop(prefix + ".query_key_value." + suffix)
-            if packed.shape[0] != width + 2 * kv_width:
-                raise ValueError("kolors fused QKV dimensions disagree with metadata")
-            for name, start, length in (
-                ("q", 0, width),
-                ("k", width, kv_width),
-                ("v", width + kv_width, kv_width),
-            ):
-                weights[prefix + f".{name}_proj." + suffix] = packed[start : start + length]
-        weights[prefix + ".o_proj.weight"] = weights.pop(prefix + ".dense.weight")
+    split_attention(weights, cfg)
+    quant = None if quantization is None else encoder_quantization(weights, cfg, quantization)
     writer.set_header(family="kolors", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",
-        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+        build_engine(
+            weights, cfg, precision=request.precision, quant=quant, verbose=request.verbose
+        ),
     )
     writer.add_json(
         "runtime.json", {k: cfg[k] for k in ("hidden_size", "vocab_size", "max_sequence_length")}

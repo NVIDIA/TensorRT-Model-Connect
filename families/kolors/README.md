@@ -62,3 +62,52 @@ token row):
 No output was non-finite. The largest residual-stream value over 48 other
 image prompts is 653, inside the fp16 range; the residual stream stays FP32
 anyway at no measurable cost.
+
+## FP8 quantization
+
+`--precision fp16 --quantization fp8` runs the q/k/v, attention output,
+`dense_h_to_4h` (gate and up) and `dense_4h_to_h` (down) projections of all 28
+layers as FP8 GEMMs (W8A8, per-tensor scales). The embedding, RMS
+normalizations, rotary positions, attention core, SwiGLU and the FP32 residual
+stream stay as in the fp16 build; the Dequantize writes fp16. No FP8
+checkpoint exists and nothing derived from the weights is stored: every build
+quantizes the published weights (scale `amax(W) / 448`) and calibrates the
+static activation scales (`amax(input) / 448`, q/k/v share one) with an FP32
+PyTorch pass over the 48 image prompts in `calibration_prompts.json` (24
+English, 24 Chinese, written for this purpose and stored as ChatGLM token IDs).
+Calibration adds about 18 seconds on a GPU to the build. The default build
+stays unquantized.
+
+Speed, TensorRT 11.5, measured as in the fp16 section (same job per GPU):
+
+| GPU | Build | 8 tokens | 32 tokens | 64 tokens | Plan |
+|---|---|---|---|---|---|
+| B200 | fp16 | 3.04 ms | 2.92 ms | 3.12 ms | 11.1 GiB |
+| B200 | FP8 | 2.38 ms (1.28x) | 2.19 ms (1.33x) | 2.35 ms (1.33x) | 5.8 GiB |
+| B300 | fp16 | 3.15 ms | 2.86 ms | 3.26 ms | 11.1 GiB |
+| B300 | FP8 | 2.40 ms (1.31x) | 2.11 ms (1.35x) | 2.40 ms (1.36x) | 5.8 GiB |
+
+The plan has 140 FP8 GEMM layers. Quality against the Diffusers FP32
+`ChatGLMModel` on the 24 held-out prompts of the fp16 section:
+
+| Build | Mean relative L2 | Max relative L2 | Mean token cosine | Min token cosine |
+|---|---|---|---|---|
+| fp16, B200 and B300 | 0.04% to 0.25% | 0.05% to 0.38% | 0.999999 | 0.99996 |
+| FP8, B200 | 3.5% | 4.6% | 0.9993 | 0.9963 |
+| FP8, B300 | 3.5% | 4.4% | 0.9993 | 0.9973 |
+
+No output was non-finite. The error is spread over all projection kinds:
+leaving the down projections, the attention output projections, the first and
+last two layers or all attention projections in fp16 gives 2.7% to 3.4% mean
+relative L2 for 5% to 33% larger plans and no faster engine. Random token IDs
+(the FP32 and fp16 E2E inputs) are farther from the calibration prompts: 7%
+to 10% relative L2. The FP8 E2E case checks six held-out prompts (relative L2
+at most 0.08 per prompt, token cosine at least 0.99); it fails with the
+activation scales multiplied by 0.3 (relative L2 0.26) or 0.1 (0.66).
+
+NVFP4 was measured and is not used: NVFP4 MLP projections (FP8 attention)
+give 10.5% mean relative L2 (3x FP8; minimum token cosine 0.93) and NVFP4 for
+`dense_h_to_4h` alone 8.3% (2.4x FP8), at about the speed of FP8 (0.96x to
+1.07x at 32 tokens). An
+FP32 Dequantize (FP32 GEMM output) gives wrong features on TensorRT 11.5
+(48% relative L2), so the Dequantize writes fp16.

@@ -81,6 +81,7 @@ def test_profile_respects_position_capacity(tmp_path, maximum):
         {"max_batch_size": 2},
         {"task": "text_to_image"},
         {"quantization": "fp8"},
+        {"precision": "fp16", "quantization": "nvfp4"},
         {"image_height": 512},
     ],
 )
