@@ -9,7 +9,7 @@ from transformers.models.mistral4.modeling_mistral4 import (
     Mistral4ForCausalLM,
     Mistral4RotaryEmbedding,
 )
-from families.mistral4.graph import LayerGraph
+from families.mistral4.graph import LayerGraph, store_weight_inputs
 
 
 def tiny_config():
@@ -89,3 +89,29 @@ def test_reference_storage_hooks_equal_complete_fp32_source_model():
         actual = model(input_ids=ids, use_cache=False).logits.cpu()
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-6)
+
+
+def test_parameter_inputs_are_stored_bf16_and_widened_inside_the_graph(tmp_path):
+    import onnx
+
+    path = tmp_path / "graph.onnx"
+    torch.onnx.export(
+        torch.nn.Linear(4, 3, bias=False),
+        (torch.zeros(1, 4),),
+        str(path),
+        input_names=["hidden", "w0"],
+        output_names=["next_hidden"],
+        opset_version=17,
+        dynamo=False,
+        export_params=False,
+        do_constant_folding=False,
+        keep_initializers_as_inputs=True,
+    )
+    store_weight_inputs(path, ["w0"])
+    model = onnx.load(str(path))
+    onnx.checker.check_model(model)
+    types = {value.name: value.type.tensor_type.elem_type for value in model.graph.input}
+    assert types == {"hidden": onnx.TensorProto.FLOAT, "w0": onnx.TensorProto.BFLOAT16}
+    cast = model.graph.node[0]
+    assert cast.op_type == "Cast" and list(cast.input) == ["w0"]
+    assert all("w0" not in node.input for node in model.graph.node[1:])

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 MLA and expert math with explicit interchangeable weight inputs."""
+"""FP32 MLA and expert math with explicit interchangeable BF16 weight inputs."""
 
 import gc
 from pathlib import Path
@@ -75,10 +75,41 @@ class HeadGraph(torch.nn.Module):
         return self.head(self.norm(hidden[:, hidden.shape[1] - 1]))[0]
 
 
+def store_weight_inputs(path: Path, weight_names):
+    """Type parameter inputs as their stored BF16 values and widen them to FP32 in the graph."""
+    import onnx
+
+    model = onnx.load(str(path))
+    graph = model.graph
+    weights = set(weight_names)
+    widened = {}
+    casts = []
+    for value in graph.input:
+        if value.name not in weights:
+            continue
+        if value.type.tensor_type.elem_type != onnx.TensorProto.FLOAT:
+            raise RuntimeError("mistral4 parameter input is not FP32: " + value.name)
+        value.type.tensor_type.elem_type = onnx.TensorProto.BFLOAT16
+        widened[value.name] = value.name + "_fp32"
+        casts.append(
+            onnx.helper.make_node(
+                "Cast", [value.name], [widened[value.name]], to=onnx.TensorProto.FLOAT
+            )
+        )
+    if set(widened) != weights:
+        raise RuntimeError("mistral4 parameter inputs changed during ONNX export")
+    nodes = list(graph.node)
+    for node in nodes:
+        node.input[:] = [widened.get(name, name) for name in node.input]
+    del graph.node[:]
+    graph.node.extend(casts + nodes)
+    onnx.save(model, str(path))
+
+
 def export_plan(
     module, inputs, input_names, output_name, directory: Path, widths, *, verbose=False
 ):
-    """Export parameters as FP32 inputs; one layer engine serves every layer."""
+    """Export parameters as BF16 inputs; one layer engine serves every layer."""
     import tensorrt as trt
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -106,6 +137,7 @@ def export_plan(
     metadata = [(name, list(value.shape)) for name, value in parameters]
     del module, parameters
     gc.collect()
+    store_weight_inputs(path, weight_names)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
