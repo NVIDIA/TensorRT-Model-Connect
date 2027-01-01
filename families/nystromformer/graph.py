@@ -15,7 +15,7 @@ from .config import PRECISIONS
 
 
 class Graph:
-    def __init__(self, network, weights, config, precision="fp16"):
+    def __init__(self, network, weights, config, precision="fp16", projections=None):
         if precision not in PRECISIONS:
             raise ValueError(f"nystromformer builds {PRECISIONS}, got {precision!r}")
         self.network = network
@@ -26,6 +26,8 @@ class Graph:
         self.trt_type = trt.float16 if precision == "fp16" else trt.float32
         # TensorRT reads constant data when the engine is built; keep every array alive.
         self.arrays = []
+        # Optional hook (FP8 calibration or quantization) for the projections.
+        self.projections = projections
 
     def keep(self, data, dtype=None):
         array = np.ascontiguousarray(data, dtype=dtype or self.dtype)
@@ -53,6 +55,10 @@ class Graph:
         return self.network.add_elementwise(x, y, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(self, x, name, width):
+        if self.projections is not None:
+            output = self.projections.linear(self, x, name, width)
+            if output is not None:
+                return output
         kernel = self.constant(self.weight(name + ".weight", (width, x.shape[-1])))
         bias = self.constant(self.weight(name + ".bias", (width,))[None, :])
         return self.add(self.matmul(x, kernel, transpose=True), bias)

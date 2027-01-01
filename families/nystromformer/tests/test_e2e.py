@@ -102,6 +102,7 @@ def bundles(checkpoint, tmp_path_factory):
                         family=FAMILY,
                         task=manifest["task"],
                         precision=manifest["precision"],
+                        quantization=manifest.get("quantization"),
                         max_sequence_length=manifest["max_sequence_length"],
                         tensor_parallel_size=manifest["tensor_parallel_size"],
                     )
@@ -219,6 +220,9 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
 
     manifest, case = CASES[case_name]
     max_abs = case.get("max_abs", DEFAULT_MAX_ABS)
+    # Top-token mismatches against the FP32 reference allowed for a quantized build.
+    max_mismatches = case.get("max_top1_mismatches", 0)
+    min_cosine = case.get("min_cosine", -1.0)
     input_file = tmp_path / "input.txt"
     input_file.write_text(case["prompt"], encoding="utf-8")
     prompt = input_file.read_text(encoding="utf-8")
@@ -277,8 +281,23 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             "reference_ids": reference_ids,
         },
     )
-    record_evidence("thresholds", {"max_abs_logit_error": max_abs})
+    record_evidence(
+        "thresholds",
+        {
+            "max_abs_logit_error": max_abs,
+            "max_top1_mismatches": max_mismatches,
+            "min_cosine": min_cosine,
+        },
+    )
     max_error = float(np.max(np.abs(native_logits - reference_logits)))
+    cosine = float(
+        np.min(
+            (native_logits * reference_logits).sum(axis=1)
+            / np.linalg.norm(native_logits, axis=1)
+            / np.linalg.norm(reference_logits, axis=1)
+        )
+    )
+    mismatches = sum(a != b for a, b in zip(native_ids, reference_ids, strict=True))
     native_path = tmp_path / "native-logits.npy"
     reference_path = tmp_path / "reference-logits.npy"
     np.save(native_path, native_logits)
@@ -302,6 +321,15 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                     "passed": max_error <= max_abs,
                 },
                 {
+                    "name": "min_cosine",
+                    "label": "Lowest per-row logit cosine",
+                    "scope": "independent_reference",
+                    "actual": cosine,
+                    "operator": ">=",
+                    "expected": min_cosine,
+                    "passed": cosine >= min_cosine,
+                },
+                {
                     "name": "tokenizer_ids",
                     "label": "Tokenizer input-sequence mismatches",
                     "scope": "independent_reference",
@@ -322,9 +350,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                     "scope": "independent_reference",
                     "actual": max(len(ids), len(reference_ids))
                     - sum(actual == expected for actual, expected in zip(ids, reference_ids)),
-                    "operator": "==",
-                    "expected": 0,
-                    "passed": ids == reference_ids,
+                    "operator": "<=",
+                    "expected": max_mismatches,
+                    "passed": len(ids) == len(reference_ids)
+                    and sum(a != b for a, b in zip(ids, reference_ids)) <= max_mismatches,
                 }
                 for name, label, ids in (
                     ("cli_argmax", "CLI top token mismatches", native_ids),
@@ -335,10 +364,11 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         },
     )
     assert native_tokenization == reference_tokenization
-    assert native_ids == reference_ids
-    assert sdk_ids == {"c": reference_ids, "cpp": reference_ids}
+    assert mismatches <= max_mismatches, (native_words, reference_words)
+    assert sdk_ids == {"c": native_ids, "cpp": native_ids}
     # FP32: across the four prompts on one FP32 GB300/TensorRT 11.4 run, the
     # largest absolute error was 2.29e-5. CPU negative controls were at least
     # 0.358 with shifted positions and 0.937 with a padded masked request.
-    # fp16 cases carry their own bound in the manifest.
+    # fp16 and FP8 cases carry their own bounds in the manifest.
     assert max_error <= max_abs
+    assert cosine >= min_cosine

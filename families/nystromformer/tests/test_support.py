@@ -17,6 +17,7 @@ def test_support_uses_the_masked_text_task():
     assert {(item.precision, item.quantization) for item in support.variants} == {
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     }
 
 

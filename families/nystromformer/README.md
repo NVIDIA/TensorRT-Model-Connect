@@ -40,3 +40,44 @@ up to 64 tokens, 1185 masks at up to 510 tokens), the fp16 engine ranks the same
 top token at 99.7% to 99.9% of the masks, the mean KL is at most 2e-5, the largest
 logit difference is 0.09, and the masked-token accuracy stays within 0.2 points of
 FP32 (45.0% and 55.5%). No output was non-finite.
+
+## Quantization
+
+`--quantization fp8` (with the fp16 default) builds an FP8 engine; the default stays
+`--quantization none`. No FP8 or NVFP4 checkpoint of this model exists, and no scale is
+stored in the repository: every scale is computed from the checkpoint while the engine
+is built.
+
+- Quantized: the query, key and value projections (one shared input Quantize), the
+  intermediate and the output projection of all 12 layers: FP8 e4m3 weights with one
+  per-tensor scale (`amax / 448`) and static per-tensor input scales.
+- Kept fp16: embeddings, value convolution, attention, the attention output projection
+  (no speed gain and more loss when quantized), layer norms and the masked-language-model
+  head.
+- Input scales: the build first compiles the fp16 engine with one extra output per
+  quantized projection input (its largest magnitude) and runs it on the English passages
+  of `calibration_text.py`, tokenized with the checkpoint's tokenizer: each passage alone,
+  its first 14 tokens, the passages joined to the full 510-token length, and copies of all
+  of these with every seventh token masked (100 sequences, 5360 tokens). Each scale is
+  the largest magnitude over these runs divided by 448. This doubles the build time
+  (B200 41 -> 81 s, B300 55 -> 107 s).
+
+TensorRT 11.5.0.63, engine GPU time per call (median), one sequence:
+
+| Sequence | B200 fp16 | B200 FP8 | B300 fp16 | B300 FP8 |
+|---|---|---|---|---|
+| 64 tokens | 0.69 ms | 0.68 ms | 0.65 ms | 0.64 ms |
+| 510 tokens | 1.15 ms | 1.16 ms | 1.06 ms | 1.05 ms |
+
+The speed is the same as fp16: the GEMMs are about 16% of the fp16 time at 64 tokens;
+the depthwise value convolution, norms and other small kernels take the rest. The plan
+shrinks from 210 to 137 MiB. Against the FP32 Transformers model on the held-out
+WikiText-2 test passages of the Precision section, the FP8 engine ranks the same top
+token at 95.7% to 96.5% of the masks, the mean KL is 0.0058 to 0.0066, the largest logit
+difference is 1.8, and the masked-token accuracy stays within 0.2 points of FP32
+(44.8% to 44.9% and 55.5% to 55.6%). No output was non-finite.
+
+NVFP4 is not offered: with NVFP4 on one projection kind at a time the mean KL was 0.019
+to 0.042, 9 to 12 times the FP8 value of the same kind; with the intermediate and output
+projections both in NVFP4 every output was NaN; and the engine was slower than FP8
+(B200 64 tokens: 0.72 to 0.81 ms).
