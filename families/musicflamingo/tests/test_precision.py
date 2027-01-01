@@ -161,3 +161,16 @@ def test_rotary_cancellation_keeps_reference_bf16_rounding():
 
     actual = _run(compute, x, "bf16", x.shape)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_bf16_projection_rounds_the_product_before_the_fp32_bias():
+    import tensorrt as trt
+    import torch
+
+    # 1.0078125 squared is 1.01568603..., which BF16 rounds to 1.015625. A BF16 GEMM
+    # gives that value plus the FP32 bias; an FP32 GEMM would keep 1.01568603.
+    x = torch.tensor([[1.0078125]])
+    weight = np.array([[1.0078125]], dtype=np.float32)
+    bias = np.array([2.0 ** -12], dtype=np.float32)
+    actual = _run(lambda g, value: g.linear(g.cast(value, trt.float32), weight, bias), x, "bf16", x.shape)
+    assert actual.item() == np.float32(1.015625) + np.float32(2.0 ** -12)

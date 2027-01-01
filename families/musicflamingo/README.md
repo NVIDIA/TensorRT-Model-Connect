@@ -17,3 +17,13 @@ prompt and generated tokens must fit the bundle's context. Select a larger
 The E2E tests compare greedy token IDs and text against the pinned Transformers
 model and check the answer against the generated WAV they pass to both runtimes.
 The checkpoint license applies to the weights embedded in a user-built bundle.
+
+## Precision
+
+BF16 bundles run every projection of the audio encoder, the projector and the
+decoder, and the output head, as BF16 GEMMs with FP32 accumulation, as the
+Transformers model does. Biases, normalization statistics, attention scores and
+value products, the SwiGLU product and the logits stay FP32. With TensorRT 11.5
+this is 3.5x to 3.6x faster in the encoder and 1.3x faster per decode step than
+the earlier FP32 projection GEMMs (B200 and B300), and the decoder plan shrinks
+from 18.6 to 13.2 GiB.
