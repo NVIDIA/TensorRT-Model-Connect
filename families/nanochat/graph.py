@@ -103,11 +103,14 @@ class Graph:
         scale = self.binary(self.scalar(2, 2), exponent, E.POW)
         narrowed = self.binary(relu, scale, E.DIV)
         squared = self.mul(narrowed, narrowed)
-        # Preserve the model's activation rounding before the FP32 dot and
-        # its projection rounding before the residual addition.
+        # Preserve the model's activation rounding before the dot and its
+        # projection rounding before the residual addition: the BF16 GEMM
+        # accumulates in FP32 and rounds the projection once, as the model's
+        # BF16 linear does.
         rounded = self.cast(squared, tensor.dtype)
-        projected = self.matmul(self.fp32(rounded), self.fp32(weight), transpose=True)
-        return self.cast(self.mul(self.mul(projected, scale), scale), tensor.dtype)
+        projected = self.matmul(rounded, self.cast(weight, rounded.dtype), transpose=True)
+        projected = self.mul(self.mul(self.fp32(projected), scale), scale)
+        return self.cast(projected, tensor.dtype)
 
 
 def _build_decoder(g, ids, positions, last_position, weights, config):
