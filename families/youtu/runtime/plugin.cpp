@@ -37,6 +37,11 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.max_sequence_length = json.at("max_sequence_length");
     config.bos_token_id = json.at("bos_token_id");
     config.eos_token_id = json.at("eos_token_id");
+    // Bundles built before fp16 support have no precision field and an FP32 cache.
+    const auto precision = json.value("precision", std::string("fp32"));
+    if (precision != "fp32" && precision != "fp16")
+        throw std::invalid_argument("youtu runtime.json precision must be fp16 or fp32");
+    config.cache_dtype = precision == "fp16" ? trtmc::DType::kFloat16 : trtmc::DType::kFloat32;
     const auto plan = section("decoder.plan");
     const auto tokenizer = section("tokenizer.json");
     auto native_tokenizer =

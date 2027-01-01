@@ -15,7 +15,11 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/youtu-llm-2b.json").read_text())
+MANIFESTS = {manifest["name"]: manifest for manifest in
+             (json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json")))}
+# The FP32 manifest pins the checkpoint; every manifest uses the same one.
+MANIFEST = MANIFESTS["youtu-llm-2b"]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS.values() for case in manifest["testcases"]}
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +36,8 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"youtu", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if model_filters and not model_filters.intersection({"youtu", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -43,6 +47,8 @@ def pytest_generate_tests(metafunc):
 
 
 def _checkpoint():
+    assert all((manifest["hf_id"], manifest["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+               for manifest in MANIFESTS.values())
     path = os.environ.get("TRTMC_YOUTU_MODEL_DIR")
     if path:
         return Path(path)
@@ -93,10 +99,10 @@ def _check_native_tokenizer(model_dir, native_build, tmp_path):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32"
     from families.youtu.tests.decoder_check import check_cached_decoder
-    check_cached_decoder()
+    check_cached_decoder(manifest["precision"])
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "youtu"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
@@ -112,7 +118,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     consumer = native_build / "youtu_e2e"
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
     if not os.environ.get("TRTMC_YOUTU_MODEL_DIR"):
         checkpoint.update(source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"])
@@ -121,11 +127,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         expected = _reference(model_dir, prompts, case["max_new_tokens"])
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
-                           MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(model_dir, bundle, manifest["family"], manifest["task"],
+                           manifest["precision"], max_sequence_length=manifest["max_sequence_length"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"]))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]}
                                    for text in prompts]))

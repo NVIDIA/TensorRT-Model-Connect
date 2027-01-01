@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 
 namespace trtmc::youtu {
@@ -25,11 +26,10 @@ void check_cuda(cudaError_t status) {
         throw std::runtime_error(std::string("youtu CUDA: ") + cudaGetErrorString(status));
 }
 
-void* fp32_buffer(ITrtModule& module, const std::string& name,
-                  const std::vector<std::int64_t>& shape) {
+void* device_buffer(ITrtModule& module, const std::string& name,
+                    const std::vector<std::int64_t>& shape, DType dtype) {
     auto* address = module.device_ptr(name);
-    if (!address || module.tensor_shape(name) != shape ||
-        module.tensor_dtype(name) != DType::kFloat32)
+    if (!address || module.tensor_shape(name) != shape || module.tensor_dtype(name) != dtype)
         throw std::runtime_error("youtu invalid device tensor: " + name);
     return address;
 }
@@ -43,7 +43,8 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
         config_.num_layers <= 0 || config_.key_width <= 0 || config_.value_width <= 0 ||
         config_.max_sequence_length <= 0 || config_.bos_token_id < 0 ||
         config_.bos_token_id >= config_.vocab_size || config_.eos_token_id < 0 ||
-        config_.eos_token_id >= config_.vocab_size)
+        config_.eos_token_id >= config_.vocab_size ||
+        (config_.cache_dtype != DType::kFloat32 && config_.cache_dtype != DType::kFloat16))
         throw std::invalid_argument("youtu invalid decoder or cache geometry");
 }
 
@@ -83,9 +84,12 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
     std::vector<Cache> caches;
     auto add_cache = [&](const std::string& name, std::int32_t stride) {
         const std::vector<std::int64_t> shape{capacity, stride};
-        const auto bytes = static_cast<std::size_t>(capacity) * stride * sizeof(float);
-        auto* past = fp32_buffer(*decoder_, "past_" + name, shape);
-        const auto* present = fp32_buffer(*decoder_, "present_" + name, shape);
+        const auto element =
+            config_.cache_dtype == DType::kFloat16 ? sizeof(std::uint16_t) : sizeof(float);
+        const auto bytes = static_cast<std::size_t>(capacity) * stride * element;
+        auto* past = device_buffer(*decoder_, "past_" + name, shape, config_.cache_dtype);
+        const auto* present =
+            device_buffer(*decoder_, "present_" + name, shape, config_.cache_dtype);
         check_cuda(cudaMemsetAsync(past, 0, bytes, stream));
         caches.push_back({past, present, bytes});
     };
@@ -93,7 +97,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         add_cache("k_" + std::to_string(layer), width);
         add_cache("v_" + std::to_string(layer), value_width);
     }
-    const auto* device_logits = fp32_buffer(*decoder_, "logits", {1, config_.vocab_size});
+    const auto* device_logits =
+        device_buffer(*decoder_, "logits", {1, config_.vocab_size}, DType::kFloat32);
     std::int32_t position = 0;
     auto step = [&](std::int32_t token) {
         decoder_->forward_async({
