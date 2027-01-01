@@ -98,7 +98,7 @@ def test_shared_build_request_is_accepted_and_normalized(tmp_path):
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
         {"context_parallel_size": 2},
-        {"quantization": "fp8"},
+        {"quantization": "nvfp4"},
         {"fp32_layers": (0,)},
         {"dynamic_kv_cache": True},
         {"mtp_seq_len": 2},

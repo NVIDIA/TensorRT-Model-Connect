@@ -25,6 +25,12 @@ _TEST_DIR = Path(__file__).parent
 # the release's BF16 pass across the 5 E2E cases in tests/manifests/d1-3b.json.
 PROBABILITY_TOLERANCE = 0.05
 LOG_MASS_TOLERANCE = 0.02
+# The FP8 build (tests/manifests/d1-3b-fp8.json) against the same BF16 reference. The largest
+# measured option probability error is 0.078 (B200) to 0.095 (B300), on the six-option `worst`
+# question of long-state; every other question stays within 0.003. Activation scales x0.3 give
+# 0.52 there and another top option (README "FP8 quantization").
+FP8_PROBABILITY_TOLERANCE = 0.2
+FP8_LOG_MASS_TOLERANCE = 0.02
 
 
 def _load_cases(directory: Path) -> dict:
@@ -32,6 +38,7 @@ def _load_cases(directory: Path) -> dict:
     for path in sorted(directory.glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY and manifest["precision"] == "bf16", path
+        assert manifest.get("quantization", "none") in ("none", "fp8"), path
         assert manifest["tensor_parallel_size"] == 1, path
         for case in manifest["testcases"]:
             assert case["name"] not in cases, case["name"]
@@ -126,7 +133,8 @@ def _bundles(tmp_path_factory):
             from families.d1.cli import build
 
             bundle = tmp_path_factory.mktemp(manifest["name"]) / manifest["bundle"]
-            build(model=str(checkpoint), output=bundle, max_sequence_length=manifest["max_sequence_length"])
+            build(model=str(checkpoint), output=bundle, max_sequence_length=manifest["max_sequence_length"],
+                  quantization=manifest.get("quantization", "none"))
             assert bundle.is_file(), bundle
             built[manifest["name"]] = (checkpoint, bundle)
         return built[manifest["name"]]
@@ -255,8 +263,11 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles, _reference) -> N
     record_evidence("reference", {"reference_text": json.dumps(reference["record"], indent=2, default=float),
                                   "option_probabilities": reference_probabilities,
                                   "option_log_probabilities": reference_log_probabilities})
-    record_evidence("thresholds", {"max_option_probability_error": PROBABILITY_TOLERANCE,
-                                   "max_option_log_mass_error": LOG_MASS_TOLERANCE})
+    quantized = manifest.get("quantization", "none") == "fp8"
+    probability_tolerance = FP8_PROBABILITY_TOLERANCE if quantized else PROBABILITY_TOLERANCE
+    log_mass_tolerance = FP8_LOG_MASS_TOLERANCE if quantized else LOG_MASS_TOLERANCE
+    record_evidence("thresholds", {"max_option_probability_error": probability_tolerance,
+                                   "max_option_log_mass_error": log_mass_tolerance})
 
     names = list(record["questions"])
     # One score and one answer per question, in record order, and nothing else.
@@ -298,7 +309,7 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles, _reference) -> N
         checks += [
             {"name": f"{name}_max_probability_error", "label": f"{name}: largest option probability error",
              "scope": "independent_reference", "actual": error, "operator": "<=",
-             "expected": PROBABILITY_TOLERANCE, "passed": error <= PROBABILITY_TOLERANCE},
+             "expected": probability_tolerance, "passed": error <= probability_tolerance},
             {"name": f"{name}_top_option", "label": f"{name}: same most likely option",
              "scope": "independent_reference", "actual": int(same_choice), "operator": "==", "expected": 1,
              "passed": same_choice},
@@ -307,10 +318,10 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles, _reference) -> N
              "passed": same_fields},
             {"name": f"{name}_answer_error", "label": f"{name}: largest answer value error vs system_one",
              "scope": "independent_reference", "actual": answer_error, "operator": "<=",
-             "expected": PROBABILITY_TOLERANCE, "passed": answer_error <= PROBABILITY_TOLERANCE},
+             "expected": probability_tolerance, "passed": answer_error <= probability_tolerance},
             {"name": f"{name}_log_mass_error", "label": f"{name}: options' log-probability mass error",
              "scope": "independent_reference", "actual": mass_error, "operator": "<=",
-             "expected": LOG_MASS_TOLERANCE, "passed": mass_error <= LOG_MASS_TOLERANCE},
+             "expected": log_mass_tolerance, "passed": mass_error <= log_mass_tolerance},
             {"name": f"{name}_answer_from_scores", "label": f"{name}: answer derived from the returned scores",
              "scope": "contract", "actual": consistent, "operator": "==", "expected": True,
              "passed": consistent},

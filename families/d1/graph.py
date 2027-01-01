@@ -13,9 +13,10 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, fp8=None):
         self.n = network
         self.weights = weights
+        self.fp8 = fp8  # quantization.FP8Projections of an FP8 build
         self.keep = []  # host constant storage must outlive the engine build
 
     # ---- constants and casts ----------------------------------------------------------------
@@ -120,6 +121,8 @@ class Graph:
 
     def linear(self, x, name, bias=True):
         """x @ W^T (+ b) in BF16; the reference's nn.Linear on BF16 tensors."""
+        if self.fp8 is not None and name in self.fp8:
+            return self.fp8.linear(self, x, name)
         weight = self.const(self.weights[name + ".weight"], trt.bfloat16)
         if len(x.shape) > 2:
             weight = self.reshape(weight, (1,) * (len(x.shape) - 2) + tuple(weight.shape))

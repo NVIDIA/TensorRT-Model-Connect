@@ -5,6 +5,8 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+# The quantization choices; the vocabulary lives in quantization.py (TensorRT-free here).
+QUANTIZATIONS = ("none", "fp8")
 MIN_SEQUENCE_LENGTH = 256
 DEFAULT_SEQUENCE_LENGTH = 8192
 # The checkpoint's context length.
@@ -17,7 +19,6 @@ _UNSUPPORTED_SHARED_DEFAULTS = (
     ("max_batch_size", 1),
     ("tensor_parallel_size", 1),
     ("context_parallel_size", 1),
-    ("quantization", None),
     ("fp32_layers", ()),
     ("dynamic_kv_cache", False),
     ("mtp_seq_len", None),
@@ -31,6 +32,7 @@ class BuildRequest:
     precision: str = "bf16"
     backend: str = "trt"
     max_sequence_length: int = DEFAULT_SEQUENCE_LENGTH
+    quantization: str = "none"
     verbose: bool = False
 
     def __post_init__(self):
@@ -44,6 +46,8 @@ class BuildRequest:
                 f"max_sequence_length must be an integer from {MIN_SEQUENCE_LENGTH} "
                 f"to {MAX_SEQUENCE_LENGTH}"
             )
+        if self.quantization not in QUANTIZATIONS:
+            raise ValueError(f"quantization must be one of {', '.join(QUANTIZATIONS)}")
         if type(self.verbose) is not bool:
             raise ValueError("verbose must be a boolean")
 
@@ -69,12 +73,14 @@ def normalize_build_request(request) -> BuildRequest:
         if request.max_sequence_length is None
         else request.max_sequence_length
     )
+    quantization = getattr(request, "quantization", None)
     return BuildRequest(
         model_dir=request.model_dir,
         task=request.task,
         precision=request.precision,
         backend=request.backend,
         max_sequence_length=max_sequence_length,
+        quantization="none" if quantization is None else quantization,
         verbose=request.verbose,
     )
 
@@ -110,6 +116,7 @@ def build(
     output: Path,
     revision: str | None = None,
     max_sequence_length: int = 8192,
+    quantization: str = "none",
     verbose: bool = False,
 ):
     from tensorrt_model_connect.model_support import resolve_model
@@ -118,6 +125,7 @@ def build(
         BuildRequest(
             resolve_model(model, revision),
             max_sequence_length=max_sequence_length,
+            quantization=quantization,
             verbose=verbose,
         ),
         output,
