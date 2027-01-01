@@ -6,8 +6,11 @@ import math
 import numpy as np
 import pytest
 
+from tools.variant_coverage import covers_variant
+
 
 @pytest.mark.trt
+@covers_variant(precision="bf16")
 def test_rms_norm_stays_finite_when_bf16_input_would_overflow_fp32_squares():
     import tensorrt as trt
     import torch
