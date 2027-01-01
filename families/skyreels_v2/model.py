@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from .checkpoint import parse_json, validate_checkpoint, validate_tokenizer
 from .profile import PRODUCTION, Profile
+from .quantization import QUANTIZATIONS
 
 if TYPE_CHECKING:
     from tensorrt_model_connect.build import BuildRequest
@@ -23,8 +24,14 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError(
             "SkyReels V2 requires family=skyreels_v2, task=text_to_video and backend=trt"
         )
-    if request.precision not in ("bf16", "bfloat16") or request.quantization not in (None, "none"):
-        raise ValueError("SkyReels V2 requires BF16 without quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if request.precision not in ("bf16", "bfloat16"):
+        raise ValueError("SkyReels V2 requires BF16")
+    if quantization is not None and quantization not in QUANTIZATIONS:
+        raise ValueError(
+            f"SkyReels V2 supports quantization {QUANTIZATIONS} or none, "
+            f"got {request.quantization!r}"
+        )
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -52,6 +59,20 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     tokenizer_bytes = tokenizer.read_bytes()
     validate_tokenizer(parse_json(tokenizer_bytes, tokenizer))
 
+    quant = None
+    if quantization is not None:
+        from .checkpoint import BLOCKS
+        from .quantization import NVFP4_RECIPE, build_quant_context
+
+        nvfp4 = ()
+        if quantization == "nvfp4":
+            import torch
+
+            if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+                raise ValueError("SkyReels V2 NVFP4 requires a Blackwell GPU")
+            nvfp4 = NVFP4_RECIPE
+        quant = build_quant_context(root, BLOCKS, nvfp4=nvfp4)
+
     from .denoiser import build_denoiser
     from .text_encoder import build_text_encoder
     from .vae import build_decoder
@@ -62,7 +83,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         "text_encoder.plan", build_text_encoder(root / "text_encoder", request.verbose)
     )
     writer.add_bytes(
-        "denoiser.plan", build_denoiser(root / "transformer", profile, request.verbose)
+        "denoiser.plan", build_denoiser(root / "transformer", profile, request.verbose, quant)
     )
     initializer, cache = build_decoder(
         root / "vae", profile, config, first_frame=True, verbose=request.verbose

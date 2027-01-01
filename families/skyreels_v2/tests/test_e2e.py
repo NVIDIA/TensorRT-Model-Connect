@@ -21,10 +21,16 @@ from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 
 
 FAMILY = "skyreels_v2"
-MANIFEST = Path(__file__).with_name("manifests") / "skyreels-v2-t2v-14b-720p-l0.json"
-MANIFEST_DATA = json.loads(MANIFEST.read_text(encoding="utf-8"))
-CASE = MANIFEST_DATA["testcases"][0]
-CASE_NAME = CASE["name"]
+MANIFESTS = {
+    path.stem: json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted(Path(__file__).with_name("manifests").glob("*.json"))
+}
+# Every testcase, by name: (manifest, testcase).
+CASES = {
+    case["name"]: (manifest, case)
+    for manifest in MANIFESTS.values()
+    for case in manifest["testcases"]
+}
 
 
 def _selector(values):
@@ -44,10 +50,10 @@ def _selected(request):
     cases = _selector(config.getoption("--e2e-testcase"))
     if not models and not cases:
         pytest.skip("SkyReels V2 E2E requires explicit selection")
-    own_models = {FAMILY, MANIFEST_DATA["name"], CASE_NAME}
+    own_models = {FAMILY, *(manifest["name"] for manifest in MANIFESTS.values()), *CASES}
     if models and models.isdisjoint(own_models):
         pytest.skip("another family was selected")
-    if cases and CASE_NAME not in cases:
+    if cases and cases.isdisjoint(CASES):
         families = Path(config.rootpath) / "families"
         collected_selectors = own_models.copy()
         matching_selectors = set()
@@ -128,7 +134,19 @@ def _check_tokenizer(model_dir, build_dir, prompt):
     }
 
 
-def _native(binary, runtime, bundle, output, latents, prompt):
+def _selected_case(request, case_name):
+    """Skip a SkyReels V2 testcase that the selection does not name."""
+    config = request.config
+    manifest, _ = CASES[case_name]
+    models = _selector(config.getoption("--e2e-model"))
+    cases = _selector(config.getoption("--e2e-testcase"))
+    if cases and case_name not in cases:
+        pytest.skip("another SkyReels V2 testcase was selected")
+    if models and FAMILY not in models and models.isdisjoint({manifest["name"], case_name}):
+        pytest.skip("another SkyReels V2 manifest was selected")
+
+
+def _native(binary, runtime, bundle, output, latents, prompt, steps):
     from PIL import Image
 
     result = subprocess.run(
@@ -145,7 +163,7 @@ def _native(binary, runtime, bundle, output, latents, prompt):
             "--initial-latents-raw",
             str(latents),
             "--num-steps",
-            str(CASE["num_inference_steps"]),
+            str(steps),
         ],
         check=False,
         capture_output=True,
@@ -168,7 +186,7 @@ def _native(binary, runtime, bundle, output, latents, prompt):
     return np.stack(images)
 
 
-def _reference(model_dir, latents, prompt, profile):
+def _reference(model_dir, latents, prompt, profile, steps):
     import torch
     from diffusers import AutoencoderKLWan, SkyReelsV2Pipeline, UniPCMultistepScheduler
     from transformers import UMT5EncoderModel
@@ -206,7 +224,7 @@ def _reference(model_dir, latents, prompt, profile):
             height=profile.height,
             width=profile.width,
             num_frames=profile.frames,
-            num_inference_steps=CASE["num_inference_steps"],
+            num_inference_steps=steps,
             guidance_scale=6.0,
             max_sequence_length=512,
             output_type="np",
@@ -227,13 +245,22 @@ def _score(native_frames, reference_frames):
     return -10.0 * np.log10(np.maximum(mean_square, 1.0e-12))
 
 
-def _psnr_checks(native, reference):
+# Minimum and mean frame PSNR (dB) against Diffusers BF16, per build variant.
+# BF16: the 17-frame replay scored 22.90/23.39 dB (minimum/mean) with
+# matched attention and RoPE. The two-window control scored 18.05/19.15 dB.
+# FP8 (TensorRT 11.5.0.63, B300): 17.64/18.42 dB; with the activation scales x0.3
+# 14.33/14.67 dB and x0.1 about 10 dB, so both under-scaled builds fail.
+# NVFP4 (TensorRT 11.5.0.63): 16.10/17.18 dB on B200 and 19.69/20.45 dB on B300; with the
+# activation scales x0.3 13.1/13.8 dB and x0.1 about 10 dB on both.
+PSNR_LIMITS = {"bf16": (21.0, 22.0), "fp8": (16.0, 17.0), "nvfp4": (14.5, 15.5)}
+
+
+def _psnr_checks(native, reference, variant="bf16"):
     scores = _score(native, reference)
-    # The 17-frame replay scored 22.90/23.39 dB (minimum/mean) with
-    # matched attention and RoPE. The two-window control scored 18.05/19.15 dB.
+    minimum, mean = PSNR_LIMITS[variant]
     return [
-        _comparison_check("minimum_frame_psnr", float(scores.min()), ">=", 21.0),
-        _comparison_check("mean_frame_psnr", float(scores.mean()), ">=", 22.0),
+        _comparison_check("minimum_frame_psnr", float(scores.min()), ">=", minimum),
+        _comparison_check("mean_frame_psnr", float(scores.mean()), ">=", mean),
     ]
 
 
@@ -309,32 +336,34 @@ def test_case_selector_uses_collected_case_names_for_mixed_models(tmp_path):
         _selected(request_for(None, "the-selected-case"))
 
 
-@pytest.mark.parametrize("case_name", [CASE_NAME])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_e2e(case_name, request, tmp_path):
     _selected(request)
+    _selected_case(request, case_name)
     from huggingface_hub import snapshot_download
 
-    assert case_name == CASE_NAME
-    assert CASE["test_type"] == "diffusion"
+    manifest, case = CASES[case_name]
+    variant = manifest.get("quantization") or manifest["precision"]
+    assert case["test_type"] == "diffusion"
     model_dir = Path(
         snapshot_download(
-            MANIFEST_DATA["hf_id"], revision=MANIFEST_DATA["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
     binary = Path(os.environ["TRTMC_BINARY"]).resolve(strict=True)
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve(strict=True)
     profile = Profile(
-        MANIFEST_DATA["image_width"],
-        MANIFEST_DATA["image_height"],
-        MANIFEST_DATA["video_num_frames"],
+        manifest["image_width"],
+        manifest["image_height"],
+        manifest["video_num_frames"],
     )
-    bundle = tmp_path / MANIFEST_DATA["bundle"]
-    prompt = CASE["test_prompt"]
+    bundle = tmp_path / manifest["bundle"]
+    prompt = case["test_prompt"]
     with evidence_stage("tokenizer"):
         tokenizer = _check_tokenizer(model_dir, Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]), prompt)
         record_evidence("tokenizer", tokenizer)
     latents = tmp_path / "initial-latents.raw"
-    np.random.default_rng(CASE["seed"]).standard_normal(
+    np.random.default_rng(case["seed"]).standard_normal(
         profile.latent_shape, dtype=np.float32
     ).astype("<f4").tofile(latents)
     record_evidence(
@@ -343,8 +372,8 @@ def test_e2e(case_name, request, tmp_path):
             "prompt": prompt,
             "initial_latents": latents,
             "shape": profile.latent_shape,
-            "seed": CASE["seed"],
-            "steps": CASE["num_inference_steps"],
+            "seed": case["seed"],
+            "steps": case["num_inference_steps"],
         },
     )
     with evidence_stage("build"):
@@ -353,24 +382,35 @@ def test_e2e(case_name, request, tmp_path):
                 model_dir=model_dir,
                 output_path=bundle,
                 family=FAMILY,
-                task=MANIFEST_DATA["task"],
-                backend=MANIFEST_DATA["backend"],
-                precision=MANIFEST_DATA["precision"],
-                tensor_parallel_size=MANIFEST_DATA["tensor_parallel_size"],
-                context_parallel_size=MANIFEST_DATA["context_parallel_size"],
+                task=manifest["task"],
+                backend=manifest["backend"],
+                precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                context_parallel_size=manifest["context_parallel_size"],
                 image_width=profile.width,
                 image_height=profile.height,
                 video_num_frames=profile.frames,
             )
         )
     with evidence_stage("native"):
-        native = _native(binary, runtime, bundle, tmp_path / "frames", latents, prompt)
+        native = _native(
+            binary,
+            runtime,
+            bundle,
+            tmp_path / "frames",
+            latents,
+            prompt,
+            case["num_inference_steps"],
+        )
     mark_loaded()
     with evidence_stage("reference"):
         # TensorRT and the reference may load different CUDA library builds
         # into one process. The reference reads the same replay in its own process.
         with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as executor:
-            reference = executor.submit(_reference, model_dir, latents, prompt, profile).result()
+            reference = executor.submit(
+                _reference, model_dir, latents, prompt, profile, case["num_inference_steps"]
+            ).result()
 
     expected_shape = (profile.frames, profile.height, profile.width, 3)
     for video in (native, reference):
@@ -391,7 +431,7 @@ def test_e2e(case_name, request, tmp_path):
         "reference", {"text": f"{len(reference)} frames at {dimensions}", "video": reference_path}
     )
 
-    checks = _psnr_checks(native, reference)
+    checks = _psnr_checks(native, reference, variant)
     checks.append(
         _comparison_check(
             "tokenizer_exact_matches",

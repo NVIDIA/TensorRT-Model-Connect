@@ -23,13 +23,13 @@ def _rope(graph, tensor, coefficients, name):
     return add_precision_layer(graph, "rotary", [values, *coefficients], name)
 
 
-def _attention(graph, weights, prefix, hidden, context, rope=None):
+def _attention(graph, weights, prefix, hidden, context, rope=None, quant=None):
     query_length = hidden.shape[0]
     context_length = context.shape[0]
 
-    query = _linear(graph, weights, f"{prefix}.to_q", hidden)
-    key = _linear(graph, weights, f"{prefix}.to_k", context)
-    value = _linear(graph, weights, f"{prefix}.to_v", context)
+    query = _linear(graph, weights, f"{prefix}.to_q", hidden, quant=quant)
+    key = _linear(graph, weights, f"{prefix}.to_k", context, quant=quant)
+    value = _linear(graph, weights, f"{prefix}.to_v", context, quant=quant)
     query = _heads(
         graph,
         graph.rms_norm(
@@ -52,11 +52,14 @@ def _attention(graph, weights, prefix, hidden, context, rope=None):
     # without rounding a pre-scaled query to BF16.
     output = add_precision_layer(graph, "attention", [query, key, value], f"{prefix}.sdpa")
     rows = graph.reshape(output, (query_length, HIDDEN), before=[0, 2, 1, 3])
-    return _linear(graph, weights, f"{prefix}.to_out.0", rows)
+    return _linear(graph, weights, f"{prefix}.to_out.0", rows, quant=quant)
 
 
-def _linear(graph, weights, prefix, tensor, *, dtype=trt.bfloat16):
-    return graph.linear(tensor, weights(f"{prefix}.weight"), weights(f"{prefix}.bias"), dtype=dtype)
+def _linear(graph, weights, prefix, tensor, *, dtype=trt.bfloat16, quant=None):
+    weight, bias = weights(f"{prefix}.weight"), weights(f"{prefix}.bias")
+    if quant is not None and quant.quantized(prefix):
+        return quant.linear(graph, tensor, weight, bias, prefix)
+    return graph.linear(tensor, weight, bias, dtype=dtype)
 
 
 def _modulation(graph, value, table, rows):
@@ -82,27 +85,34 @@ def _residual(graph, hidden, update, gate=None):
     return graph.cast(graph.add(graph.cast(hidden, trt.float32), update), trt.bfloat16)
 
 
-def _block(graph, weights, index, hidden, context, modulation, rope):
+def _block(graph, weights, index, hidden, context, modulation, rope, quant=None):
     prefix = f"blocks.{index}"
     shift1, scale1, gate1, shift2, scale2, gate2 = _modulation(
         graph, modulation, weights(f"{prefix}.scale_shift_table"), 6
     )
     normalized = _adaptive_norm(graph, hidden, shift1, scale1)
     self_attn_input = graph.cast(normalized, trt.bfloat16)
-    update = _attention(graph, weights, f"{prefix}.attn1", self_attn_input, self_attn_input, rope)
+    update = _attention(
+        graph, weights, f"{prefix}.attn1", self_attn_input, self_attn_input, rope, quant
+    )
     hidden = _residual(graph, hidden, update, gate1)
 
     normalized = graph.layer_norm(
         hidden, HIDDEN, NORM_EPS, weights(f"{prefix}.norm2.weight"), weights(f"{prefix}.norm2.bias")
     )
     hidden = _residual(
-        graph, hidden, _attention(graph, weights, f"{prefix}.attn2", normalized, context)
+        graph,
+        hidden,
+        _attention(graph, weights, f"{prefix}.attn2", normalized, context, quant=quant),
     )
     normalized = _adaptive_norm(graph, hidden, shift2, scale2)
-    projected = _linear(graph, weights, f"{prefix}.ffn.net.0.proj", normalized)
+    projected = _linear(graph, weights, f"{prefix}.ffn.net.0.proj", normalized, quant=quant)
     activated = graph.activate(projected, trt.ActivationType.GELU_TANH)
     return _residual(
-        graph, hidden, _linear(graph, weights, f"{prefix}.ffn.net.2", activated), gate2
+        graph,
+        hidden,
+        _linear(graph, weights, f"{prefix}.ffn.net.2", activated, quant=quant),
+        gate2,
     )
 
 
@@ -114,7 +124,7 @@ def _patch_projection(graph, patches, weight, bias):
     return add_precision_layer(graph, "patch_bias", [projected, offset], "patch_embedding.bias")
 
 
-def _build(weights, profile, verbose):
+def _build(weights, profile, verbose, quant=None):
     graph = Graph(verbose=verbose)
     latent = graph.net.add_input("latents", trt.float32, profile.latent_shape)
     time = graph.net.add_input("time_features", trt.float32, (1, FREQ_DIM))
@@ -149,7 +159,7 @@ def _build(weights, profile, verbose):
         graph.activate(text, trt.ActivationType.GELU_TANH),
     )
     for index in range(BLOCKS):
-        hidden = _block(graph, weights, index, hidden, text, modulation, rope)
+        hidden = _block(graph, weights, index, hidden, text, modulation, rope, quant)
 
     final_time = graph.net.add_concatenation([time, time])
     final_time.axis = 0
@@ -157,11 +167,11 @@ def _build(weights, profile, verbose):
     rows = _linear(graph, weights, "proj_out", _adaptive_norm(graph, hidden, shift, scale))
     rows = graph.reshape(rows, (frames, h // 2, w // 2, 2, 2, 16), after=[5, 0, 1, 3, 2, 4])
     graph.mark(graph.reshape(rows, profile.latent_shape), "noise_prediction")
-    return graph.serialize("denoiser", 32)
+    return graph.serialize("denoiser", 32, detailed=quant is not None)
 
 
-def build_denoiser(directory, profile, verbose=False):
+def build_denoiser(directory, profile, verbose=False, quant=None):
     with open_shards(
         directory, "diffusion_pytorch_model.safetensors.index.json", dit_shapes()
     ) as shards:
-        return _build(lambda name: shards[name].get_tensor(name), profile, verbose)
+        return _build(lambda name: shards[name].get_tensor(name), profile, verbose, quant)
