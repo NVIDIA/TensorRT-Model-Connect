@@ -1,0 +1,112 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Calibration pages for the build-time FP8 activation scales of BROS.
+
+The pages were written for this family: an invoice, a receipt, a form, a letter, a table, a
+shipping label, a report and a menu. Each page is a list of text lines; ``quantization.py``
+places the words of each line left to right on a normalized page. They are model input only:
+no weight, scale or other value computed from a checkpoint is stored in this repository.
+"""
+
+PAGES = (
+    (
+        "ACME Office Supplies Ltd.",
+        "1200 Harbor Road, Suite 4, Springfield",
+        "INVOICE",
+        "Invoice Number: INV-2026-0042",
+        "Invoice Date: 2026-11-13",
+        "Due Date: 2026-12-13",
+        "Bill To: Northwind Traders, 77 Market Street",
+        "Item Description Qty Unit Price Amount",
+        "A4 copy paper, 500 sheets 10 4.50 45.00",
+        "Black ink cartridge 3 21.99 65.97",
+        "Stapler, heavy duty 1 18.25 18.25",
+        "Subtotal 129.22",
+        "Tax (8%) 10.34",
+        "Total due 139.56",
+        "Please pay by bank transfer within 30 days.",
+    ),
+    (
+        "GREEN LEAF CAFE",
+        "Table 7 Server: Maria",
+        "2 x Cappuccino 7.00",
+        "1 x Croissant 3.20",
+        "1 x Avocado toast 9.50",
+        "1 x Orange juice 4.10",
+        "SUBTOTAL 23.80",
+        "SERVICE 2.38",
+        "TOTAL 26.18",
+        "CASH 30.00",
+        "CHANGE 3.82",
+        "Thank you, come again!",
+        "12/04/2026 13:47 Receipt #58213",
+    ),
+    (
+        "Application for a Library Card",
+        "Last name: Johnson First name: Emily",
+        "Date of birth: 14 / 03 / 1991",
+        "Address: 9 Elm Court, Apartment 2B",
+        "City: Riverside Postal code: 92501",
+        "Phone: (555) 013-2288 Email: emily.j@example.com",
+        "Card type: [x] Adult [ ] Student [ ] Senior",
+        "I agree to follow the rules of the library.",
+        "Signature: E. Johnson Date: 2026-10-02",
+        "For office use only: card number 004417",
+    ),
+    (
+        "Dear Mr. Patel,",
+        "Thank you for your letter of 3 September about the delayed shipment.",
+        "We are sorry that the parts did not arrive on time. The carrier lost",
+        "two pallets in transit, and we have sent replacements by express",
+        "freight. They should reach your warehouse on Monday morning.",
+        "As a goodwill gesture we will credit 10 percent of the order value",
+        "to your account. Please contact me if you need anything else.",
+        "Kind regards,",
+        "Laura Chen, Customer Service Manager",
+    ),
+    (
+        "Quarterly Sales by Region (thousands of dollars)",
+        "Region Q1 Q2 Q3 Q4 Year",
+        "North 120.5 131.0 128.4 150.2 530.1",
+        "South 98.3 102.7 110.9 115.0 426.9",
+        "East 143.8 139.2 147.5 160.4 590.9",
+        "West 87.1 91.6 95.3 101.8 375.8",
+        "Total 449.7 464.5 482.1 527.4 1923.7",
+        "Source: internal reporting system, unaudited figures.",
+    ),
+    (
+        "SHIP TO:",
+        "Daniel Okafor",
+        "45 Lakeview Drive",
+        "Portland, OR 97201",
+        "FROM: Northwind Traders Warehouse 3",
+        "Tracking: 1Z 999 AA1 01 2345 6784",
+        "Weight: 12.4 kg Packages: 1 of 2",
+        "Service: Ground Delivery by: Fri 18 Dec",
+        "Handle with care - fragile",
+    ),
+    (
+        "Monthly Maintenance Report",
+        "Building: Block C Period: November 2026",
+        "1. Replaced two ceiling lights in the main corridor.",
+        "2. Repaired the water leak in the second floor kitchen.",
+        "3. Serviced the heating system; pressure now 1.5 bar.",
+        "4. Elevator inspection passed on 21 November.",
+        "Open issues: window latch in room 214, parking gate sensor.",
+        "Prepared by: R. Alvarez Approved by: K. Smith",
+    ),
+    (
+        "RIVERSIDE BISTRO - DINNER MENU",
+        "Starters",
+        "Tomato soup with basil 6.50",
+        "Grilled halloumi, lemon and herbs 8.90",
+        "Main courses",
+        "Roast chicken, potatoes and green beans 18.40",
+        "Mushroom risotto with parmesan 16.20",
+        "Salmon fillet, rice and spinach 21.70",
+        "Desserts",
+        "Chocolate cake 7.20 Apple pie with cream 6.80",
+        "All prices include VAT. Ask staff about allergens.",
+    ),
+)
