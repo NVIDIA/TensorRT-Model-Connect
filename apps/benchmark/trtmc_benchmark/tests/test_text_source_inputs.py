@@ -199,6 +199,17 @@ def test_e2e_manifest_top_level_audio(tmp_path):
     assert request["audio_path"] == str(audio)
 
 
+def test_transcription_reads_output_budget_and_language_spellings(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "speech.wav").write_bytes(b"wav")
+    case = {"audio": "speech.wav", "max_output_tokens": 96, "inputs": {"language": "en"}}
+    request = resolve_task_case("transcription", case, tmp_path).request
+    assert (request["max_new_tokens"], request["language"]) == (96, "en")
+    case = {"audio": "speech.wav", "max_new_tokens": 8, "max_output_tokens": 96, "language": "fr"}
+    request = resolve_task_case("transcription", case, tmp_path).request
+    assert (request["max_new_tokens"], request["language"]) == (8, "fr")
+
+
 @pytest.mark.parametrize("task", ["text_continuation", "text_to_token_features"])
 def test_testcase_input_selects_ids_or_text(tmp_path, task):
     # E2E testcases keep the text they tokenize next to the IDs they send.

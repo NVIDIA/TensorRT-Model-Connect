@@ -18,6 +18,7 @@
     "dim": 1024,
     "hop_length": 1920,
     "features_atol": 0.0005,
-    "features_rtol": 0.0001
+    "features_rtol": 0.0001,
+    "inputs": {"audio": "data/speech_16k_mono.wav", "audio_offset_s": 2.0, "audio_sample_rate": 48000, "audio_num_samples": 96000}
   }]
 }

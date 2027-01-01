@@ -20,7 +20,9 @@
         "speech_source_relative_path": "examples/speechlm2/sample_audio/sample_general.wav",
         "runtime_timeout_s": 1800,
         "transcribe_timeout_s": 1800,
-        "tail_frames": 0
+        "tail_frames": 0,
+        "audio": "assets/sample_general_input.flac",
+        "audio_sample_rate": 16000
       },
       "max_new_tokens": 256,
       "speech_source_sample_rate": 16000,
@@ -43,7 +45,9 @@
         "speech_source_relative_path": "examples/speechlm2/sample_audio/sample_general.wav",
         "function_speech_source_relative_path": "examples/speechlm2/sample_audio/sample_fc.wav",
         "lifecycle_build_timeout_s": 600,
-        "lifecycle_runtime_timeout_s": 1800
+        "lifecycle_runtime_timeout_s": 1800,
+        "audio": "assets/sample_general_input.flac",
+        "audio_sample_rate": 16000
       },
       "expected_response_text": "Hi there! How can you? How can I help you today? The sky is blue. That blue color is because of something called Rayleigh scattering."
     }

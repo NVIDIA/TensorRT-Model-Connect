@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .prepared_inputs import (
+    PREPARE,
     apply_media_controls,
     audio_controls,
     audio_recipe,
@@ -1267,12 +1268,21 @@ def _size_input(case: Mapping[str, Any], name: str, default: int) -> int:
 def _semantic_asset(case: Mapping[str, Any], root: Path, *names: str) -> Any:
     source = _operand_source(case, names[0], *names)
     value = _explicit(source, *names)
+    directory = source.directory if isinstance(source, DataFileInputs) else root
     if isinstance(value, Mapping):
         # A generator object: the run writes the file before the worker starts.
-        return generated_input(value, names[0])
+        return _generated(value, names[0], directory)
     if not isinstance(value, str) or not value or "\0" in value:
         raise BenchmarkError(f"testcase requires {names[0]} path")
-    return str(_asset(value, source.directory if isinstance(source, DataFileInputs) else root))
+    return str(_asset(value, directory))
+
+
+def _generated(value: Mapping[str, Any], name: str, root: Path) -> dict[str, Any]:
+    recipe = generated_input(value, name)
+    if recipe[PREPARE]["kind"] == "image":
+        # The image generator reads a repository file: resolve it as any asset.
+        recipe[PREPARE]["spec"]["source"] = str(_asset(recipe[PREPARE]["spec"]["source"], root))
+    return recipe
 
 
 def _semantic_prompt(case: Mapping[str, Any], root: Path, target: str = "prompt") -> str:
@@ -1781,6 +1791,8 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
     if single_image is not _MISSING and images is not _MISSING:
         raise BenchmarkError("duplicate image_path and image_paths inputs")
     if task == "images_text_to_image_edit":
+        # An in-context edit states the task its example images show as a Config string.
+        _copy_explicit(request, case, "task_prompt")
         if images is not _MISSING:
             if (
                 not isinstance(images, list)
@@ -2355,8 +2367,9 @@ def _transcription_request(
 ) -> dict[str, Any]:
     request: dict[str, Any] = {
         "audio_path": _audio_path(case, root),
-        "max_new_tokens": int(case.get("max_new_tokens", 224)),
-        "language": str(case.get("language", "")),
+        # Some E2E manifests name the decode budget max_output_tokens.
+        "max_new_tokens": int(case.get("max_new_tokens", case.get("max_output_tokens", 224))),
+        "language": str(case.get("language", _inputs(case).get("language", ""))),
         "streaming": streaming,
     }
     if streaming:
@@ -2596,7 +2609,7 @@ def _required_asset(
         if isinstance(value, str) and value:
             return str(_asset(value, root))
         if isinstance(value, Mapping):
-            return generated_input(value, key)
+            return _generated(value, key, root)
     raise BenchmarkError(f"testcase requires {label}")
 
 

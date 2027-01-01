@@ -12,7 +12,8 @@
       "name": "glpn-kitti-fp16-vehicle",
       "premerge": true,
       "max_abs_error": 0.1,
-      "max_relative_l2": 0.01
+      "max_relative_l2": 0.01,
+      "inputs": {"image_path": "data/vehicle.jpg", "image_mode": "rgb", "image_size": [167, 99]}
     }
   ]
 }

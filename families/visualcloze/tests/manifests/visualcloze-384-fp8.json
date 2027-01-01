@@ -16,7 +16,8 @@
       "seed": 7,
       "num_steps": 2,
       "guidance_scale": 30.0,
-      "premerge": true
+      "premerge": true,
+      "inputs": {"image_paths": ["fixtures/red-square/example-source.png", "fixtures/red-square/example-target.png", "fixtures/red-square/query.png"]}
     },
     {
       "name": "blue-triangle-fp8",
@@ -25,7 +26,8 @@
       "seed": 13,
       "num_steps": 3,
       "guidance_scale": 7.0,
-      "premerge": true
+      "premerge": true,
+      "inputs": {"image_paths": ["fixtures/blue-triangle/example-source.png", "fixtures/blue-triangle/example-target.png", "fixtures/blue-triangle/query.png"]}
     }
   ]
 }

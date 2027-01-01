@@ -21,13 +21,17 @@ Testcase ``inputs`` spellings:
 * Audio controls, applied to ``audio_path``: a list of clips is joined with
   ``audio_join_silence_s`` seconds of silence; ``audio_sample_rate`` resamples
   linearly, ``audio_offset_s`` skips the start, ``audio_num_samples`` trims or
-  pads with silence. The result is 16-bit mono PCM WAV.
+  pads with silence. The result is 16-bit mono PCM WAV. A source other than WAV
+  (FLAC) is decoded with soundfile.
 * A file input may name a generator object in place of a path:
   ``{"tensor": {...}}`` writes a raw little-endian tensor (see :func:`_tensor`);
   ``{"json": value}`` writes a JSON document whose ``{"tensor": ...}`` leaves
   become nested lists; ``{"noise_image": {"size": [width, height], "seed": n}}``
   writes uniform random RGB pixels (numpy ``default_rng(n).integers(0, 256,
-  (height, width, 3))``); ``{"words_image": {...}}`` draws words on a white image
+  (height, width, 3))``); ``{"image": {"source": path, "crop": ..., "mode": ...,
+  "size": ..., "fit": ...}}`` applies the image controls above to one image file
+  (for an input that the request-wide controls do not reach, or two images that
+  each take their own crop); ``{"words_image": {...}}`` draws words on a white image
   and, unless the request sets it, sets ``ocr_words_json`` to each word with its
   box on a 0..1000 grid.
 """
@@ -50,7 +54,7 @@ _AUDIO_CONTROLS = (
     "audio_offset_s",
     "audio_sample_rate",
 )
-_GENERATORS = ("tensor", "json", "noise_image", "words_image")
+_GENERATORS = ("tensor", "json", "noise_image", "image", "words_image")
 _DTYPES = {"float32": "<f4", "int32": "<i4", "int64": "<i8"}
 _FILLS = {
     "normal": ("mean", "std"),
@@ -82,6 +86,8 @@ def generated_input(value: Mapping[str, Any], name: str) -> dict[str, Any]:
         _positive_pair(spec["size"], f"{name} noise_image size")
         if type(spec["seed"]) is not int:
             raise BenchmarkError(f"{name} noise_image seed must be an integer")
+    elif kind == "image":
+        _image_spec(spec, name)
     else:
         _words_image_spec(spec, name)
     return {PREPARE: {"kind": kind, "spec": json.loads(json.dumps(spec))}}
@@ -192,6 +198,18 @@ def _image_recipe(source: Any, controls: Mapping[str, Any]) -> dict[str, Any]:
         raise BenchmarkError("image controls need an image file input")
     spec = {"source": source, **{name.removeprefix("image_"): value for name, value in controls.items()}}
     return {PREPARE: {"kind": "image", "spec": spec}}
+
+
+def _image_spec(spec: Any, name: str) -> None:
+    if not isinstance(spec, Mapping):
+        raise BenchmarkError(f"{name} image must be an object")
+    controls = set(spec) - {"source"}
+    if controls - {"crop", "fit", "mode", "size"}:
+        raise BenchmarkError(f"{name} image takes source, crop, fit, mode and size")
+    source = spec.get("source")
+    if not isinstance(source, str) or not source or "\0" in source:
+        raise BenchmarkError(f"{name} image needs a source path")
+    _image_controls({f"image_{key}": spec[key] for key in controls})
 
 
 def _tensor_spec(spec: Any, name: str) -> None:
@@ -374,6 +392,14 @@ def _write_words_image(spec: Mapping[str, Any], target: Path, effects: dict[str,
 def _read_wav(path: Path):
     import numpy as np
 
+    if path.suffix.lower() != ".wav":
+        # A compressed clip (FLAC, as some E2E tests keep): decode it when soundfile is present.
+        try:
+            import soundfile
+        except ImportError as error:
+            raise BenchmarkError(f"audio controls need a WAV file or soundfile to decode {path}") from error
+        samples, rate = soundfile.read(str(path), dtype="float64", always_2d=True)
+        return samples.mean(axis=1), rate
     with wave.open(str(path)) as handle:
         if handle.getsampwidth() != 2:
             raise BenchmarkError(f"audio controls need 16-bit PCM WAV: {path}")

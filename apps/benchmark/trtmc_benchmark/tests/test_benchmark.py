@@ -1108,6 +1108,14 @@ def test_semantic_media_preserves_explicit_controls_and_order(sdk_assets: Path) 
     assert value.request["seed"] == -1
     assert value.request["config"] == {"family_switch": False, "family_zero": 0}
     assert value.sources["media_type"] == "family manifest"
+    assert "task_prompt" not in value.request
+
+
+def test_in_context_image_edit_sends_its_task_prompt(sdk_assets: Path) -> None:
+    case = {"prompt": "edit", "task_prompt": "Each row recolors [IMAGE1].", "inputs": {"image_paths": ["image.ppm", "second.ppm"]}}
+    value = resolve_task_case("images_text_to_image_edit", case, sdk_assets)
+    assert value.request["task_prompt"] == "Each row recolors [IMAGE1]."
+    assert value.request["image_paths"] == [str(sdk_assets / "image.ppm"), str(sdk_assets / "second.ppm")]
 
 
 def test_semantic_world_does_not_omit_explicit_frame_count(sdk_assets: Path) -> None:

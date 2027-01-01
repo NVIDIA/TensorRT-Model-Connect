@@ -10,7 +10,8 @@
   "testcases": [
     {
       "name": "vip-llava-7b-image-features-fp8",
-      "premerge": true
+      "premerge": true,
+      "inputs": {"image_path": {"noise_image": {"size": [336, 336], "seed": 497}}}
     }
   ],
   "quantization": "fp8"

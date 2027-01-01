@@ -11,6 +11,8 @@ the pinned checkpoint's tokenizer. A testcase states the same text under
   ``prompt_file`` or the first E2E text) and send its token IDs.
 - ``text`` and optional ``text_pair``: a string, or a list of strings and
   ``{"text": ..., "repeat": N}`` parts joined in order (long inputs).
+- ``truncate``: keep only the first this many tokens, as E2E tests that cut a
+  long passage to the model's sequence length do.
 - ``length``: pad to exactly this many tokens with the pad token (attention
   mask and segment ID 0), as E2E tests that fix the sequence length do.
 - ``drop_space_before_mask``: drop a lone word-boundary piece right before a
@@ -36,7 +38,7 @@ from .types import BenchmarkError, ModelDescriptor
 
 TOKENIZER_SOURCE = "checkpoint tokenizer"
 _OUTPUTS = ("token_ids", "attention_mask", "segment_ids", "prediction_positions")
-_SPEC_FIELDS = {"text", "text_pair", "length", "drop_space_before_mask", "outputs"}
+_SPEC_FIELDS = {"text", "text_pair", "truncate", "length", "drop_space_before_mask", "outputs"}
 _MAX_TEXT_BYTES = 16 * 1024 * 1024
 
 
@@ -171,6 +173,11 @@ def _encode(tokenizer: Any, text: str, pair: str | None, spec: Mapping[str, Any]
     ids = [int(value) for value in encoded["input_ids"]]
     mask = [int(value) for value in encoded.get("attention_mask") or [1] * len(ids)]
     segments = [int(value) for value in encoded.get("token_type_ids") or [0] * len(ids)]
+    if "truncate" in spec:
+        keep = spec["truncate"]
+        if type(keep) is not int or keep < 1:
+            raise BenchmarkError("inputs.tokenize.truncate must be a positive integer")
+        ids, mask, segments = ids[:keep], mask[:keep], segments[:keep]
     mask_id = getattr(tokenizer, "mask_token_id", None)
     drop = spec.get("drop_space_before_mask", False)
     if not isinstance(drop, bool):

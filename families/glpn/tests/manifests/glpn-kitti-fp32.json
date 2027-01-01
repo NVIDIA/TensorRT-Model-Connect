@@ -7,5 +7,5 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "bundle": "glpn-kitti.bundle",
-  "testcases": [{"name": "glpn-kitti-vehicle", "premerge": true}]
+  "testcases": [{"name": "glpn-kitti-vehicle", "inputs": {"image_path": "data/vehicle.jpg", "image_mode": "rgb", "image_size": [167, 99]}, "premerge": true}]
 }

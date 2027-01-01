@@ -13,7 +13,8 @@
       "name": "unispeech-large-1500h-cv-fp8",
       "premerge": true,
       "max_relative_error": 0.12,
-      "min_mean_cosine": 0.99
+      "min_mean_cosine": 0.99,
+      "inputs": {"audio": "data/librispeech-test-clean-6930-75918-0003.wav", "audio_num_samples": 32000}
     }
   ]
 }
