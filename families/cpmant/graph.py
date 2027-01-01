@@ -13,6 +13,7 @@ import tensorrt as trt
 
 from .checkpoint import Config
 from .positions import relative_buckets
+from .quantization import AMAX_PREFIX, input_names, quantize_weight
 
 # Tactic-selection points; any length up to the capacity is valid.
 PREFILL_TOKENS_OPTIMUM = 64
@@ -32,10 +33,21 @@ class _Network:
     the norms, the position bias and the softmax stay FP32 in every precision.
     """
 
-    def __init__(self, network: trt.INetworkDefinition, precision: str = "fp32") -> None:
+    def __init__(
+        self,
+        network: trt.INetworkDefinition,
+        precision: str = "fp32",
+        input_scales: dict[str, float] | None = None,
+        observe: bool = False,
+    ) -> None:
         self.network = network
         self.dtype, self.np_dtype = PRECISIONS[precision]
         self._arrays: list[np.ndarray] = []
+        # FP8 projections: static input scale per projection input (see quantization.py).
+        self.input_scales = input_scales or {}
+        # Report the largest absolute value of every projection input as an engine output.
+        self.observe = observe
+        self.quantized: set[str] = set()
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
         array = np.asarray(values)
@@ -75,6 +87,37 @@ class _Network:
     def linear(self, tensor: trt.ITensor, weight: np.ndarray) -> trt.ITensor:
         return self.network.add_matrix_multiply(
             tensor, trt.MatrixOperation.NONE, self.weight(weight), trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+
+    def projection_input(self, tensor: trt.ITensor, name: str) -> trt.ITensor:
+        """The input of the projections that share ``name``: observed, or FP8 Quantize/Dequantize."""
+        if self.observe:
+            magnitude = self.network.add_unary(tensor, trt.UnaryOperation.ABS).get_output(0)
+            reduced = self.network.add_reduce(magnitude, trt.ReduceOperation.MAX, 0b11, True)
+            amax = self.cast(reduced.get_output(0), trt.float32)
+            amax.name = AMAX_PREFIX + name
+            self.network.mark_output(amax)
+        scale = self.input_scales.get(name)
+        if scale is None:
+            return tensor
+        self.quantized.add(name)
+        scale = self.scalar(scale, 1, np.float16)
+        quantized = self.network.add_quantize(tensor, scale, trt.DataType.FP8).get_output(0)
+        return self.network.add_dequantize(quantized, scale, trt.float16).get_output(0)
+
+    def projection(self, tensor: trt.ITensor, weight: np.ndarray, name: str) -> trt.ITensor:
+        """``tensor`` (from ``projection_input``) times ``weight``; FP8 if ``name`` has a scale."""
+        if name not in self.input_scales:
+            return self.linear(tensor, weight)
+        packed, weight_scale = quantize_weight(weight)
+        self._arrays.append(packed)
+        fp8 = trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+        constant = self.network.add_constant(packed.shape, fp8).get_output(0)
+        dequantized = self.network.add_dequantize(
+            constant, self.scalar(weight_scale, 1, np.float16), trt.float16
+        ).get_output(0)
+        return self.network.add_matrix_multiply(
+            tensor, trt.MatrixOperation.NONE, dequantized, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
 
     def rms_norm(self, tensor: trt.ITensor, weight: np.ndarray, eps: float) -> trt.ITensor:
@@ -235,10 +278,12 @@ def _block(
     normal = net.rms_norm(
         hidden, weights[prefix + "self_att.layernorm_before_attention.weight"], config.eps
     )
+    group = attention_prefix + "project_qkv"
+    normal = net.projection_input(normal, group)
     query, key, value = (
         _rows_to_heads(
             net,
-            net.linear(normal, weights[attention_prefix + name + ".weight"]),
+            net.projection(normal, weights[attention_prefix + name + ".weight"], group),
             config.num_attention_heads,
             config.dim_head,
         )
@@ -254,17 +299,26 @@ def _block(
         updates.append(update.get_output(0))
     active_keys, active_values = [_active_rows(net, cache, key_positions) for cache in updates]
     attended = _attention(net, config, query, active_keys, active_values, masks, position_bias)
-    projected = net.linear(
-        _heads_to_rows(net, attended, config.num_attention_heads * config.dim_head),
-        weights[attention_prefix + "attention_out.weight"],
+    group = attention_prefix + "attention_out"
+    projected = net.projection(
+        net.projection_input(
+            _heads_to_rows(net, attended, config.num_attention_heads * config.dim_head), group
+        ),
+        weights[group + ".weight"],
+        group,
     )
 
     residual = net.add(hidden, net.cast(projected, trt.float32))
     normal = net.rms_norm(residual, weights[prefix + "ffn.layernorm_before_ffn.weight"], config.eps)
-    gate = net.linear(normal, weights[ffn_prefix + "w_in.w_0.weight"])
+    group = ffn_prefix + "w_in"
+    normal = net.projection_input(normal, group)
+    gate = net.projection(normal, weights[ffn_prefix + "w_in.w_0.weight"], group)
     gate = net.network.add_activation(gate, trt.ActivationType.GELU_ERF).get_output(0)
-    up = net.linear(normal, weights[ffn_prefix + "w_in.w_1.weight"])
-    output = net.linear(net.mul(gate, up), weights[ffn_prefix + "w_out.weight"])
+    up = net.projection(normal, weights[ffn_prefix + "w_in.w_1.weight"], group)
+    group = ffn_prefix + "w_out"
+    output = net.projection(
+        net.projection_input(net.mul(gate, up), group), weights[group + ".weight"], group
+    )
     return net.add(residual, net.cast(output, trt.float32)), updates[0], updates[1]
 
 
@@ -275,8 +329,18 @@ def build_engine(
     capacity: int,
     verbose: bool,
     precision: str = "fp32",
+    input_scales: dict[str, float] | None = None,
+    observe: bool = False,
 ) -> bytes:
-    """Build both profiles using the same weight constants."""
+    """Build both profiles using the same weight constants.
+
+    ``input_scales`` (FP8 projections, see quantization.py) and ``observe`` (an engine
+    that also outputs the largest input of every projection) need ``precision="fp16"``.
+    """
+    if (input_scales or observe) and precision != "fp16":
+        raise ValueError("CPM-Ant FP8 quantization and its calibration build in fp16")
+    if input_scales and not set(input_scales) <= set(input_names(config.num_hidden_layers)):
+        raise ValueError("CPM-Ant FP8 input scales do not match the transformer projections")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -284,7 +348,10 @@ def build_engine(
     builder_config.builder_optimization_level = 3
     builder_config.clear_flag(trt.BuilderFlag.TF32)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 << 30)
-    net = _Network(network, precision)
+    if input_scales:
+        # Detailed layer information shows the FP8 GEMMs in the engine inspector.
+        builder_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    net = _Network(network, precision, input_scales, observe)
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
     cache_write_indices = network.add_input("cache_write_indices", trt.int32, (1,))
@@ -351,6 +418,8 @@ def build_engine(
     logits = net.cast(net.linear(hidden, weights["lm_head.weight"]), trt.float32)
     logits.name = "logits"
     network.mark_output(logits)
+    if net.quantized != set(net.input_scales):
+        raise ValueError("CPM-Ant FP8 input scales do not match the transformer projections")
     if verbose:
         print(f"[trtmc build] cpmant {precision} engine: cache={capacity}", file=sys.stderr)
     plan = builder.build_serialized_network(network, builder_config)

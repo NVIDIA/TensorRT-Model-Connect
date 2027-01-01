@@ -1,11 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the native CPM-Ant TextContinuation task against a pinned Transformers model."""
+"""Run the native CPM-Ant TextContinuation task against a pinned Transformers model.
+
+Unquantized manifests must reproduce the FP32 Transformers greedy tokens exactly. A
+manifest with ``thresholds`` instead bounds (1) the FP32 model's logit gap between its own
+best token and each native token, teacher-forced along the native tokens
+(``max_logit_margin``), and (2) the mean KL from FP32 Transformers to the bundle's engine,
+teacher-forced along the reference tokens (``max_engine_kl``).
+"""
 
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 
 import pytest
@@ -160,6 +168,101 @@ def _generate_reference(model, head, prefix, limit):
     return generated
 
 
+def _forced_logits(model, head, prefix, tokens):
+    """FP32 Transformers logits (padding ID excluded) that predict each of ``tokens``."""
+    import torch
+
+    sequence = list(prefix)
+    cache = None
+    rows = []
+    default = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        with torch.inference_mode():
+            for token in tokens:
+                result = model(
+                    torch.tensor([sequence], device=model.device),
+                    past_key_values=cache,
+                    use_cache=True,
+                )
+                cache = result.past_key_values
+                rows.append(
+                    torch.nn.functional.linear(result.last_hidden_state[0, -1], head[1:]).float()
+                )
+                sequence.append(token)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = default
+    return torch.stack(rows)
+
+
+def _read_section(bundle, name):
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_logits(bundle, prefix, tokens):
+    """The bundle engine's logits (padding ID excluded) that predict each of ``tokens``."""
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(
+        _read_section(bundle, "engine.plan")
+    )
+    stream = torch.cuda.Stream()
+    contexts = []
+    for profile in (0, 1):
+        context = engine.create_execution_context()
+        context.set_optimization_profile_async(profile, stream.cuda_stream)
+        contexts.append(context)
+    capacity = config["max_cache_length"]
+    dtype = {"fp16": torch.float16, "fp32": torch.float32}[config["precision"]]
+    shape = (1, config["num_attention_heads"], capacity, config["head_dim"])
+    buffers = {"logits": torch.empty((1, config["vocab_size"]), device="cuda")}
+    for layer in range(config["num_hidden_layers"]):
+        for kind in "kv":
+            cache = torch.zeros(shape, dtype=dtype, device="cuda")
+            buffers[f"cache_{kind}_{layer}"] = buffers[f"present_{kind}_{layer}"] = cache
+    for context in contexts:
+        for name, tensor in buffers.items():
+            assert context.set_tensor_address(name, tensor.data_ptr())
+    key_positions = torch.arange(capacity, dtype=torch.int32, device="cuda")
+    trained = config["vocab_size"] + 2 * config["prompt_length"]
+    steps = [[trained + offset for offset in range(config["prompt_length"])] + list(prefix)]
+    steps += [[token] for token in tokens[:-1]]
+    length = 0
+    rows = []
+    for index, step in enumerate(steps):
+        context = contexts[0 if index == 0 else 1]
+        inputs = {
+            "token_id": torch.tensor(step, dtype=torch.int32, device="cuda"),
+            "position_id": torch.arange(
+                length, length + len(step), dtype=torch.int32, device="cuda"
+            ),
+            "cache_write_indices": torch.tensor([length], dtype=torch.int32, device="cuda"),
+            "key_value_lengths": torch.tensor(
+                [length + len(step)], dtype=torch.int32, device="cuda"
+            ),
+        }
+        for name, tensor in inputs.items():
+            assert context.set_input_shape(name, tuple(tensor.shape))
+            assert context.set_tensor_address(name, tensor.data_ptr())
+        rows_read = min((length + len(step) + 31) // 32 * 32, capacity)
+        assert context.set_input_shape("key_positions", (rows_read,))
+        assert context.set_tensor_address("key_positions", key_positions.data_ptr())
+        torch.cuda.synchronize()
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        rows.append(buffers["logits"][0, 1:].clone())
+        length += len(step)
+    return torch.stack(rows)
+
+
 @pytest.mark.parametrize("case_name", CASES)
 def test_e2e(case_name, request, tmp_path):
     manifest, case = CASES[case_name]
@@ -231,5 +334,32 @@ def test_e2e(case_name, request, tmp_path):
                 "reference_text": reference_text,
             },
         )
-    assert native_ids == reference_ids
-    assert native_text == reference_text
+    thresholds = manifest.get("thresholds")
+    if thresholds is None:
+        assert native_ids == reference_ids
+        assert native_text == reference_text
+        return
+    # A quantized build may pick another token where the FP32 model is nearly tied; bound
+    # how far each native token is from the FP32 model's best one, and the engine's KL.
+    with evidence_stage("compare"):
+        import torch
+
+        model.to("cuda")
+        try:
+            head = head.to(model.device)
+            logits = _forced_logits(model, head, prefix, native_ids)
+            chosen = torch.tensor(native_ids, device=logits.device) - 1
+            gaps = logits.max(-1).values - logits.gather(1, chosen[:, None])[:, 0]
+            expected = torch.log_softmax(_forced_logits(model, head, prefix, reference_ids), -1)
+            actual = _engine_logits(bundle_path, prefix, reference_ids)
+            assert torch.isfinite(actual).all()
+            actual = torch.log_softmax(actual.float(), -1)
+            divergence = float((expected.exp() * (expected - actual)).sum(-1).mean())
+        finally:
+            model.to("cpu")
+            torch.cuda.empty_cache()
+        largest_gap = float(gaps.max())
+        record_evidence("compare", {"max_logit_gap": largest_gap, "engine_kl": divergence})
+        print(f"CPM-Ant {case_name}: largest logit gap {largest_gap:.4g}, KL {divergence:.4g}")
+    assert largest_gap <= thresholds["max_logit_margin"], gaps.tolist()
+    assert divergence <= thresholds["max_engine_kl"], divergence
