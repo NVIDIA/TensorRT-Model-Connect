@@ -1,0 +1,40 @@
+{
+  "name": "fuyu-8b-fp8",
+  "hf_id": "adept/fuyu-8b",
+  "hf_revision": "f41defefdb89be0d28cac19d94ce216e37cb6be5",
+  "bundle": "fuyu-8b-fp8.bundle",
+  "family": "fuyu",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "fuyu-8b-fp8-ocr",
+      "premerge": true,
+      "reference_backend": "hf_transformers",
+      "reference_precision": "fp32",
+      "oracle": "teacher_forced_kl",
+      "prompt": "What word is written on the sign?\n",
+      "max_new_tokens": 9,
+      "inputs": {"image_path": "../../deepseek_vl_hybrid/tests/data/stop-sign.png"},
+      "expected_word": "stop",
+      "teacher_forced_prompt": "Generate a coco-style caption.\n",
+      "teacher_forced_tokens": 24
+    },
+    {
+      "name": "fuyu-8b-fp8-color",
+      "premerge": true,
+      "reference_backend": "hf_transformers",
+      "reference_precision": "fp32",
+      "oracle": "teacher_forced_kl",
+      "prompt": "What color is the sign?\n",
+      "max_new_tokens": 9,
+      "inputs": {"image_path": "../../deepseek_vl_hybrid/tests/data/stop-sign.png"},
+      "expected_word": "red",
+      "teacher_forced_prompt": "Generate a coco-style caption.\n",
+      "teacher_forced_tokens": 24
+    }
+  ]
+}
