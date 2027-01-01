@@ -3,8 +3,11 @@
 
 """Build the Pegasus encoder and one-token cached decoder with TensorRT.
 
-All engine I/O is FP32, except token IDs and positions. Cache updates are ordinary
-TensorRT operations. Each request starts with empty caches; the encoder runs once.
+All engine I/O is FP32, except token IDs and positions, at every build precision. The
+projections (including the vocabulary projection) and attention run in the build precision
+(fp16 by default, or fp32); the embedding sums, the residual stream and the layer norms stay
+FP32. Cache updates are ordinary TensorRT operations. Each request starts with empty caches;
+the encoder runs once.
 """
 
 from __future__ import annotations
@@ -14,6 +17,16 @@ from pathlib import Path
 
 import numpy as np
 import tensorrt as trt
+
+# Work type and numpy storage type of the projections and attention per build precision.
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
+# Additive mask value of the 16-bit attention; FP32 masks use -1e9, which overflows fp16.
+FP16_MASK = -3.0e4
+# The attention output projections and fc2 write into the residual stream. In 16-bit builds
+# their weights and biases are stored divided by this power of two (exact: only the exponent
+# changes) and the FP32 residual update is multiplied back, so their outputs keep headroom below
+# the fp16 limit of 65504.
+RESIDUAL_SCALE = 8.0
 
 
 def sinusoidal_positions(length: int, width: int) -> np.ndarray:
@@ -83,10 +96,12 @@ def load_weights(model_dir: Path, config: dict) -> dict[str, np.ndarray]:
 class Graph:
     """Static batch-one Pegasus graph; TensorRT owns all GPU lowering."""
 
-    def __init__(self, network, config, weights):
+    def __init__(self, network, config, weights, precision="fp32"):
         self.n, self.c, self.w = network, config, weights
         self.hidden = config["d_model"]
         self.constants = []
+        self.work, self.work_numpy = PRECISIONS[precision]
+        self.residual_scale = 1.0 if self.work == trt.float32 else RESIDUAL_SCALE
 
     def constant(self, values, dtype=np.float32):
         array = np.ascontiguousarray(values, dtype=dtype)
@@ -103,22 +118,52 @@ class Graph:
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
 
-    def linear(self, x, prefix):
-        weight = self.constant(self.w[prefix + ".weight"].T)
-        out = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-                                          weight, trt.MatrixOperation.NONE).get_output(0)
-        return self.binary(out, self.constant(self.w[prefix + ".bias"].reshape(1, -1)))
+    def cast(self, x, dtype):
+        # Always add the cast: TensorRT removes a cast to the same type.
+        return self.n.add_cast(x, dtype).get_output(0)
 
-    def norm(self, x, prefix):
+    def work_mask(self, mask):
+        """An FP32 additive mask in the work type; 16-bit masks saturate at -3e4, not -1e9."""
+        if self.work == trt.float32:
+            return mask
+        floor = self.constant(np.full((1,) * len(mask.shape), FP16_MASK))
+        return self.cast(self.binary(mask, floor, trt.ElementWiseOperation.MAX), self.work)
+
+    def residual(self, stream, update):
+        """Add a work-type update, divided by ``residual_scale``, to the FP32 stream."""
+        update = self.cast(update, trt.float32)
+        if self.residual_scale != 1.0:
+            update = self.binary(update, self.constant([[self.residual_scale]]),
+                                 trt.ElementWiseOperation.PROD)
+        return self.binary(stream, update)
+
+    def linear(self, x, prefix, divisor=1.0):
+        """``(x @ weight.T + bias) / divisor`` of a work-type tensor, in the work type."""
+        weight, bias = self.w[prefix + ".weight"], self.w[prefix + ".bias"]
+        if divisor != 1.0:
+            weight, bias = weight / np.float32(divisor), bias / np.float32(divisor)
+        out = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
+                                          self.constant(weight.T, self.work_numpy),
+                                          trt.MatrixOperation.NONE).get_output(0)
+        return self.binary(out, self.constant(bias.reshape(1, -1), self.work_numpy))
+
+    def residual_linear(self, x, prefix):
+        """A projection into the residual stream, divided by ``residual_scale``."""
+        return self.linear(x, prefix, self.residual_scale)
+
+    def norm(self, x, prefix, work=False):
+        """FP32 layer norm of an FP32 tensor; ``work`` casts the result to the work type."""
         layer = self.n.add_normalization(
             x, self.constant(self.w[prefix + ".weight"].reshape(1, -1)),
             self.constant(self.w[prefix + ".bias"].reshape(1, -1)), 1 << 1)
         layer.epsilon = 1e-5
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.work) if work else layer.get_output(0)
 
     def embeddings(self, ids, positions, length, side):
         weight = self.w.get(f"model.{side}.embed_tokens.weight", self.w["model.shared.weight"])
-        token = self.n.add_gather(self.constant(weight), ids, 0).get_output(0)
+        # The table is stored in the work type; the scaled sum is FP32.
+        token = self.n.add_gather(self.constant(weight, self.work_numpy), ids, 0).get_output(0)
+        token = self.cast(token, trt.float32)
         token = self.binary(token, self.constant([[self.hidden ** 0.5]]),
                             trt.ElementWiseOperation.PROD)
         table = self.w.get(f"model.{side}.embed_positions.weight")
@@ -135,11 +180,12 @@ class Graph:
         query = self.heads(self.linear(q, prefix + ".q_proj"), qlen, heads)
         key = self.heads(k, klen, heads)
         value = self.heads(v, klen, heads)
-        query = self.binary(query, self.constant([[[1 / (self.hidden // heads) ** 0.5]]]),
+        query = self.binary(query, self.constant([[[1 / (self.hidden // heads) ** 0.5]]],
+                                                 self.work_numpy),
                             trt.ElementWiseOperation.PROD)
         scores = self.n.add_matrix_multiply(query, trt.MatrixOperation.NONE,
                                              key, trt.MatrixOperation.TRANSPOSE).get_output(0)
-        scores = self.binary(scores, mask)
+        scores = self.binary(scores, self.work_mask(mask))
         softmax = self.n.add_softmax(scores)
         softmax.axes = 1 << 2
         context = self.n.add_matrix_multiply(softmax.get_output(0), trt.MatrixOperation.NONE,
@@ -147,13 +193,13 @@ class Graph:
         transposed = self.n.add_shuffle(context)
         transposed.first_transpose = (1, 0, 2)
         transposed.reshape_dims = (qlen, self.hidden)
-        return self.linear(transposed.get_output(0), prefix + ".out_proj")
+        return self.residual_linear(transposed.get_output(0), prefix + ".out_proj")
 
     def feed_forward(self, x, prefix):
-        normed = self.norm(x, prefix + ".final_layer_norm")
+        normed = self.norm(x, prefix + ".final_layer_norm", work=True)
         hidden = self.linear(normed, prefix + ".fc1")
         hidden = self.n.add_activation(hidden, trt.ActivationType.RELU).get_output(0)
-        return self.binary(x, self.linear(hidden, prefix + ".fc2"))
+        return self.residual(x, self.residual_linear(hidden, prefix + ".fc2"))
 
     def output(self, x, name):
         x.name = name
@@ -167,18 +213,19 @@ class Graph:
         heads = self.c["encoder_attention_heads"]
         for layer in range(self.c["encoder_layers"]):
             prefix = f"model.encoder.layers.{layer}"
-            normed = self.norm(x, prefix + ".self_attn_layer_norm")
+            normed = self.norm(x, prefix + ".self_attn_layer_norm", work=True)
             key = self.linear(normed, prefix + ".self_attn.k_proj")
             value = self.linear(normed, prefix + ".self_attn.v_proj")
-            x = self.binary(x, self.attention(normed, key, value, mask,
-                                               prefix + ".self_attn", heads, length, length))
+            x = self.residual(x, self.attention(normed, key, value, mask,
+                                                 prefix + ".self_attn", heads, length, length))
             x = self.feed_forward(x, prefix)
         self.output(self.norm(x, "model.encoder.layer_norm"), "encoder_output")
 
     def decoder(self, length):
         ids = self.n.add_input("input_ids", trt.int32, (1,))
         position = self.n.add_input("position", trt.int32, (1,))
-        memory = self.n.add_input("encoder_output", trt.float32, (length, self.hidden))
+        memory = self.cast(self.n.add_input("encoder_output", trt.float32, (length, self.hidden)),
+                           self.work)
         memory_mask = self.reshape(self.n.add_input("attention_mask", trt.float32, (length,)),
                                    (1, 1, length))
         positions = self.constant(np.arange(length), np.int32)
@@ -192,36 +239,39 @@ class Graph:
         heads = self.c["decoder_attention_heads"]
         for layer in range(self.c["decoder_layers"]):
             prefix = f"model.decoder.layers.{layer}"
-            normed = self.norm(x, prefix + ".self_attn_layer_norm")
+            normed = self.norm(x, prefix + ".self_attn_layer_norm", work=True)
             caches = []
             for component in ("k", "v"):
                 past = self.n.add_input(f"past_{component}_{layer}", trt.float32, (length, self.hidden))
                 current = self.linear(normed, prefix + f".self_attn.{component}_proj")
+                current = self.cast(current, trt.float32)
                 cache = self.n.add_select(insert, current, past).get_output(0)
                 self.output(cache, f"present_{component}_{layer}")
-                caches.append(cache)
-            x = self.binary(x, self.attention(normed, *caches, mask,
-                                               prefix + ".self_attn", heads, 1, length))
-            normed = self.norm(x, prefix + ".encoder_attn_layer_norm")
+                caches.append(self.cast(cache, self.work))
+            x = self.residual(x, self.attention(normed, *caches, mask,
+                                                 prefix + ".self_attn", heads, 1, length))
+            normed = self.norm(x, prefix + ".encoder_attn_layer_norm", work=True)
             key = self.linear(memory, prefix + ".encoder_attn.k_proj")
             value = self.linear(memory, prefix + ".encoder_attn.v_proj")
-            x = self.binary(x, self.attention(normed, key, value, memory_mask,
-                                               prefix + ".encoder_attn", heads, 1, length))
+            x = self.residual(x, self.attention(normed, key, value, memory_mask,
+                                                 prefix + ".encoder_attn", heads, 1, length))
             x = self.feed_forward(x, prefix)
-        x = self.norm(x, "model.decoder.layer_norm")
-        logits = self.n.add_matrix_multiply(x, trt.MatrixOperation.NONE,
-                     self.constant(self.w["lm_head.weight"].T), trt.MatrixOperation.NONE).get_output(0)
+        x = self.norm(x, "model.decoder.layer_norm", work=True)
+        logits = self.n.add_matrix_multiply(
+            x, trt.MatrixOperation.NONE, self.constant(self.w["lm_head.weight"].T, self.work_numpy),
+            trt.MatrixOperation.NONE).get_output(0)
+        logits = self.cast(logits, trt.float32)
         self.output(self.binary(logits, self.constant(self.w["final_logits_bias"])), "logits")
 
 
-def compile_engine(config, weights, length, *, decoder, verbose=False):
+def compile_engine(config, weights, length, *, decoder, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights)
+    graph = Graph(network, config, weights, precision)
     (graph.decoder if decoder else graph.encoder)(length)
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -233,8 +283,8 @@ def build(request, writer):
     """Build one family-owned Pegasus bundle, with a fixed source/cache capacity."""
     if request.backend != "trt":
         raise NotImplementedError("pegasus currently supports backend=trt")
-    if request.task != "text_generation" or request.precision != "fp32":
-        raise ValueError("pegasus supports text_generation with precision=fp32")
+    if request.task != "text_generation" or request.precision not in PRECISIONS:
+        raise ValueError("pegasus supports text_generation with precision fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pegasus does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -263,7 +313,8 @@ def build(request, writer):
     writer.set_header(family="pegasus", task=request.task, backend=request.backend)
     for decoder, name in ((False, "encoder.plan"), (True, "decoder.plan")):
         writer.add_bytes(name, compile_engine(config, weights, length, decoder=decoder,
-                                               verbose=request.verbose))
+                                               verbose=request.verbose,
+                                               precision=request.precision))
     writer.add_bytes("tokenizer.json", tokenizer.read_bytes())
     writer.add_json("runtime.json", {
         "schema_version": 1, "hidden_size": config["d_model"], "vocab_size": config["vocab_size"],

@@ -15,7 +15,13 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/pegasus-xsum.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+# Case name -> (manifest, case).
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Every manifest uses the same checkpoint.
+_CHECKPOINTS = {(manifest["hf_id"], manifest["hf_revision"]) for manifest in MANIFESTS}
+assert len(_CHECKPOINTS) == 1, _CHECKPOINTS
+((HF_ID, HF_REVISION),) = _CHECKPOINTS
 
 
 def pytest_generate_tests(metafunc):
@@ -32,8 +38,8 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if model_filters and not model_filters.intersection({"pegasus", MANIFEST["name"], case["name"]}):
+    for manifest, case in CASES.values():
+        if model_filters and not model_filters.intersection({"pegasus", manifest["name"], case["name"]}):
             continue
         if case_filters and case["name"] not in case_filters:
             continue
@@ -47,11 +53,10 @@ def _checkpoint():
     if path:
         return Path(path)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
-                                  local_files_only=True))
+    return Path(snapshot_download(repo_id=HF_ID, revision=HF_REVISION, local_files_only=True))
 
 
-def _reference(model_dir, prompts, max_new_tokens):
+def _reference(model_dir, prompts, max_new_tokens, max_sequence_length):
     import torch
     from transformers import AutoTokenizer, PegasusForConditionalGeneration
 
@@ -62,7 +67,7 @@ def _reference(model_dir, prompts, max_new_tokens):
     ).cuda().eval()
     results = []
     for prompt in prompts:
-        inputs = tokenizer(prompt, max_length=MANIFEST["max_sequence_length"], truncation=True,
+        inputs = tokenizer(prompt, max_length=max_sequence_length, truncation=True,
                            padding="max_length", return_tensors="pt").to("cuda")
         source_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
         token = torch.tensor([[model.config.decoder_start_token_id]], device="cuda")
@@ -87,9 +92,9 @@ def _reference(model_dir, prompts, max_new_tokens):
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    manifest, case = CASES[case_name]
     prompts = [*case["prompts"], case["prompts"][0]]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "prompt": prompts[0], "prompts": prompts})
+    record_evidence("inputs", {"manifest": manifest, "case": case, "prompt": prompts[0], "prompts": prompts})
     assert case["reference_precision"] == "fp32"
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "pegasus"
@@ -104,17 +109,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         subprocess.run(command, check=True, timeout=1800)
     consumer = native_build / "pegasus_e2e"
     assert consumer.is_file()
-    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
-                                    "hf_revision": MANIFEST["hf_revision"]})
+    record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": HF_ID, "hf_revision": HF_REVISION,
+                                    "precision": manifest["precision"]})
     with evidence_stage("reference"):
-        expected = _reference(model_dir, prompts, case["max_new_tokens"])
+        expected = _reference(model_dir, prompts, case["max_new_tokens"], manifest["max_sequence_length"])
     assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
     record_evidence("reference", {"text": expected[0]["text"], "requests": expected})
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
-                           MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+        build(BuildRequest(model_dir, bundle, manifest["family"], manifest["task"],
+                           manifest["precision"], max_sequence_length=manifest["max_sequence_length"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"]))
     requests = tmp_path / "requests.json"
     requests.write_text(json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]}
                                    for text in prompts]))
