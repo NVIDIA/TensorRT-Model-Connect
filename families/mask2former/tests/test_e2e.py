@@ -23,6 +23,7 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.variant_coverage import covers_variant
 
 FAMILY = "mask2former"
 TASK = "image_to_semantic_segmentation"
@@ -37,6 +38,7 @@ def _cases() -> dict[str, tuple[dict, dict]]:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == FAMILY
         assert manifest["task"] == TASK
+        assert manifest["precision"] in ("fp16", "fp32")
         for case in manifest["testcases"]:
             name = str(case["name"])
             assert name not in result
@@ -89,10 +91,18 @@ def _selected_cases(config) -> list[str] | None:
     return selected
 
 
+def _variant(manifest: dict) -> tuple[str, str]:
+    return manifest["precision"], manifest.get("quantization") or "none"
+
+
 def pytest_generate_tests(metafunc) -> None:
     if "case_name" not in metafunc.fixturenames:
         return
     selected = _selected_cases(metafunc.config)
+    # Each E2E test covers the cases of the manifests of its variant.
+    variant = getattr(getattr(metafunc, "function", None), "trtmc_variant", None)
+    if variant is not None and selected is not None:
+        selected = [name for name in selected if _variant(CASES[name][0]) == variant]
     if selected is None:
         selected = [
             pytest.param(
@@ -103,6 +113,7 @@ def pytest_generate_tests(metafunc) -> None:
                 id=name,
             )
             for name in CASES
+            if variant is None or _variant(CASES[name][0]) == variant
         ]
     metafunc.parametrize("case_name", selected)
 
@@ -354,7 +365,19 @@ def _sdk_masks(
     return masks
 
 
+@covers_variant(precision="fp32")
+@pytest.mark.trt
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
+    _check_case(case_name, tmp_path)
+
+
+@covers_variant(precision="fp16")
+@pytest.mark.trt
+def test_official_checkpoint_fp16_e2e(case_name: str, tmp_path: Path) -> None:
+    _check_case(case_name, tmp_path)
+
+
+def _check_case(case_name: str, tmp_path: Path) -> None:
     from PIL import Image
 
     manifest, case = CASES[case_name]
@@ -465,8 +488,9 @@ class _Config:
 class _Metafunc:
     fixturenames = ("case_name", "tmp_path")
 
-    def __init__(self, options: dict) -> None:
+    def __init__(self, options: dict, function=None) -> None:
         self.config = _Config(options)
+        self.function = function
         self.values = None
 
     def parametrize(self, name: str, values) -> None:
@@ -474,10 +498,23 @@ class _Metafunc:
         self.values = list(values)
 
 
-def _parametrized(options: dict) -> list:
-    metafunc = _Metafunc(options)
+def _parametrized(options: dict, function=None) -> list:
+    metafunc = _Metafunc(options, function)
     pytest_generate_tests(metafunc)
     return metafunc.values
+
+
+def test_each_e2e_test_runs_the_cases_of_its_precision() -> None:
+    for function in (test_official_checkpoint_e2e, test_official_checkpoint_fp16_e2e):
+        precision = function.trtmc_variant[0]
+        expected = [
+            name for name, (manifest, _) in CASES.items() if manifest["precision"] == precision
+        ]
+        assert expected
+        assert _parametrized({"--e2e-model": [FAMILY]}, function) == expected
+        assert [value.values for value in _parametrized({}, function)] == [
+            (name,) for name in expected
+        ]
 
 
 def test_an_explicit_selection_of_this_family_that_matches_no_case_is_an_error(
@@ -495,7 +532,10 @@ def test_an_explicit_selection_of_this_family_that_matches_no_case_is_an_error(
     assert _parametrized(
         {"--e2e-model": [f"another-family,{FAMILY}"], "--e2e-testcase": [case]}
     ) == [case]
-    assert _parametrized({"--e2e-models-file": str(models_file)}) == list(CASES)
+    selected_manifest = CASES[case][0]["name"]
+    assert _parametrized({"--e2e-models-file": str(models_file)}) == [
+        name for name, (manifest, _) in CASES.items() if manifest["name"] == selected_manifest
+    ]
     for options in (
         {"--e2e-model": [FAMILY], "--e2e-testcase": ["no-such-case"]},
         {"--e2e-models-file": str(models_file), "--e2e-testcase": ["another-case"]},

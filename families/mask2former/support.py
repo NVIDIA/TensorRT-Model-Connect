@@ -3,7 +3,7 @@
 
 """Checkpoint identity and task ownership for Mask2Former."""
 
-from tensorrt_model_connect.model_support import family_support
+from tensorrt_model_connect.model_support import Variant, family_support
 
 
 describe = family_support(
@@ -11,4 +11,6 @@ describe = family_support(
     architectures=("Mask2FormerForUniversalSegmentation",),
     tasks=("image_to_semantic_segmentation",),
     default_task="image_to_semantic_segmentation",
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )

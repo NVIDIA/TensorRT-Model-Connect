@@ -3,10 +3,10 @@
 
 """Build a Mask2Former semantic-segmentation bundle.
 
-One float32 engine maps the preprocessed image to the semantic scores the reference post-processor computes before
-its final resize: Swin backbone, pixel decoder, masked-attention decoder, class probabilities and the einsum with the
-sigmoid of the resized mask logits. The native runtime owns the image preprocessing, the final bilinear resize to
-the original image size and the argmax.
+One engine (float16 by default, or float32) maps the preprocessed image to the semantic scores the reference
+post-processor computes before its final resize: Swin backbone, pixel decoder, masked-attention decoder, class
+probabilities and the einsum with the sigmoid of the resized mask logits. The native runtime owns the image
+preprocessing, the final bilinear resize to the original image size and the argmax.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from pathlib import Path
 import tensorrt as trt
 
 from . import config as config_module
+from . import graph as g
 from . import weights as weights_module
 from .config import SEMANTIC_SCORE_SIZE, Mask2FormerConfig
 from .pixel_decoder import build_pixel_decoder
@@ -23,18 +24,22 @@ from .swin import build_backbone
 from .transformer_decoder import build_semantic_scores
 
 _TASK = "image_to_semantic_segmentation"
+_WORK_TYPES = {"fp16": trt.float16, "fp32": trt.float32}
 
 
-def _build_engine(weights, config: Mask2FormerConfig, *, verbose: bool) -> bytes:
+def _build_engine(weights, config: Mask2FormerConfig, *, precision: str, verbose: bool) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     pixels = network.add_input(
         "pixel_values", trt.float32, (1, 3, config.image_height, config.image_width)
     )
-    features = build_backbone(network, pixels, weights, config)
+    # The engine I/O stays float32; the graph runs in the work type.
+    work = g.cast(network, pixels, _WORK_TYPES[precision])
+    features = build_backbone(network, work, weights, config)
     multi_scale, mask_features = build_pixel_decoder(network, features, weights, config)
     scores = build_semantic_scores(network, multi_scale, mask_features, weights, config)
+    scores = g.cast(network, scores, trt.float32)
     scores.name = "semantic_scores"
     network.mark_output(scores)
 
@@ -56,10 +61,8 @@ def build(request, writer) -> None:
     if request.backend != "trt":
         raise ValueError("mask2former supports only backend=trt")
     precision = str(request.precision).lower()
-    if precision != "fp32":
-        raise ValueError(
-            f"mask2former builds the float32 checkpoint at fp32 only, got precision={precision}"
-        )
+    if precision not in _WORK_TYPES:
+        raise ValueError(f"mask2former builds at fp16 or fp32, got precision={precision}")
     if request.quantization not in {None, "none"}:
         raise NotImplementedError("mask2former does not support quantization")
     if request.fp32_layers:
@@ -93,7 +96,10 @@ def build(request, writer) -> None:
                 f"{name}={value} is not supported"
             )
     plan = _build_engine(
-        weights_module.load(model_dir, config), config, verbose=bool(request.verbose)
+        weights_module.load(model_dir, config),
+        config,
+        precision=precision,
+        verbose=bool(request.verbose),
     )
 
     writer.set_header(family="mask2former", task=request.task, backend=request.backend)
