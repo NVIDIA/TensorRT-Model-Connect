@@ -19,6 +19,13 @@ def test_stable_audio_pipeline_offers_text_to_audio():
     assert support.default_task == "text_to_audio"
 
 
+def test_default_build_is_fp16():
+    # The fp16 bundle keeps FP32 activations and accumulation in the denoiser (see README).
+    support = describe(_index("StableAudioPipeline"))
+    assert support.default_precision == "fp16"
+    assert [variant.precision for variant in support.variants] == ["fp16", "fp32"]
+
+
 def test_other_audio_pipelines_are_not_claimed():
     # Stable Audio 3 has a rectified-flow denoiser, a T5Gemma encoder and its own VAE;
     # AudioLDM and MusicLDM are UNet pipelines. None of them is this graph.
