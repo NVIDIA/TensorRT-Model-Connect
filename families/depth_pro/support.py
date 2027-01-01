@@ -10,6 +10,6 @@ describe = family_support(
     architectures=("DepthProForDepthEstimation",),
     tasks=("image_to_metric_geometry",),
     default_task="image_to_metric_geometry",
-    default_precision="fp32",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )

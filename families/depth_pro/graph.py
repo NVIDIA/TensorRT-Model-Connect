@@ -12,16 +12,27 @@ from safetensors import safe_open
 from .checkpoint import load_weight
 from .model import GRID_SIDE, HEADS, HIDDEN, IMAGE_SIDE, LAYERS, PATCH_SIDE, PATCH_STRIDE, TAPS
 
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
+
 
 def _shape(value):
     return tuple(value.shape)
 
 
 class _Graph:
-    def __init__(self, network, checkpoint):
+    """Network helpers.
+
+    ``dtype`` is the work type of every layer; the layer-norm statistics stay float32 and
+    the engine inputs and outputs are float32 in every precision.
+    """
+
+    def __init__(self, network, checkpoint, precision="fp32"):
         self.network = network
         self.checkpoint = checkpoint
         self.weights = {}
+        self.dtype, self.np_dtype = PRECISIONS[precision]
+        # Constants keep raw pointers: hold every host array until serialization.
+        self.storage = []
 
     def weight(self, name, shape):
         if name not in self.weights:
@@ -30,9 +41,15 @@ class _Graph:
             raise ValueError(f"Conflicting shapes for DepthPro tensor {name}")
         return self.weights[name]
 
-    def constant(self, values, shape=None):
+    def constant(self, values, shape=None, dtype=None):
+        values = np.ascontiguousarray(values, dtype=self.np_dtype if dtype is None else dtype)
         shape = values.shape if shape is None else shape
-        return self.network.add_constant(shape, values.reshape(shape)).get_output(0)
+        values = values.reshape(shape)
+        self.storage.append(values)
+        return self.network.add_constant(shape, values).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.network.add_cast(x, dtype).get_output(0)
 
     def slice(self, x, starts, sizes):
         return self.network.add_slice(x, starts, sizes, (1,) * len(sizes)).get_output(0)
@@ -75,20 +92,26 @@ class _Graph:
         return self.add(y, self.constant(b, (*broadcast, width)))
 
     def norm(self, x, name):
+        # Layer-norm statistics stay float32 in every precision.
         shape = (1, 1, HIDDEN)
         scale, bias = (
-            self.constant(self.weight(f"{name}.{param}", (HIDDEN,)), shape)
+            self.constant(self.weight(f"{name}.{param}", (HIDDEN,)), shape, np.float32)
             for param in ("weight", "bias")
         )
-        layer = self.network.add_normalization(x, scale, bias, 1 << 2)
+        layer = self.network.add_normalization(self.cast(x, trt.float32), scale, bias, 1 << 2)
         layer.epsilon = 1e-6
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), x.dtype)
 
     def conv(self, x, name, width, kernel=1, *, stride=1, pad=0, bias=True, transposed=False):
         channels = x.shape[1]
         shape = (channels, width) if transposed else (width, channels)
-        w = self.weight(f"{name}.weight", (*shape, kernel, kernel))
-        b = self.weight(f"{name}.bias", (width,)) if bias else trt.Weights()
+        w = self.weight(f"{name}.weight", (*shape, kernel, kernel)).astype(self.np_dtype)
+        self.storage.append(w)
+        if bias:
+            b = self.weight(f"{name}.bias", (width,)).astype(self.np_dtype)
+            self.storage.append(b)
+        else:
+            b = trt.Weights(self.dtype)
         add_layer = (
             self.network.add_deconvolution_nd if transposed else self.network.add_convolution_nd
         )
@@ -268,9 +291,10 @@ def _field_of_view(g, image, global_features):
     return g.conv(x, f"{name}.head.layers.4", 1, 6)
 
 
-def _build_network(network, checkpoint):
-    g = _Graph(network, checkpoint)
-    image = network.add_input("pixel_values", trt.float32, (1, 3, IMAGE_SIDE, IMAGE_SIDE))
+def _build_network(network, checkpoint, precision="fp32"):
+    g = _Graph(network, checkpoint, precision)
+    pixels = network.add_input("pixel_values", trt.float32, (1, 3, IMAGE_SIDE, IMAGE_SIDE))
+    image = g.cast(pixels, g.dtype)
     features = _neck(g, *_features(g, image))
     depth = _depth(g, features)
     fov = _field_of_view(g, image, features[0])
@@ -280,6 +304,7 @@ def _build_network(network, checkpoint):
     ):
         if _shape(tensor) != expected:
             raise RuntimeError(f"DepthPro {name}: shape {_shape(tensor)} != {expected}")
+        tensor = g.cast(tensor, trt.float32)
         tensor.name = name
         network.mark_output(tensor)
     unused = set(checkpoint.keys()) - g.weights.keys()
@@ -294,7 +319,8 @@ def _build_network(network, checkpoint):
     return g
 
 
-def build_plan(root, *, verbose):
+def build_plan(root, *, verbose, precision="fp32"):
+    """Serialize the engine in ``precision`` (fp16 or fp32); inputs and outputs are float32."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -303,7 +329,7 @@ def build_plan(root, *, verbose):
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
     with safe_open(root / "model.safetensors", framework="numpy") as checkpoint:
-        graph = _build_network(network, checkpoint)
+        graph = _build_network(network, checkpoint, precision)
         plan = builder.build_serialized_network(graph.network, config)
     if plan is None:
         raise RuntimeError("DepthPro TensorRT engine build failed")

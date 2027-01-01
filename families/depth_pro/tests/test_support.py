@@ -13,7 +13,7 @@ def test_metric_depth_identity():
         support = describe(ModelMetadata(config=config, model_index={}))
         assert support.tasks == ("image_to_metric_geometry",)
         assert support.default_task == "image_to_metric_geometry"
-        assert support.default_precision == "fp32"
+        assert support.default_precision == "fp16"
     assert describe(ModelMetadata(config={"model_type": "dpt"}, model_index={})) is None
 
 

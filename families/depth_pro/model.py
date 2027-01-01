@@ -128,11 +128,11 @@ def build(request, writer):
     if request.task != "image_to_metric_geometry" or request.backend != "trt":
         raise ValueError("DepthPro supports image_to_metric_geometry with backend=trt")
     if (
-        request.precision != "fp32"
+        request.precision not in ("fp16", "fp32")
         or request.quantization not in (None, "none")
         or request.fp32_layers
     ):
-        raise ValueError("DepthPro supports unquantized fp32")
+        raise ValueError("DepthPro supports unquantized fp16 or fp32")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -163,6 +163,6 @@ def build(request, writer):
 
     from .graph import build_plan
 
-    plan = build_plan(request.model_dir, verbose=request.verbose)
+    plan = build_plan(request.model_dir, verbose=request.verbose, precision=request.precision)
     writer.set_header(family="depth_pro", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

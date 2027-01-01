@@ -15,9 +15,27 @@ from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 from tools.variant_coverage import covers_variant
 
 TEST_ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((TEST_ROOT / "manifests" / "depth-pro-hf.json").read_text(encoding="utf-8"))
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((TEST_ROOT / "manifests").glob("*.json"))
+    )
+}
+# The FP32 manifest pins the checkpoint; every manifest uses the same one.
+MANIFEST = MANIFESTS["depth-pro-hf"]
 FAMILY = MANIFEST["family"]
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+CASES = {
+    case["name"]: (manifest, case)
+    for manifest in MANIFESTS.values()
+    for case in manifest["testcases"]
+}
+# Bounds of the FP32 build; reduced-precision cases set their own in the manifest.
+DEFAULT_LIMITS = {
+    "depth_relative_l2": 0.002,
+    "points_relative_l2": 0.002,
+    "normalized_focal_relative_error": 0.0005,
+}
 
 
 def _names(config, option):
@@ -44,11 +62,11 @@ def pytest_generate_tests(metafunc):
     if not (models or requested):
         metafunc.parametrize("case_name", [])
         return
-    supported = {FAMILY, MANIFEST["name"], *CASES}
+    supported = {FAMILY, *MANIFESTS, *CASES}
     selected = [
         name
-        for name in CASES
-        if (not models or models & {FAMILY, MANIFEST["name"], name})
+        for name, (manifest, _) in CASES.items()
+        if (not models or models & {FAMILY, manifest["name"], name})
         and (not requested or name in requested)
     ]
     family_root = TEST_ROOT.parent
@@ -178,9 +196,10 @@ def _relative_l2(actual, reference):
     )
 
 
-def _compare(native, reference, tmp_path):
+def _compare(native, reference, tmp_path, limits=None):
     import numpy as np
 
+    limits = {**DEFAULT_LIMITS, **(limits or {})}
     native_depth, native_points, native_k, mask = native
     reference_depth, reference_points, reference_k = reference
     assert native_depth.shape == reference_depth.shape
@@ -199,14 +218,15 @@ def _compare(native, reference, tmp_path):
     np.testing.assert_allclose(
         native_k[structural_terms], reference_k[structural_terms], rtol=0, atol=0
     )
-    # One vehicle scene on B300: healthy L2 errors were <6e-6 and focal error <3e-7.
+    # One vehicle scene on B300: healthy FP32 L2 errors were <6e-6 and focal error <3e-7.
     # Omitting calibration, assuming square normalized intrinsics or adding 0.25
     # degrees to FOV gives 0.307, 0.154 and 0.00475 respectively on that scene.
-    results = (
-        ("depth_relative_l2", _relative_l2(native_depth, reference_depth), 0.002),
-        ("points_relative_l2", _relative_l2(native_points, reference_points), 0.002),
-        ("normalized_focal_relative_error", float(focal_error), 0.0005),
-    )
+    values = {
+        "depth_relative_l2": _relative_l2(native_depth, reference_depth),
+        "points_relative_l2": _relative_l2(native_points, reference_points),
+        "normalized_focal_relative_error": float(focal_error),
+    }
+    results = tuple((name, value, limits[name]) for name, value in values.items())
     checks = [
         {
             "name": name,
@@ -251,23 +271,28 @@ def offline_snapshot():
     )
 
 
+@covers_variant(precision="fp16")
 @covers_variant(precision="fp32")
 @pytest.mark.gpu
 def test_e2e(case_name, tmp_path, monkeypatch, request):
     check_testcase_selection(request)
+    manifest, case = CASES[case_name]
+    assert manifest["hf_id"] == MANIFEST["hf_id"]
+    assert manifest["hf_revision"] == MANIFEST["hf_revision"]
     snapshot = offline_snapshot()
-    path = _input(CASES[case_name], tmp_path)
-    record_evidence("inputs", {"image": path})
-    bundle = tmp_path / MANIFEST["bundle"]
+    path = _input(case, tmp_path)
+    record_evidence("inputs", {"image": path, "manifest": manifest["name"]})
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 model_dir=snapshot,
                 output_path=bundle,
                 family=FAMILY,
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     with evidence_stage("native"):
@@ -276,4 +301,4 @@ def test_e2e(case_name, tmp_path, monkeypatch, request):
     with evidence_stage("reference"):
         reference = _reference(snapshot, path, monkeypatch)
     with evidence_stage("compare"):
-        _compare(native, reference, tmp_path)
+        _compare(native, reference, tmp_path, case.get("limits"))

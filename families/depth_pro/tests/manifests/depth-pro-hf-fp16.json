@@ -1,0 +1,23 @@
+{
+  "name": "depth-pro-hf-fp16",
+  "hf_id": "apple/DepthPro-hf",
+  "hf_revision": "de816c8ce7168afcb231f96d501d72b869d0beda",
+  "bundle": "depth-pro-hf-fp16.bundle",
+  "family": "depth_pro",
+  "task": "image_to_metric_geometry",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "testcases": [
+    {
+      "name": "depth-pro-hf-fp16-vehicle",
+      "premerge": true,
+      "image": "data/test_img.jpeg",
+      "limits": {
+        "depth_relative_l2": 0.02,
+        "points_relative_l2": 0.02,
+        "normalized_focal_relative_error": 0.005
+      }
+    }
+  ]
+}
