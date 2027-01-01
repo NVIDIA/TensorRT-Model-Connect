@@ -174,7 +174,7 @@ def record_output(network, name, tensor):
     network.mark_output(tensor)
 
 
-def build_plan(populate, shapes, verbose):
+def build_plan(populate, shapes, verbose, detailed=False):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -182,6 +182,8 @@ def build_plan(populate, shapes, verbose):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
+    if detailed:
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     graph = _Network(network)
     populate(graph)
     profile = builder.create_optimization_profile()

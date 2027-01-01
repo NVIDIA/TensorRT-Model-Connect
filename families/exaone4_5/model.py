@@ -9,6 +9,7 @@ from tokenizers import Tokenizer
 
 from .checkpoint import TEXT, Checkpoint, read_json
 from .config import ModelConfig
+from .quantization import Fp8Context, quantization_mode
 
 _MAX_CONTEXT = 8192
 _MAX_VISION_PATCHES = 4096
@@ -148,8 +149,9 @@ def build(request, writer):
         1,
     ):
         raise ValueError("EXAONE 4.5 supports batch 1 on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("EXAONE 4.5 requires native BF16 weights")
+    quantization = quantization_mode(request.quantization)
+    if request.fp32_layers:
+        raise ValueError("EXAONE 4.5 does not accept fp32_layers")
     if request.dynamic_kv_cache:
         raise NotImplementedError("exaone4_5 does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -211,5 +213,12 @@ def build(request, writer):
     vision_plan = build_vision(ck, vision, min_patches, max_patches, request.verbose)
     writer.add_bytes("vision.plan", memoryview(vision_plan))
     del vision_plan
-    decoder_plan = build_decoder(ck, config, capacity, request.verbose)
+    fp8 = None
+    if quantization == "fp8":
+        from .calibration import calibrate
+
+        fp8 = Fp8Context(
+            calibrate(ck, config, Tokenizer.from_file(str(directory / "tokenizer.json")))
+        )
+    decoder_plan = build_decoder(ck, config, capacity, request.verbose, fp8)
     writer.add_bytes("decoder.plan", memoryview(decoder_plan))
