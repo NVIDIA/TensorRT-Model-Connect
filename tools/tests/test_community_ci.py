@@ -437,7 +437,31 @@ def test_ccache_warmup_workflow_is_main_only_and_matches_consumer_key() -> None:
     )
     assert warmup_restore["with"]["restore-keys"] == consumer_restore["with"]["restore-keys"]
     assert warmup_save["with"]["key"] == warmup_restore["with"]["key"]
-    assert warmup_save["if"] == "${{ success() && steps.ccache-restore.outputs.cache-hit != 'true' }}"
+    assert (
+        warmup_save["if"] == "${{ success() && steps.ccache-restore.outputs.cache-hit != 'true' }}"
+    )
+    prefix = "community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-"
+    assert consumer_restore["with"]["restore-keys"].splitlines() == [
+        prefix + "${{ steps.ccache-key.outputs.toolchain_hash }}-",
+        prefix,
+    ]
+    build = next(step for step in job["steps"] if step.get("id") == "build")
+    assert build["env"]["TRTMC_CI_CCACHE_WRITABLE"] == "true"
+    partial_save = next(
+        step for step in job["steps"] if step["name"] == "Save partial main C++ ccache"
+    )
+    assert partial_save["if"] == "${{ failure() && steps.build.outcome == 'failure' }}"
+    assert partial_save["with"]["path"] == warmup_save["with"]["path"]
+    assert partial_save["with"]["key"].startswith(warmup_save["with"]["key"] + "-partial-")
+
+    def minutes(value: str) -> int:
+        assert value.endswith("m")
+        return int(value[:-1])
+
+    warmup_build = minutes(job["env"]["CPP_BUILD_TIMEOUT"])
+    consumer_build = minutes(consumer["jobs"]["unit-cpp"]["env"]["CPP_BUILD_TIMEOUT"])
+    assert warmup_build > consumer_build
+    assert job["timeout-minutes"] > warmup_build
     dockerfile = (REPO_ROOT / "Dockerfile.community-cpu").read_text(encoding="utf-8")
     assert "      ccache \\\n" in dockerfile
     assert "/etc/trtmc-ccache.conf" in dockerfile
