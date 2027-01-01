@@ -1,0 +1,19 @@
+{
+  "name": "aimv2-large-lit-fp8",
+  "hf_id": "apple/aimv2-large-patch14-224-lit",
+  "hf_revision": "b17c109df4f9dbb941074073ad3771c28df5c826",
+  "family": "aimv2",
+  "task": "image_to_embedding",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "bundle": "aimv2-large-lit-fp8.bundle",
+  "testcases": [
+    {
+      "name": "aimv2-large-lit-fp8",
+      "premerge": true,
+      "min_cosine": 0.998,
+      "max_relative_l2": 0.08
+    }
+  ]
+}
