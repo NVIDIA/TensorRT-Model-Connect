@@ -1,0 +1,55 @@
+{
+  "name": "hunyuan-a13b-fp8",
+  "hf_id": "tencent/Hunyuan-A13B-Instruct",
+  "hf_revision": "290ddb9a56ed23c2c83a1c8081533e58925df952",
+  "bundle": "hunyuan-a13b-fp8.bundle",
+  "family": "hunyuan_moe",
+  "task": "text_generation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "trust_remote_code": false,
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 72,
+  "transformers_version": "5.19.0",
+  "testcases": [
+    {
+      "name": "hunyuan-a13b-fp8",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "oracle": "teacher_forced",
+      "prompts": [
+        "What is the capital of France? Answer:",
+        "Hi.",
+        "你好",
+        "The three primary colors are"
+      ],
+      "use_chat_template": [
+        false,
+        true,
+        false,
+        false
+      ],
+      "system_prompts": [
+        "",
+        "",
+        "",
+        ""
+      ],
+      "max_new_tokens": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "first_token_matches_min": 3,
+      "teacher_forced_prompts": [
+        "Explain why the sky is blue in two sentences.",
+        "请用中文介绍一下长城的历史。",
+        "Write a Python function that returns the square of a number."
+      ],
+      "teacher_forced_tokens": 8,
+      "teacher_forced_top1_min": 0.93,
+      "teacher_forced_kl_mean": 0.06
+    }
+  ]
+}

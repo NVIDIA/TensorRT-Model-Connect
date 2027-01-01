@@ -8,10 +8,12 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, fp8=False):
         self.n, self.w = network, weights
         self.storage = []
         self.projection_unit = None
+        # quantization="fp8": decoder linears use FP8 weights (W8A16).
+        self.fp8 = fp8
 
     def weight(self, name, dtype=None):
         if name not in self.w:
@@ -77,7 +79,37 @@ class Graph:
     def take(self, x, indices, axis):
         return self.n.add_gather(x, self.constant(indices, np.int32), axis).get_output(0)
 
+    def unit(self):
+        if self.projection_unit is None:
+            self.projection_unit = self.n.add_input("projection_unit", trt.float32, (1, 1, 1))
+        return self.projection_unit
+
+    def scalar(self, value):
+        value = np.array(value, dtype=np.float32).reshape(())
+        self.storage.append(value)
+        return self.n.add_constant((), trt.Weights(value)).get_output(0)
+
+    def fp8_linear(self, x, name):
+        """FP8 weight, BF16 input; K/V keep the runtime unit input of the BF16 profile."""
+        from .quantization import quantize_weight
+
+        codes, scale = quantize_weight(self.weight(name + ".weight", ml_dtypes.bfloat16))
+        codes = codes.reshape((1,) * (len(x.shape) - 2) + codes.shape)
+        self.storage.append(codes)
+        weight = self.n.add_constant(
+            codes.shape, trt.Weights(trt.fp8, codes.ctypes.data, codes.size)
+        ).get_output(0)
+        weight = self.n.add_dequantize(weight, self.scalar(scale), x.dtype).get_output(0)
+        value = self.matmul(x, weight, transpose=True)
+        if name.endswith((".k_proj", ".v_proj")):
+            value = self.cast(self.mul(self.cast(value, trt.float32), self.unit()), x.dtype)
+        return value
+
     def linear(self, x, name):
+        from .quantization import is_quantized
+
+        if self.fp8 and is_quantized(name):
+            return self.fp8_linear(x, name)
         dtype = ml_dtypes.bfloat16 if x.dtype == trt.bfloat16 else np.float32
         weight = self.weight(name + ".weight", dtype)
         weight = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
@@ -85,9 +117,7 @@ class Graph:
             # Keep the reference K/V accumulator in FP32 before BF16 rounding.
             # The private runtime unit preserves this boundary without expanding
             # the compact checkpoint constants during constant folding.
-            if self.projection_unit is None:
-                self.projection_unit = self.n.add_input("projection_unit", trt.float32, (1, 1, 1))
-            weight = self.mul(self.cast(weight, trt.float32), self.projection_unit)
+            weight = self.mul(self.cast(weight, trt.float32), self.unit())
             value = self.matmul(self.cast(x, trt.float32), weight, transpose=True)
             return self.cast(value, trt.bfloat16)
         return self.matmul(x, weight, transpose=True)

@@ -11,14 +11,16 @@ from .decoder import decoder, embedding, head
 from .graph import Graph
 
 
-def compile_engine(weights, c, mode, layer=0, capacity=72, debug=False, verbose=False):
+def compile_engine(weights, c, mode, layer=0, capacity=72, debug=False, verbose=False, fp8=False):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights)
+    if fp8:
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, weights, fp8)
     if mode == "embedding":
         embedding(graph, c)
     elif mode == "decoder":
@@ -84,14 +86,10 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("hunyuan_moe supports one unsharded request")
-    if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
-        or request.mtp_seq_len is not None
-    ):
-        raise NotImplementedError(
-            "hunyuan_moe does not support quantization, layer overrides or MTP"
-        )
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("hunyuan_moe supports quantization 'none' or 'fp8'")
+    if request.fp32_layers or request.mtp_seq_len is not None:
+        raise NotImplementedError("hunyuan_moe does not support layer overrides or MTP")
     if request.max_sequence_length not in (None, 72):
         raise ValueError("hunyuan_moe requires its 72-token prefix profile")
     if (
@@ -158,8 +156,10 @@ def build(request, writer):
         raise ValueError("hunyuan_moe invalid special tokens")
     writer.set_header(family="hunyuan_moe", task=request.task, backend=request.backend)
 
+    fp8 = request.quantization == "fp8"
+
     def emit(name, weights, mode, layer=0):
-        plan = compile_engine(weights, c, mode, layer, verbose=request.verbose)
+        plan = compile_engine(weights, c, mode, layer, verbose=request.verbose, fp8=fp8)
         with writer.open_section(name) as section:
             section.write(memoryview(plan))
 
@@ -188,5 +188,6 @@ def build(request, writer):
             eos_ids=[127960, 127967],
             precision="bf16",
             kv_accumulator="fp32",
+            quantization="fp8" if fp8 else "none",
         ),
     )
