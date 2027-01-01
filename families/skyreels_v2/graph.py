@@ -16,16 +16,19 @@ class Graph:
         self.net = self.builder.create_network(flags)
         self.refs = []
 
-    def builder_config(self, workspace_gib, *, strict_fp32=False):
+    def builder_config(self, workspace_gib, *, strict_fp32=False, detailed=False):
         cfg = self.builder.create_builder_config()
         cfg.builder_optimization_level = 1
         cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gib << 30)
         if strict_fp32:
             cfg.clear_flag(trt.BuilderFlag.TF32)
+        if detailed:
+            # Keep per-layer tactic names so the FP8 lowering can be inspected.
+            cfg.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
         return cfg
 
-    def serialize(self, name, workspace_gib, *, strict_fp32=False):
-        cfg = self.builder_config(workspace_gib, strict_fp32=strict_fp32)
+    def serialize(self, name, workspace_gib, *, strict_fp32=False, detailed=False):
+        cfg = self.builder_config(workspace_gib, strict_fp32=strict_fp32, detailed=detailed)
         plan = self.builder.build_serialized_network(self.net, cfg)
         if plan is None:
             raise RuntimeError(f"TensorRT could not build the SkyReels V2 {name}")
