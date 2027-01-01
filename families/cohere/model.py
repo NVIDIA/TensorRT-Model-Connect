@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import load_config
+from .quantization import check_quantization
 from .tokenizer import validate_tokenizer
 from .weights import load_weights
 
@@ -28,8 +29,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         1,
     ):
         raise ValueError("Cohere supports one sequence on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("Cohere supports native FP16 weights")
+    if request.fp32_layers:
+        raise ValueError("Cohere does not support fp32_layers")
+    quantization = check_quantization(request.quantization)
     if request.dynamic_kv_cache:
         raise NotImplementedError("cohere does not support dynamic_kv_cache")
     for field, value in (
@@ -59,7 +61,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("Cohere tokenizer BOS must match the model bos_token_id")
     from .graph import PREFILL_CHUNK_TOKENS, build_engine
 
-    weights = load_weights(model_dir, config)
+    weights = load_weights(model_dir, config, quantization)
     plan = build_engine(
         config, weights, max_cache_length=cache_length, verbose=bool(request.verbose)
     )

@@ -5,17 +5,20 @@
 
 FP16 weights feed FP16 GEMMs; normalization statistics, rotary arithmetic,
 attention probabilities, the parallel residual stream and logits stay in FP32.
+An FP8 build runs the decoder projections as FP8 GEMMs (see ``quantization``).
 """
 
 from __future__ import annotations
 
 import math
 import sys
+from dataclasses import dataclass
 
 import numpy as np
 import tensorrt as trt
 
 from .config import CohereConfig
+from .quantization import FP8_E4M3_MAX, SCALE_FLOOR, FP8Weight
 from .rope import rope_tables
 from .weights import FP16, CohereWeights, LayerWeights
 
@@ -28,11 +31,21 @@ WORKSPACE_BYTES = 8 << 30
 _MASKED_SCORE = float("-inf")
 
 
+@dataclass(frozen=True)
+class _FP8Input:
+    """A projection input divided by its run-time scale and rounded to FP8."""
+
+    values: trt.ITensor  # FP32 holding e4m3 values
+    scale: trt.ITensor  # FP32, one value broadcast over the input rows
+    dtype: trt.DataType  # dtype of the projection output
+
+
 class _Network:
     """Network-building helpers; keeps every host constant alive until serialization."""
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    def __init__(self, network: trt.INetworkDefinition, *, fp8: bool = False) -> None:
         self.network = network
+        self.fp8 = fp8
         self._arrays: list[np.ndarray] = []
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -71,7 +84,47 @@ class _Network:
         layer.reshape_dims = dims
         return layer.get_output(0)
 
-    def linear(self, tensor: trt.ITensor, weight: np.ndarray) -> trt.ITensor:
+    def projection_input(self, tensor: trt.ITensor) -> trt.ITensor | _FP8Input:
+        """The input of the projections that read ``tensor``; an FP8 build quantizes it once.
+
+        The scale ``s = max(max(abs(tensor)) / 448, 2**-24)`` covers the rows of the current
+        call. TensorRT runs a native FP8 GEMM only for build-time Quantize and Dequantize
+        scales, so the input is divided by ``s`` and quantized with scale 1, and ``linear``
+        multiplies the FP32 GEMM output by ``s``.
+        """
+        if not self.fp8:
+            return tensor
+        rank = len(tensor.shape)
+        magnitude = self.network.add_unary(tensor, trt.UnaryOperation.ABS).get_output(0)
+        amax = self.network.add_reduce(
+            magnitude, trt.ReduceOperation.MAX, (1 << rank) - 1, True
+        ).get_output(0)
+        scale = self.mul(self.cast(amax, trt.float32), self.scalar(1 / FP8_E4M3_MAX, rank))
+        scale = self.binary(scale, self.scalar(SCALE_FLOOR, rank), trt.ElementWiseOperation.MAX)
+        scaled = self.binary(tensor, self.cast(scale, tensor.dtype), trt.ElementWiseOperation.DIV)
+        one = self.scalar(1.0, 1)
+        quantized = self.network.add_quantize(scaled, one, trt.DataType.FP8).get_output(0)
+        values = self.network.add_dequantize(quantized, one, trt.float32).get_output(0)
+        return _FP8Input(values, scale, tensor.dtype)
+
+    def linear(
+        self, tensor: trt.ITensor | _FP8Input, weight: np.ndarray | FP8Weight
+    ) -> trt.ITensor:
+        if isinstance(weight, FP8Weight) != isinstance(tensor, _FP8Input):
+            raise ValueError("Cohere FP8 weights need an FP8 projection input")
+        if isinstance(weight, FP8Weight):
+            rows, columns = weight.packed.shape
+            self._arrays.append(weight.packed)
+            packed = trt.Weights(trt.DataType.FP8, weight.packed.ctypes.data, rows * columns)
+            constant = self.network.add_constant((rows, columns), packed).get_output(0)
+            rhs = self.network.add_dequantize(
+                constant, self.scalar(weight.scale, 1), trt.float32
+            ).get_output(0)
+            # FP32 output: the GEMM of the rescaled input can exceed the FP16 range.
+            product = self.network.add_matrix_multiply(
+                tensor.values, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
+            return self.cast(self.mul(product, tensor.scale), tensor.dtype)
         rhs = self.constant(weight)
         return self.network.add_matrix_multiply(
             tensor, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.TRANSPOSE
@@ -246,7 +299,7 @@ def _decoder_layer(
     head_dim = config.head_dim
     heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
 
-    normed = net.layer_norm(hidden, layer.input_norm, config.layer_norm_eps)
+    normed = net.projection_input(net.layer_norm(hidden, layer.input_norm, config.layer_norm_eps))
     query = _rows_to_heads(net, net.linear(normed, layer.q_proj), heads, head_dim)
     key = _rows_to_heads(net, net.linear(normed, layer.k_proj), kv_heads, head_dim)
     value = _rows_to_heads(net, net.linear(normed, layer.v_proj), kv_heads, head_dim)
@@ -264,10 +317,10 @@ def _decoder_layer(
     active = [_active_rows(net, cache, io["key_positions"]) for cache in updates]
     context = _attention(net, config, query, active[0], active[1], io["masks"])
     attended = _heads_to_rows(net, context, config.attention_size)
-    attention = net.linear(attended, layer.o_proj)
+    attention = net.linear(net.projection_input(attended), layer.o_proj)
     gate = net.linear(normed, layer.gate_proj)
     up = net.linear(normed, layer.up_proj)
-    mlp = net.linear(_swiglu(net, gate, up), layer.down_proj)
+    mlp = net.linear(net.projection_input(_swiglu(net, gate, up)), layer.down_proj)
     hidden = net.add(net.add(hidden, net.cast(attention, trt.float32)), net.cast(mlp, trt.float32))
     return hidden, updates[0], updates[1]
 
@@ -289,7 +342,7 @@ def build_engine(
     max_cache_length: int,
     verbose: bool,
 ) -> trt.IHostMemory:
-    """Serialize one FP16 engine with native KV cache and two profiles."""
+    """Serialize one FP16 (or FP8) engine with native KV cache and two profiles."""
     if not 1 <= max_cache_length <= config.max_position_embeddings:
         raise ValueError("Cohere cache capacity must be within max_position_embeddings")
     dtype = trt.float16
@@ -300,7 +353,11 @@ def build_engine(
     builder_config.builder_optimization_level = 3
     builder_config.clear_flag(trt.BuilderFlag.TF32)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, WORKSPACE_BYTES)
-    net = _Network(network)
+    fp8 = isinstance(weights.layers[0].q_proj, FP8Weight)
+    if fp8:
+        # Layer names and tactics let the plan inspector show the FP8 GEMMs.
+        builder_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    net = _Network(network, fp8=fp8)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -364,7 +421,7 @@ def build_engine(
 
     if verbose:
         print(
-            f"[trtmc build] cohere FP16 engine: layers={config.num_hidden_layers} "
+            f"[trtmc build] cohere {'FP8' if fp8 else 'FP16'} engine: layers={config.num_hidden_layers} "
             f"hidden={config.hidden_size} cache={max_cache_length} prefill_chunk={chunk}",
             file=sys.stderr,
         )

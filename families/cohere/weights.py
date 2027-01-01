@@ -14,6 +14,7 @@ from safetensors import safe_open
 
 from .checkpoint_json import decode_object
 from .config import CohereConfig
+from .quantization import PROJECTIONS, FP8Weight, check_quantization, quantize_fp8_weight
 
 FP16 = np.dtype(np.float16)
 _SHARD_NAME = re.compile(r"model-[0-9]{5}-of-[0-9]{5}\.safetensors")
@@ -22,13 +23,14 @@ _SHARD_NAME = re.compile(r"model-[0-9]{5}-of-[0-9]{5}\.safetensors")
 @dataclass(frozen=True)
 class LayerWeights:
     input_norm: np.ndarray
-    q_proj: np.ndarray
-    k_proj: np.ndarray
-    v_proj: np.ndarray
-    o_proj: np.ndarray
-    gate_proj: np.ndarray
-    up_proj: np.ndarray
-    down_proj: np.ndarray
+    # FP16 arrays, or FP8 weights in an FP8 build.
+    q_proj: np.ndarray | FP8Weight
+    k_proj: np.ndarray | FP8Weight
+    v_proj: np.ndarray | FP8Weight
+    o_proj: np.ndarray | FP8Weight
+    gate_proj: np.ndarray | FP8Weight
+    up_proj: np.ndarray | FP8Weight
+    down_proj: np.ndarray | FP8Weight
 
 
 @dataclass(frozen=True)
@@ -67,7 +69,11 @@ def _tensor_readers(model_dir: Path) -> dict:
     return readers
 
 
-def load_weights(model_dir: Path, config: CohereConfig) -> CohereWeights:
+def load_weights(
+    model_dir: Path, config: CohereConfig, quantization: str | None = None
+) -> CohereWeights:
+    """Read the FP16 weights; ``quantization="fp8"`` quantizes each projection as it is read."""
+    quantization = check_quantization(quantization)
     readers = _tensor_readers(model_dir)
     hidden, attention = config.hidden_size, config.attention_size
     kv, mlp = config.kv_size, config.intermediate_size
@@ -108,10 +114,15 @@ def load_weights(model_dir: Path, config: CohereConfig) -> CohereWeights:
     def tensor(name: str) -> np.ndarray:
         return np.ascontiguousarray(readers[name].get_tensor(name), dtype=FP16)
 
+    def field_value(field: str, key: str) -> np.ndarray | FP8Weight:
+        if quantization == "fp8" and field in PROJECTIONS:
+            return quantize_fp8_weight(tensor(key))
+        return tensor(key)
+
     return CohereWeights(
         embedding=tensor("model.embed_tokens.weight"),
         layers=tuple(
-            LayerWeights(**{field: tensor(key) for field, key in keys.items()})
+            LayerWeights(**{field: field_value(field, key) for field, key in keys.items()})
             for keys in layer_keys
         ),
         final_norm=tensor("model.norm.weight"),
