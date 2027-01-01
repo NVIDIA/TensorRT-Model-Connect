@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""VideoLLaMA3 image vision transformer and complete multimodal projector."""
+"""VideoLLaMA3 image vision transformer and complete multimodal projector.
+
+fp16 (the default) runs the projections, the rotary positions, the attention, the encoder MLPs
+and the projector in float16. The residual stream, the LayerNorm statistics and the patch
+convolution stay float32, and the engine input and output are float32 at every precision, so
+the runtime is the same. fp32 keeps the float32 engine with TF32 off.
+"""
 
 import json
 import math
@@ -10,6 +16,8 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 from . import graph as g
+
+PRECISIONS = ("fp16", "fp32")
 
 
 def resolve(root):
@@ -69,20 +77,44 @@ def resolve(root):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    """Serialize the engine in ``precision`` (fp16 or fp32)."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"video_llama_3 builds {' or '.join(PRECISIONS)}, got {precision!r}")
+    # TensorRT keeps only a pointer to constant data until the engine is built, and a float16
+    # copy of a float32 checkpoint tensor has no other owner: hold every buffer here.
+    buffers = []
+    plan = _build_engine(weights, cfg, buffers, verbose=verbose, precision=precision)
+    buffers.clear()
+    return plan
+
+
+def _build_engine(weights, cfg, buffers, *, verbose, precision):
+    half = precision == "fp16"
+    work, work_np = (trt.float16, np.float16) if half else (trt.float32, np.float32)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
-    # Higher optimization selected tactics that exceed the FP32 feature tolerance.
-    settings.builder_optimization_level = 0
+    # Higher optimization selected tactics that exceed the FP32 feature tolerance. The fp16
+    # engine is gated by cosine and relative error and uses the default level.
+    settings.builder_optimization_level = 3 if half else 0
     settings.clear_flag(trt.BuilderFlag.TF32)
     width, heads, patch = (cfg[k] for k in ("hidden_size", "num_attention_heads", "patch_size"))
     size = 224
     grid, head_dim = size // patch, width // heads
     length = grid * grid
 
+    def held(values):
+        values = np.ascontiguousarray(np.asarray(values, dtype=work_np))
+        buffers.append(values)
+        return values
+
+    def cast(source, dtype):
+        return source if source.dtype == dtype else network.add_cast(source, dtype).get_output(0)
+
     def norm(source, prefix):
+        """LayerNorm of the float32 residual stream, computed in float32."""
         return g.add_layer_norm(
             network,
             source,
@@ -92,7 +124,10 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        weight, bias = weights[prefix + ".weight"], weights[prefix + ".bias"]
+        if half:
+            weight, bias = held(weight), held(bias)
+        return g.add_linear(network, source, weight, bias, work_np)
 
     def shuffle(source, shape, transpose=None):
         layer = network.add_shuffle(source)
@@ -126,10 +161,10 @@ def build_engine(weights, cfg, *, verbose=False):
     angles = torch.outer(torch.arange(grid, dtype=torch.float32), inverse)[positions].flatten(1)
     # TensorRT's split-half rotation shares the cache across both halves of the head.
     rotary_shape = (1, length, head_dim // 2)
-    cosine_values = angles.cos().numpy().copy()
-    sine_values = angles.sin().numpy().copy()
-    cosine = g.add_constant(network, rotary_shape, cosine_values)
-    sine = g.add_constant(network, rotary_shape, sine_values)
+    cosine_values = held(angles.cos().numpy())
+    sine_values = held(angles.sin().numpy())
+    cosine = g.add_constant(network, rotary_shape, cosine_values, dtype=work_np)
+    sine = g.add_constant(network, rotary_shape, sine_values, dtype=work_np)
 
     def rotate(source):
         source = shuffle(source, (1, length, heads, head_dim), (0, 2, 1, 3))
@@ -140,53 +175,64 @@ def build_engine(weights, cfg, *, verbose=False):
     depth = {int(k.split(".")[3]) for k in weights if k.startswith("vision_model.encoder.layers.")}
     if depth != set(range(cfg["num_hidden_layers"])):
         raise ValueError("video_llama_3 encoder depth disagrees with checkpoint")
+    # The residual stream stays float32; the branches of the blocks run in the work precision.
     for index in range(cfg["num_hidden_layers"]):
         prefix = f"vision_model.encoder.layers.{index}"
-        source = norm(hidden, prefix + ".layer_norm1")
+        source = cast(norm(hidden, prefix + ".layer_norm1"), work)
         q, k = [rotate(linear(source, prefix + f".self_attn.{name}_proj")) for name in ("q", "k")]
         v = shuffle(
             linear(source, prefix + ".self_attn.v_proj"), (1, length, heads, head_dim), (0, 2, 1, 3)
         )
+        if half:
+            # Scale the query before the product so the scores stay in the float16 range.
+            scale = g.add_constant(network, (1, 1, 1, 1), held([head_dim**-0.5]), dtype=work_np)
+            q = network.add_elementwise(q, scale, trt.ElementWiseOperation.PROD).get_output(0)
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = network.add_elementwise(
-            scores,
-            g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)),
-            trt.ElementWiseOperation.PROD,
-        ).get_output(0)
+        if not half:
+            scores = network.add_elementwise(
+                scores,
+                g.add_constant(network, (1, 1, 1, 1), np.asarray(head_dim**-0.5)),
+                trt.ElementWiseOperation.PROD,
+            ).get_output(0)
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
-        # Restore the value mean after the weighted sum, since probabilities sum to one.
-        value_mean = network.add_reduce(v, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
-        centered_values = network.add_elementwise(
-            v, value_mean, trt.ElementWiseOperation.SUB
-        ).get_output(0)
-        context = network.add_matrix_multiply(
-            probability.get_output(0),
-            trt.MatrixOperation.NONE,
-            centered_values,
-            trt.MatrixOperation.NONE,
-        ).get_output(0)
-        context = network.add_elementwise(
-            context, value_mean, trt.ElementWiseOperation.SUM
-        ).get_output(0)
+        if half:
+            context = network.add_matrix_multiply(
+                probability.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+            ).get_output(0)
+        else:
+            # Restore the value mean after the weighted sum, since probabilities sum to one.
+            value_mean = network.add_reduce(v, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
+            centered_values = network.add_elementwise(
+                v, value_mean, trt.ElementWiseOperation.SUB
+            ).get_output(0)
+            context = network.add_matrix_multiply(
+                probability.get_output(0),
+                trt.MatrixOperation.NONE,
+                centered_values,
+                trt.MatrixOperation.NONE,
+            ).get_output(0)
+            context = network.add_elementwise(
+                context, value_mean, trt.ElementWiseOperation.SUM
+            ).get_output(0)
         context = shuffle(context, (1, heads, length, head_dim), (0, 2, 1, 3))
-        hidden = g.add_sum(
-            network,
-            hidden,
-            linear(shuffle(context, (1, length, width)), prefix + ".self_attn.out_proj"),
-        )
-        inner = linear(norm(hidden, prefix + ".layer_norm2"), prefix + ".mlp.fc1")
+        attended = linear(shuffle(context, (1, length, width)), prefix + ".self_attn.out_proj")
+        hidden = g.add_sum(network, hidden, cast(attended, trt.float32))
+        inner = linear(cast(norm(hidden, prefix + ".layer_norm2"), work), prefix + ".mlp.fc1")
         if inner.shape[-1] != cfg["intermediate_size"]:
             raise ValueError("video_llama_3 MLP expansion disagrees with metadata")
         activated = network.add_activation(inner, trt.ActivationType.GELU_TANH).get_output(0)
-        hidden = g.add_sum(network, hidden, linear(activated, prefix + ".mlp.fc2"))
-    hidden = norm(hidden, "vision_model.post_layernorm")
+        output = linear(activated, prefix + ".mlp.fc2")
+        hidden = g.add_sum(network, hidden, cast(output, trt.float32))
+    hidden = cast(norm(hidden, "vision_model.post_layernorm"), work)
     # merge_size=1 makes the upstream bilinear pixel-unshuffle identity.
     hidden = linear(
-        g.add_gelu(network, linear(hidden, "projector.readout.0")), "projector.readout.2"
+        g.add_gelu(network, linear(hidden, "projector.readout.0"), dtype=work_np),
+        "projector.readout.2",
     )
+    hidden = cast(hidden, trt.float32)
     if tuple(hidden.shape) != (1, length, cfg["projection_dim"]):
         raise ValueError("video_llama_3 projector disagrees with the language width")
     output = shuffle(hidden, (1, grid, grid, cfg["projection_dim"]), (0, 3, 1, 2))
@@ -201,8 +247,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("video_llama_3 supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("video_llama_3 supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("video_llama_3 supports unquantized fp16 and fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -237,5 +283,6 @@ def build(request, writer):
     if not weights:
         raise ValueError("video_llama_3 checkpoint has no vision or projector weights")
     writer.set_header(family="video_llama_3", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)
