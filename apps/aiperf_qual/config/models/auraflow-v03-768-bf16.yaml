@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/aura_flow/reference/adapter.py
+  requirements: families/aura_flow/requirements.txt
+  precision: bf16
+request: {height: 768, width: 768, num_steps: 30, guidance_scale: 3.5}
+absolute: [auraflow_fixed_latent_parity]
+supplementary: []
+benchmarks:
+  auraflow_fixed_latent_parity:
+    suite: auraflow-v03-768-bf16-fixed-latent
+    metric: family_parity
+    gate:
+      checker: families.aura_flow.reference.validation:check_auraflow_parity
+      keep_artifacts: true
+      expected_height: 768
+      expected_width: 768
+      min_psnr_db: 15.0
+      min_spatial_std: 5.0
+    suite_definition:
+      suite: auraflow-v03-768-fixed-latent
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/aura_flow/reference/inputs.py
+      selection: {method: first, count: 5}
+performance:
+  suite: {from_benchmark: auraflow-v03-768-bf16-fixed-latent}
