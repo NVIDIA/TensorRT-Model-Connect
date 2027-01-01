@@ -14,16 +14,19 @@
   "testcases": [
     {
       "name": "flaubert-base-uncased-fp8-single-mask",
+      "inputs": {"tokenize": true},
       "premerge": true,
       "prompt": "Je voudrais un verre d’<special1>, s’il vous plaît."
     },
     {
       "name": "flaubert-base-uncased-fp8-two-masks",
+      "inputs": {"tokenize": true},
       "premerge": true,
       "prompt": "L’été, Alice boit de l’<special1> et mange des <special1>."
     },
     {
       "name": "flaubert-base-uncased-fp8-paragraph",
+      "inputs": {"tokenize": true},
       "premerge": true,
       "prompt": "La tour Eiffel est un monument situé à <special1>, au bord de la Seine. Elle a été construite par Gustave Eiffel pour l’Exposition universelle de <special1>. Chaque année, des millions de <special1> du monde entier viennent la visiter. Du sommet, on peut voir toute la <special1> et ses nombreux monuments. Le soir, la tour est éclairée par des milliers de <special1>."
     }

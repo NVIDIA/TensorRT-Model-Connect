@@ -2782,11 +2782,16 @@ Json run_masked_positions(const trtmc::Model& model, const Json& request, const 
     const auto config = sdk_config(request, task.config_fields(),
                                    {"token_ids", "attention_mask", "segment_ids",
                                     "blocked_attention", "prediction_positions", "batch_size"});
+    auto token_ids = request.at("token_ids").get<std::vector<std::int64_t>>();
+    // "none" blocks no query-key pair: an all-zero [L, L] matrix, made before the timed calls.
+    const auto blocked = request.find("blocked_attention");
+    auto blocked_attention = blocked == request.end() ? std::vector<std::uint8_t>{}
+                             : blocked->is_string() && blocked->get<std::string>() == "none"
+                                 ? std::vector<std::uint8_t>(token_ids.size() * token_ids.size(), 0)
+                                 : blocked->get<std::vector<std::uint8_t>>();
     trtmc::TextPredictionPositionsToTokenScoresRequest input{
-        request.at("token_ids").get<std::vector<std::int64_t>>(),
-        request.at("attention_mask").get<std::vector<std::uint8_t>>(),
-        request.at("segment_ids").get<std::vector<std::int64_t>>(),
-        request.value("blocked_attention", std::vector<std::uint8_t>{}),
+        std::move(token_ids), request.at("attention_mask").get<std::vector<std::uint8_t>>(),
+        request.at("segment_ids").get<std::vector<std::int64_t>>(), std::move(blocked_attention),
         request.at("prediction_positions").get<std::vector<std::uint64_t>>()};
     return measure(
         timing, [&]() { return task.run(input, config); },

@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "bigbird-roberta-base-fp8-short",
+      "inputs": {"blocked_attention": "none"},
       "token_ids": [65, 415, 1026, 17242, 430, 8174, 114, 66, 415, 2188, 67, 391, 13486, 385, 363, 17242, 114, 66, 0, 0, 0],
       "attention_mask": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
       "segment_ids": [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0],
@@ -22,6 +23,7 @@
     },
     {
       "name": "bigbird-roberta-base-fp8-sparse-partial",
+      "inputs": {"blocked_attention": "none", "tokenize": {"text": [{"text": "The blue whale lives in the ocean and breathes air. ", "repeat": 16}, "In the ocean we saw a blue [MASK]. ", {"text": "The blue whale lives in the ocean and breathes air. ", "repeat": 55}], "text_pair": "The diver photographed a blue [MASK].", "length": 875, "drop_space_before_mask": true, "outputs": ["token_ids", "attention_mask", "segment_ids", "prediction_positions"]}},
       "premerge": true,
       "prompt": "The diver photographed a blue [MASK].",
       "sequence_length": 875,
@@ -31,6 +33,7 @@
     },
     {
       "name": "bigbird-roberta-base-fp8-sparse-max",
+      "inputs": {"blocked_attention": "none", "tokenize": {"text": [{"text": "The blue whale lives in the ocean and breathes air. ", "repeat": 16}, "In the ocean we saw a blue [MASK]. ", {"text": "The blue whale lives in the ocean and breathes air. ", "repeat": 321}], "text_pair": "The diver photographed a blue [MASK].", "length": 4096, "drop_space_before_mask": true, "outputs": ["token_ids", "attention_mask", "segment_ids", "prediction_positions"]}},
       "premerge": true,
       "prompt": "The diver photographed a blue [MASK].",
       "sequence_length": 4096,
