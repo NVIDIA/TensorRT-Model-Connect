@@ -18,6 +18,10 @@ trtmc build /path/to/fuyu-8b --task images_text_to_text --precision bf16 --outpu
 trtmc run fuyu.bundle --image example.png --prompt $'What is shown in the image?\n' --max-new-tokens 16
 ```
 
+The patch projection and the decoder projections run as BF16 GEMMs. The norms, RoPE,
+attention scores and probabilities, the squared ReLU, the residual sum and the output
+head run in FP32; the FP32 head keeps near-tied logits in order for the greedy argmax.
+
 The linked checkpoint is distributed under CC-BY-NC-4.0. The bundle is built
 locally from the upstream files. The premerge cases compare native greedy token
 IDs and text to Transformers and capture the same PNG supplied to both.
