@@ -16,10 +16,17 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "xlm"
 TASKS = frozenset({"masked_text_to_token_scores"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/xlm.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# FP32 bounds; an fp16 case states its own largest absolute logit difference.
+FP32_ATOL = 0.001
+FP32_RTOL = 0.0001
 
 
-def _selected(config, case_name):
+def _selected(config, case_name, manifest_name):
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(item.strip() for item in value.split(",") if item.strip())
@@ -35,39 +42,40 @@ def _selected(config, case_name):
         cases.update(item.strip() for item in value.split(",") if item.strip())
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, case_name}))
+        and (not models or bool(models & {FAMILY, manifest_name, case_name}))
         and (not cases or case_name in cases)
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
-    if not _selected(pytestconfig, case_name):
+    manifest, case = CASES[case_name]
+    if not _selected(pytestconfig, case_name, manifest["name"]):
         pytest.skip("select xlm with an explicit E2E selector")
     import torch
     from transformers import XLMWithLMHeadModel
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_XLM_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_xlm.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             Path(model_dir),
             bundle,
             FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            manifest["task"],
+            manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
         )
     )
     torch.set_num_threads(4)
@@ -81,7 +89,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             *arguments,
         ]
 
@@ -117,7 +125,15 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("native", native)
         record_evidence("reference", expected)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        if "max_abs" in case:
+            # fp16: bounded difference; the top token may change only between tokens
+            # whose reference logits are within top1_tolerance.
+            top = native.argmax(-1)
+            gap = expected.max(-1) - expected[np.arange(len(top)), top]
+            assert float(np.abs(native - expected).max()) <= case["max_abs"]
+            assert float(gap.max()) <= case.get("top1_tolerance", 0.0)
+        else:
+            np.testing.assert_allclose(native, expected, atol=FP32_ATOL, rtol=FP32_RTOL)
         assert [token["token_id"] for token in actual["positions"]] == [
             reference.config.mask_index
         ] * len(selected)

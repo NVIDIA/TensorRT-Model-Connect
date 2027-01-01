@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned FP32 graph operations for the XLM masked language model."""
+"""Family-owned fp16 / FP32 graph operations for the XLM masked language model.
+
+Constant data must stay alive until TensorRT builds the engine: ``add_constant`` keeps every
+array in ``_ALIVE`` and ``release_constants`` drops them after the build.
+"""
 
 from __future__ import annotations
 
@@ -9,9 +13,17 @@ import numpy as np
 import tensorrt as trt
 
 
+_ALIVE = []
+
+
 def add_constant(network, shape, values, dtype=np.float32):
     data = np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(shape))
+    _ALIVE.append(data)
     return network.add_constant(shape, data).get_output(0)
+
+
+def release_constants():
+    _ALIVE.clear()
 
 
 def add_sum(network, left, right):

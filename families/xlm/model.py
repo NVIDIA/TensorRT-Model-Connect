@@ -70,7 +70,16 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+# Network dtype per precision. In fp16 the embeddings, residual stream, attention and GEMMs
+# are float16; every layer norm takes its statistics in float32, and the logits leave the
+# engine as float32 in both precisions, so the runtime is the same.
+PRECISIONS = {"fp16": np.float16, "fp32": np.float32}
+
+
+def build_engine(weights, cfg, *, precision="fp16", verbose=False):
+    if precision not in PRECISIONS:
+        raise ValueError(f"xlm builds {tuple(PRECISIONS)}, got {precision!r}")
+    dtype = PRECISIONS[precision]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -98,14 +107,16 @@ def build_engine(weights, cfg, *, verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype
+        )
 
     def embed(source, prefix, rows):
         table = weights[prefix + ".weight"]
         if table.shape != (rows, width):
             raise ValueError(f"xlm invalid embedding shape: {prefix}")
         return network.add_gather(
-            g.add_constant(network, table.shape, table), source, 0
+            g.add_constant(network, table.shape, table, dtype), source, 0
         ).get_output(0)
 
     def split_heads(source):
@@ -130,7 +141,7 @@ def build_engine(weights, cfg, *, verbose=False):
             split_heads(linear(hidden, f"transformer.attentions.{layer}.{name}_lin"))
             for name in ("q", "k", "v")
         ]
-        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(1 / math.sqrt(head_dim)))
+        scale = g.add_constant(network, (1, 1, 1, 1), np.asarray(1 / math.sqrt(head_dim)), dtype)
         q = network.add_elementwise(q, scale, trt.ElementWiseOperation.PROD).get_output(0)
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
@@ -145,13 +156,18 @@ def build_engine(weights, cfg, *, verbose=False):
         combined.reshape_dims = (0, 0, width)
         attention = linear(combined.get_output(0), f"transformer.attentions.{layer}.out_lin")
         hidden = norm(g.add_sum(network, hidden, attention), f"transformer.layer_norm1.{layer}")
-        inner = g.add_gelu(network, linear(hidden, f"transformer.ffns.{layer}.lin1"))
+        inner = g.add_gelu(network, linear(hidden, f"transformer.ffns.{layer}.lin1"), dtype)
         inner = linear(inner, f"transformer.ffns.{layer}.lin2")
         hidden = norm(g.add_sum(network, hidden, inner), f"transformer.layer_norm2.{layer}")
     logits = linear(hidden, "pred_layer.proj")
+    if logits.dtype != trt.float32:
+        logits = network.add_cast(logits, trt.float32).get_output(0)
     logits.name = "logits"
     network.mark_output(logits)
-    plan = builder.build_serialized_network(network, settings)
+    try:
+        plan = builder.build_serialized_network(network, settings)
+    finally:
+        g.release_constants()
     if plan is None:
         raise RuntimeError("xlm engine build failed")
     return bytes(plan)
@@ -160,8 +176,9 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "masked_text_to_token_scores" or request.backend != "trt":
         raise ValueError("xlm supports masked_text_to_token_scores on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("xlm supports unquantized fp32")
+    precision = str(request.precision).lower()
+    if precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("xlm supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -186,7 +203,9 @@ def build(request, writer):
     )
     weights = {name: value.float().numpy() for name, value in tensors.items()}
     writer.set_header(family="xlm", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan", build_engine(weights, cfg, precision=precision, verbose=request.verbose)
+    )
     writer.add_json(
         "runtime.json",
         {
