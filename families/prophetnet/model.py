@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the single-GPU ProphetNet FP32 bundle."""
+"""Build the single-GPU ProphetNet fp16 or FP32 bundle."""
 
 from __future__ import annotations
 
@@ -71,12 +71,12 @@ def _generation_limit(directory: Path, config: Config) -> int:
 
 
 def build(request: BuildRequest, writer: BundleWriter) -> None:
-    if (request.task, request.backend, request.precision) != (
-        "conditional_text_generation",
-        "trt",
-        "fp32",
+    if (request.task, request.backend) != ("conditional_text_generation", "trt") or (
+        request.precision not in ("fp16", "fp32")
     ):
-        raise ValueError("ProphetNet requires the conditional generation task, TensorRT, and FP32")
+        raise ValueError(
+            "ProphetNet requires the conditional generation task, TensorRT, and fp16 or FP32"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("prophetnet does not support dynamic_kv_cache")
     if (
@@ -104,8 +104,10 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     from .graph import build_engine
 
     writer.set_header(family="prophetnet", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", build_engine(config, weights, "encoder", request.verbose))
-    writer.add_bytes("engine.plan", build_engine(config, weights, "decoder", request.verbose))
+    for section, tower in (("encoder.plan", "encoder"), ("engine.plan", "decoder")):
+        writer.add_bytes(
+            section, build_engine(config, weights, tower, request.verbose, request.precision)
+        )
     writer.add_json(
         "runtime.json",
         {

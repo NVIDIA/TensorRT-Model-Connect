@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 encoder and two-stream inference decoder for ProphetNet."""
+"""fp16 or FP32 encoder and two-stream inference decoder for ProphetNet."""
 
 import math
 
@@ -13,18 +13,21 @@ from .weights import EMBED
 
 EW = trt.ElementWiseOperation
 MM = trt.MatrixOperation
+# Work type per precision: weights, activations, softmax and GELU use it.
+PRECISIONS = {"fp32": (np.float32, trt.float32), "fp16": (np.float16, trt.float16)}
 
 
 class Graph:
-    def __init__(self, network, weights, config):
+    def __init__(self, network, weights, config, precision="fp32"):
         self.net = network
         self.weights = weights
         self.cfg = config
         self.constants = {}
         self.buffers = []
+        self.dtype, self.trt_dtype = PRECISIONS[precision]
 
-    def constant(self, value, dtype=np.float32):
-        array = np.ascontiguousarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        array = np.ascontiguousarray(value, dtype=self.dtype if dtype is None else dtype)
         self.buffers.append(array)
         return self.net.add_constant(array.shape, array).get_output(0)
 
@@ -63,15 +66,19 @@ class Graph:
         value = self.matmul(value, self.weight(f"{name}.weight"), transpose=True)
         return self.binary(value, self.weight(f"{name}.bias", row=True), EW.SUM)
 
+    def cast(self, value, dtype):
+        return value if value.dtype == dtype else self.net.add_cast(value, dtype).get_output(0)
+
     def norm(self, hidden, name):
+        # Layer-norm statistics stay FP32 in an fp16 engine.
         layer = self.net.add_normalization(
-            hidden,
-            self.weight(f"{name}.weight", row=True),
-            self.weight(f"{name}.bias", row=True),
+            self.cast(hidden, trt.float32),
+            self.constant(self.weights[f"{name}.weight"][None, :], np.float32),
+            self.constant(self.weights[f"{name}.bias"][None, :], np.float32),
             1 << 1,
         )
         layer.epsilon = 1e-5
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.trt_dtype)
 
     def residual(self, hidden, result, name):
         return self.norm(self.binary(hidden, result, EW.SUM), name)
@@ -99,7 +106,7 @@ class Graph:
             scores = self.binary(scores, bias, EW.SUM)
         if valid is not None:
             scores = self.net.add_select(
-                valid, scores, self.constant([[[-np.finfo(np.float32).max]]])
+                valid, scores, self.constant([[[-np.finfo(self.dtype).max]]])
             ).get_output(0)
         probabilities = self.net.add_softmax(scores)
         probabilities.axes = 1 << 2
@@ -188,16 +195,19 @@ class Graph:
         )
 
 
-def build_engine(config: Config, weights: dict, tower: str, verbose: bool) -> bytes:
+def build_engine(
+    config: Config, weights: dict, tower: str, verbose: bool, precision: str = "fp32"
+) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
-    options.builder_optimization_level = 1
+    # Level 3 makes the fp16 decoder about 1.2x faster than level 1; FP32 gains nothing.
+    options.builder_optimization_level = 3 if precision == "fp16" else 1
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     profile = builder.create_optimization_profile()
-    graph = Graph(network, weights, config)
+    graph = Graph(network, weights, config, precision)
 
     def input_tensor(name, dtype, shape):
         value = network.add_input(name, dtype, shape)
@@ -232,7 +242,10 @@ def build_engine(config: Config, weights: dict, tower: str, verbose: bool) -> by
             main = graph.feed_forward(main, prefix)
         output, name = main, "encoder_hidden"
     else:
-        memory = input_tensor("encoder_hidden", trt.float32, (-1, config.width))
+        # Engine inputs and outputs stay FP32, so the runtime is the same for every precision.
+        memory = graph.cast(
+            input_tensor("encoder_hidden", trt.float32, (-1, config.width)), graph.trt_dtype
+        )
         last = input_tensor("last_row", trt.int32, (1,))
         causal, mb, pb, next_position = graph.relative_lookup(positions, last)
         ngram = graph.constant(weights["prophetnet.decoder.ngram_embeddings.weight"][-1:, :])
@@ -251,6 +264,7 @@ def build_engine(config: Config, weights: dict, tower: str, verbose: bool) -> by
                 main = graph.feed_forward(main, prefix)
         output, name = graph.matmul(prediction, graph.weight(EMBED), transpose=True), "logits"
 
+    output = graph.cast(output, trt.float32)
     output.name = name
     network.mark_output(output)
     if options.add_optimization_profile(profile) != 0:

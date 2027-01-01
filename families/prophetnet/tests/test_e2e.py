@@ -20,7 +20,14 @@ FAMILY = "prophetnet"
 MANIFEST = json.loads(
     (ROOT / "manifests" / "prophetnet-large-uncased.json").read_text(encoding="utf-8")
 )
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+FP16_MANIFEST = json.loads(
+    (ROOT / "manifests" / "prophetnet-large-uncased-fp16.json").read_text(encoding="utf-8")
+)
+FP32_CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+FP16_CASES = {case["name"]: case for case in FP16_MANIFEST["testcases"]}
+CASES = FP32_CASES | FP16_CASES
+# Each test runs the cases of its own manifest.
+TEST_CASES = {"test_reference_e2e": FP32_CASES, "test_fp16_e2e": FP16_CASES}
 
 
 def _selector_set(items) -> set[str]:
@@ -42,17 +49,18 @@ def _selection(config) -> tuple[set[str], set[str]]:
 def pytest_generate_tests(metafunc) -> None:
     if "case_name" not in metafunc.fixturenames:
         return
+    own = TEST_CASES[metafunc.function.__name__]
     models, cases = _selection(metafunc.config)
     if not models and not cases:
         metafunc.parametrize(
             "case_name",
             [
                 pytest.param(name, marks=pytest.mark.skip(reason="explicit E2E selector required"))
-                for name in CASES
+                for name in own
             ],
         )
         return
-    model_names = {FAMILY, MANIFEST["name"], *CASES}
+    model_names = {FAMILY, MANIFEST["name"], FP16_MANIFEST["name"], *CASES}
     if (
         models
         and not (models & model_names)
@@ -66,13 +74,17 @@ def pytest_generate_tests(metafunc) -> None:
     allowed = [
         name
         for name in CASES
-        if not models or models.intersection({FAMILY, MANIFEST["name"], name})
+        if not models or models.intersection({FAMILY, _manifest_name(name), name})
     ]
     selected = [name for name in allowed if not cases or name in cases]
     excluded = (cases & CASES.keys()) - set(allowed)
     if excluded or (not selected and (models & model_names)):
         raise pytest.UsageError("The E2E selectors did not select the requested ProphetNet cases")
-    metafunc.parametrize("case_name", selected)
+    metafunc.parametrize("case_name", [name for name in selected if name in own])
+
+
+def _manifest_name(case: str) -> str:
+    return MANIFEST["name"] if case in FP32_CASES else FP16_MANIFEST["name"]
 
 
 def _required_path(name: str) -> Path:
@@ -199,20 +211,7 @@ def checkpoint(tmp_path_factory):
     binary = _required_path("TRTMC_BINARY")
     native_dir = _required_path("TRTMC_NATIVE_BUILD_DIR")
     tmp = tmp_path_factory.mktemp("prophetnet")
-    bundle = tmp / MANIFEST["bundle"]
     capacity = MANIFEST["max_sequence_length"]
-    build(
-        BuildRequest(
-            model_dir=directory,
-            output_path=bundle,
-            family=FAMILY,
-            task=MANIFEST["task"],
-            backend="trt",
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=capacity,
-        )
-    )
 
     tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
     tokenizer_file = tmp / "tokenizer.json"
@@ -263,9 +262,37 @@ def checkpoint(tmp_path_factory):
             directory, local_files_only=True, dtype=torch.float32, output_loading_info=True
         )
         assert not any(info[key] for key in ("missing_keys", "unexpected_keys", "mismatched_keys"))
-        yield binary, native_dir, runtime, bundle, reference.cuda().eval(), tokenizer, revision
+        yield binary, native_dir, runtime, reference.cuda().eval(), tokenizer, revision
     finally:
         torch.set_float32_matmul_precision(old_precision)
+
+
+def _build_bundle(manifest: dict, tmp: Path) -> Path:
+    directory, _ = _model_dir()
+    bundle = tmp / manifest["bundle"]
+    build(
+        BuildRequest(
+            model_dir=directory,
+            output_path=bundle,
+            family=FAMILY,
+            task=manifest["task"],
+            backend="trt",
+            precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
+        )
+    )
+    return bundle
+
+
+@pytest.fixture(scope="module")
+def fp32_bundle(tmp_path_factory):
+    return _build_bundle(MANIFEST, tmp_path_factory.mktemp("prophetnet-fp32"))
+
+
+@pytest.fixture(scope="module")
+def fp16_bundle(tmp_path_factory):
+    return _build_bundle(FP16_MANIFEST, tmp_path_factory.mktemp("prophetnet-fp16"))
 
 
 @pytest.mark.gpu
@@ -273,9 +300,10 @@ def checkpoint(tmp_path_factory):
 def test_reference_e2e(case_name, request, tmp_path):
     import torch
 
-    binary, native_dir, runtime, bundle, reference, tokenizer, revision = request.getfixturevalue(
+    binary, native_dir, runtime, reference, tokenizer, revision = request.getfixturevalue(
         "checkpoint"
     )
+    bundle = request.getfixturevalue("fp32_bundle")
     case = CASES[case_name]
     source_file = ROOT / "data" / case["source_file"]
     prompt = source_file.read_text(encoding="utf-8")
@@ -396,3 +424,92 @@ def test_reference_e2e(case_name, request, tmp_path):
                 oracle,
                 payload,
             )
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+def test_fp16_e2e(case_name, request, tmp_path):
+    """The fp16 engine stays within the case's token-mismatch bound of the FP32 reference.
+
+    Beam search can swap near-tied candidates in fp16, so an exact match is not required.
+    """
+    import torch
+
+    binary, _, runtime, reference, tokenizer, revision = request.getfixturevalue("checkpoint")
+    bundle = request.getfixturevalue("fp16_bundle")
+    case = FP16_CASES[case_name]
+    source_file = ROOT / "data" / case["source_file"]
+    prompt = source_file.read_text(encoding="utf-8")
+    steps = case["max_new_tokens"]
+    bound = case["max_token_mismatches"]
+    record_evidence(
+        "inputs", {"prompt": prompt, "source_file": source_file, "max_new_tokens": steps}
+    )
+    record_evidence(
+        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": revision, "precision": "fp16"}
+    )
+    with evidence_stage("reference"), torch.inference_mode():
+        source = tokenizer(
+            prompt,
+            truncation=True,
+            max_length=FP16_MANIFEST["max_sequence_length"],
+            return_tensors="pt",
+        ).to("cuda")
+        generated = reference.generate(**source, max_new_tokens=steps, do_sample=False)
+        reference_ids = generated[0, 1:].tolist()
+        reference_text = tokenizer.decode(reference_ids, skip_special_tokens=True)
+        assert reference_text.strip()
+    record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
+
+    with evidence_stage("native"):
+        native = _run_json(
+            [
+                binary,
+                "run",
+                bundle,
+                "--runtime-root",
+                runtime,
+                "--prompt",
+                prompt,
+                "--max-new-tokens",
+                str(steps),
+            ],
+            runtime,
+        )
+    native_ids = native["token_ids"]
+    record_evidence("native", {"text": native["text"], "token_ids": native_ids})
+    mismatches = abs(len(native_ids) - len(reference_ids)) + sum(
+        actual != expected for actual, expected in zip(native_ids, reference_ids)
+    )
+    native_path = tmp_path / "fp16-native.json"
+    reference_path = tmp_path / "fp16-reference.json"
+    native_path.write_text(json.dumps(native, ensure_ascii=False), encoding="utf-8")
+    reference_path.write_text(
+        json.dumps({"text": reference_text, "token_ids": reference_ids}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "cli-fp16",
+            "scope": "independent_reference",
+            "enforced": True,
+            "input": {"text": prompt, "max_new_tokens": steps},
+            "native": native_path,
+            "reference": reference_path,
+            "checks": [
+                {
+                    "name": "token_mismatches",
+                    "label": "Token mismatches",
+                    "scope": "independent_reference",
+                    "actual": mismatches,
+                    "operator": "<=",
+                    "expected": bound,
+                    "passed": mismatches <= bound,
+                }
+            ],
+        },
+    )
+    print(f"{case_name}: {mismatches} token mismatches (bound {bound})")
+    assert native["text"].strip()
+    assert mismatches <= bound
