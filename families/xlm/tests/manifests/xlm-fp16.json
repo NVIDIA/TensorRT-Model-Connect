@@ -1,0 +1,19 @@
+{
+  "name": "xlm-en-2048-fp16",
+  "hf_id": "FacebookAI/xlm-mlm-en-2048",
+  "hf_revision": "6eb6401a142611ae90f3d6bc606b97384f1c9961",
+  "family": "xlm",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "xlm-en-2048-fp16.bundle",
+  "testcases": [
+    {
+      "name": "xlm-en-2048-fp16",
+      "premerge": true,
+      "max_abs": 1.0,
+      "top1_tolerance": 1.0
+    }
+  ]
+}

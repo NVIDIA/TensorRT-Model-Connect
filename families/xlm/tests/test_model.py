@@ -89,7 +89,7 @@ def test_unsupported_topology_is_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"backend": "trt_rtx"},
         {"task": "text_generation"},
         {"max_batch_size": 2},
