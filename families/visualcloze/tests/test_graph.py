@@ -84,3 +84,30 @@ def test_frequency_constants_retain_the_reference_values(device):
     times = torch.tensor([1000.0, 2 / 3 * 1000, 30000.0, 7000.0], device=device)
     fixed = FixedTimesteps(original, torch.device(device)).cpu()
     torch.testing.assert_close(fixed(times.cpu()), original(times).cpu(), atol=1.3e-7, rtol=1e-6)
+
+
+def test_precision_edge_keeps_fp32_inputs_and_outputs():
+    import torch
+    from families.visualcloze.graph import Precision
+
+    class Probe(torch.nn.Module):
+        def forward(self, hidden, ids):
+            assert hidden.dtype == torch.bfloat16 and ids.dtype == torch.int32
+            return hidden * 2
+
+    hidden = torch.tensor([[1.0, -3.0]])
+    result = Precision(Probe(), torch.bfloat16)(hidden, torch.ones(1, dtype=torch.int32))
+    assert result.dtype == torch.float32
+    torch.testing.assert_close(result, hidden * 2)
+
+
+def test_bf16_rms_norm_reduces_in_fp32():
+    import torch
+    from families.visualcloze.graph import RootMeanSquareNorm
+
+    norm = torch.nn.RMSNorm(4, eps=1e-6).to(torch.bfloat16)
+    hidden = torch.tensor([[300.0, -200.0, 100.0, 50.0]], dtype=torch.bfloat16)
+    actual = RootMeanSquareNorm(norm)(hidden)
+    exact = hidden.float() * torch.rsqrt(hidden.float().square().mean(-1, keepdim=True) + 1e-6)
+    assert actual.dtype == torch.bfloat16
+    torch.testing.assert_close(actual.float(), exact.to(torch.bfloat16).float())
