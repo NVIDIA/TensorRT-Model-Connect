@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The FP8 build tokenizes its calibration text with the checkpoint's Hugging Face
+# tokenizer, which uses the Moses tokenizer.
+sacremoses==0.1.1

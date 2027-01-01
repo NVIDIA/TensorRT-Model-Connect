@@ -1,0 +1,26 @@
+{
+  "name": "xlm-en-2048-fp8",
+  "hf_id": "FacebookAI/xlm-mlm-en-2048",
+  "hf_revision": "6eb6401a142611ae90f3d6bc606b97384f1c9961",
+  "family": "xlm",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "xlm-en-2048-fp8.bundle",
+  "testcases": [
+    {
+      "name": "xlm-en-2048-fp8",
+      "premerge": true,
+      "max_abs": 3.0,
+      "min_cosine": 0.98,
+      "max_top1_mismatches": 1,
+      "token_id_sequences": [
+        [0, 14, 1232, 17, 812, 26, 5, 16, 1],
+        [0, 41, 237, 14, 5, 37, 14, 2856, 226, 363, 15, 18, 14, 2930, 5, 29, 672, 929, 16, 1],
+        [0, 14, 967, 513, 20, 4295, 18, 2746, 89, 108, 7137, 3250, 5, 40, 14, 642, 16, 75, 1079, 300, 1256, 284, 2262, 5001, 15, 18, 22, 276, 5, 20, 14, 2333, 26, 137, 29, 717, 5797, 16, 3006, 26, 639, 27, 14, 66, 5, 17, 335, 1468, 15, 18, 112, 1117, 92, 388, 7446, 6784, 16, 1]
+      ]
+    }
+  ]
+}

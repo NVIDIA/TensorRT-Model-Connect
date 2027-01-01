@@ -21,7 +21,7 @@ MANIFESTS = [
     for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
 ]
 CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
-# FP32 bounds; an fp16 case states its own largest absolute logit difference.
+# FP32 bounds; fp16 and FP8 cases state their own bounds.
 FP32_ATOL = 0.001
 FP32_RTOL = 0.0001
 
@@ -74,6 +74,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             FAMILY,
             manifest["task"],
             manifest["precision"],
+            quantization=manifest.get("quantization"),
             tensor_parallel_size=manifest["tensor_parallel_size"],
             max_sequence_length=manifest["max_sequence_length"],
         )
@@ -93,7 +94,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             *arguments,
         ]
 
-    for length in (1, 5, 13, 32, 64, 5):
+    def synthetic(length):
         ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
         ids[0] = reference.config.mask_index
         if length > 3:
@@ -102,6 +103,13 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
             ids[2] = 2  # All supplied IDs are valid; padding is not inferred.
+        return ids
+
+    # FP8 cases list tokenized English sentences; the others use synthetic ID sequences.
+    sequences = case.get("token_id_sequences") or [
+        synthetic(length) for length in (1, 5, 13, 32, 64, 5)
+    ]
+    for ids in sequences:
         record_evidence("inputs", {"token_ids": ids})
         completed = subprocess.run(
             invocation(["--token-ids", json.dumps(ids)]),
@@ -126,12 +134,18 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence("reference", expected)
         assert np.isfinite(native).all()
         if "max_abs" in case:
-            # fp16: bounded difference; the top token may change only between tokens
-            # whose reference logits are within top1_tolerance.
+            # fp16 and FP8: bounded difference, per-row cosine and top-token changes.
+            # A change between tokens whose reference logits are within
+            # top1_tolerance is not counted.
+            cosine = (native * expected).sum(-1) / (
+                np.linalg.norm(native, axis=-1) * np.linalg.norm(expected, axis=-1)
+            )
             top = native.argmax(-1)
             gap = expected.max(-1) - expected[np.arange(len(top)), top]
+            changed = int((gap > case.get("top1_tolerance", 0.0)).sum())
             assert float(np.abs(native - expected).max()) <= case["max_abs"]
-            assert float(gap.max()) <= case.get("top1_tolerance", 0.0)
+            assert float(cosine.min()) >= case.get("min_cosine", -1.0)
+            assert changed <= case.get("max_top1_mismatches", 0)
         else:
             np.testing.assert_allclose(native, expected, atol=FP32_ATOL, rtol=FP32_RTOL)
         assert [token["token_id"] for token in actual["positions"]] == [

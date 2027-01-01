@@ -74,9 +74,11 @@ def resolve(root, max_sequence_length=None):
 # are float16; every layer norm takes its statistics in float32, and the logits leave the
 # engine as float32 in both precisions, so the runtime is the same.
 PRECISIONS = {"fp16": np.float16, "fp32": np.float32}
+QUANTIZATIONS = ("none", "fp8")
 
 
-def build_engine(weights, cfg, *, precision="fp16", verbose=False):
+def build_engine(weights, cfg, *, precision="fp16", projections=None, verbose=False):
+    """Serialized engine; ``projections`` is an optional FP8 calibration or quantization hook."""
     if precision not in PRECISIONS:
         raise ValueError(f"xlm builds {tuple(PRECISIONS)}, got {precision!r}")
     dtype = PRECISIONS[precision]
@@ -86,6 +88,9 @@ def build_engine(weights, cfg, *, precision="fp16", verbose=False):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if getattr(projections, "quantized", False):
+        # Keep layer names and kernels visible to the engine inspector.
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     ids = network.add_input("input_ids", trt.int32, (1, -1))
     positions = network.add_input("position_ids", trt.int32, (1, -1))
     profile = builder.create_optimization_profile()
@@ -107,9 +112,11 @@ def build_engine(weights, cfg, *, precision="fp16", verbose=False):
         )
 
     def linear(source, prefix):
-        return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype
-        )
+        weight, bias = weights[prefix + ".weight"], weights[prefix + ".bias"]
+        matmul = None
+        if projections is not None:
+            matmul = projections.matmul(network, source, prefix, weight)
+        return g.add_linear(network, source, weight, bias, dtype, matmul=matmul)
 
     def embed(source, prefix, rows):
         table = weights[prefix + ".weight"]
@@ -164,21 +171,45 @@ def build_engine(weights, cfg, *, precision="fp16", verbose=False):
         logits = network.add_cast(logits, trt.float32).get_output(0)
     logits.name = "logits"
     network.mark_output(logits)
+    for output in getattr(projections, "outputs", {}).values():
+        network.mark_output(output)
     try:
         plan = builder.build_serialized_network(network, settings)
     finally:
         g.release_constants()
+        if projections is not None:
+            projections.release()
     if plan is None:
         raise RuntimeError("xlm engine build failed")
     return bytes(plan)
+
+
+def fp8_projections(directory, cfg, weights, *, verbose=False):
+    """Calibrate the projection inputs with the fp16 engine, then return the FP8 hook."""
+    from . import quantization
+
+    observer = quantization.Observer()
+    plan = build_engine(weights, cfg, precision="fp16", projections=observer, verbose=verbose)
+    scales = quantization.activation_scales(
+        plan,
+        list(observer.outputs),
+        quantization.tokenized_calibration(
+            directory, cfg["max_sequence_length"], cfg["mask_index"]
+        ),
+        cfg["vocab_size"],
+    )
+    return quantization.FP8Projections(scales)
 
 
 def build(request, writer):
     if request.task != "masked_text_to_token_scores" or request.backend != "trt":
         raise ValueError("xlm supports masked_text_to_token_scores on TensorRT")
     precision = str(request.precision).lower()
-    if precision not in PRECISIONS or request.quantization not in (None, "none"):
-        raise NotImplementedError("xlm supports unquantized fp16 or fp32")
+    quantization = str(request.quantization or "none").lower()
+    if precision not in PRECISIONS or quantization not in QUANTIZATIONS:
+        raise NotImplementedError("xlm supports fp16 or fp32, unquantized or fp16 with fp8")
+    if quantization == "fp8" and precision != "fp16":
+        raise NotImplementedError("xlm FP8 quantization builds on fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -202,10 +233,14 @@ def build(request, writer):
         Path(request.model_dir) / "pytorch_model.bin", map_location="cpu", weights_only=True
     )
     weights = {name: value.float().numpy() for name, value in tensors.items()}
-    writer.set_header(family="xlm", task=request.task, backend=request.backend)
-    writer.add_bytes(
-        "model.plan", build_engine(weights, cfg, precision=precision, verbose=request.verbose)
+    projections = None
+    if quantization == "fp8":
+        projections = fp8_projections(request.model_dir, cfg, weights, verbose=request.verbose)
+    plan = build_engine(
+        weights, cfg, precision=precision, projections=projections, verbose=request.verbose
     )
+    writer.set_header(family="xlm", task=request.task, backend=request.backend)
+    writer.add_bytes("model.plan", plan)
     writer.add_json(
         "runtime.json",
         {
