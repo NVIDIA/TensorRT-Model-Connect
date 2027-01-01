@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from families.xcodec2.support import describe
-from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
+from tensorrt_model_connect.model_support import ModelMetadata, Variant, resolve_family
 
 
 def test_original_xcodec2_checkpoint_resolves_to_the_decode_task():
@@ -11,7 +11,8 @@ def test_original_xcodec2_checkpoint_resolves_to_the_decode_task():
     assert family == "xcodec2"
     assert support.tasks == ("audio_codebook_tokens_to_audio",)
     assert support.default_task == "audio_codebook_tokens_to_audio"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert support.variants == (Variant(precision="fp16"), Variant(precision="fp32"))
 
 
 def test_transformers_conversion_and_original_xcodec_are_distinct():

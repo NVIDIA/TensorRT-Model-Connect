@@ -13,10 +13,15 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests" / "xcodec2.json").read_text(encoding="utf-8"))
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
 FAMILY = "xcodec2"
 TASKS = frozenset({"audio_codebook_tokens_to_audio"})
-CASES = {entry["name"]: entry for entry in MANIFEST["testcases"]}
+CASES = {
+    entry["name"]: (manifest, entry) for manifest in MANIFESTS for entry in manifest["testcases"]
+}
 
 
 def _selected(config, case_name):
@@ -27,8 +32,9 @@ def _selected(config, case_name):
     cases = {
         name.strip() for spec in config.getoption("--e2e-testcase") for name in spec.split(",")
     }
-    return (not models or FAMILY in models) and (
-        case_name in cases or not cases and FAMILY in models
+    manifest = CASES[case_name][0]["name"]
+    return (not models or bool(models & {FAMILY, manifest, case_name})) and (
+        case_name in cases or not cases and bool(models)
     )
 
 
@@ -52,14 +58,14 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     import torch
     from transformers import Xcodec2FeatureExtractor, Xcodec2Model
 
-    case = CASES[case_name]
-    frames = MANIFEST["max_sequence_length"]
-    reference_pin = MANIFEST["hf_dependencies"][0]
+    manifest, case = CASES[case_name]
+    frames = manifest["max_sequence_length"]
+    reference_pin = manifest["hf_dependencies"][0]
     with evidence_stage("setup"):
         original = _snapshot(
             "TRTMC_XCODEC2_MODEL_DIR",
-            MANIFEST["hf_id"],
-            MANIFEST["hf_revision"],
+            manifest["hf_id"],
+            manifest["hf_revision"],
             ["config.json", "model.safetensors", "test.flac"],
         )
         reference_dir = _snapshot(
@@ -71,8 +77,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         record_evidence(
             "checkpoint",
             {
-                "hf_id": MANIFEST["hf_id"],
-                "hf_revision": MANIFEST["hf_revision"],
+                "hf_id": manifest["hf_id"],
+                "hf_revision": manifest["hf_revision"],
+                "precision": manifest["precision"],
                 "reference": reference_pin,
             },
         )
@@ -91,17 +98,17 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert qualifier.is_file()
         assert (runtime / "libtrtmc_model_xcodec2.so").is_file()
 
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 original,
                 bundle,
                 FAMILY,
-                MANIFEST["task"],
-                MANIFEST["precision"],
+                manifest["task"],
+                manifest["precision"],
                 max_sequence_length=frames,
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
 

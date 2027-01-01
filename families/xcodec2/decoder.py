@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Export the original X-Codec2 single-codebook decoder as FP32 operations."""
+"""Export the original X-Codec2 single-codebook decoder.
+
+``precision="fp16"`` runs the input convolution, the residual convolution blocks and the
+transformer in fp16. The group, RMS and final layer norms compute their statistics in FP32,
+and the codebook projection, the spectral head and the inverse transform stay FP32, so the
+graph keeps its int32 input and FP32 waveform output. ``precision="fp32"`` exports every
+operation in FP32.
+"""
 
 import torch
 from torch import nn
@@ -16,6 +23,7 @@ FFT_SIZE = 1280
 HOP = 320
 CODEBOOK_SIZE = 65536
 EPS = 1e-6
+DTYPES = {"fp32": torch.float32, "fp16": torch.float16}
 
 
 def _inverse_spectrum():
@@ -29,8 +37,11 @@ def _inverse_spectrum():
 
 
 class Decoder(nn.Module):
-    def __init__(self, checkpoint):
+    def __init__(self, checkpoint, precision="fp32"):
         super().__init__()
+        if precision not in DTYPES:
+            raise ValueError(f"X-Codec2 decodes in {sorted(DTYPES)}, not {precision!r}")
+        self.dtype = DTYPES[precision]
         self.weights = {}
         with safe_open(checkpoint, framework="pt", device="cpu") as data:
             for name in data.keys():
@@ -54,14 +65,22 @@ class Decoder(nn.Module):
         self.rope_sin = angle.sin()[None, :, None, :]
         self.inverse_real, self.inverse_imag = _inverse_spectrum()
 
+    def _weight(self, name, dtype):
+        return self.weights[name].to(dtype)
+
     def _linear(self, x, name, bias=True):
         return F.linear(
-            x, self.weights[f"{name}.weight"], self.weights[f"{name}.bias"] if bias else None
+            x,
+            self._weight(f"{name}.weight", x.dtype),
+            self._weight(f"{name}.bias", x.dtype) if bias else None,
         )
 
     def _conv(self, x, name, padding):
         return F.conv1d(
-            x, self.weights[f"{name}.weight"], self.weights[f"{name}.bias"], padding=padding
+            x,
+            self._weight(f"{name}.weight", x.dtype),
+            self._weight(f"{name}.bias", x.dtype),
+            padding=padding,
         )
 
     def _residual(self, x, name):
@@ -69,29 +88,31 @@ class Decoder(nn.Module):
         for index in (1, 2):
             normalizer = f"{name}.norm{index}"
             hidden = F.group_norm(
-                hidden,
+                hidden.float(),
                 32,
                 self.weights[f"{normalizer}.weight"],
                 self.weights[f"{normalizer}.bias"],
                 EPS,
-            )
+            ).to(x.dtype)
             hidden = self._conv(F.silu(hidden), f"{name}.conv{index}", 1)
         return x + hidden
 
     def _rms(self, x, name):
+        statistics = x.float()
         return (
-            x
-            * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS)
+            statistics
+            * torch.rsqrt(statistics.square().mean(-1, keepdim=True) + EPS)
             * self.weights[f"{name}.weight"]
-        )
+        ).to(x.dtype)
 
     def _rotate(self, x):
         pairs = x.reshape(1, HEADS, -1, HEAD_DIM // 2, 2)
         real, imag = pairs[..., 0], pairs[..., 1]
+        cos, sin = self.rope_cos.to(x.dtype), self.rope_sin.to(x.dtype)
         return torch.stack(
             (
-                real * self.rope_cos - imag * self.rope_sin,
-                real * self.rope_sin + imag * self.rope_cos,
+                real * cos - imag * sin,
+                real * sin + imag * cos,
             ),
             dim=-1,
         ).flatten(-2)
@@ -130,7 +151,7 @@ class Decoder(nn.Module):
 
     def forward(self, codes):
         latent = self._linear(F.embedding(codes, self.codebook), "generator.quantizer.project_out")
-        x = self._linear(latent, "fc_post_a").transpose(1, 2)
+        x = self._linear(latent, "fc_post_a").to(self.dtype).transpose(1, 2)
         x = self._conv(x, "generator.backbone.embed", 3)
         for index in range(2):
             x = self._residual(x, f"generator.backbone.prior_net.{index}")
@@ -142,7 +163,7 @@ class Decoder(nn.Module):
             x = self._residual(x, f"generator.backbone.post_net.{index}")
         name = "generator.backbone.final_layer_norm"
         x = F.layer_norm(
-            x.transpose(1, 2),
+            x.transpose(1, 2).float(),
             (HIDDEN,),
             self.weights[f"{name}.weight"],
             self.weights[f"{name}.bias"],
