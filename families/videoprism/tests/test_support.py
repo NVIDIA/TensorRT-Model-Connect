@@ -25,7 +25,7 @@ def test_profile_resolves_to_videoprism():
     assert family == "videoprism"
     assert support.default_task == "text_video_to_relevance"
     assert support.tasks == ("text_video_to_relevance", "text_image_to_relevance")
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     for changes in (
         {"architectures": ["VideoPrismForVideoClassification"]},
         {"dtype": "float16"},
