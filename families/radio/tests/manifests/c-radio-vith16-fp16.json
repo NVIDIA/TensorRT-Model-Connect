@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "c-radio-vith16-fp16",
+      "inputs": {"image_path": "../../sam/tests/data/test_img.jpeg", "image_fit": "cover", "image_size": [432, 432]},
       "premerge": true,
       "min_cosine": 0.9999,
       "max_relative_l2": 0.015

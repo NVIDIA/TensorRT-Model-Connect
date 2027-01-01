@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "slanet-plus-image-features",
+      "inputs": {"image_path": {"noise_image": {"size": [488, 488], "seed": 517}}},
       "premerge": true
     }
   ]

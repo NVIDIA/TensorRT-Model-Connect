@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .media import prepare_initial_image
+from .prepared_inputs import materialize
 from .types import BenchmarkError, ResolvedCase
 
 # Share of the worker timeout that warm-up and timed calls may use; the rest
@@ -42,6 +43,8 @@ def run_worker(case: ResolvedCase, case_dir: Path, worker: Path) -> dict[str, An
     log_path = case_dir / "worker.log"
     timeout = int(os.environ.get("TRTMC_BENCH_WORKER_TIMEOUT_S", "7200"))
     request = case.worker_request()
+    # Write the inputs the testcase generates or fits; none of this is timed.
+    materialize(request["request"], case_dir)
     prepare_initial_image(case, request["request"], case_dir)
     # A slow model (a long video, a large fp32 model) may not fit every requested
     # call in the timeout. The worker then skips extra warm-up calls and ends the

@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "mimi-speech-decode",
+      "inputs": {"codes_path": {"tensor": {"dtype": "int32", "shape": [32, 25], "fill": "integers", "low": 0, "high": 2048, "seed": 0}}, "codebooks": 32, "frames": 25},
       "premerge": true,
       "audio": "librispeech-test-clean-6930-75918-0003.wav",
       "max_abs_error": 0.0001,

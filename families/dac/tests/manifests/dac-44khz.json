@@ -10,6 +10,7 @@
   "bundle": "dac-44khz.bundle",
   "testcases": [{
     "name": "dac-44khz-fp32",
+    "inputs": {"audio_path": "data/speech_16k_mono.wav", "audio_sample_rate": 44100, "audio_offset_s": 2.0, "audio_num_samples": 15435},
     "premerge": true,
     "reference_precision": "fp32",
     "sample_rate": 44100,

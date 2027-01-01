@@ -14,6 +14,7 @@
   "testcases": [
     {
       "name": "zoedepth-nyu-kitti-fp16",
+      "inputs": {"image_path": "../../sam/tests/data/test_img.jpeg", "image_fit": "cover", "image_size": [512, 384]},
       "reference_precision": "fp32",
       "premerge": true,
       "depth_atol": 0.01,

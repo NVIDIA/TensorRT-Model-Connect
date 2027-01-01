@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "rf-detr-base-spatial-features-fp8",
+      "inputs": {"image_path": {"noise_image": {"size": [560, 560], "seed": 463}}},
       "premerge": true,
       "min_cosine": 0.98,
       "max_abs_error": 10.0

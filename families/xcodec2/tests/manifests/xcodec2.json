@@ -17,6 +17,7 @@
   "testcases": [
     {
       "name": "xcodec2-official-speech-decode",
+      "inputs": {"codes_path": {"tensor": {"dtype": "int32", "shape": [1, 246], "fill": "integers", "low": 0, "high": 65536, "seed": 0}}, "codebooks": 1, "frames": 246},
       "premerge": true,
       "max_abs_error": 0.0001,
       "min_snr_db": 60

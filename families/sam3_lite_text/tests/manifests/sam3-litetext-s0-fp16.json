@@ -14,6 +14,7 @@
   "testcases": [
     {
       "name": "sam3-litetext-s0-fp16",
+      "inputs": {"image_path": "data/car.jpeg", "image_size": [1008, 1008], "prompt": "car"},
       "premerge": true,
       "reference_precision": "fp32",
       "score_threshold": 0.3,

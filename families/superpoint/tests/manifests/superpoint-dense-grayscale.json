@@ -7,5 +7,5 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "bundle": "superpoint-dense-grayscale.bundle",
-  "testcases": [{"name": "superpoint-dense-grayscale", "premerge": true}]
+  "testcases": [{"name": "superpoint-dense-grayscale", "inputs": {"image_path": "data/photo.jpg", "image_mode": "gray", "image_size": [640, 480]}, "premerge": true}]
 }

@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "rfd4-proteina-atom37-decoder",
+      "inputs": {"document_path": {"json": {"format": "rfd4-proteina-local-latents-v1", "z_latent": {"tensor": {"dtype": "float32", "shape": [64, 32], "fill": "normal", "mean": 0.0, "std": 0.5, "seed": 561}}, "ca_coors_nm": {"tensor": {"dtype": "float32", "shape": [64, 3], "fill": "normal", "mean": 0.0, "std": 0.1, "seed": 562}}, "condition_sequence": {"tensor": {"dtype": "int64", "shape": [64], "fill": "integers", "low": 0, "high": 22, "seed": 563}}}}},
       "premerge": true
     }
   ]

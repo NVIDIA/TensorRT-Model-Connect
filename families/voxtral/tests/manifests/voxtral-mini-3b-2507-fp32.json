@@ -18,6 +18,7 @@
     },
     {
       "name": "voxtral-mini-3b-2507-fp32-two-chunks",
+      "inputs": {"audio_join_silence_s": 1.5},
       "premerge": false,
       "test_input_audio": [
         "data/librispeech-test-clean-6930-75918-0003.wav",
@@ -36,6 +37,7 @@
     },
     {
       "name": "voxtral-mini-3b-2507-fp32-ten-chunks",
+      "inputs": {"audio_join_silence_s": 1.5},
       "premerge": false,
       "test_input_audio": [
         "data/librispeech-test-clean-6930-75918-0003.wav",

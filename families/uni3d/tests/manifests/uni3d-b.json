@@ -13,6 +13,7 @@
   "testcases": [
     {
       "name": "uni3d-b-synthetic-10000",
+      "inputs": {"points_path": {"tensor": {"dtype": "float32", "shape": [10000, 6], "fill": "uniform", "low": 0.0, "high": 1.0, "seed": 0}}, "input_dim": 6},
       "premerge": true,
       "num_points": 10000,
       "seed": 0

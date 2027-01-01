@@ -12,6 +12,13 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
 
+from .prepared_inputs import (
+    apply_media_controls,
+    audio_controls,
+    audio_recipe,
+    generated_input,
+    is_recipe,
+)
 from .types import BenchmarkError, MeasurementSpec
 
 
@@ -333,6 +340,8 @@ def resolve_task_case(
         if embedding_task == "text_to_embedding"
         else _request(request_task, testcase, model_root)
     )
+    # Inputs the testcase fits (image size, audio rate) become recipes the run prepares.
+    apply_media_controls(request, _inputs(testcase))
     text_source = _operand_source(testcase, None, *_PROMPT_SOURCES, "token_ids")
     if (
         _explicit(text_source, "token_ids") is not _MISSING
@@ -402,7 +411,7 @@ def resolve_task_case(
     if task == "molecular_document_to_structure":
         if _explicit(testcase, "input_encoding", "encoding") is _MISSING:
             sources["input_encoding"] = _DEFAULT
-        if _explicit(testcase, "source_path") is _MISSING:
+        if _explicit(testcase, "source_path") is _MISSING and "source_path" in request:
             sources["source_path"] = _DEFAULT
     if (
         task in _SEMANTIC_REMAINING
@@ -602,25 +611,26 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task == "spectrogram_to_audio":
         return {
             "spectrogram_path": _semantic_asset(case, root, "spectrogram_path", "spectrogram"),
-            "frames": int(case.get("frames", 64)),
-            "mel_bins": int(case.get("mel_bins", 80)),
+            "frames": _size_input(case, "frames", 64),
+            "mel_bins": _size_input(case, "mel_bins", 80),
         }
     if task == "audio_codebook_tokens_to_audio":
         return {
             "codes_path": _semantic_asset(case, root, "codes_path", "codes"),
-            "codebooks": int(case.get("codebooks", 32)),
-            "frames": int(case.get("frames", 25)),
+            "codebooks": _size_input(case, "codebooks", 32),
+            "frames": _size_input(case, "frames", 25),
         }
     if task == "spectrogram_to_frame_features":
         return {
             "spectrogram_path": _semantic_asset(case, root, "spectrogram_path", "spectrogram"),
-            "frames": int(case.get("frames", 99)),
-            "mel_bins": int(case.get("mel_bins", 160)),
+            "frames": _size_input(case, "frames", 99),
+            "mel_bins": _size_input(case, "mel_bins", 160),
         }
     if task == "text_image_to_relevance":
         # Every query of the case against the one image: a zero-shot choice scores one image against each class.
-        source = _operand_source(case, "queries", "queries", "query", "negative_query")
-        queries = _explicit(source, "queries")
+        source = _operand_source(case, "queries", "queries", "candidates", "query", "negative_query")
+        # A zero-shot case lists its classes as candidates, as text_video_to_relevance reads them.
+        queries = _explicit(source, "queries", "candidates")
         if queries is _MISSING:
             queries = [
                 value
@@ -749,7 +759,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             for item in features:
                 entry = dict(item)
                 if "values_path" in entry:
-                    entry["values_path"] = str(_asset(str(entry["values_path"]), root))
+                    entry["values_path"] = _semantic_asset(entry, root, "values_path")
                 resolved_features.append(entry)
             return {"features": resolved_features}
         batch = _explicit(case, "batch", "batch_size")
@@ -779,18 +789,22 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task == "molecular_document_to_structure":
         document = _semantic_asset(case, root, "document_path", "input_path", "input")
         encoding = _explicit(case, "input_encoding", "encoding")
-        if encoding is _MISSING:
+        if encoding is _MISSING and is_recipe(document):
+            encoding = {"json": "json"}.get(document["prepare"]["kind"])
+            if encoding is None:
+                raise BenchmarkError("a generated structure request must be a json document")
+        elif encoding is _MISSING:
             encoding = {".yaml": "yaml", ".yml": "yaml", ".json": "json", ".b2rq": "b2rq"}.get(
                 Path(document).suffix
             )
             if encoding is None:
                 raise BenchmarkError("unknown structure request extension; specify input_encoding")
         source_path = _explicit(case, "source_path")
-        request = {
-            "document_path": document,
-            "input_encoding": encoding,
-            "source_path": document if source_path is _MISSING else source_path,
-        }
+        request = {"document_path": document, "input_encoding": encoding}
+        if source_path is not _MISSING:
+            request["source_path"] = source_path
+        elif not is_recipe(document):
+            request["source_path"] = document
         _copy_explicit(request, case, "seed", "include_confidence", "output_format")
         steps = _explicit(case, "sampling_steps", "num_steps")
         if steps is not _MISSING:
@@ -1233,9 +1247,21 @@ def _forecast_inputs(
     return request
 
 
-def _semantic_asset(case: Mapping[str, Any], root: Path, *names: str) -> str:
+def _size_input(case: Mapping[str, Any], name: str, default: int) -> int:
+    value = _explicit(case, name)
+    if value is _MISSING:
+        return default
+    if type(value) is not int or value <= 0:
+        raise BenchmarkError(f"{name} must be a positive integer")
+    return value
+
+
+def _semantic_asset(case: Mapping[str, Any], root: Path, *names: str) -> Any:
     source = _operand_source(case, names[0], *names)
     value = _explicit(source, *names)
+    if isinstance(value, Mapping):
+        # A generator object: the run writes the file before the worker starts.
+        return generated_input(value, names[0])
     if not isinstance(value, str) or not value or "\0" in value:
         raise BenchmarkError(f"testcase requires {names[0]} path")
     return str(_asset(value, source.directory if isinstance(source, DataFileInputs) else root))
@@ -1464,6 +1490,8 @@ def _pose_input(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if value is _MISSING:
             raise BenchmarkError(f"pose input requires {name}")
         result[name] = value
+    # A flat Task Config control: the number of refinement crop queries the batches answer.
+    _copy_explicit(result, case, "refinement_iterations")
     result["crop_batches"] = _crop_batches(_explicit(case, "crop_batches"), root)
     if "config" in case:
         result["config"] = deepcopy(case["config"])
@@ -2497,7 +2525,7 @@ def _image_path(case: Mapping[str, Any], root: Path) -> str:
     return _required_asset(source, keys, root, "image")
 
 
-def _audio_path(case: Mapping[str, Any], root: Path) -> str:
+def _audio_path(case: Mapping[str, Any], root: Path) -> Any:
     keys = ("audio_path", "test_input_audio", "audio", "speech_source_relative_path")
     record = _operand_source(case, "audio_path", *keys)
     if record is not case:
@@ -2507,6 +2535,12 @@ def _audio_path(case: Mapping[str, Any], root: Path) -> str:
         (case, ("test_input_audio", "audio_path", "audio")),
         (inputs, ("audio", "speech_source_relative_path", "audio_path", "test_input_audio")),
     ):
+        clips = next((mapping[key] for key in keys if isinstance(mapping.get(key), list)), None)
+        if clips:
+            # An E2E list of clips that the test joins into one recording.
+            if not all(isinstance(clip, str) and clip for clip in clips):
+                raise BenchmarkError("an audio clip list must hold paths")
+            return audio_recipe([str(_asset(clip, root)) for clip in clips], audio_controls(inputs))
         try:
             return _required_asset(mapping, keys, root, "audio")
         except BenchmarkError:
@@ -2523,11 +2557,13 @@ def _input_asset(case: Mapping[str, Any], root: Path, target: str, alias: str, l
 
 def _required_asset(
     values: Mapping[str, Any], keys: tuple[str, ...], root: Path, label: str
-) -> str:
+) -> Any:
     for key in keys:
         value = values.get(key)
         if isinstance(value, str) and value:
             return str(_asset(value, root))
+        if isinstance(value, Mapping):
+            return generated_input(value, key)
     raise BenchmarkError(f"testcase requires {label}")
 
 
