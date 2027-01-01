@@ -13,7 +13,11 @@ def test_cpmant_causal_checkpoint_support(head):
     assert support is not None
     assert support.default_task == "text_continuation"
     assert support.tasks == ("text_continuation",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert {(variant.precision, variant.quantization) for variant in support.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+    }
 
 
 @pytest.mark.parametrize(

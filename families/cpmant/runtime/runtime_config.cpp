@@ -73,8 +73,10 @@ RuntimeConfig parse_runtime_config(std::string_view text) {
         fields.insert(item.key());
     if (fields != kRuntimeFields)
         throw std::runtime_error("CPM-Ant runtime.json has an unexpected field set");
-    if (!json.at("precision").is_string() || json.at("precision").get<std::string>() != "fp32")
-        throw std::runtime_error("CPM-Ant runtime.json precision must be fp32");
+    const auto& precision = json.at("precision");
+    if (!precision.is_string() ||
+        (precision.get<std::string>() != "fp32" && precision.get<std::string>() != "fp16"))
+        throw std::runtime_error("CPM-Ant runtime.json precision must be fp16 or fp32");
     RuntimeConfig config{
         integer_in(json.at("vocab_size"), 1, "vocab_size"),
         integer_in(json.at("num_hidden_layers"), 1, "num_hidden_layers"),
@@ -84,6 +86,8 @@ RuntimeConfig parse_runtime_config(std::string_view text) {
         integer_in(json.at("prompt_length"), 1, "prompt_length"),
         integer_in(json.at("bos_token_id"), 1, "bos_token_id"),
         integer_in(json.at("eos_token_id"), 1, "eos_token_id"),
+        precision.get<std::string>() == "fp16" ? CachePrecision::kFloat16
+                                               : CachePrecision::kFloat32,
     };
     if (config.max_cache_length > 2048 || config.prompt_length >= config.max_cache_length ||
         config.num_layers > 128 || config.num_heads > 128 || config.head_dim > 256 ||

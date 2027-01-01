@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build one CPM-Ant FP32 plan for prefill and cached continuation."""
+"""Build one CPM-Ant plan (fp16 or FP32) for prefill and cached continuation."""
 
 from __future__ import annotations
 
@@ -19,13 +19,22 @@ PREFILL_TOKENS_OPTIMUM = 64
 ACTIVE_KEY_ROWS_OPTIMUM = 256
 # A masked score; its probability is exactly zero after the softmax.
 _MASKED_SCORE = -math.inf
+# The fp16 graph uses a finite masked score, far below any score this model produces:
+# TensorRT 11.5 computes the fp16 attention wrongly when it is -inf.
+_FP16_MASKED_SCORE = -30000.0
+PRECISIONS = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
 
 
 class _Network:
-    """Float32 network-building helpers; keeps every host constant alive until serialization."""
+    """Network-building helpers; keeps every host constant alive until serialization.
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    ``dtype`` is the GEMM, attention-product and KV-cache type. The residual stream,
+    the norms, the position bias and the softmax stay FP32 in every precision.
+    """
+
+    def __init__(self, network: trt.INetworkDefinition, precision: str = "fp32") -> None:
         self.network = network
+        self.dtype, self.np_dtype = PRECISIONS[precision]
         self._arrays: list[np.ndarray] = []
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -37,8 +46,17 @@ class _Network:
         self._arrays.append(array)
         return self.network.add_constant(array.shape, trt.Weights(array)).get_output(0)
 
-    def scalar(self, value: float, rank: int) -> trt.ITensor:
-        return self.constant(np.full((1,) * rank, value, dtype=np.float32))
+    def scalar(self, value: float, rank: int, dtype=np.float32) -> trt.ITensor:
+        return self.constant(np.full((1,) * rank, value, dtype=dtype))
+
+    def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+        if tensor.dtype == dtype:
+            return tensor
+        return self.network.add_cast(tensor, dtype).get_output(0)
+
+    def weight(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
+        """A weight constant in the network's compute type."""
+        return self.constant(np.asarray(values).astype(self.np_dtype, copy=False), shape)
 
     def binary(self, a: trt.ITensor, b: trt.ITensor, op: trt.ElementWiseOperation) -> trt.ITensor:
         return self.network.add_elementwise(a, b, op).get_output(0)
@@ -56,17 +74,18 @@ class _Network:
 
     def linear(self, tensor: trt.ITensor, weight: np.ndarray) -> trt.ITensor:
         return self.network.add_matrix_multiply(
-            tensor, trt.MatrixOperation.NONE, self.constant(weight), trt.MatrixOperation.TRANSPOSE
+            tensor, trt.MatrixOperation.NONE, self.weight(weight), trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
 
     def rms_norm(self, tensor: trt.ITensor, weight: np.ndarray, eps: float) -> trt.ITensor:
+        """FP32 residual rows -> normalized rows in the compute type."""
         # CPM-Ant computes the square and mean in FP32.
         squared = self.mul(tensor, tensor)
         variance = self.network.add_reduce(squared, trt.ReduceOperation.AVG, 1 << 1, True)
         shifted = self.add(variance.get_output(0), self.scalar(eps, 2))
         deviation = self.network.add_unary(shifted, trt.UnaryOperation.SQRT).get_output(0)
         normalized = self.binary(tensor, deviation, trt.ElementWiseOperation.DIV)
-        return self.mul(normalized, self.constant(weight, (1, -1)))
+        return self.cast(self.mul(normalized, self.constant(weight, (1, -1))), self.dtype)
 
 
 def _rows_to_heads(net: _Network, tensor: trt.ITensor, heads: int, head_dim: int) -> trt.ITensor:
@@ -111,7 +130,7 @@ def _attention(
 ) -> trt.ITensor:
     """Prefix attention of ``[1, H, Sq, D]`` queries over ``[1, H, R, D]`` cache rows."""
     mask, valid_rows = masks
-    zero = net.scalar(0.0, 4)
+    zero = net.scalar(0.0, 4, net.np_dtype)
     # Rows past the valid length may hold stale or never-written data; zero them so
     # that a masked row cannot carry NaN into the probability-weighted sum.
     keys = net.network.add_select(valid_rows, keys, zero).get_output(0)
@@ -119,16 +138,19 @@ def _attention(
     scores = net.network.add_matrix_multiply(
         query, trt.MatrixOperation.NONE, keys, trt.MatrixOperation.TRANSPOSE
     ).get_output(0)
+    scores = net.cast(scores, trt.float32)
     # The reference divides the scores by sqrt(head_dim) before masking; so does this graph.
     scores = net.binary(
         scores, net.scalar(math.sqrt(config.dim_head), 4), trt.ElementWiseOperation.DIV
     )
     scores = net.add(scores, position_bias)
-    scores = net.network.add_select(mask, scores, net.scalar(_MASKED_SCORE, 4)).get_output(0)
+    masked = _MASKED_SCORE if net.dtype == trt.float32 else _FP16_MASKED_SCORE
+    scores = net.network.add_select(mask, scores, net.scalar(masked, 4)).get_output(0)
     softmax = net.network.add_softmax(scores)
     softmax.axes = 1 << 3
+    probabilities = net.cast(softmax.get_output(0), net.dtype)
     return net.network.add_matrix_multiply(
-        softmax.get_output(0), trt.MatrixOperation.NONE, values, trt.MatrixOperation.NONE
+        probabilities, trt.MatrixOperation.NONE, values, trt.MatrixOperation.NONE
     ).get_output(0)
 
 
@@ -237,13 +259,13 @@ def _block(
         weights[attention_prefix + "attention_out.weight"],
     )
 
-    residual = net.add(hidden, projected)
+    residual = net.add(hidden, net.cast(projected, trt.float32))
     normal = net.rms_norm(residual, weights[prefix + "ffn.layernorm_before_ffn.weight"], config.eps)
     gate = net.linear(normal, weights[ffn_prefix + "w_in.w_0.weight"])
     gate = net.network.add_activation(gate, trt.ActivationType.GELU_ERF).get_output(0)
     up = net.linear(normal, weights[ffn_prefix + "w_in.w_1.weight"])
     output = net.linear(net.mul(gate, up), weights[ffn_prefix + "w_out.weight"])
-    return net.add(residual, output), updates[0], updates[1]
+    return net.add(residual, net.cast(output, trt.float32)), updates[0], updates[1]
 
 
 def build_engine(
@@ -252,8 +274,9 @@ def build_engine(
     *,
     capacity: int,
     verbose: bool,
+    precision: str = "fp32",
 ) -> bytes:
-    """Build both profiles using the same FP32 weight constants."""
+    """Build both profiles using the same weight constants."""
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -261,7 +284,7 @@ def build_engine(
     builder_config.builder_optimization_level = 3
     builder_config.clear_flag(trt.BuilderFlag.TF32)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 << 30)
-    net = _Network(network)
+    net = _Network(network, precision)
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
     cache_write_indices = network.add_input("cache_write_indices", trt.int32, (1,))
@@ -293,15 +316,15 @@ def build_engine(
         position_id,
         key_positions,
     )
-    token_table = net.constant(weights["input_embedding.weight"])
+    token_table = net.weight(weights["input_embedding.weight"])
     segment_table = net.constant(weights["segment_embedding.weight"])
     hidden = net.add(
-        network.add_gather(token_table, token_id, 0).get_output(0),
+        net.cast(network.add_gather(token_table, token_id, 0).get_output(0), trt.float32),
         network.add_gather(segment_table, net.reshape(segments, (-1,)), 0).get_output(0),
     )
     for index in range(config.num_hidden_layers):
         caches = tuple(
-            network.add_input(f"cache_{kind}_{index}", trt.float32, cache_shape)
+            network.add_input(f"cache_{kind}_{index}", net.dtype, cache_shape)
             for kind in ("k", "v")
         )
         hidden, key, value = _block(
@@ -325,11 +348,11 @@ def build_engine(
         weights["encoder.output_layernorm.weight"],
         config.eps,
     )
-    logits = net.linear(hidden, weights["lm_head.weight"])
+    logits = net.cast(net.linear(hidden, weights["lm_head.weight"]), trt.float32)
     logits.name = "logits"
     network.mark_output(logits)
     if verbose:
-        print(f"[trtmc build] cpmant fp32 engine: cache={capacity}", file=sys.stderr)
+        print(f"[trtmc build] cpmant {precision} engine: cache={capacity}", file=sys.stderr)
     plan = builder.build_serialized_network(network, builder_config)
     if plan is None:
         raise RuntimeError("CPM-Ant engine build failed")

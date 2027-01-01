@@ -14,10 +14,20 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 FAMILY = "cpmant"
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests/openbmb-cpm-ant-10b.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+}
+# The FP32 manifest pins the checkpoint; every manifest uses the same one.
+MANIFEST = MANIFESTS["openbmb-cpm-ant-10b"]
+CASES = {
+    case["name"]: (manifest, case)
+    for manifest in MANIFESTS.values()
+    for case in manifest["testcases"]
+}
 
 
 def _selectors(config, option):
@@ -29,7 +39,7 @@ def _selectors(config, option):
     }
 
 
-def _require_selected(config, case_name):
+def _require_selected(config, case_name, manifest):
     cases = _selectors(config, "--e2e-testcase")
     models = _selectors(config, "--e2e-model")
     models_file = config.getoption("--e2e-models-file", default=None)
@@ -42,7 +52,7 @@ def _require_selected(config, case_name):
     if (
         (not cases and not models and os.environ.get("TRTMC_E2E") != "1")
         or (cases and case_name not in cases)
-        or (models and not models.intersection({FAMILY, MANIFEST["name"], case_name}))
+        or (models and not models.intersection({FAMILY, manifest["name"], case_name}))
     ):
         pytest.skip("CPM-Ant E2E case was not selected")
 
@@ -51,6 +61,10 @@ def _require_selected(config, case_name):
 def checkpoint():
     from huggingface_hub import snapshot_download
 
+    assert all(
+        (manifest["hf_id"], manifest["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+        for manifest in MANIFESTS.values()
+    )
     return Path(
         snapshot_download(
             MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
@@ -59,20 +73,29 @@ def checkpoint():
 
 
 @pytest.fixture(scope="session")
-def bundle(checkpoint, tmp_path_factory):
-    path = tmp_path_factory.mktemp("cpmant-bundle") / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            model_dir=checkpoint,
-            output_path=path,
-            family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
-    )
-    return path
+def bundles(checkpoint, tmp_path_factory):
+    """One bundle per manifest, built on first use."""
+    built = {}
+
+    def get(manifest):
+        if manifest["name"] not in built:
+            path = tmp_path_factory.mktemp("cpmant-bundle") / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=checkpoint,
+                    output_path=path,
+                    family=FAMILY,
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    quantization=manifest.get("quantization"),
+                    max_sequence_length=manifest["max_sequence_length"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            built[manifest["name"]] = path
+        return built[manifest["name"]]
+
+    return get
 
 
 def _load_reference(checkpoint):
@@ -139,10 +162,10 @@ def _generate_reference(model, head, prefix, limit):
 
 @pytest.mark.parametrize("case_name", CASES)
 def test_e2e(case_name, request, tmp_path):
-    _require_selected(request.config, case_name)
+    manifest, case = CASES[case_name]
+    _require_selected(request.config, case_name, manifest)
     from transformers import CpmAntTokenizer
 
-    case = CASES[case_name]
     checkpoint = request.getfixturevalue("checkpoint")
     tokenizer = CpmAntTokenizer(str(checkpoint / "vocab.txt"))
     input_path = tmp_path / "token-ids.json"
@@ -163,7 +186,7 @@ def test_e2e(case_name, request, tmp_path):
     )
 
     with evidence_stage("build"):
-        bundle_path = request.getfixturevalue("bundle")
+        bundle_path = request.getfixturevalue("bundles")(manifest)
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert binary.is_file() and (runtime / "libtrtmc_model_cpmant.so").is_file()

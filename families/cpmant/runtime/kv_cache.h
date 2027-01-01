@@ -16,13 +16,13 @@ class ITrtModule;
 
 namespace trtmc::cpmant {
 
-// Fixed-capacity float32 K/V storage shared by the prefill and decode contexts of one
+// Fixed-capacity K/V storage (float32 or float16) shared by the prefill and decode contexts of one
 // engine. The engine updates it in place (TensorRT KV-cache update, present aliases
 // cache); this class owns the device buffers and the logical sequence length.
 class KvCache {
   public:
     KvCache(std::int32_t num_layers, std::int32_t num_heads, std::int32_t head_dim,
-            std::int32_t capacity, cudaStream_t stream);
+            std::int32_t capacity, DType dtype, cudaStream_t stream);
 
     bool ok() const;
     std::int32_t capacity() const { return capacity_; }
@@ -46,6 +46,7 @@ class KvCache {
     std::int32_t num_heads_;
     std::int32_t head_dim_;
     std::int32_t capacity_;
+    DType dtype_;
     std::int32_t length_{0};
     std::int32_t write_index_{0};
     std::int32_t valid_rows_{0};

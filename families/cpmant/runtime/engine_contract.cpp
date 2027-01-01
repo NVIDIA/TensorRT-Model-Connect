@@ -71,7 +71,7 @@ void validate_engine(const EngineShape& shape, const ITrtModule& module, std::in
     for (std::int32_t layer = 0; layer < shape.num_layers; ++layer) {
         const auto suffix = "_" + std::to_string(layer);
         for (const char* stem : {"cache_k", "cache_v", "present_k", "present_v"})
-            require_tensor(module, stem + suffix, DType::kFloat32, cache);
+            require_tensor(module, stem + suffix, shape.cache_dtype, cache);
     }
 }
 

@@ -31,16 +31,19 @@ void require_scalar_input(const ITrtModule& module, const std::string& name) {
 } // namespace
 
 KvCache::KvCache(std::int32_t num_layers, std::int32_t num_heads, std::int32_t head_dim,
-                 std::int32_t capacity, cudaStream_t stream)
-    : num_layers_(num_layers), num_heads_(num_heads), head_dim_(head_dim), capacity_(capacity) {
+                 std::int32_t capacity, DType dtype, cudaStream_t stream)
+    : num_layers_(num_layers), num_heads_(num_heads), head_dim_(head_dim), capacity_(capacity),
+      dtype_(dtype) {
     if (num_layers <= 0 || num_heads <= 0 || head_dim <= 0 || capacity <= 0)
         throw std::invalid_argument("CPM-Ant KV cache dimensions must be positive");
+    if (dtype != DType::kFloat32 && dtype != DType::kFloat16)
+        throw std::invalid_argument("CPM-Ant KV cache must be float32 or float16");
     key_positions_.resize(static_cast<std::size_t>(capacity));
     std::iota(key_positions_.begin(), key_positions_.end(), 0);
     const std::vector<int64_t> shape{1, num_heads, capacity, head_dim};
     for (std::int32_t layer = 0; layer < num_layers; ++layer) {
-        keys_.emplace_back(shape, DType::kFloat32, stream);
-        values_.emplace_back(shape, DType::kFloat32, stream);
+        keys_.emplace_back(shape, dtype, stream);
+        values_.emplace_back(shape, dtype, stream);
     }
 }
 
@@ -65,8 +68,8 @@ void KvCache::bind(ITrtModule& module) const {
             if (!module.has_input(cache_name) || !module.has_output(present_name) ||
                 module.tensor_shape(cache_name) != shape ||
                 module.tensor_shape(present_name) != shape ||
-                module.tensor_dtype(cache_name) != DType::kFloat32 ||
-                module.tensor_dtype(present_name) != DType::kFloat32) {
+                module.tensor_dtype(cache_name) != dtype_ ||
+                module.tensor_dtype(present_name) != dtype_) {
                 throw std::runtime_error(
                     "CPM-Ant engine has an invalid KV cache tensor for layer " +
                     std::to_string(layer));
