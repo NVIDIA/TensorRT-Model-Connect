@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
@@ -77,6 +78,155 @@ def _family_adapter(path: str) -> type:
     return module.Adapter
 
 
+_TOKENIZER_INIT_KEYS = (
+    "do_lower_case",
+    "strip_accents",
+    "clean_up_tokenization_spaces",
+    "legacy",
+    "use_fast",
+    "add_bos_token",
+    "add_eos_token",
+    "padding_side",
+    "truncation_side",
+)
+_IMAGE_PROCESSOR_KEYS = (
+    "do_resize",
+    "size",
+    "do_rescale",
+    "rescale_factor",
+    "do_normalize",
+    "image_mean",
+    "image_std",
+    "min_pixels",
+    "max_pixels",
+    "resample",
+    "use_fast",
+)
+_FEATURE_EXTRACTOR_KEYS = (
+    "sampling_rate",
+    "feature_size",
+    "n_fft",
+    "hop_length",
+    "chunk_length",
+    "do_normalize",
+)
+
+
+def _compact_scalar(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)) and len(value) <= 16:
+        return [_compact_scalar(v) for v in value]
+    if isinstance(value, Mapping) and len(value) <= 16:
+        return {str(k): _compact_scalar(v) for k, v in value.items()}
+    return str(value)[:160]
+
+
+def _chat_template_meta(obj: Any) -> dict[str, Any]:
+    template = getattr(obj, "chat_template", None)
+    if isinstance(template, str) and template:
+        return {
+            "has_chat_template": True,
+            "chat_template_sha256": hashlib.sha256(template.encode("utf-8", errors="replace")).hexdigest()[:16],
+        }
+    return {"has_chat_template": bool(template)}
+
+
+def _describe_tokenizer(tokenizer: Any) -> dict[str, Any] | None:
+    if tokenizer is None:
+        return None
+    info: dict[str, Any] = {"class": type(tokenizer).__name__}
+    for attr in (
+        "name_or_path",
+        "is_fast",
+        "vocab_size",
+        "do_lower_case",
+        "bos_token_id",
+        "eos_token_id",
+        "pad_token_id",
+        "unk_token_id",
+        "add_bos_token",
+        "add_eos_token",
+    ):
+        val = getattr(tokenizer, attr, None)
+        if val is not None:
+            info[attr] = _compact_scalar(val)
+    init_kwargs = getattr(tokenizer, "init_kwargs", None)
+    if isinstance(init_kwargs, Mapping):
+        subset = {k: _compact_scalar(init_kwargs[k]) for k in _TOKENIZER_INIT_KEYS if k in init_kwargs}
+        if subset:
+            info["init_kwargs"] = subset
+            if "do_lower_case" not in info and "do_lower_case" in subset:
+                info["do_lower_case"] = subset["do_lower_case"]
+    backend_tok = getattr(tokenizer, "backend_tokenizer", None)
+    normalizer = getattr(backend_tok, "normalizer", None) if backend_tok is not None else None
+    if normalizer is not None:
+        norm_meta: dict[str, Any] = {"class": type(normalizer).__name__}
+        try:
+            state = normalizer.__getstate__()
+            full_cfg: str | None = None
+            if isinstance(state, (bytes, bytearray)):
+                full_cfg = state.decode("utf-8", errors="replace")
+            elif state is not None:
+                full_cfg = str(state)
+            if full_cfg is not None:
+                norm_meta["config_sha256"] = hashlib.sha256(full_cfg.encode("utf-8", errors="replace")).hexdigest()[:16]
+                norm_meta["config_len"] = len(full_cfg)
+                norm_meta["config"] = full_cfg[:300]
+        except Exception:  # noqa: BLE001 - informational tokenizer metadata
+            pass
+        info["normalizer"] = norm_meta
+    info.update(_chat_template_meta(tokenizer))
+    return info
+
+
+def _describe_processor(processor: Any) -> dict[str, Any] | None:
+    if processor is None:
+        return None
+    info: dict[str, Any] = {"class": type(processor).__name__}
+    name_or_path = getattr(processor, "name_or_path", None)
+    if name_or_path is not None:
+        info["name_or_path"] = str(name_or_path)
+    img_proc = getattr(processor, "image_processor", None)
+    if img_proc is not None:
+        img_meta: dict[str, Any] = {"class": type(img_proc).__name__}
+        for attr in _IMAGE_PROCESSOR_KEYS:
+            val = getattr(img_proc, attr, None)
+            if val is not None:
+                img_meta[attr] = _compact_scalar(val)
+        info["image_processor"] = img_meta
+    feat_ext = getattr(processor, "feature_extractor", None)
+    if feat_ext is not None:
+        feat_meta: dict[str, Any] = {"class": type(feat_ext).__name__}
+        for attr in _FEATURE_EXTRACTOR_KEYS:
+            val = getattr(feat_ext, attr, None)
+            if val is not None:
+                feat_meta[attr] = _compact_scalar(val)
+        info["feature_extractor"] = feat_meta
+    info.update(_chat_template_meta(processor))
+    return info
+
+
+def _preprocessing_identity(adapter: Any) -> dict[str, Any]:
+    if adapter is None:
+        return {}
+    out: dict[str, Any] = {}
+    try:
+        tok = getattr(adapter, "tokenizer", None)
+        proc = getattr(adapter, "processor", None)
+        if tok is None and proc is not None:
+            tok = getattr(proc, "tokenizer", None)
+        tok_meta = _describe_tokenizer(tok)
+        if tok_meta:
+            out["tokenizer"] = tok_meta
+        proc_meta = _describe_processor(proc)
+        if proc_meta:
+            out["processor"] = proc_meta
+    except Exception:  # noqa: BLE001 - preprocessing identity must never break serving
+        return {}
+    return out
+
+
 class ReferenceBackend:
     def __init__(self, spec: ReferenceSpec) -> None:
         from .common import MODES, NativeHost
@@ -101,14 +251,29 @@ class ReferenceBackend:
             adapter_cls = getattr(importlib.import_module(f"{__name__}.{module_name}"), class_name)
         self.operation = spec.operation
         self._spec = spec
-        self._numerics: dict[str, Any] = {"deterministic": False}
-        if spec.deterministic:  # before loading so kernels are selected under these settings
-            from ...platform import apply_deterministic_numerics
+        from ...platform import apply_deterministic_numerics, runtime_numerics
 
-            self._numerics = {"deterministic": True, **apply_deterministic_numerics()}
+        def _safe_runtime_numerics() -> dict[str, Any]:
+            try:
+                return dict(runtime_numerics())
+            except Exception as exc:  # noqa: BLE001 - informational runtime metadata must not abort serving startup
+                return {"numerics_probe_error": f"{type(exc).__name__}: {exc}"[:200]}
+
+        if spec.deterministic:  # before loading so kernels are selected under these settings
+            pre_numerics: dict[str, Any] = {"deterministic": True, **apply_deterministic_numerics()}
+        else:
+            pre_numerics = {"deterministic": False, **_safe_runtime_numerics()}
         if spec.mode == "compile":
             strict_recompiles()
         self._adapter = adapter_cls(spec, NativeHost()) if spec.adapter else adapter_cls(spec)
+        resolved_numerics = {"deterministic": bool(spec.deterministic), **_safe_runtime_numerics()}
+        if resolved_numerics != pre_numerics:
+            resolved_numerics["requested_before_adapter_init"] = pre_numerics
+        self._numerics = resolved_numerics
+        try:
+            self._preprocessing = _preprocessing_identity(self._adapter)
+        except Exception as exc:  # noqa: BLE001 - informational preprocessing metadata must not abort serving startup
+            self._preprocessing = {"preprocessing_probe_error": f"{type(exc).__name__}: {exc}"[:200]}
 
     def describe(self) -> Mapping[str, Any]:
         spec = self._spec
@@ -116,7 +281,8 @@ class ReferenceBackend:
                 "revision": spec.revision, "precision": spec.precision, "mode": spec.mode,
                 "adapter": type(self._adapter).__name__, "timing_scope": "task-call-wall",
                 "input_preparation_included": True, "input_file_decode_included": False,
-                "artifact_write_included": False, "numerics": dict(self._numerics)}
+                "artifact_write_included": False, "numerics": dict(self._numerics),
+                **dict(self._preprocessing)}
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Invocation:
         """Timed like the TRTMC public Task call: input preparation, model call, and output decoding.

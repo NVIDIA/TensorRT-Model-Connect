@@ -1338,12 +1338,14 @@ def serving(environment: Environment, model: dict[str, Any], backend: str, out: 
                 raise ServiceError(f"port {port} answered as {info.get('backend')!r}, not this {backend} server")
             if backend == "trtmc":  # which TensorRT and CUDA libraries the loaded bundle actually runs on
                 _write_regular_text(out / LOADED_LIBRARIES, json.dumps(loaded_libraries(process.pid), indent=2) + "\n")
+            from . import diagnostics
             from .execution import service as execution_service
 
             identity = {**info, "side": "candidate" if backend == "trtmc" else "reference", "mode": mode,
                         "precision": model["candidate"]["precision"] if backend == "trtmc" else
                         info.get("precision", precision or reference.get("precision", "fp32")),
                         **({"compile_fallback": compile_fallback} if compile_fallback else {})}
+            diagnostics.record_service(identity["side"], identity)
             with ExitStack() as service_stack:
                 if _register_execution_service:
                     service_stack.enter_context(execution_service(identity))

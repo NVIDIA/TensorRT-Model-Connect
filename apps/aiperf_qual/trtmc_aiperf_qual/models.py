@@ -648,6 +648,13 @@ def _resolve_model_from_entries(
     policy["suite"] = _suite(policy["suite"], profile, config.get("request"))
     reference_model = reference.pop("model", None)
     reference_revision = reference.pop("revision", None) or (None if reference_model else revision)
+    for key in ("precision", "timing_precision", "accuracy_precision"):
+        if key in reference and reference[key] is not None:
+            raw_prec = reference[key]
+            if not isinstance(raw_prec, str) or raw_prec not in PRECISIONS:
+                raise ConfigError(
+                    f"{profile}: reference.{key} must be one of {', '.join(PRECISIONS)}, got {raw_prec!r}"
+                )
     for key in ("compile_probe_timeout_s", "compile_request_timeout_s"):
         if key in reference and reference[key] is not None:
             raw_budget = reference[key]

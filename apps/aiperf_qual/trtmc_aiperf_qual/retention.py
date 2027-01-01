@@ -4,10 +4,14 @@
 
 ``retention`` in the environment (both default to ``retain``):
 
-- ``bundle``: ``retain`` | ``delete_on_pass`` | ``delete_unless_error`` | ``delete_built_unless_error``.
+- ``bundle``: ``retain`` | ``delete_on_pass`` | ``delete_unless_error`` | ``delete_built_unless_error`` |
+  ``delete_unless_failure`` | ``delete_built_unless_failure``.
   A bundle is deleted after its model's run when the verdict allows; an ``error`` or ``smoke-fail``
-  verdict (a failure to fix and rerun) always keeps it. ``delete_built_unless_error`` deletes only a bundle the run itself
-  built (a bundle that existed before the run is kept).
+  verdict (a failure to fix and rerun) always keeps it. ``delete_unless_failure`` and
+  ``delete_built_unless_failure`` also keep ``acc-issue`` bundles under the bounded
+  ``failed_bundle_budget_bytes`` / ``failed_bundle_ttl_seconds`` retention ledger so exact TRT plans and
+  ``runtime.json`` survive for numerical failure triage. ``delete_built_unless_*`` deletes only a bundle the
+  run itself built (a bundle that existed before the run is kept).
 - ``hf_cache``: ``retain`` | ``delete_unused``. ``run-all`` deletes a checkpoint repository from
   ``hf_hub_cache`` once no remaining profile of the batch uses it (profiles sharing one run together).
 
@@ -37,9 +41,18 @@ from typing import Any, Callable, Iterator, Mapping
 
 from .config import ConfigError, Environment
 
-BUNDLE_POLICIES = ("retain", "delete_on_pass", "delete_unless_error", "delete_built_unless_error")
+ERROR_CATEGORIES = ("error", "build-failed", "smoke-fail")
+FAILURE_CATEGORIES = ("error", "build-failed", "smoke-fail", "acc-issue")
+BUNDLE_POLICIES = (
+    "retain",
+    "delete_on_pass",
+    "delete_unless_error",
+    "delete_built_unless_error",
+    "delete_unless_failure",
+    "delete_built_unless_failure",
+)
 HF_CACHE_POLICIES = ("retain", "delete_unused")
-TEMPORARY_POLICIES = ("retain", "delete_on_pass", "delete_unless_error")
+TEMPORARY_POLICIES = ("retain", "delete_on_pass", "delete_unless_error", "delete_unless_failure")
 _FAILED_LIMIT_KEYS = (
     "failed_bundle_budget_bytes",
     "failed_bundle_ttl_seconds",
@@ -477,6 +490,7 @@ def record_failed_bundle(
     owned_files: Sequence[str] | None = None,
     artifact_fingerprint: Mapping[str, Any] | None = None,
     built: bool | None = None,
+    category: str | None = None,
     preserve_existing: bool = False,
 ) -> None:
     """Persist a failed bundle directory and its artifact fingerprint in ``bundle_root`` so budgets and TTL
@@ -540,6 +554,7 @@ def record_failed_bundle(
             "profiles": profiles,
             "artifact_fingerprint": fingerprint,
             **({"profile_failed_at": profile_failed_at} if profile_failed_at else {}),
+            **({"category": category} if category else ({"category": existing["category"]} if existing_matches_cur and existing.get("category") else {})),
         }
         rec_heavy = artifact_fingerprint.get("heavy") if isinstance(artifact_fingerprint, Mapping) else None
         existing_owned = existing.get("owned_files") if isinstance(existing.get("owned_files"), list) else None
@@ -844,12 +859,27 @@ def failed_limits(environment: Environment) -> dict[str, int | float | None]:
     return {key: configured.get(key) for key in _FAILED_LIMIT_KEYS}
 
 
+def is_built_only_policy(policy: str) -> bool:
+    """Return True for policies that only delete/evict bundles built during the run itself."""
+    return policy in ("delete_built_unless_error", "delete_built_unless_failure")
+
+
+def retained_failure_categories(policy: str) -> tuple[str, ...]:
+    """Verdict categories whose bundles are retained for post-mortem triage and managed by the failure ledger."""
+    if policy in ("delete_unless_failure", "delete_built_unless_failure"):
+        return FAILURE_CATEGORIES
+    return ERROR_CATEGORIES
+
+
 def should_delete_bundle(policy: str, category: str, built: bool = False) -> bool:
     """``built``: this run built the bundle (it did not exist before)."""
-    if category in ("error", "build-failed", "smoke-fail"):
+    if category in retained_failure_categories(policy):
         return False
-    return (policy == "delete_unless_error" or (policy == "delete_on_pass" and category == "pass")
-            or (policy == "delete_built_unless_error" and built))
+    return (
+        policy in ("delete_unless_error", "delete_unless_failure")
+        or (policy == "delete_on_pass" and category == "pass")
+        or (policy in ("delete_built_unless_error", "delete_built_unless_failure") and built)
+    )
 
 
 def _size(path: Path) -> int:

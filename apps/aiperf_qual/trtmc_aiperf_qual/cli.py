@@ -12,7 +12,7 @@ import sys
 import sysconfig
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .config import ConfigError, Environment, load_environment
 
@@ -113,8 +113,8 @@ def recheck_reports(outs: Sequence[Path], environment, only: Sequence[str] = (),
     """Run the Task's whole-output checks (``supplementary``) again on finished results and replace
     their report entries, then rejudge; the rest of the result is kept. Generations that sent the
     same requests are reused unless ``regenerate``."""
-    from . import aiperf_metrics, compat, execution, models
-    from .runner import SUPPLEMENTARY_SUITES, applies, execution_session, supplementary
+    from . import aiperf_metrics, compat, diagnostics, execution, models
+    from .runner import SUPPLEMENTARY_SUITES, applies, execution_session, reported_reference, supplementary
     from .artifacts import recorded_path, work_directory
     from .services import gpu_exclusive, reference_python
 
@@ -157,7 +157,8 @@ def recheck_reports(outs: Sequence[Path], environment, only: Sequence[str] = (),
         previous_count = len(batches)
         entries, suites = [], set()
         informational_attempts = set()
-        with execution.session(evidence), gpu_exclusive(environment):
+        recheck_diag = diagnostics.Session()
+        with diagnostics.session(recheck_diag), execution.session(evidence), gpu_exclusive(environment):
             for check in checks:
                 start = len(evidence.batches)
                 attempts = set(evidence.attempts)
@@ -182,6 +183,9 @@ def recheck_reports(outs: Sequence[Path], environment, only: Sequence[str] = (),
         names = {item["request"] for item in measured}
         result["performance"] = [item for item in result.get("performance", [])
                                  if item.get("kind") != "natural_dataset" or item.get("request") not in names] + measured
+        if isinstance(model.get("reference"), Mapping):
+            result["reference"] = reported_reference(model["reference"], result["performance"], result["accuracy"])
+        result["reference_python"] = python
         result["aiperf_metrics"] = aiperf_metrics.entries(evidence.batches)
         execution.write_batches_snapshot(temporary, evidence.batches)
         preserve_original(out)
@@ -191,6 +195,14 @@ def recheck_reports(outs: Sequence[Path], environment, only: Sequence[str] = (),
                                "timing_contract": execution.TIMING_CONTRACT, "quality_outputs_reused": True,
                                "workloads": [{"name": batch["workload"], "role": batch["role"]}
                                              for batch in evidence.batches if not batch.get("superseded")]}
+        try:
+            refreshed = diagnostics.refresh_diagnostics(
+                out, result, model=model, collector=recheck_diag, rerun_suites=suites
+            )
+            if refreshed is not None:
+                result["diagnostics"] = recorded_path(out, refreshed)
+        except Exception as exc:  # noqa: BLE001 - diagnostic refresh must never block recheck
+            result.setdefault("notes", []).append(f"numerical diagnostics refresh skipped: {type(exc).__name__}")
         path.write_text(json.dumps(result, indent=2, default=str))
         (out / "model.json").write_text(json.dumps(model, indent=2, default=str))
     return rejudge_reports(outs, environment)
@@ -203,8 +215,13 @@ def preserve_original(out: Path) -> None:
     """Keep the report a run wrote (``report.original.json`` / ``.md``) before re-judging or re-checking
     replaces ``report.json``; the first original is never overwritten."""
     import shutil
+    from . import diagnostics
 
-    for name, original in (("report.json", ORIGINAL_REPORT), ("report.md", "report.original.md")):
+    for name, original in (
+        ("report.json", ORIGINAL_REPORT),
+        ("report.md", "report.original.md"),
+        (diagnostics.FILENAME, diagnostics.ORIGINAL_FILENAME),
+    ):
         if (out / name).is_file() and not (out / original).exists():
             shutil.copy2(out / name, out / original)
 
@@ -213,11 +230,11 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
     """Re-apply the current judge to recorded statistics (no model is run); with an environment, also
     today's judging settings from the configuration. The run's own report is kept next to the result
     (``preserve_original``)."""
-    from . import absolute, compat, judge
+    from . import absolute, compat, diagnostics, judge
     from .config import CONFIG_ROOT, load_tasks
     from .report import write_report
     from .runner import (CONVERSION_PARITY, conversion_parity, expected_suites, informational_suites, mark_informational,
-                         missing_results, smoke_verdict)
+                         missing_results, recorded_path, smoke_verdict)
 
     tasks = load_tasks(CONFIG_ROOT)
     if selection_cache is not None:
@@ -264,12 +281,22 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
             preserve_original(out)
             result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT,
                                   "benchmark_timings_refreshed": True, "accuracy_contract_preserved": not changed}
+            try:
+                refreshed = diagnostics.refresh_diagnostics(out, result, model=model)
+                if refreshed is not None:
+                    result["diagnostics"] = recorded_path(out, refreshed)
+            except Exception as exc:  # noqa: BLE001 - diagnostic refresh must never block rejudge
+                result.setdefault("notes", []).append(f"numerical diagnostics refresh skipped: {type(exc).__name__}")
             write_report(out, result)
             print(json.dumps({"out": str(out), **result["verdict"]}))
             continue
+        recovery_collector = None
+        recovered_suites: list[str] | None = None
         if selection_cache is not None:
             preserve_original(out)
-            result = recover(out, model, result, archive)
+            with diagnostics.session() as recovery_collector:
+                result = recover(out, model, result, archive)
+            recovered_suites = list((result.get("accuracy_alignment") or {}).get("suites") or ())
             if environment is None:
                 # Accuracy recovery reuses the recorded contract. General rejudge
                 # also derives missing/parity entries from today's configuration;
@@ -280,6 +307,22 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
                 if is_smoke:  # a smoke result stays a smoke result
                     result["verdict"] = smoke_verdict(result)
                 result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT}
+                try:
+                    refreshed = diagnostics.refresh_diagnostics(
+                        out,
+                        result,
+                        model=model,
+                        collector=(
+                            recovery_collector
+                            if (recovery_collector and (recovery_collector.suites or recovery_collector.diagnostic_errors))
+                            else None
+                        ),
+                        rerun_suites=recovered_suites or None,
+                    )
+                    if refreshed is not None:
+                        result["diagnostics"] = recorded_path(out, refreshed)
+                except Exception as exc:  # noqa: BLE001 - diagnostic refresh must never block rejudge
+                    result.setdefault("notes", []).append(f"numerical diagnostics refresh skipped: {type(exc).__name__}")
                 write_report(out, result)
                 print(json.dumps({"out": str(out), **result["verdict"]}))
                 continue
@@ -354,6 +397,22 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
             result["verdict"] = smoke_verdict(result)
         preserve_original(out)
         result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT}
+        try:
+            refreshed = diagnostics.refresh_diagnostics(
+                out,
+                result,
+                model=model,
+                collector=(
+                    recovery_collector
+                    if (recovery_collector and (recovery_collector.suites or recovery_collector.diagnostic_errors))
+                    else None
+                ),
+                rerun_suites=recovered_suites or None,
+            )
+            if refreshed is not None:
+                result["diagnostics"] = recorded_path(out, refreshed)
+        except Exception as exc:  # noqa: BLE001 - diagnostic refresh must never block rejudge
+            result.setdefault("notes", []).append(f"numerical diagnostics refresh skipped: {type(exc).__name__}")
         write_report(out, result)
         print(json.dumps({"out": str(out), **result["verdict"]}))
     return 0

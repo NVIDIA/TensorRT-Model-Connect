@@ -125,9 +125,9 @@ def generate_native(environment: Environment, model: dict[str, Any], suite: Any,
     at the Perf precisions in order (``skip`` excluded), each in its native modes (torch.compile, else eager in
     its place). ``reuse`` (rechecking finished results) first returns the earlier generation of these requests
     in whichever mode it ran."""
-    from .runner import first_native, native_modes, timing_precisions
+    from .runner import accuracy_precisions, first_native, native_modes
 
-    precisions = [precision for precision in timing_precisions(model["reference"]) if ("reference", precision) != skip]
+    precisions = [precision for precision in accuracy_precisions(model["reference"]) if ("reference", precision) != skip]
     if not precisions:
         raise RuntimeError("no other native precision")
 
