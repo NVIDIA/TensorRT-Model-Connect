@@ -6,10 +6,15 @@ import numpy as np
 import tensorrt as trt
 
 
+def numpy_type(dtype):
+    return np.float16 if dtype == trt.float16 else np.float32
+
+
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, dtype=trt.float32):
         self.n = network
         self.w = weights
+        self.dtype = dtype
         self.storage = []
 
     def weight(self, name):
@@ -21,17 +26,37 @@ class Graph:
         self.storage.append(value)
         return value
 
-    def constant(self, value, dtype=np.float32):
-        value = np.asarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        # dtype is a TensorRT float type (default: the engine type) or a NumPy type.
+        dtype = self.dtype if dtype is None else dtype
+        target = dtype if isinstance(dtype, trt.DataType) else None
+        value = np.asarray(value, dtype=numpy_type(dtype) if target is not None else dtype)
+        if value.dtype == np.float16 and not np.isfinite(value).all():
+            raise ValueError("AudioLDM2 constant overflows FP16")
         if not value.ndim:
             value = value.reshape(1)
         value = np.ascontiguousarray(value)
         self.storage.append(value)
-        return self.n.add_constant(value.shape, value).get_output(0)
+        out = self.n.add_constant(value.shape, value).get_output(0)
+        return self.cast(out, target) if target == trt.bfloat16 else out
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
+
+    def input(self, name, dtype, shape):
+        x = self.n.add_input(name, dtype, shape)
+        return self.cast(x, self.dtype) if dtype == trt.float32 else x
+
+    def mask(self, x):
+        # Additive FP32 masks hold -1e30; FP16 engines saturate them to a finite value.
+        if self.dtype == trt.float16:
+            floor = self.constant(np.full((1,) * len(x.shape), -3e4), np.float32)
+            x = self.n.add_elementwise(x, floor, trt.ElementWiseOperation.MAX).get_output(0)
+        return self.cast(x, self.dtype)
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            y = self.constant(np.full((1,) * len(x.shape), y), x.dtype)
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -80,7 +105,7 @@ class Graph:
 
     def linear(self, x, name, bias=True):
         weight = self.weight(name + ".weight")
-        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape))
+        w = self.constant(weight.reshape((1,) * (len(x.shape) - 2) + weight.shape), x.dtype)
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
@@ -88,7 +113,8 @@ class Graph:
             y = self.add(
                 y,
                 self.constant(
-                    self.weight(name + ".bias").reshape((1,) * (len(x.shape) - 1) + (-1,))
+                    self.weight(name + ".bias").reshape((1,) * (len(x.shape) - 1) + (-1,)),
+                    x.dtype,
                 ),
             )
         return y
@@ -126,7 +152,7 @@ class Graph:
         )
 
     def output(self, x, name):
-        x = self.n.add_identity(x).get_output(0)
+        x = self.n.add_identity(self.cast(x, trt.float32)).get_output(0)
         x.name = name
         self.n.mark_output(x)
 
@@ -173,8 +199,12 @@ class Graph:
         )
 
     def conv(self, x, name, stride=1, padding=0, deconv=False):
-        w = self.weight(name + ".weight")
-        bias = self.weight(name + ".bias") if name + ".bias" in self.w else trt.Weights()
+        kind = numpy_type(x.dtype)
+        w = self.weight(name + ".weight").astype(kind)
+        bias = (
+            self.weight(name + ".bias").astype(kind) if name + ".bias" in self.w else trt.Weights()
+        )
+        self.storage += [w, bias]
         create = self.n.add_deconvolution_nd if deconv else self.n.add_convolution_nd
         layer = create(x, w.shape[1] if deconv else w.shape[0], w.shape[2:], w, bias)
         layer.stride_nd = (stride, stride)

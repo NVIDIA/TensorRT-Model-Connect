@@ -4,10 +4,23 @@
 
 import numpy as np
 import tensorrt as trt
+from .graph import numpy_type
 
 
 def group_norm(g, x, name, groups, eps):
     b, c, h, w = x.shape
+    if x.dtype != trt.float32:
+        # 16-bit group reductions were up to 25 times slower on B300; the normalization layer
+        # runs one fused kernel. Its scale and bias are per group, so the affine follows.
+        layer = g.n.add_normalization(
+            x, g.constant(np.ones((1, groups, 1, 1))), g.constant(np.zeros((1, groups, 1, 1))), 12
+        )
+        layer.num_groups = groups
+        layer.epsilon = eps
+        return g.add(
+            g.mul(layer.get_output(0), g.constant(g.weight(name + ".weight").reshape(1, c, 1, 1))),
+            g.constant(g.weight(name + ".bias").reshape(1, c, 1, 1)),
+        )
     y = g.reshape(x, (b, groups, c // groups, h, w))
     mean = g.n.add_reduce(y, trt.ReduceOperation.AVG, 28, True).get_output(0)
     centered = g.sub(y, mean)
@@ -88,23 +101,21 @@ def transformer(g, x, context, mask, p, groups, heads, layers):
 
 
 def unet(g, c, height=64, width=16, capacity=64, batch=2, debug=False):
-    x = g.n.add_input("sample", trt.float32, (batch, c["in_channels"], height, width))
+    x = g.input("sample", trt.float32, (batch, c["in_channels"], height, width))
     timestep = g.n.add_input("timestep", trt.float32, (batch, 1))
-    language = g.n.add_input(
-        "language_hidden", trt.float32, (batch, 8, c["cross_attention_dim"][0][1])
-    )
-    text = g.n.add_input(
-        "text_hidden", trt.float32, (batch, capacity, c["cross_attention_dim"][0][2])
-    )
-    mask = g.n.add_input("text_mask", trt.float32, (batch, 1, 1, capacity))
+    language = g.input("language_hidden", trt.float32, (batch, 8, c["cross_attention_dim"][0][1]))
+    text = g.input("text_hidden", trt.float32, (batch, capacity, c["cross_attention_dim"][0][2]))
+    mask = g.mask(g.n.add_input("text_mask", trt.float32, (batch, 1, 1, capacity)))
     channels = c["block_out_channels"][0]
     half = channels // 2
     exponents = g.n.add_input("time_exponents", trt.float32, (1, half))
     frequencies = g.unary(exponents, trt.UnaryOperation.EXP)
     argument = g.mul(timestep, frequencies)
+    # Timestep features stay FP32: FP16 cannot hold timestep * frequency precisely.
     time = g.cat(
         [g.unary(argument, trt.UnaryOperation.COS), g.unary(argument, trt.UnaryOperation.SIN)], 1
     )
+    time = g.cast(time, g.dtype)
     if debug:
         g.output(time, "time_features")
     time = g.linear(g.silu(g.linear(time, "time_embedding.linear_1")), "time_embedding.linear_2")
@@ -160,7 +171,7 @@ def unet(g, c, height=64, width=16, capacity=64, batch=2, debug=False):
 
 
 def vae(g, c, height=64, width=16, debug=False):
-    x = g.n.add_input("latents", trt.float32, (1, c["latent_channels"], height, width))
+    x = g.input("latents", trt.float32, (1, c["latent_channels"], height, width))
     x = g.conv(g.div(x, c["scaling_factor"]), "post_quant_conv")
     x = g.conv(x, "decoder.conv_in", padding=1)
     groups = c["norm_num_groups"]
@@ -188,13 +199,14 @@ def vae(g, c, height=64, width=16, debug=False):
 
 
 def conv1d(g, x, p, stride=1, dilation=1, padding=0, deconv=False):
-    weight = g.weight(p + ".weight")[:, :, :, None]
-    bias = g.weight(p + ".bias")
+    kind = numpy_type(x.dtype)
+    weight = np.ascontiguousarray(g.weight(p + ".weight")[:, :, :, None], dtype=kind)
+    bias = g.weight(p + ".bias").astype(kind)
     create = g.n.add_deconvolution_nd if deconv else g.n.add_convolution_nd
     layer = create(
         x, weight.shape[1] if deconv else weight.shape[0], weight.shape[2:], weight, bias
     )
-    g.storage.append(weight)
+    g.storage += [weight, bias]
     layer.stride_nd = (stride, 1)
     layer.padding_nd = (padding, 0)
     layer.dilation_nd = (dilation, 1)
@@ -208,7 +220,7 @@ def leaky(g, x, slope):
 
 
 def vocoder(g, c, frames=256, debug=False):
-    x = g.n.add_input("spectrogram", trt.float32, (1, 1, frames, c["model_in_dim"]))
+    x = g.input("spectrogram", trt.float32, (1, 1, frames, c["model_in_dim"]))
     x = g.transpose(x, (0, 3, 2, 1))
     x = conv1d(g, x, "conv_pre", padding=3)
     slope = c["leaky_relu_slope"]

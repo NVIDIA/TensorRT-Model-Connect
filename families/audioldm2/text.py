@@ -11,7 +11,7 @@ def clap(g, c, capacity=64, batch=2, debug=False):
     p = "text_model"
     ids = g.n.add_input("input_ids", trt.int32, (batch, capacity))
     positions = g.n.add_input("position_ids", trt.int32, (batch, capacity))
-    mask = g.n.add_input("attention_mask", trt.float32, (batch, 1, 1, capacity))
+    mask = g.mask(g.n.add_input("attention_mask", trt.float32, (batch, 1, 1, capacity)))
     x = g.n.add_gather(
         g.constant(g.weight(p + ".embeddings.word_embeddings.weight")), ids, 0
     ).get_output(0)
@@ -47,8 +47,9 @@ def clap(g, c, capacity=64, batch=2, debug=False):
         g.mul(projected, projected), trt.ReduceOperation.SUM, 4, True
     ).get_output(0)
     norm = g.unary(squared, trt.UnaryOperation.SQRT)
+    projected, norm = g.cast(projected, trt.float32), g.cast(norm, trt.float32)
     norm = g.n.add_elementwise(
-        norm, g.constant([[[1e-12]]]), trt.ElementWiseOperation.MAX
+        norm, g.constant([[[1e-12]]], np.float32), trt.ElementWiseOperation.MAX
     ).get_output(0)
     g.output(g.div(projected, norm), "clap_embedding_output")
 
@@ -74,11 +75,12 @@ def t5(g, c, capacity=64, batch=2, debug=False):
         capacity, c["relative_attention_num_buckets"], c["relative_attention_max_distance"]
     )
     table = g.constant(
-        g.weight("encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
+        g.weight("encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight"),
+        np.float32,
     )
     bias = g.n.add_gather(table, g.constant(bucket, np.int32), 0).get_output(0)
     bias = g.reshape(g.transpose(bias, (2, 0, 1)), (1, c["num_heads"], capacity, capacity))
-    mask = g.add(mask, bias)
+    mask = g.mask(g.add(mask, bias))
     for i in range(c["num_layers"]):
         p = f"encoder.block.{i}"
         y = g.rms(x, p + ".layer.0.layer_norm", c["layer_norm_epsilon"])
@@ -95,8 +97,8 @@ def t5(g, c, capacity=64, batch=2, debug=False):
 
 
 def projection(g, c, capacity=64, batch=2):
-    a = g.n.add_input("clap_embedding", trt.float32, (batch, 1, c["text_encoder_dim"]))
-    b = g.n.add_input("t5_embedding", trt.float32, (batch, capacity, c["text_encoder_1_dim"]))
+    a = g.input("clap_embedding", trt.float32, (batch, 1, c["text_encoder_dim"]))
+    b = g.input("t5_embedding", trt.float32, (batch, capacity, c["text_encoder_1_dim"]))
     a = g.linear(a, "projection")
     b = g.linear(b, "projection_1")
     h = c["langauge_model_dim"]
@@ -120,13 +122,15 @@ def projection(g, c, capacity=64, batch=2):
 
 def gpt2(g, c, capacity=80, batch=2, debug=False):
     h, heads = c["n_embd"], c["n_head"]
-    x = g.n.add_input("inputs_embeds", trt.float32, (batch, capacity, h))
+    x = g.input("inputs_embeds", trt.float32, (batch, capacity, h))
     mask = g.n.add_input("attention_mask", trt.float32, (batch, 1, 1, capacity))
     last = g.n.add_input("last_index", trt.int32, (1,))
     x = g.add(x, g.constant(g.weight("wpe.weight")[:capacity][None]))
     mask = g.add(
-        mask, g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
+        mask,
+        g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1), np.float32),
     )
+    mask = g.mask(mask)
 
     def dense(value, name):
         weight = g.constant(g.weight(name + ".weight")[None])

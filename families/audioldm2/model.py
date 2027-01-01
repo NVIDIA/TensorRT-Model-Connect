@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""AudioLDM2 family-owned FP32 TensorRT engine construction."""
+"""AudioLDM2 family-owned TensorRT engine construction in fp16 (default) or FP32."""
 
 import math
 import numpy as np
@@ -8,6 +8,18 @@ import tensorrt as trt
 from .graph import Graph
 from .text import clap, t5, projection, gpt2
 from .audio import unet, vae, vocoder, ddim
+from .support import PRECISIONS
+
+
+def component_precision(mode, precision):
+    """Engine precision of one pipeline component for the requested build precision.
+
+    The fp16 build keeps the DDIM update in FP32 and runs the T5 encoder in bf16, because
+    FP16 overflows in its feed-forward layers. Every engine keeps FP32 inputs and outputs.
+    """
+    if precision == "fp32" or mode == "step":
+        return "fp32"
+    return "bf16" if mode == "t5" else "fp16"
 
 
 def compile_engine(
@@ -21,6 +33,7 @@ def compile_engine(
     height=64,
     width=16,
     frames=256,
+    precision="fp32",
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -28,7 +41,9 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights)
+    g = Graph(
+        network, weights, dict(fp32=trt.float32, fp16=trt.float16, bf16=trt.bfloat16)[precision]
+    )
     if mode == "clap":
         clap(g, c, capacity, batch, debug)
     elif mode == "t5":
@@ -114,10 +129,12 @@ def build(request, writer):
         raise NotImplementedError("audioldm2 does not support dynamic_kv_cache")
     if (
         request.task != "audio_diffusion_generation"
-        or request.precision != "fp32"
+        or request.precision not in PRECISIONS
         or request.backend != "trt"
     ):
-        raise ValueError("audioldm2 requires FP32 audio_diffusion_generation with backend=trt")
+        raise ValueError(
+            "audioldm2 requires fp16 or FP32 audio_diffusion_generation with backend=trt"
+        )
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -279,6 +296,7 @@ def build(request, writer):
                 mode,
                 capacity=80 if mode == "language" else 64,
                 verbose=request.verbose,
+                precision=component_precision(mode, request.precision),
             ),
         )
     writer.add_bytes("step.plan", compile_engine({}, {}, "step", verbose=request.verbose))
