@@ -1,0 +1,18 @@
+{
+  "name": "mask2former-swin-large-ade-semantic-fp8",
+  "hf_id": "facebook/mask2former-swin-large-ade-semantic",
+  "hf_revision": "aa25c92404a40599614215e76514c79b427c7527",
+  "bundle": "mask2former-swin-large-ade-semantic-fp8.bundle",
+  "family": "mask2former",
+  "task": "image_to_semantic_segmentation",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "mask2former-swin-large-ade-semantic-fp8",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ],
+  "tensor_parallel_size": 1
+}

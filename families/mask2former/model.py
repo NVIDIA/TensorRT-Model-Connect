@@ -20,6 +20,7 @@ from . import graph as g
 from . import weights as weights_module
 from .config import SEMANTIC_SCORE_SIZE, Mask2FormerConfig
 from .pixel_decoder import build_pixel_decoder
+from .quantization import configure_fp8_build, quantize_mask2former
 from .swin import build_backbone
 from .transformer_decoder import build_semantic_scores
 
@@ -27,7 +28,9 @@ _TASK = "image_to_semantic_segmentation"
 _WORK_TYPES = {"fp16": trt.float16, "fp32": trt.float32}
 
 
-def _build_engine(weights, config: Mask2FormerConfig, *, precision: str, verbose: bool) -> bytes:
+def _build_engine(
+    weights, config: Mask2FormerConfig, *, precision: str, verbose: bool, quant=None
+) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -36,8 +39,8 @@ def _build_engine(weights, config: Mask2FormerConfig, *, precision: str, verbose
     )
     # The engine I/O stays float32; the graph runs in the work type.
     work = g.cast(network, pixels, _WORK_TYPES[precision])
-    features = build_backbone(network, work, weights, config)
-    multi_scale, mask_features = build_pixel_decoder(network, features, weights, config)
+    features = build_backbone(network, work, weights, config, quant)
+    multi_scale, mask_features = build_pixel_decoder(network, features, weights, config, quant)
     scores = build_semantic_scores(network, multi_scale, mask_features, weights, config)
     scores = g.cast(network, scores, trt.float32)
     scores.name = "semantic_scores"
@@ -47,6 +50,7 @@ def _build_engine(weights, config: Mask2FormerConfig, *, precision: str, verbose
     builder_config.builder_optimization_level = 3
     # The checkpoint is float32 and so is the reference; TF32 would round every matrix product to 10 mantissa bits.
     builder_config.clear_flag(trt.BuilderFlag.TF32)
+    configure_fp8_build(builder_config, quant)
     plan = builder.build_serialized_network(network, builder_config)
     if plan is None:
         raise RuntimeError("mask2former engine build failed")
@@ -63,8 +67,12 @@ def build(request, writer) -> None:
     precision = str(request.precision).lower()
     if precision not in _WORK_TYPES:
         raise ValueError(f"mask2former builds at fp16 or fp32, got precision={precision}")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("mask2former does not support quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"mask2former supports quantization fp8 or none, got {request.quantization!r}"
+        )
+    if request.quantization == "fp8" and precision != "fp16":
+        raise ValueError(f"mask2former FP8 needs precision fp16, got {precision!r}")
     if request.fp32_layers:
         raise NotImplementedError("mask2former does not support mixed-precision layers")
     if request.max_batch_size != 1:
@@ -95,11 +103,12 @@ def build(request, writer) -> None:
                 f"mask2former builds at its processor size {config.image_height}x{config.image_width}; "
                 f"{name}={value} is not supported"
             )
+    weights = weights_module.load(model_dir, config)
+    quant = None
+    if request.quantization not in (None, "none"):
+        quant = quantize_mask2former(config, weights, request.quantization, precision=precision)
     plan = _build_engine(
-        weights_module.load(model_dir, config),
-        config,
-        precision=precision,
-        verbose=bool(request.verbose),
+        weights, config, precision=precision, verbose=bool(request.verbose), quant=quant
     )
 
     writer.set_header(family="mask2former", task=request.task, backend=request.backend)
