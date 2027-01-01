@@ -210,7 +210,7 @@ def test_tiny_graph_parity_bf16() -> None:
 def _build_single_mutation_fp16_engine(
     weights: dict, cfg, *, disable_only: str | None = None, allow_tf32: bool = False
 ) -> bytes:
-    """Replica of build_engine(fp16) that disables at most ONE precision safeguard at a time."""
+    """FP32-arithmetic replica of the fp16 graph that can move only the layer norms to fp16."""
     import numpy as np
     import tensorrt as trt
 
@@ -245,22 +245,6 @@ def _build_single_mutation_fp16_engine(
         layer.epsilon = float(cfg.layer_norm_eps)
         return g.cast(layer.get_output(0), trt.float32)
 
-    def lin_maybe_bad(x_fp32, w, b, name: str, tag: str):
-        if disable_only != tag:
-            return g.linear_fp32_accum(x_fp32, w, b, name)
-        x16 = g.cast(x_fp32, trt.float16)
-        mm16 = net.add_matrix_multiply(
-            x16,
-            trt.MatrixOperation.NONE,
-            c16(w, (1, w.shape[0], w.shape[1])),
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
-        if b is not None:
-            mm16 = net.add_elementwise(
-                mm16, c16(b, (1, 1, b.size)), trt.ElementWiseOperation.SUM
-            ).get_output(0)
-        return g.cast(mm16, trt.float32)
-
     pixels = net.add_input("pixel_values", trt.float32, (1, 3, cfg.image_height, cfg.image_width))
     conv = net.add_convolution_nd(
         pixels,
@@ -293,12 +277,11 @@ def _build_single_mutation_fp16_engine(
     for idx in range(cfg.num_hidden_layers):
         p = f"mgp_str.encoder.blocks.{idx}"
         n1 = ln_maybe_bad(hidden, weights[f"{p}.norm1.weight"], weights[f"{p}.norm1.bias"])
-        qkv = lin_maybe_bad(
+        qkv = g.linear_fp32_accum(
             n1,
             weights[f"{p}.attn.qkv.weight"],
             weights[f"{p}.attn.qkv.bias"],
             f"{p}.attn.qkv",
-            "qkv_projection",
         )
         split = net.add_shuffle(qkv)
         split.reshape_dims = (seq_len, 3, heads, head_dim)
@@ -318,19 +301,9 @@ def _build_single_mutation_fp16_engine(
 
         q, k, v = slice_part(0), slice_part(1), slice_part(2)
         q_s = g.mul_fp32(q, g.const_fp32(np.array([[[head_dim**-0.5]]], dtype=np.float32)))
-        if disable_only == "attention_qkt":
-            # Isolate ONLY the QK^T GEMM precision: pre-scaling, softmax, and PV stay in FP32.
-            scores16 = net.add_matrix_multiply(
-                g.cast(q_s, trt.float16),
-                trt.MatrixOperation.NONE,
-                g.cast(k, trt.float16),
-                trt.MatrixOperation.TRANSPOSE,
-            ).get_output(0)
-            scores = g.cast(scores16, trt.float32)
-        else:
-            scores = net.add_matrix_multiply(
-                q_s, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
-            ).get_output(0)
+        scores = net.add_matrix_multiply(
+            q_s, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
         sm = net.add_softmax(scores)
         sm.axes = 1 << 2
         ctx_heads = net.add_matrix_multiply(
@@ -347,20 +320,18 @@ def _build_single_mutation_fp16_engine(
         )
         hidden = g.add_fp32(hidden, attn_out)
         n2 = ln_maybe_bad(hidden, weights[f"{p}.norm2.weight"], weights[f"{p}.norm2.bias"])
-        fc1 = lin_maybe_bad(
+        fc1 = g.linear_fp32_accum(
             n2,
             weights[f"{p}.mlp.fc1.weight"],
             weights[f"{p}.mlp.fc1.bias"],
             f"{p}.mlp.fc1",
-            "mlp_fc1_projection",
         )
         act = net.add_activation(fc1, trt.ActivationType.GELU_ERF).get_output(0)
-        fc2 = lin_maybe_bad(
+        fc2 = g.linear_fp32_accum(
             act,
             weights[f"{p}.mlp.fc2.weight"],
             weights[f"{p}.mlp.fc2.bias"],
             f"{p}.mlp.fc2",
-            "mlp_fc2_reduction",
         )
         hidden = g.add_fp32(hidden, fc2)
 
@@ -369,60 +340,56 @@ def _build_single_mutation_fp16_engine(
         ("bpe_logits", "bpe_a3_module", "bpe_head"),
         ("wp_logits", "wp_a3_module", "wp_head"),
     ):
-        if disable_only == "head_logits":
-            normed = g.layer_norm_fp32(
-                hidden,
-                weights[f"{a3_p}.token_norm.weight"],
-                weights[f"{a3_p}.token_norm.bias"],
-                cfg.layer_norm_eps,
-            )
-            l0 = graph_mod._grouped_1x1_conv_fp32(
-                g,
-                normed,
-                weights[f"{a3_p}.tokenLearner.0.weight"],
-                seq_len,
-                cfg.hidden_size,
-                f"{a3_p}.tokenLearner.0.weight",
-            )
-            w1 = g.cast(
-                g.const_work(
-                    weights[f"{a3_p}.tokenLearner.1.weight"],
-                    f"{a3_p}.tokenLearner.1.weight",
-                    (1, cfg.max_token_length, cfg.hidden_size),
-                ),
-                trt.float32,
-            )
-            sel = net.add_matrix_multiply(
-                w1, trt.MatrixOperation.NONE, l0, trt.MatrixOperation.TRANSPOSE
-            ).get_output(0)
-            sm = net.add_softmax(sel)
-            sm.axes = 1 << 2
-            feat = graph_mod._grouped_1x1_conv_fp32(
-                g,
-                normed,
-                weights[f"{a3_p}.feat.weight"],
-                seq_len,
-                cfg.hidden_size,
-                f"{a3_p}.feat.weight",
-            )
-            pooled = net.add_matrix_multiply(
-                sm.get_output(0), trt.MatrixOperation.NONE, feat, trt.MatrixOperation.NONE
-            ).get_output(0)
-            a3_out = g.layer_norm_fp32(
-                pooled,
-                weights[f"{a3_p}.norm.weight"],
-                weights[f"{a3_p}.norm.bias"],
-                cfg.layer_norm_eps,
-            )
-            logits = lin_maybe_bad(
-                a3_out,
-                weights[f"{head_p}.weight"],
-                weights[f"{head_p}.bias"],
-                head_p,
-                "head_logits",
-            )
-        else:
-            logits = graph_mod._a3_and_head(g, hidden, weights, cfg, a3_p, head_p)
+        normed = g.layer_norm_fp32(
+            hidden,
+            weights[f"{a3_p}.token_norm.weight"],
+            weights[f"{a3_p}.token_norm.bias"],
+            cfg.layer_norm_eps,
+        )
+        l0 = graph_mod._grouped_1x1_conv_fp32(
+            g,
+            normed,
+            weights[f"{a3_p}.tokenLearner.0.weight"],
+            seq_len,
+            cfg.hidden_size,
+            f"{a3_p}.tokenLearner.0.weight",
+        )
+        w1 = g.cast(
+            g.const_work(
+                weights[f"{a3_p}.tokenLearner.1.weight"],
+                f"{a3_p}.tokenLearner.1.weight",
+                (1, cfg.max_token_length, cfg.hidden_size),
+            ),
+            trt.float32,
+        )
+        sel = net.add_matrix_multiply(
+            w1, trt.MatrixOperation.NONE, l0, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        sm = net.add_softmax(sel)
+        sm.axes = 1 << 2
+        feat = graph_mod._grouped_1x1_conv_fp32(
+            g,
+            normed,
+            weights[f"{a3_p}.feat.weight"],
+            seq_len,
+            cfg.hidden_size,
+            f"{a3_p}.feat.weight",
+        )
+        pooled = net.add_matrix_multiply(
+            sm.get_output(0), trt.MatrixOperation.NONE, feat, trt.MatrixOperation.NONE
+        ).get_output(0)
+        a3_out = g.layer_norm_fp32(
+            pooled,
+            weights[f"{a3_p}.norm.weight"],
+            weights[f"{a3_p}.norm.bias"],
+            cfg.layer_norm_eps,
+        )
+        logits = g.linear_fp32_accum(
+            a3_out,
+            weights[f"{head_p}.weight"],
+            weights[f"{head_p}.bias"],
+            head_p,
+        )
         logits.name = out_name
         net.mark_output(logits)
 
@@ -433,8 +400,8 @@ def _build_single_mutation_fp16_engine(
 
 @pytest.mark.trt
 @covers_variant(precision="fp16")
-def test_fp16_precision_boundaries_are_individually_necessary() -> None:
-    """Disable exactly one FP16 safeguard per case and verify that safeguard alone prevents failure."""
+def test_fp16_residual_stream_and_layer_norms_stay_fp32() -> None:
+    """Moving only the residual stream and layer norms to fp16 breaks; the fp16 build keeps them FP32."""
     np = pytest.importorskip("numpy")
     pytest.importorskip("tensorrt")
     pytest.importorskip("torch")
@@ -458,61 +425,7 @@ def test_fp16_precision_boundaries_are_individually_necessary() -> None:
         -2.0, 2.0, size=(cfg.num_character_labels, cfg.hidden_size)
     ).astype(np.float32)
 
-    w_qkv = _random_tiny_weights(cfg, seed=14)
-    w_qkv["mgp_str.encoder.blocks.0.norm1.bias"] = np.full(
-        (cfg.hidden_size,), 32.0, dtype=np.float32
-    )
-    w_qkv["mgp_str.encoder.blocks.0.attn.qkv.weight"] = np.full(
-        (3 * cfg.hidden_size, cfg.hidden_size), 40.0, dtype=np.float32
-    )
-
-    w_qkt = _random_tiny_weights(cfg, seed=11)
-    # Finite FP16 operands (q_s = 3000 * 0.125 = 375, k = 400, both << 65,504) whose dot product
-    # 64 * 375 * 400 = 9.6e6 > 65,504 overflows ONLY when QK^T runs in FP16.
-    qkv_b = np.zeros((3 * cfg.hidden_size,), dtype=np.float32)
-    qkv_b[: cfg.hidden_size] = 3000.0
-    qkv_b[cfg.hidden_size : 2 * cfg.hidden_size] = 400.0
-    w_qkt["mgp_str.encoder.blocks.0.attn.qkv.bias"] = qkv_b
-    w_qkt["mgp_str.encoder.blocks.0.attn.proj.weight"] = np.full(
-        (cfg.hidden_size, cfg.hidden_size), 0.5, dtype=np.float32
-    )
-    w_qkt["char_head.weight"] = np.full(
-        (cfg.num_character_labels, cfg.hidden_size), 1.0, dtype=np.float32
-    )
-
-    w_fc1 = _random_tiny_weights(cfg, seed=15)
-    w_fc1["mgp_str.encoder.blocks.0.norm2.bias"] = np.full(
-        (cfg.hidden_size,), 32.0, dtype=np.float32
-    )
-    w_fc1["mgp_str.encoder.blocks.0.mlp.fc1.weight"] = np.full(
-        (cfg.mlp_hidden_dim, cfg.hidden_size), 40.0, dtype=np.float32
-    )
-    w_fc1["mgp_str.encoder.blocks.0.mlp.fc2.weight"] = np.full(
-        (cfg.hidden_size, cfg.mlp_hidden_dim), 1.0, dtype=np.float32
-    )
-
-    w_mlp = _random_tiny_weights(cfg, seed=12)
-    w_mlp["mgp_str.encoder.blocks.0.mlp.fc1.bias"] = np.full(
-        (cfg.mlp_hidden_dim,), 32.0, dtype=np.float32
-    )
-    w_mlp["mgp_str.encoder.blocks.0.mlp.fc2.weight"] = np.full(
-        (cfg.hidden_size, cfg.mlp_hidden_dim), 12.0, dtype=np.float32
-    )
-
-    w_head = _random_tiny_weights(cfg, seed=13)
-    w_head["char_a3_module.norm.bias"] = np.full((cfg.hidden_size,), 32.0, dtype=np.float32)
-    w_head["char_head.weight"] = np.full(
-        (cfg.num_character_labels, cfg.hidden_size), 40.0, dtype=np.float32
-    )
-
-    for label, weights in (
-        ("fp32_residual_and_layernorm", w_ln),
-        ("qkv_projection", w_qkv),
-        ("attention_qkt", w_qkt),
-        ("mlp_fc1_projection", w_fc1),
-        ("mlp_fc2_reduction", w_mlp),
-        ("head_logits", w_head),
-    ):
+    for label, weights in (("fp32_residual_and_layernorm", w_ln),):
         # Round projection weights to FP16 on both sides so the oracle isolates FP32 graph arithmetic.
         fp16_matched = {
             k: (
@@ -547,7 +460,7 @@ def test_fp16_precision_boundaries_are_individually_necessary() -> None:
         mutated_bad = not np.isfinite(mutated_out["char_logits"]).all() or (
             float(np.max(np.abs(mutated_out["char_logits"] - ref["char_logits"]))) / ref_scale > 0.1
         )
-        assert mutated_bad, f"disabling single safeguard {label} did not break FP16 output"
+        assert mutated_bad, f"disabling {label} did not break FP16 output"
 
         for key in ("char_logits", "bpe_logits", "wp_logits"):
             assert np.isfinite(guarded_out[key]).all(), f"{label} {key} produced non-finite output"
@@ -559,10 +472,9 @@ def test_fp16_precision_boundaries_are_individually_necessary() -> None:
 
 
 @pytest.mark.trt
-@covers_variant(precision="fp16")
 @covers_variant(precision="bf16")
-def test_fp16_and_bf16_builds_clear_tf32_for_fp32_accumulations() -> None:
-    """With exact power-of-two weights, FP32 projections in fp16/bf16 builds must keep 23-bit significands."""
+def test_builds_clear_tf32_and_bf16_keeps_fp32_accumulations() -> None:
+    """With exact power-of-two weights, FP32 projections in bf16 builds must keep 23-bit significands."""
     np = pytest.importorskip("numpy")
     pytest.importorskip("tensorrt")
     pytest.importorskip("torch")
@@ -595,105 +507,8 @@ def test_fp16_and_bf16_builds_clear_tf32_for_fp32_accumulations() -> None:
     for prec in ("fp32", "fp16", "bf16"):
         opts = graph_mod.configure_builder_options(builder, precision=prec)
         assert not opts.get_flag(trt.BuilderFlag.TF32), f"{prec} left TF32 enabled"
-    for prec in ("fp16", "bf16"):
-        got = _run_trt_plan(graph_mod.build_engine(weights, cfg, precision=prec), pixels, cfg)
-        assert got["char_logits"].shape == ref["char_logits"].shape
-        err = float(np.max(np.abs(got["char_logits"] - ref["char_logits"])))
-        # TF32 drops the 2**-13 bit across 64 channels (64 * 2**-13 = 0.0078125 error); IEEE FP32 is < 1e-5.
-        assert err <= 1e-4, f"{prec} lost IEEE FP32 mantissa bits (err={err:.3e})"
-
-
-@pytest.mark.trt
-@pytest.mark.gpu
-@covers_variant(precision="fp16")
-def test_257_key_production_attention_qkt_overflows_in_fp16_but_passes_in_guarded_fp16() -> None:
-    """Exercise the production 257-key attention topology (32x128, patch 4) and verify disabling only FP32 QK^T fails."""
-    np = pytest.importorskip("numpy")
-    pytest.importorskip("tensorrt")
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("transformers")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device required")
-    from families.mgp_str import config as cfg_mod
-    from families.mgp_str import graph as graph_mod
-
-    cfg257 = cfg_mod.MgpstrBundleConfig(
-        image_height=32,
-        image_width=128,
-        patch_height=4,
-        patch_width=4,
-        num_channels=3,
-        max_token_length=5,
-        num_character_labels=8,
-        num_bpe_labels=16,
-        num_wordpiece_labels=16,
-        hidden_size=192,
-        num_hidden_layers=1,
-        num_attention_heads=3,
-        mlp_hidden_dim=384,
-        qkv_bias=True,
-        layer_norm_eps=1e-5,
-        preprocess=cfg_mod.PreprocessConfig(
-            height=32,
-            width=128,
-            resample=3,
-            rescale_factor=1.0 / 255.0,
-            do_normalize=False,
-            image_mean=(0.5, 0.5, 0.5),
-            image_std=(0.5, 0.5, 0.5),
-        ),
-    )
-    assert cfg257.sequence_length == 257 and cfg257.head_dim == 64
-    weights = _random_tiny_weights(cfg257, seed=21)
-    qkv_b = np.zeros((3 * cfg257.hidden_size,), dtype=np.float32)
-    qkv_b[: cfg257.hidden_size] = 3000.0  # q_s = 375.0 (finite FP16)
-    qkv_b[cfg257.hidden_size : 2 * cfg257.hidden_size] = 400.0  # k = 400.0 (finite FP16)
-    weights["mgp_str.encoder.blocks.0.attn.qkv.bias"] = qkv_b
-    weights["mgp_str.encoder.blocks.0.attn.proj.weight"] = np.full(
-        (cfg257.hidden_size, cfg257.hidden_size), 0.5, dtype=np.float32
-    )
-    weights["char_head.weight"] = np.full(
-        (cfg257.num_character_labels, cfg257.hidden_size), 1.0, dtype=np.float32
-    )
-    fp16_matched = {
-        k: (
-            v.astype(np.float16).astype(np.float32)
-            if not k.endswith(".bias")
-            and not k.startswith("mgp_str.embeddings.")
-            and "norm" not in k
-            else v
-        )
-        for k, v in weights.items()
-    }
-    pixels = (
-        np.random.default_rng(5)
-        .uniform(0.0, 1.0, size=(1, 3, cfg257.image_height, cfg257.image_width))
-        .astype(np.float32)
-    )
-
-    ref = _run_pytorch_reference(cfg257, fp16_matched, pixels)
-    ref_scale = max(1e-3, float(np.max(np.abs(ref["char_logits"]))))
-    control_out = _run_trt_plan(
-        _build_single_mutation_fp16_engine(fp16_matched, cfg257, disable_only=None),
-        pixels,
-        cfg257,
-    )
-    assert np.isfinite(control_out["char_logits"]).all()
-    assert (
-        float(np.max(np.abs(control_out["char_logits"] - ref["char_logits"]))) / ref_scale <= 2e-3
-    )
-    mutated_out = _run_trt_plan(
-        _build_single_mutation_fp16_engine(fp16_matched, cfg257, disable_only="attention_qkt"),
-        pixels,
-        cfg257,
-    )
-    guarded_out = _run_trt_plan(
-        graph_mod.build_engine(fp16_matched, cfg257, precision="fp16"), pixels, cfg257
-    )
-    assert not np.isfinite(mutated_out["char_logits"]).all() or (
-        float(np.max(np.abs(mutated_out["char_logits"] - ref["char_logits"]))) / ref_scale > 0.1
-    )
-    assert np.isfinite(guarded_out["char_logits"]).all()
-    assert (
-        float(np.max(np.abs(guarded_out["char_logits"] - ref["char_logits"]))) / ref_scale <= 2e-3
-    )
+    got = _run_trt_plan(graph_mod.build_engine(weights, cfg, precision="bf16"), pixels, cfg)
+    assert got["char_logits"].shape == ref["char_logits"].shape
+    err = float(np.max(np.abs(got["char_logits"] - ref["char_logits"])))
+    # TF32 drops the 2**-13 bit across 64 channels (64 * 2**-13 = 0.0078125 error); IEEE FP32 is < 1e-5.
+    assert err <= 1e-4, f"bf16 lost IEEE FP32 mantissa bits (err={err:.3e})"

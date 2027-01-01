@@ -21,7 +21,7 @@ def test_support_claims_mgp_str_model_types_and_architectures() -> None:
         assert support is not None
         assert support.tasks == ("images_text_to_text",)
         assert support.default_task == "images_text_to_text"
-        assert support.default_precision == "fp32"
+        assert support.default_precision == "fp16"
         assert support.variants == (
             Variant(precision="fp32"),
             Variant(precision="fp16"),
