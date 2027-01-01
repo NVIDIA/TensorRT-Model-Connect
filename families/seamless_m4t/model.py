@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 from .graph import WORK_DTYPES, Graph
+from .quantization import QUANTIZATIONS, fp8_quantization, reject_quantized_checkpoint
 
 # Additive mask value per work dtype. The runtime sends -1e30 for padding; FP16 graphs clamp it
 # to a finite value, as TensorRT can silently mis-handle -inf in FP16 attention.
@@ -132,10 +133,13 @@ def decoder(g, c, capacity, debug, mask_value):
     g.output(g.linear(x, "lm_head", False), "logits")
 
 
-def compile_engine(weights, c, mode, capacity=256, verbose=False, debug=False, precision="fp32"):
+def compile_engine(
+    weights, c, mode, capacity=256, verbose=False, debug=False, precision="fp32", quant=None
+):
     """Build the encoder or decoder plan in ``precision`` (``fp16`` or ``fp32``).
 
     Engine inputs and outputs stay FP32 at every precision, so the native runtime is the same.
+    ``quant`` (a ``QuantContext``) turns the covered projections into FP8 GEMMs.
     """
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -143,7 +147,9 @@ def compile_engine(weights, c, mode, capacity=256, verbose=False, debug=False, p
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights, precision)
+    if quant is not None:
+        quant.configure(options)
+    g = Graph(network, weights, precision, quant)
     if mode == "encoder":
         encoder(g, c, capacity, debug, MASK_VALUES[precision])
     elif mode == "decoder":
@@ -190,12 +196,12 @@ def build(request, writer):
     ):
         raise NotImplementedError("seamless_m4t supports one translation without parallel sharding")
     if (
-        request.quantization not in (None, "none")
+        request.quantization not in (None, "none", *QUANTIZATIONS)
         or request.fp32_layers
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "seamless_m4t does not support quantization, precision overrides or MTP"
+            "seamless_m4t supports quantization none or fp8, and no precision overrides or MTP"
         )
     if (
         request.image_height is not None
@@ -237,12 +243,18 @@ def build(request, writer):
             if token["content"].startswith("__") and token["content"].endswith("__")
         }
     )
+    quantized = request.quantization not in (None, "none")
     weights = _open_torch_checkpoint(root)
+    if quantized:
+        reject_quantized_checkpoint(c, weights)
+    quant = fp8_quantization(root, c, weights, request.quantization) if quantized else None
     writer.set_header(family="seamless_m4t", task=request.task, backend=request.backend)
     for mode in ("encoder", "decoder"):
         writer.add_bytes(
             mode + ".plan",
-            compile_engine(weights, c, mode, verbose=request.verbose, precision=precision),
+            compile_engine(
+                weights, c, mode, verbose=request.verbose, precision=precision, quant=quant
+            ),
         )
     writer.add_bytes("tokenizer.model", tokenizer_model(root))
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())

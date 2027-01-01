@@ -21,7 +21,7 @@ whitespace rules, Metaspace BPE, vocabulary offset, language-tag whitespace
 consumption and special-token decoding. Each request runs the encoder once and
 recomputes decoder prefixes. The profile covers text translation; speech
 recognition, speech synthesis, voice conversion, sampling, chat templates,
-quantization, batching and parallel sharding are unsupported. KV cache overrides
+batching and parallel sharding are unsupported. KV cache overrides
 are rejected. The original legacy checkpoint is read with
 `torch.load(weights_only=True)`.
 
@@ -62,6 +62,51 @@ emoji, mixed scripts) is 19389 (encoder residual stream), below the FP16 limit
 65504; no FP16 output was non-finite, and the stress translations match the FP32
 model's in 13 to 14 of 14.
 
+## FP8 quantization
+
+`--quantization fp8` quantizes the original checkpoint while the engines are
+built (no ModelOpt FP8 or NVFP4 checkpoint of SeamlessM4T exists):
+
+```bash
+python -m tensorrt_model_connect build /path/to/hf-seamless-m4t-medium \
+  -o seamless-fp8.bundle --family seamless_m4t --task text_generation \
+  --quantization fp8 --max-sequence-length 256
+```
+
+| Item | Recipe |
+| --- | --- |
+| FP8 (W8A8, per-tensor) | Every projection of the 12 encoder layers (self-attention q, k, v, out; `ffn.fc1`, `ffn.fc2`) and of the 12 decoder layers (the same plus cross-attention q, k, v, out): 192 GEMMs |
+| Build precision | Token embedding, positions, tied head, layer norms and the attention core (FP16 by default, FP32 with `--precision fp32`) |
+| Weight scale | `amax(W) / 448`, computed on every build; self-attention q, k, v share one scale, and so do cross-attention k, v |
+| Activation scale | Static `amax / 448` of each projection input, calibrated on every build: the FP32 model translates the 43 source sentences of `fp8_calibration.json` (24 language pairs) greedily, up to 64 tokens each. An input above 20 times the median of its kind keeps the build precision; the published checkpoint has none |
+| Graph | `activation -> Quantize -> Dequantize(FP16) -> MatMul`, FP8 weight `-> Dequantize(FP16)`; the largest projection output is 4588 (decoder `ffn.fc2`), far below the FP16 limit |
+
+Nothing derived from the weights is stored: FP8 weights and activation scales are
+computed on every FP8 build (the FP8 build takes about 110 s, the FP16 build 80 s). An already
+quantized checkpoint is refused.
+
+Measured with TensorRT 11.5 as in the precision table above, against the FP16
+default built in the same job:
+
+| GPU | FP16 request | FP8 request | Speed | Plans FP16 -> FP8 | KL | Top-1 | Exact |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| B200 | 51.3-52.3 ms | 50.2-50.6 ms | 1.02-1.03x | 1678 -> 1346 MiB (-20%) | 0.0026 | 99.4% | 36/40 |
+| B300 | 49.7-50.4 ms | 47.0-47.2 ms | 1.05-1.07x | 2179 -> 1847 MiB (-15%) | 0.0026 | 99.3% | 35/40 |
+
+FP8 with `--precision fp32` keeps the rest of the network in FP32 (B200: 87.7 ms
+per request, KL 0.0024). The differing FP8 translations are valid alternative
+wordings. On the 14 stress
+inputs, FP8 has KL 0.0046 and no non-finite output. A build with all activation
+scales x0.3 has KL 0.73 (x0.1: 4.9), which the E2E test catches with its
+teacher-forced KL bound. The decoder step reads the 0.5 GB FP16 tied head and
+recomputes 256 rows per step, so FP8 projections give a small speed gain.
+
+NVFP4 (W4A4 on the same 192 projections, ModelOpt weight format, activations
+quantized at run time with the same calibrated amax) was measured and is not
+shipped: it is slower than FP8 (B200 69.1 vs 50.6 ms, B300 63.8 vs 46.5 ms per
+request, 0.73x) and its KL is 13 times that of FP8 (0.034, top-1 97.0%, 26/40
+translations equal to the FP32 model's).
+
 ## Languages
 
 `--source-language-token-id` and `--forced-bos-token-id` expose native language
@@ -74,7 +119,10 @@ Tests compare padded and unpadded FP32 and FP16 encoder/decoder stages to the
 original modules, verify tokenizer parity across Unicode and special-token cases, and
 require exact full-checkpoint generated tokens and text of the FP32 and FP16
 bundles for English-to-French, English-to-German and Spanish-to-English
-translations. Native repeated-request,
+translations. The FP8 case builds tiny FP8 engines (cosine to the original
+module above 0.98) and requires, for the same translations with 64 new tokens,
+the reference's first 4 tokens, EOS, an expected word, and a mean
+teacher-forced KL(Hugging Face FP32 || bundle) of at most 0.05 per request. Native repeated-request,
 invalid-request and recovery checks, plus default and explicit-language CLI
 calls, exercise the public request lifecycle.
 
