@@ -15,9 +15,9 @@
     }
   ],
   "testcases": [
-    {"name": "blip-base-caption", "premerge": true, "prompt": "", "mirror": false},
+    {"name": "blip-base-caption", "inputs": {"image_path": "../../sam/tests/data/test_img.jpeg"}, "premerge": true, "prompt": "", "mirror": false},
     {"name": "blip-base-prefix", "inputs": {"image_path": "../../sam/tests/data/test_img.jpeg"}, "premerge": true, "prompt": "a photography of", "mirror": false},
-    {"name": "blip-base-mirror", "premerge": true, "prompt": "", "mirror": true},
+    {"name": "blip-base-mirror", "inputs": {"image_path": "../../sam/tests/data/test_img.jpeg"}, "premerge": true, "prompt": "", "mirror": true},
     {"name": "blip-base-prefix-mirror", "inputs": {"image_path": "../../sam/tests/data/test_img.jpeg"}, "premerge": true, "prompt": "a photography of", "mirror": true}
   ]
 }

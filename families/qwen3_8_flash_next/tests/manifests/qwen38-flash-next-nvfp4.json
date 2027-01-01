@@ -20,6 +20,7 @@
   "testcases": [
     {
       "name": "qwen38-flash-next-nvfp4-multimodal",
+      "inputs": {"text_only": true},
       "premerge": false,
       "requests": [
         {

@@ -9,6 +9,7 @@
   "testcases": [
     {
       "name": "trocr-base-printed",
+      "inputs": {"prompt": ""},
       "premerge": true,
       "test_images": [
         "data/printed_total.png",

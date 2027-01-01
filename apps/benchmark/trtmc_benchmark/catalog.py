@@ -368,7 +368,11 @@ def resolve_case(
             selected_task=task if task != model.task else None,
             request_error=str(error),
         ), overrides or {})
-    explicit_task = selected_task is not None or "selected_task" in testcase
+    explicit_task = (
+        selected_task is not None
+        or "selected_task" in testcase
+        or _declared_task(model, testcase) is not None
+    )
     if explicit_task and resolution.task != task:
         raise BenchmarkError("operation cannot change an explicitly selected Task")
     request = dict(resolution.request)
@@ -414,10 +418,30 @@ def selected_task_for_case(
     model: ModelDescriptor, case_name: str | None = None, *, selected_task: str | None = None,
 ) -> str:
     testcase = _select_testcase(model, case_name)
-    task = testcase.get("selected_task", model.task) if selected_task is None else selected_task
+    inputs = testcase.get("inputs")
+    if selected_task is not None:
+        task = selected_task
+    elif "selected_task" in testcase:
+        task = testcase["selected_task"]
+    elif isinstance(inputs, Mapping) and "selected_task" in inputs:
+        task = inputs["selected_task"]
+    else:
+        declared = _declared_task(model, testcase)
+        task = model.task if declared is None else declared
     if not isinstance(task, str) or not task or task != task.strip():
         raise BenchmarkError("selected_task must be a nonempty Task ID without surrounding whitespace")
     return task
+
+
+def _declared_task(model: ModelDescriptor, testcase: Mapping[str, Any]) -> Any:
+    """The other Task of its model that a testcase runs without a top-level selected_task, or None: its family
+    test's task_mode (kandinsky6: the Task its bundle is built for), or inputs.selected_task (inputs holds the
+    fields only the benchmark reads, for a family test that names neither)."""
+    inputs = testcase.get("inputs")
+    if isinstance(inputs, Mapping) and "selected_task" in inputs:
+        return inputs["selected_task"]
+    mode = testcase.get("task_mode")
+    return mode if isinstance(mode, str) and mode != model.task and mode in supported_tasks() else None
 
 
 def _select_testcase(model: ModelDescriptor, name: str | None) -> Mapping[str, Any]:

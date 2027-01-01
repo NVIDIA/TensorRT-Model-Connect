@@ -58,6 +58,7 @@
   "testcases": [
     {
       "name": "mgp-str-base",
+      "inputs": {"prompt": ""},
       "premerge": true,
       "test_images": [
         "data/word_house.png",

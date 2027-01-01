@@ -1497,6 +1497,23 @@ int main(int argc, char** argv) {
         request["measurement"]["asset_loading_included"] = false;
         request["request"].erase("audio_path");
         run(false);
+        select("initial_image_text_to_audio_video", "video_fixture", "generate_image",
+               {{"prompt", "Waves"}, {"image_path", one.string()}, {"media_type", "video"}});
+        for (const bool include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            summary = run().at("output_summary");
+            check(summary.at("generated_images") == 1 && summary.at("media_type") == "video" &&
+                      summary.at("generated_frames").get<int>() > 0 &&
+                      summary.contains("audio_sample_rate") && summary.contains("frame_artifacts"),
+                  "initial-image audio-video counts its clip, frames and audio");
+        }
+        request["measurement"]["asset_loading_included"] = false;
+        request["request"].erase("image_path");
+        run(false);
+        request["request"]["image_paths"] = {one.string()};
+        run();
+        request["request"]["image_paths"] = {one.string(), one.string()};
+        run(false);
         select("video_text_to_future_video", "video_fixture", "generate_image",
                {{"prompt", "Continue"},
                 {"frame_paths", {one.string(), zero.string()}},

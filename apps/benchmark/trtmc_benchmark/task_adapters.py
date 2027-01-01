@@ -86,6 +86,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "batch_text_to_image": ("generate_image", 1, 5),
     "text_to_video": ("generate_image", 1, 5),
     "text_to_audio_video": ("generate_image", 1, 5),
+    "initial_image_text_to_audio_video": ("generate_image", 1, 5),
     "video_text_to_video_edit": ("generate_image", 1, 5),
     "masked_video_text_to_video": ("generate_image", 1, 10),
     "image_text_action_to_video": ("generate_image", 1, 5),
@@ -259,6 +260,7 @@ _SEMANTIC_REMAINING = frozenset(
         "batch_text_to_image",
         "text_to_video",
         "text_to_audio_video",
+        "initial_image_text_to_audio_video",
         "video_text_to_video_edit",
         "masked_video_text_to_video",
         "image_text_action_to_video",
@@ -673,7 +675,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         return _temporal_span_request(case, root)
     if task == "initial_image_text_to_video":
         return _initial_image_video_request(case, root)
-    if task == "text_to_audio_video":
+    if task in {"text_to_audio_video", "initial_image_text_to_audio_video"}:
         source = _operand_source(case, "prompt", "prompt", "test_prompt", "source_text", "prompts")
         prompt = _explicit(source, "prompt", "test_prompt", "source_text")
         prompts = _explicit(source, "prompts")
@@ -685,11 +687,13 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
                 or not prompts
                 or (source is not case and len(prompts) != 1)
             ):
-                raise BenchmarkError("text_to_audio_video requires a single prompt source")
+                raise BenchmarkError(f"{task} requires a single prompt source")
             prompt = prompts[0]
         if not isinstance(prompt, str) or not prompt:
-            raise BenchmarkError("text_to_audio_video requires a prompt")
+            raise BenchmarkError(f"{task} requires a prompt")
         request: dict[str, Any] = {"prompt": prompt, "media_type": "video", "batch_size": 1}
+        if task == "initial_image_text_to_audio_video":
+            request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
         _copy_explicit(
             request, case, "seed", "negative_prompt", "height", "width", "num_frames", "num_steps"
         )
@@ -933,7 +937,8 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             return request
         request = _text_request(case, root, include_defaults=False)
         if task == "images_text_to_text":
-            request["image_path"] = _image_path(case, root)
+            if not _text_only(case):
+                request["image_path"] = _image_path(case, root)
         elif task == "audio_text_to_text":
             request["audio_path"] = _audio_path(case, root)
         elif task == "video_text_to_text":
@@ -954,7 +959,10 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task == "vision_language_generation":
         if _explicit(case, "token_ids") is not _MISSING:
             raise BenchmarkError("token_ids is not a vision-language text input")
-        return {**_text_request(case, root), "image_path": _image_path(case, root)}
+        request = _text_request(case, root)
+        if not _text_only(case):
+            request["image_path"] = _image_path(case, root)
+        return request
     if task in {"image_generation", "image_edit", "image_generation_batch"}:
         return _image_generation_request(task, case, root)
     if task == "world_model_generation":
@@ -2505,6 +2513,10 @@ def _prompt(case: Mapping[str, Any], root: Path) -> str:
     value = _e2e_manifest_text(case, root)
     if value:
         return value
+    # A stated empty prompt is the request itself (OCR, an unconditional caption or sample): the family
+    # test sends that empty text, so the benchmark sends it too. A missing prompt is still an error.
+    if case.get("prompt") == "" or inputs.get("prompt") == "":
+        return ""
     raise BenchmarkError("testcase requires a non-empty prompt")
 
 
@@ -2527,6 +2539,23 @@ def _image_path(case: Mapping[str, Any], root: Path) -> str:
         # An E2E batch of images; the benchmark times the first.
         return str(_asset(images[0], root))
     return _required_asset(source, keys, root, "image")
+
+
+def _text_only(case: Mapping[str, Any]) -> bool:
+    """``inputs.text_only``: a text-only testcase of an image-text bundle. Its family test sends no image,
+    so the request has none and the worker runs the bundle's text generation. A testcase without an image
+    is otherwise incomplete (its family test may draw one), so text-only is stated, never inferred."""
+    value = _inputs(case).get("text_only", False)
+    if not isinstance(value, bool):
+        raise BenchmarkError("text_only must be a boolean")
+    keys = ("image_path", "test_image", "image")
+    if value and (
+        _operand_source(case, None, *keys) is not case
+        or any(key in source for source in (case, _inputs(case)) for key in keys)
+        or "test_images" in case
+    ):
+        raise BenchmarkError("a text_only testcase names no image")
+    return value
 
 
 def _audio_path(case: Mapping[str, Any], root: Path) -> Any:

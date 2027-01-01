@@ -10,12 +10,14 @@
   "testcases": [
     {
       "name": "latin-pp-ocrv5-mobile-rec-cafe",
+      "inputs": {"prompt": ""},
       "premerge": true,
       "test_image": "data/cafe.png",
       "expected_text": "Café Noël"
     },
     {
       "name": "latin-pp-ocrv5-mobile-rec-wide",
+      "inputs": {"prompt": ""},
       "premerge": true,
       "test_image": "data/station.png",
       "expected_text": "PLATFORM 4 - CENTRAL STATION"
