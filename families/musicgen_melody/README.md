@@ -25,13 +25,32 @@ MusicGen Melody combines three components:
 ## Precision
 
 `precision="fp16"` (default) executes interior decoder self-attention linear
-projections (`q_proj`, `k_proj`, `v_proj`, `out_proj`) in FP16 while keeping
+projections (`q_proj`, `k_proj`, `v_proj`, `out_proj`) in FP16 and the interior
+MLP (`fc1 -> GELU -> fc2`) in BF16 (FP32 accumulation; FP16 risks pre-GELU
+overflow and loses accuracy in the 6144-wide down projection), while keeping
 decoder edge layers `(0, 1, 46, 47)`, all LayerNorms, attention
-scores/masks/softmax, MLP (`fc1 -> GELU -> fc2`), residual additions,
-embeddings, and codebook logits in FP32, with TF32 enabled for the decoder
-only. The T5 text encoder (`text.plan`) and EnCodec decoder (`codec.plan`)
-always build in FP32 with TF32 disabled. `precision="fp32"` builds an all-FP32
-decoder with TF32 disabled.
+scores/masks/softmax, residual additions, embeddings, and codebook logits in
+FP32, with TF32 enabled for the decoder only. The decoder is built at TensorRT
+optimization level 3. The T5 text encoder (`text.plan`) and EnCodec decoder
+(`codec.plan`) always build in FP32 with TF32 disabled. `precision="fp32"`
+builds an all-FP32 decoder with TF32 disabled.
+
+TensorRT 11.5, decoder step (one forward of the 2 x (235 + 64 + length) rows),
+FP32 MLP (previous `fp16` build) against the BF16 MLP; guided-score KL and top-1
+agreement against FP32 Transformers under teacher forcing on its greedy tokens,
+8 prompts:
+
+| GPU | `max_sequence_length` | Step, FP32 MLP | Step, BF16 MLP | Speedup | KL | Top-1 agreement |
+|---|---|---|---|---|---|---|
+| B200 | 54 | 7.79 ms | 6.35 ms | 1.23x | 0.00002 -> 0.00054 | 100.0% -> 99.7% |
+| B200 | 256 | 13.88 ms | 11.59 ms | 1.20x | 0.00014 -> 0.00055 | 99.9% -> 99.7% |
+| B300 | 54 | 7.80 ms | 7.08 ms | 1.10x | 0.00016 -> 0.00045 | 99.6% -> 99.4% |
+| B300 | 256 | 13.55 ms | 12.77 ms | 1.06x | 0.00014 -> 0.00037 | 99.9% -> 99.8% |
+
+A request runs `max_sequence_length - 1` decoder steps. The decoder plan shrinks
+from 4.4 to 2.8 GiB. No output was non-finite. An FP16 MLP ran at the same speed
+with more error (KL 0.00078 vs 0.00045 at length 54 on B300), and BF16 attention
+projections added error (KL 0.0010 to 0.0044) without a speed gain.
 
 ## Build and Run
 
