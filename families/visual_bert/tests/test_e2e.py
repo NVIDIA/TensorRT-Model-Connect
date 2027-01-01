@@ -17,11 +17,30 @@ from tools.variant_coverage import covers_variant
 
 from .reference import load_reference, run_reference
 
-MANIFEST = json.loads(
-    Path(__file__).with_name("manifests").joinpath("visualbert-vqa-coco-pre.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(Path(__file__).with_name("manifests").glob("*.json"))
+    )
+}
+# The FP32 manifest pins the checkpoint and the vocabulary; every manifest uses the same ones.
+MANIFEST = MANIFESTS["visualbert-vqa-coco-pre"]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS.values() for case in manifest["testcases"]}
 NO_CASE = "unmatched-visual-bert-testcase"
+# Three healthy FP32 cases on GB300 / TensorRT 11.4.0.106 had max
+# (token, relation) errors of (4.58e-5, 9.54e-6), (4.20e-5, 4.77e-7),
+# and (1.49e-4, 3.58e-7) for default, aligned, and profile-limit inputs.
+# Zeroed-region native controls on the same cases exceeded 9.35 and 0.0156.
+# An fp16 or quantized manifest states its own bounds in "thresholds".
+DEFAULT_LIMITS = {"token_max_abs": 5e-4, "relation_max_abs": 5e-4}
+
+
+def _limits(manifest):
+    extra = manifest.get("thresholds", {})
+    unknown = set(extra) - set(DEFAULT_LIMITS)
+    assert not unknown, f"unknown VisualBERT E2E thresholds: {sorted(unknown)}"
+    return {**DEFAULT_LIMITS, **{key: float(value) for key, value in extra.items()}}
 
 
 def _selections(config, key):
@@ -42,14 +61,14 @@ def pytest_generate_tests(metafunc):
             if line.strip() and not line.lstrip().startswith("#")
         )
     params = []
-    for name in CASES:
+    for name, (manifest, _) in CASES.items():
         if selected and name not in selected:
             continue
-        if models and not {MANIFEST["family"], MANIFEST["name"], name} & models:
+        if models and not {manifest["family"], manifest["name"], name} & models:
             continue
         marks = [] if selected or models else [pytest.mark.skip(reason="Select a VisualBERT E2E case")]
         params.append(pytest.param(name, id=name, marks=marks))
-    if not params and ({MANIFEST["family"], MANIFEST["name"]} | CASES.keys()) & models:
+    if not params and ({MANIFEST["family"], *MANIFESTS} | CASES.keys()) & models:
         raise pytest.UsageError("VisualBERT test selection matched no case")
     if not params and selected and not models:
         params.append(pytest.param(NO_CASE, id=NO_CASE))
@@ -70,7 +89,7 @@ def _validate_selection(case_name, request):
     pytest.skip("VisualBERT is outside the selected E2E testcases")
 
 
-def make_request(case, visual_width, tokenizer, path):
+def make_request(case, manifest, visual_width, tokenizer, path):
     rng = np.random.default_rng(case["region_seed"])
     features = rng.standard_normal((case["region_count"], visual_width), dtype=np.float32)
     fields = (
@@ -86,7 +105,7 @@ def make_request(case, visual_width, tokenizer, path):
     assert token_ids == case["input_ids"], "Visible prompt and fixture IDs differ"
     data["input_ids"] = token_ids
     if case.get("pad_to_limits"):
-        text_padding = MANIFEST["max_sequence_length"] - len(token_ids)
+        text_padding = manifest["max_sequence_length"] - len(token_ids)
         data["input_ids"] = token_ids + [tokenizer.token_to_id("[PAD]")] * text_padding
         for field in ("attention_mask", "token_type_ids"):
             data[field] = data[field] + [0] * text_padding
@@ -110,17 +129,33 @@ def checkpoint(tmp_path_factory):
     vocab = Path(os.environ["TRTMC_VISUAL_BERT_MODEL_DIR"]) / MANIFEST["external_files"][0]["path"]
     tokenizer = BertWordPieceTokenizer(str(vocab), lowercase=True)
     model_config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
-    bundle = tmp_path_factory.mktemp("visual_bert_bundle") / MANIFEST["bundle"]
-    build(BuildRequest(
-        model_dir=directory,
-        output_path=bundle,
-        family=MANIFEST["family"],
-        task=MANIFEST["task"],
-        precision=MANIFEST["precision"],
-        max_sequence_length=MANIFEST["max_sequence_length"],
-        tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-    ))
-    return bundle, model_config["visual_embedding_dim"], tokenizer, load_reference(directory)
+    return directory, model_config["visual_embedding_dim"], tokenizer, load_reference(directory)
+
+
+@pytest.fixture(scope="module")
+def bundles(request, tmp_path_factory):
+    """Build each manifest's bundle once, on first use."""
+    built = {}
+
+    def get(manifest):
+        if manifest["name"] not in built:
+            directory = request.getfixturevalue("checkpoint")[0]
+            bundle = tmp_path_factory.mktemp("visual_bert_bundle") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(BuildRequest(
+                    model_dir=directory,
+                    output_path=bundle,
+                    family=manifest["family"],
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    quantization=manifest.get("quantization"),
+                    max_sequence_length=manifest["max_sequence_length"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                ))
+            built[manifest["name"]] = bundle
+        return built[manifest["name"]]
+
+    return get
 
 
 def _comparison(name, label, actual, operator, limit, passed):
@@ -135,7 +170,7 @@ def _comparison(name, label, actual, operator, limit, passed):
     }
 
 
-def _compare(case, native, native_logits, reference, tmp_path):
+def _compare(case, manifest, native, native_logits, reference, tmp_path):
     expected_tokens, expected_relations = reference
     actual_tokens = np.fromfile(native_logits, dtype=np.float32).reshape(native["shape"])
     actual_relations = np.asarray(native["seq_relationship_logits"], dtype=np.float32)
@@ -170,16 +205,13 @@ def _compare(case, native, native_logits, reference, tmp_path):
     # Both heads are compared over their full output, including masked rows.
     token_error = float(np.max(np.abs(actual_tokens - expected_tokens)))
     relation_error = float(np.max(np.abs(actual_relations - expected_relations)))
-    # Three healthy FP32 cases on GB300 / TensorRT 11.4.0.106 had max
-    # (token, relation) errors of (4.58e-5, 9.54e-6), (4.20e-5, 4.77e-7),
-    # and (1.49e-4, 3.58e-7) for default, aligned, and profile-limit inputs.
-    # Zeroed-region native controls on the same cases exceeded 9.35 and 0.0156.
-    limit = 5e-4
+    limits = _limits(manifest)
+    token_limit, relation_limit = limits["token_max_abs"], limits["relation_max_abs"]
     checks = [
         _comparison("token_max_abs", "Vocabulary logits max absolute error",
-                    token_error, "<=", limit, token_error <= limit),
+                    token_error, "<=", token_limit, token_error <= token_limit),
         _comparison("relation_max_abs", "Relationship logits max absolute error",
-                    relation_error, "<=", limit, relation_error <= limit),
+                    relation_error, "<=", relation_limit, relation_error <= relation_limit),
         _comparison("masked_top_token", "Top masked token ID",
                     native_top, "==", reference_top, native_top == reference_top),
     ]
@@ -190,8 +222,8 @@ def _compare(case, native, native_logits, reference, tmp_path):
         **files,
         "checks": checks,
     })
-    assert token_error <= limit
-    assert relation_error <= limit
+    assert token_error <= token_limit
+    assert relation_error <= relation_limit
     assert native_top == reference_top
 
 
@@ -238,13 +270,15 @@ def _assert_native_rejections(command, request_file, tmp_path):
 @pytest.mark.gpu
 @pytest.mark.trt
 @covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 def test_e2e(case_name, request, tmp_path):
     _validate_selection(case_name, request)
-    bundle, visual_width, tokenizer, model = request.getfixturevalue("checkpoint")
-    case = CASES[case_name]
+    _, visual_width, tokenizer, model = request.getfixturevalue("checkpoint")
+    manifest, case = CASES[case_name]
+    bundle = request.getfixturevalue("bundles")(manifest)
     assert case["reference_precision"] == "fp32"
     request_file = tmp_path / "request.json"
-    make_request(case, visual_width, tokenizer, request_file)
+    make_request(case, manifest, visual_width, tokenizer, request_file)
     input_ids = json.loads(request_file.read_text(encoding="utf-8"))["input_ids"]
     record_evidence("inputs", {
         "prompt": case["prompt"],
@@ -265,7 +299,7 @@ def test_e2e(case_name, request, tmp_path):
     with evidence_stage("reference"):
         reference = run_reference(model, request_file)
     with evidence_stage("compare"):
-        _compare(case, native, native_logits, reference, tmp_path)
+        _compare(case, manifest, native, native_logits, reference, tmp_path)
     if "image_text_alignment" in case and not case.get("pad_to_limits"):
         with evidence_stage("invalid_requests"):
             _assert_native_rejections(command, request_file, tmp_path)

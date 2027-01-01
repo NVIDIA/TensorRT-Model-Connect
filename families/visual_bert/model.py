@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from tensorrt_model_connect.model_support import ModelMetadata
 
-from .support import TASK, describe
+from .support import PRECISIONS, TASK, describe
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -95,17 +95,14 @@ def _complete_tied_weights(weights: dict, tie_word_embeddings: bool) -> dict:
 
 
 def build(request: BuildRequest, writer: BundleWriter) -> None:
-    if (request.family, request.task, request.backend, request.precision) != (
-        "visual_bert",
-        TASK,
-        "trt",
-        "fp32",
+    if (request.family, request.task, request.backend) != ("visual_bert", TASK, "trt") or (
+        request.precision not in PRECISIONS
     ):
-        raise ValueError("VisualBERT supports its multimodal pretraining Task on TensorRT at fp32")
+        raise ValueError("VisualBERT supports its multimodal pretraining Task on TensorRT at fp16 or fp32")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("VisualBERT requires batch size and parallel sizes of one")
-    if request.quantization is not None or request.fp32_layers:
-        raise ValueError("VisualBERT requires unquantized fp32 for every layer")
+    if request.quantization not in (None, "none") or request.fp32_layers:
+        raise ValueError("VisualBERT requires unquantized weights and one precision for every layer")
     if request.dynamic_kv_cache:
         raise NotImplementedError("visual_bert does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None:
@@ -128,7 +125,14 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     if not isinstance(weights, dict):
         raise ValueError("VisualBERT checkpoint must contain a tensor state dictionary")
     weights = _complete_tied_weights(weights, config.tie_word_embeddings)
-    plan = build_plan(config, weights, text_limit, region_limit, verbose=request.verbose)
+    plan = build_plan(
+        config,
+        weights,
+        text_limit,
+        region_limit,
+        precision=request.precision,
+        verbose=request.verbose,
+    )
     writer.set_header(family="visual_bert", task=request.task, backend=request.backend)
     writer.add_json(
         "runtime.json",
