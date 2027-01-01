@@ -9,4 +9,8 @@ def describe(metadata):
         "TimesformerForVideoClassification",
     ):
         return None
-    return FamilySupport(tasks=("video_classification",), default_task="video_classification")
+    return FamilySupport(
+        tasks=("video_classification",),
+        default_task="video_classification",
+        default_precision="fp16",
+    )

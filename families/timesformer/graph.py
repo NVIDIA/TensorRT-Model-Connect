@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed TensorRT graph for divided space-time attention."""
+"""Strongly typed TensorRT graph for divided space-time attention.
+
+The transformer layers run in the work type of the build (float16 or float32).
+The patch embedding, the position and time tables, the layer-norm statistics,
+the final norm and the classifier stay float32, and so does the engine I/O.
+"""
 
 import math
 
@@ -10,8 +15,9 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, config, weights):
+    def __init__(self, network, config, weights, work=trt.float32):
         self.network = network
+        self.work = work
         self.config = config
         self.weights = weights
         self.storage = []
@@ -19,10 +25,18 @@ class Graph:
         self.width = config["hidden_size"]
         self.patches = (config["image_size"] // config["patch_size"]) ** 2
 
-    def constant(self, value):
-        value = np.ascontiguousarray(value, dtype=np.float32)
+    def constant(self, value, dtype=np.float32):
+        value = np.ascontiguousarray(value, dtype=dtype)
         self.storage.append(value)
         return self.network.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def cast(self, tensor, dtype):
+        if tensor.dtype == dtype:
+            return tensor
+        return self.network.add_cast(tensor, dtype).get_output(0)
+
+    def _np_type(self, tensor):
+        return np.float16 if tensor.dtype == trt.float16 else np.float32
 
     def reshape(self, tensor, shape):
         layer = self.network.add_shuffle(tensor)
@@ -49,21 +63,28 @@ class Graph:
         return self.network.add_elementwise(x, y, trt.ElementWiseOperation.PROD).get_output(0)
 
     def scale(self, x, factor):
-        return self.multiply(x, self.constant(np.full((1,) * len(x.shape), factor, np.float32)))
+        return self.multiply(
+            x, self.constant(np.full((1,) * len(x.shape), factor), self._np_type(x))
+        )
 
     def matmul(self, x, y, *, transpose_rhs=False):
         rhs = trt.MatrixOperation.TRANSPOSE if transpose_rhs else trt.MatrixOperation.NONE
         return self.network.add_matrix_multiply(x, trt.MatrixOperation.NONE, y, rhs).get_output(0)
 
     def linear(self, x, name):
+        """``x @ weight.T + bias``; the weight and bias take the type of ``x``."""
         weight = self.weights[name + ".weight"]
         bias = self.weights[name + ".bias"]
         rank = len(x.shape)
-        kernel = self.constant(weight.reshape((1,) * (rank - 2) + weight.shape))
-        offset = self.constant(bias.reshape((1,) * (rank - 1) + bias.shape))
+        dtype = self._np_type(x)
+        kernel = self.constant(weight.reshape((1,) * (rank - 2) + weight.shape), dtype)
+        offset = self.constant(bias.reshape((1,) * (rank - 1) + bias.shape), dtype)
         return self.add(self.matmul(x, kernel, transpose_rhs=True), offset)
 
     def norm(self, x, name):
+        """LayerNorm with float32 statistics; the result has the type of ``x``."""
+        original = x.dtype
+        x = self.cast(x, trt.float32)
         rank = len(x.shape)
         broadcast_shape = (1,) * (rank - 1) + (self.width,)
         layer = self.network.add_normalization(
@@ -73,12 +94,12 @@ class Graph:
             1 << (rank - 1),
         )
         layer.epsilon = self.config["layer_norm_eps"]
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), original)
 
     def gelu(self, x):
         scaled = self.scale(x, math.sqrt(0.5))
         erf = self.network.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
-        one = self.constant(np.ones((1,) * len(x.shape), np.float32))
+        one = self.constant(np.ones((1,) * len(x.shape)), self._np_type(x))
         return self.multiply(self.scale(x, 0.5), self.add(erf, one))
 
     def attention(self, x, name):
@@ -128,7 +149,7 @@ class Graph:
             self.transpose(tokens, (1, 0, 2)),
             self.constant(self.weights[prefix + "time_embeddings"]),
         )
-        return cls, tokens
+        return self.cast(cls, self.work), self.cast(tokens, self.work)
 
     def encoder_layer(self, cls, patches, name):
         width = self.width
@@ -164,20 +185,21 @@ class Graph:
         for index in range(self.config["num_hidden_layers"]):
             cls, patches = self.encoder_layer(cls, patches, f"timesformer.encoder.layer.{index}")
         # The final normalization is per token, and the classifier reads only CLS.
-        cls = self.norm(cls, "timesformer.layernorm")
+        cls = self.norm(self.cast(cls, trt.float32), "timesformer.layernorm")
         logits = self.linear(self.reshape(cls, (1, self.width)), "classifier")
         logits.name = "logits"
         self.network.mark_output(logits)
 
 
-def compile_engine(config, weights, verbose=False):
+def compile_engine(config, weights, verbose=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights)
+    work = {"fp32": trt.float32, "fp16": trt.float16}[precision]
+    graph = Graph(network, config, weights, work)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:

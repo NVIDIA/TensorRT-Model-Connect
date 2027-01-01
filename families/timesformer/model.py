@@ -165,13 +165,14 @@ def load_weights(path):
     return {name: validate_tensor(name, state[name], shape) for name, shape in shapes.items()}
 
 
+PRECISIONS = ("fp16", "fp32")
+
+
 def build(request, writer):
-    if (request.task, request.precision, request.backend) != (
-        "video_classification",
-        "fp32",
-        "trt",
+    if (request.task, request.backend) != ("video_classification", "trt") or (
+        request.precision not in PRECISIONS
     ):
-        raise ValueError("timesformer requires video_classification, FP32 and backend=trt")
+        raise ValueError("timesformer requires video_classification, FP16 or FP32 and backend=trt")
     if request.dynamic_kv_cache is not False:
         raise NotImplementedError("timesformer does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -198,7 +199,7 @@ def build(request, writer):
 
     from .graph import compile_engine
 
-    plan = compile_engine(CONFIG, weights, request.verbose)
+    plan = compile_engine(CONFIG, weights, request.verbose, request.precision)
     writer.set_header(family="timesformer", task=request.task, backend=request.backend)
     writer.add_bytes("classifier.plan", plan)
     writer.add_json("runtime.json", {"schema_version": 1})
