@@ -32,3 +32,33 @@ the winning class index, and its softmax score.
 The family E2E compares all logits and the winning class against the pinned
 Transformers reference. The fixture's provenance is in
 [ASSET_LICENSES.md](../../ASSET_LICENSES.md).
+
+## Quantization
+
+`--quantization fp8` (with the default `--precision fp16`) quantizes the
+original checkpoint while the engine is built; no FP8 weight and no scale
+computed from the checkpoint is stored, and no ModelOpt FP8 checkpoint of
+TimeSformer exists. The `qkv` and output projections of the temporal and the
+spatial attention, `temporal_dense` and both MLP projections of all 12 layers
+(84 projections) get per-tensor FP8 weights (amax / 448, floor 2^-24) and
+static per-tensor activation scales (`max(abs(input)) / 448`, the statistic of
+ModelOpt `FP8_DEFAULT_CFG` max calibration). The build measures the activation
+scales by running the checkpoint in FP32 PyTorch over the family's eight-frame
+test clip (`tests/data`) in order, reversed and mirrored. The patch embedding,
+position and time tables, norms, attention products, final norm and
+classifier are not quantized.
+
+| Build (TensorRT 11.5, one clip) | B200 | B300 | Plan |
+|---|---|---|---|
+| fp16 (default) | 1.29 ms | 1.43 ms | 236 MiB |
+| fp16 + FP8 | 1.26 ms (1.02x) | 1.21 ms (1.18x) | 124 MiB |
+
+On the 100 held-out UCF101 clips the FP8 engine picks the same class as the
+FP32 Transformers model on 97 clips (fp16: 100); the largest logit difference
+is 0.44 (median per clip) and at most 0.87, the mean KL divergence 0.0033, and
+no output is non-finite. Scales calibrated offline on 128 UCF101 training clips
+give the same agreement (97) and KL 0.0022; they are not used. NVFP4 was
+measured and is not offered: with the MLP projections in NVFP4 and the rest in
+FP8 the engine is 0.89x (B200) and 0.91x (B300) the speed of FP8 and its KL
+is 4x the FP8 KL; with all 84 projections in NVFP4 it is 0.75x and 0.74x and
+10x.

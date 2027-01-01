@@ -15,8 +15,9 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, config, weights, work=trt.float32):
+    def __init__(self, network, config, weights, work=trt.float32, quant=None):
         self.network = network
+        self.quant = quant
         self.work = work
         self.config = config
         self.weights = weights
@@ -72,14 +73,21 @@ class Graph:
         return self.network.add_matrix_multiply(x, trt.MatrixOperation.NONE, y, rhs).get_output(0)
 
     def linear(self, x, name):
-        """``x @ weight.T + bias``; the weight and bias take the type of ``x``."""
+        """``x @ weight.T + bias``; the weight and bias take the type of ``x``.
+
+        A projection that ``quant`` names is an FP8 Q/DQ matmul.
+        """
         weight = self.weights[name + ".weight"]
         bias = self.weights[name + ".bias"]
         rank = len(x.shape)
         dtype = self._np_type(x)
-        kernel = self.constant(weight.reshape((1,) * (rank - 2) + weight.shape), dtype)
+        if self.quant is not None and self.quant.should_quantize(name):
+            product = self.quant.matmul(self.network, x, name, weight)
+        else:
+            kernel = self.constant(weight.reshape((1,) * (rank - 2) + weight.shape), dtype)
+            product = self.matmul(x, kernel, transpose_rhs=True)
         offset = self.constant(bias.reshape((1,) * (rank - 1) + bias.shape), dtype)
-        return self.add(self.matmul(x, kernel, transpose_rhs=True), offset)
+        return self.add(product, offset)
 
     def norm(self, x, name):
         """LayerNorm with float32 statistics; the result has the type of ``x``."""
@@ -191,7 +199,7 @@ class Graph:
         self.network.mark_output(logits)
 
 
-def compile_engine(config, weights, verbose=False, precision="fp32"):
+def compile_engine(config, weights, verbose=False, precision="fp32", quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -199,7 +207,10 @@ def compile_engine(config, weights, verbose=False, precision="fp32"):
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     work = {"fp32": trt.float32, "fp16": trt.float16}[precision]
-    graph = Graph(network, config, weights, work)
+    if quant is not None:
+        # Kernel names of the FP8 GEMMs are visible in the engine inspector.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, work, quant)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:

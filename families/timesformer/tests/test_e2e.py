@@ -179,7 +179,9 @@ def test_checkpoint_e2e(case_name, request, tmp_path):
     # 0.079920 for logits and 0.000509 for confidence. Require separation on GPU.
     # fp16 (B200, B300, TensorRT 11.5): logits 0.0083 to 0.0096, probability 8e-5
     # to 2.8e-4; its reversed clip 0.083 to 0.085 and 5.6e-4 to 7.9e-4, so the fp16
-    # case checks the control on the logits only.
+    # case checks the control on the logits only. fp8 (bounds 1.5, 0.05, control
+    # recorded only): logits 0.39, probability 0.019; activation scales x0.3 give
+    # 5.0 / 0.38 and x0.1 12.4 / 0.93 with another top class.
     reversed_logits = np.asarray(reversed_native["logits"], dtype=np.float32)
     assert reversed_logits.shape == reference_logits.shape and np.isfinite(reversed_logits).all()
     reversed_error = float(np.max(np.abs(reversed_logits - reference_logits)))

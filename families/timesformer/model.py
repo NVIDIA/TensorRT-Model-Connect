@@ -184,13 +184,16 @@ def build(request, writer):
         ("max_sequence_length", request.max_sequence_length, (None,)),
         ("mtp_seq_len", request.mtp_seq_len, (None,)),
         ("fp32_layers", request.fp32_layers, ((),)),
-        ("quantization", request.quantization, (None, "none")),
+        ("quantization", request.quantization, (None, "none", "fp8")),
         ("video_num_frames", request.video_num_frames, (None, 8)),
         ("image_height", request.image_height, (None, 224)),
         ("image_width", request.image_width, (None, 224)),
     ):
         if not any(_matches(value, option) for option in allowed):
             raise ValueError(f"timesformer does not support the requested {name}")
+
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise ValueError("timesformer quantization fp8 requires precision fp16")
 
     root = Path(request.model_dir)
     validate_config(_read_json(root / "config.json"))
@@ -199,7 +202,13 @@ def build(request, writer):
 
     from .graph import compile_engine
 
-    plan = compile_engine(CONFIG, weights, request.verbose, request.precision)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context
+
+        # The input scales are measured from this checkpoint now (see quantization.py).
+        quant = make_quant_context(weights, CONFIG, PROCESSOR, request.quantization)
+    plan = compile_engine(CONFIG, weights, request.verbose, request.precision, quant)
     writer.set_header(family="timesformer", task=request.task, backend=request.backend)
     writer.add_bytes("classifier.plan", plan)
     writer.add_json("runtime.json", {"schema_version": 1})
