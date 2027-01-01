@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""TensorRT expands packed E4M3 expert weights exactly, against an independent Torch oracle."""
+"""Packed E4M3 expert engines (FP32 expansion and FP8 GEMMs) against an independent Torch oracle."""
 
 import pytest
 import torch
@@ -16,20 +16,16 @@ def expand(packed, scales):
     return packed.float() * blocks
 
 
-@pytest.fixture
-def exact_matmul():
-    previous = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    yield
-    torch.backends.cuda.matmul.allow_tf32 = previous
+def group_fp8(x):
+    # Dynamic E4M3 activations per token and 128-wide K group, as the checkpoint declares.
+    groups = x.view(x.shape[0], -1, 128)
+    scale = (groups.abs().amax(-1, keepdim=True) / 448.0).clamp_min(1e-12)
+    return ((groups / scale).to(torch.float8_e4m3fn).float() * scale).view(x.shape)
 
 
-@pytest.mark.gpu
-def test_packed_expert_engine_matches_expanded_weights(exact_matmul):
+def run_expert(compute):
     import tensorrt as trt
 
-    if not torch.cuda.is_available():
-        pytest.skip("requires a CUDA device")
     generator = torch.Generator().manual_seed(7)
     weights = {}
     for name, shape in SHAPES.items():
@@ -38,7 +34,7 @@ def test_packed_expert_engine_matches_expanded_weights(exact_matmul):
         weights[name] = (packed.cuda(), scales.cuda())
     hidden = torch.randn((5, 3072), generator=generator).cuda()
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
-    plan = runtime.deserialize_cuda_engine(engine("expert", 8))
+    plan = runtime.deserialize_cuda_engine(engine("expert", 8, compute=compute))
     context = plan.create_execution_context()
     feeds = {"hidden": hidden}
     for name, (packed, scales) in weights.items():
@@ -52,8 +48,30 @@ def test_packed_expert_engine_matches_expanded_weights(exact_matmul):
     stream.wait_stream(torch.cuda.current_stream())
     assert context.execute_async_v3(stream.cuda_stream)
     stream.synchronize()
-    gate, up, down = (expand(*weights[name]) for name in SHAPES)
+    return hidden, {name: expand(*value) for name, value in weights.items()}, result
+
+
+@pytest.fixture
+def exact_matmul():
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield
+    torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("compute", ["fp32", "fp8"])
+def test_packed_expert_engine_matches_oracle(compute, exact_matmul):
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA device")
+    hidden, w, result = run_expert(compute)
+    act = group_fp8 if compute == "fp8" else (lambda x: x)
     with torch.no_grad():
-        expected = (torch.nn.functional.silu(hidden @ gate.T) * (hidden @ up.T)) @ down.T
+        x = act(hidden)
+        expected = act(torch.nn.functional.silu(x @ w["gate"].T) * (x @ w["up"].T)) @ w["down"].T
     assert torch.isfinite(result).all()
-    torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
+    if compute == "fp32":
+        torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
+    else:
+        # A last-bit FP32 difference can move one E4M3 rounding; bound the total instead.
+        assert ((result - expected).norm() / expected.norm()).item() < 1e-3

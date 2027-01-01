@@ -6,6 +6,7 @@ Weights are inputs, so the same engine serves each transformer layer and expert.
 The native owner pages source tensors; all activation math belongs to TensorRT.
 E4M3 projections arrive as stored bytes with their FP32 128x128 block scales and
 TensorRT expands them; BF16 and FP32 checkpoint matrices keep their stored type.
+With ``compute="fp8"`` the projections are E4M3 GEMMs instead (see ``block_fp8``).
 """
 
 import numpy as np
@@ -13,14 +14,22 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, profile, capacity):
+    def __init__(self, network, profile, capacity, compute="fp32"):
+        if compute not in ("fp32", "fp8"):
+            raise ValueError("minimax_m2 projections compute in fp32 or fp8")
         self.net, self.profile, self.capacity = network, profile, capacity
+        self.compute = compute
         self.storage = []
 
     def constant(self, value, dtype=np.float32):
         value = np.ascontiguousarray(value, dtype=dtype)
         self.storage.append(value)
         return self.net.add_constant(value.shape, value).get_output(0)
+
+    def scalar(self, value):
+        value = np.array(value, dtype=np.float32)
+        self.storage.append(value)
+        return self.net.add_constant((), value).get_output(0)
 
     def input(self, name, shape, dtype=trt.float32):
         value = self.net.add_input(name, dtype, shape)
@@ -106,9 +115,40 @@ class Graph:
         # Source E4M3 bytes and FP32 block scales; the expansion is exact in FP32.
         weight = self.input(name, (n, k), trt.fp8)
         scale = self.input(name + "_scale", ((n + 127) // 128, (k + 127) // 128))
+        if self.compute == "fp8":
+            return self.block_fp8(x, weight, scale, n, k)
         expanded = self.net.add_dequantize(weight, scale, trt.float32)
         expanded.block_shape = trt.Dims([128, 128])
         return self.mm(x, expanded.get_output(0))
+
+    def unit_fp8(self, x):
+        one = self.scalar(1.0)
+        quantized = self.net.add_quantize(x, one, trt.fp8).get_output(0)
+        return self.net.add_dequantize(quantized, one, trt.float32).get_output(0)
+
+    def block_fp8(self, x, weight, scale, n, k):
+        # The checkpoint's own scheme: dynamic E4M3 activations per token and 128-wide K group
+        # against the stored 128x128 weight blocks. TensorRT 11.5 has no GEMM with both block
+        # scales, so each K group is one batched E4M3 GEMM and the scales apply to its FP32 sum.
+        groups = k // 128
+        x = self.reshape(self.reshape(x, (-1, groups, 128)), (groups, -1, 128), (1, 0, 2))
+        absolute = self.net.add_unary(x, trt.UnaryOperation.ABS).get_output(0)
+        amax = self.net.add_reduce(absolute, trt.ReduceOperation.MAX, 1 << 2, True).get_output(0)
+        x_scale = self.op(
+            self.product(amax, self.constant([[[1.0 / 448.0]]])),
+            self.constant([[[1e-12]]]),
+            trt.ElementWiseOperation.MAX,
+        )
+        x = self.unit_fp8(self.op(x, x_scale, trt.ElementWiseOperation.DIV))
+        w = self.net.add_dequantize(weight, self.scalar(1.0), trt.float32).get_output(0)
+        w = self.reshape(self.reshape(w, (n, groups, 128)), (groups, n, 128), (1, 0, 2))
+        # Weight scales [n/128, groups] -> [groups, 1, n].
+        w_scale = self.reshape(scale, (groups, n // 128, 1), (1, 0))
+        w_scale = self.net.add_concatenation([w_scale] * 128)
+        w_scale.axis = 2
+        w_scale = self.reshape(w_scale.get_output(0), (groups, 1, n))
+        partial = self.product(self.product(self.mm(x, w), x_scale), w_scale)
+        return self.net.add_reduce(partial, trt.ReduceOperation.SUM, 1, False).get_output(0)
 
     def dense(self, x, name, n, k, dtype):
         return self.mm(x, self.cast(self.input(name, (n, k), dtype), trt.float32))
