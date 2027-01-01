@@ -308,6 +308,7 @@ def test_e2e(case_name, tmp_path, request):
                 model_dir=checkpoint,
                 output_path=bundle,
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization", "none"),
                 tensor_parallel_size=manifest["tensor_parallel_size"],
                 image_height=height,
                 image_width=width,
