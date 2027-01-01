@@ -8,7 +8,7 @@ import re
 
 import pytest
 
-from families.fuyu.tests.test_e2e import CASES, FAMILY, MANIFEST, _models, _selection
+from families.fuyu.tests.test_e2e import CASES, FAMILY, MANIFESTS, _models, _selection
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -16,7 +16,7 @@ def pytest_collection_modifyitems(config, items):
     cases = _selection(config, "--e2e-testcase")
     models = _models(config)
     if models:
-        if not models.intersection({FAMILY, MANIFEST["name"], *CASES}):
+        if not models.intersection({FAMILY, *(manifest["name"] for manifest in MANIFESTS), *CASES}):
             return
     if not cases:
         return
