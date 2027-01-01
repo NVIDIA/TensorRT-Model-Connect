@@ -1,0 +1,26 @@
+{
+  "name": "pixio-vith16-fp16",
+  "family": "pixio",
+  "task": "image_to_token_and_pooled_features",
+  "hf_id": "LiheYoung/pixio-vith16",
+  "hf_revision": "70fdbfacd820136a27419653734ddc48550cfb66",
+  "bundle": "pixio-vith16-fp16.bundle",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "pixio-vith16-fp16-gradient",
+      "image_pattern": "gradient",
+      "max_abs": 0.05,
+      "min_cosine": 0.9999,
+      "premerge": true
+    },
+    {
+      "name": "pixio-vith16-fp16-mirrored",
+      "image_pattern": "mirrored",
+      "max_abs": 0.05,
+      "min_cosine": 0.9999,
+      "premerge": true
+    }
+  ]
+}

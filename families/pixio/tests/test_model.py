@@ -8,7 +8,8 @@ import json
 import numpy as np
 import pytest
 
-from families.pixio.model import resolve
+from families.pixio.model import build, resolve
+from tensorrt_model_connect import BuildRequest
 
 
 def fixture(tmp_path):
@@ -59,3 +60,11 @@ def test_a_different_image_transform_is_not_silently_used(tmp_path, change):
     (tmp_path / "preprocessor_config.json").write_text(json.dumps({**processor, **change}))
     with pytest.raises(NotImplementedError):
         resolve(tmp_path, weights)
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp8", "int8"])
+def test_other_precisions_are_refused_before_loading(tmp_path, precision):
+    request = BuildRequest(tmp_path, tmp_path / "pixio.bundle", "pixio",
+                           "image_to_token_and_pooled_features", precision)
+    with pytest.raises(NotImplementedError, match="fp16 or fp32"):
+        build(request, None)

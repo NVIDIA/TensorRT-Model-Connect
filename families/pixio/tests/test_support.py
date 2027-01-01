@@ -12,6 +12,7 @@ def test_pixio_model_exposes_its_joint_feature_task():
                                      model_index={}))
     assert support.tasks == ("image_to_token_and_pooled_features",)
     assert support.default_task == "image_to_token_and_pooled_features"
+    assert support.default_precision == "fp16"
 
 
 def test_other_vision_owners_are_not_claimed():
