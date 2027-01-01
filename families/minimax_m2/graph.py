@@ -4,6 +4,8 @@
 
 Weights are inputs, so the same engine serves each transformer layer and expert.
 The native owner pages source tensors; all activation math belongs to TensorRT.
+E4M3 projections arrive as stored bytes with their FP32 128x128 block scales and
+TensorRT expands them; BF16 and FP32 checkpoint matrices keep their stored type.
 """
 
 import numpy as np
@@ -97,13 +99,24 @@ class Graph:
         joined.axis = 2
         return joined.get_output(0)
 
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.net.add_cast(x, dtype).get_output(0)
+
     def projection(self, x, name, n, k):
-        return self.mm(x, self.input(name, (n, k)))
+        # Source E4M3 bytes and FP32 block scales; the expansion is exact in FP32.
+        weight = self.input(name, (n, k), trt.fp8)
+        scale = self.input(name + "_scale", ((n + 127) // 128, (k + 127) // 128))
+        expanded = self.net.add_dequantize(weight, scale, trt.float32)
+        expanded.block_shape = trt.Dims([128, 128])
+        return self.mm(x, expanded.get_output(0))
+
+    def dense(self, x, name, n, k, dtype):
+        return self.mm(x, self.cast(self.input(name, (n, k), dtype), trt.float32))
 
     def embedding(self):
         ids = self.input("ids", (-1,), trt.int32)
-        weight = self.input("weight", (200064, 3072))
-        return {"result": self.net.add_gather(weight, ids, 0).get_output(0)}
+        weight = self.input("weight", (200064, 3072), trt.bfloat16)
+        return {"result": self.cast(self.net.add_gather(weight, ids, 0).get_output(0), trt.float32)}
 
     def attention(self):
         hidden = self.input("hidden", (-1, 3072))
@@ -141,7 +154,7 @@ class Graph:
     def route(self):
         hidden = self.input("hidden", (-1, 3072))
         normalized = self.norm(hidden, self.input("norm", (1, 3072)))
-        logits = self.projection(normalized, "router", 256, 3072)
+        logits = self.dense(normalized, "router", 256, 3072, trt.float32)
         scores = self.net.add_activation(logits, trt.ActivationType.SIGMOID).get_output(0)
         biased = self.op(scores, self.input("bias", (1, 256)))
         ids = self.net.add_topk(biased, trt.TopKOperation.MAX, 8, 1 << 1).get_output(1)
@@ -178,4 +191,4 @@ class Graph:
             1, self.shape(self.op(self.length(hidden), self.constant([-1], np.int64)), 0)
         )
         normalized = self.norm(last.get_output(0), self.input("norm", (1, 3072)))
-        return {"logits": self.projection(normalized, "weight", 200064, 3072)}
+        return {"logits": self.dense(normalized, "weight", 200064, 3072, trt.bfloat16)}

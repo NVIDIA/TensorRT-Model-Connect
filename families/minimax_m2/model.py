@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Build bounded FP32 continuation with source FP8 weights dequantized on load."""
+"""Build bounded FP32 continuation with source FP8 weights dequantized by TensorRT."""
 
 import json
 from pathlib import Path
@@ -62,7 +62,8 @@ def engine(kind, capacity, verbose=False):
     settings.builder_optimization_level = 1
     settings.clear_flag(trt.BuilderFlag.TF32)
     settings.max_aux_streams = 0
-    settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
+    # The head widens the BF16 vocabulary matrix to FP32 (2.5 GB) inside the engine.
+    settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, (6 if kind == "head" else 2) << 30)
     profile = builder.create_optimization_profile()
     graph = Graph(network, profile, capacity)
     for name, tensor in getattr(graph, kind)().items():
@@ -151,7 +152,7 @@ def build(request, writer):
                 "hidden_size": 3072,
                 "vocab_size": 200064,
                 "precision": "fp32",
-                "weight_semantics": "fp8_e4m3_128x128_dequantized_fp32",
+                "weight_semantics": "fp8_e4m3_128x128_tensorrt_dequantized_fp32",
             }
         ).encode(),
     )
