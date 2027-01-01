@@ -10,6 +10,9 @@ from tempfile import TemporaryDirectory
 from .onnx_export import FRAMES, IMAGE_SIZE, TEXT_LENGTH, export
 from .support import TASK
 
+PRECISIONS = ("fp16", "fp32")
+
+
 def _build_engine(graph, verbose):
     import tensorrt as trt
 
@@ -51,8 +54,8 @@ def _preprocessor(root):
 
 
 def build(request, writer):
-    if request.task != TASK or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("TVP supports FP32 TensorRT temporal grounding")
+    if request.task != TASK or request.precision not in PRECISIONS or request.backend != "trt":
+        raise ValueError("TVP supports fp16 or FP32 TensorRT temporal grounding")
     if request.dynamic_kv_cache:
         raise NotImplementedError("tvp does not support dynamic_kv_cache")
     if (
@@ -73,7 +76,7 @@ def build(request, writer):
     preprocessing = _preprocessor(root)
     with TemporaryDirectory(prefix="trtmc-tvp-") as temporary:
         graph = Path(temporary) / "tvp.onnx"
-        export(root, graph)
+        export(root, graph, request.precision)
         plan = _build_engine(graph, request.verbose)
     writer.set_header(family="tvp", task=request.task, backend=request.backend)
     writer.add_json("preprocessor.json", preprocessing)
