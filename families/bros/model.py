@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+from .quantization import QUANTIZATIONS, build_quant_context
+
 # Graph precision -> NumPy and TensorRT types of the work tensors.
 WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
 # Lowest attention-mask value of a 16-bit graph; the runtime writes -FLT_MAX for padding.
@@ -40,10 +42,13 @@ def validate_config(raw):
 
 
 class Graph:
-    def __init__(self, network, config, weights, cap=128, debug=False, precision="fp32"):
+    def __init__(
+        self, network, config, weights, cap=128, debug=False, precision="fp32", quant_ctx=None
+    ):
         self.n, self.c, self.w, self.cap, self.debug = network, config, weights, cap, debug
         self.storage = []
         self.work_np, self.work_trt = WORK_TYPES[precision]
+        self.quant_ctx = quant_ctx
 
     def weight(self, name):
         key = name
@@ -85,14 +90,24 @@ class Graph:
     def mul(self, x, y):
         return self.binary(x, y, trt.ElementWiseOperation.PROD)
 
-    def linear(self, x, name, *, bias=True):
-        w = self.weight(name + ".weight")
+    def quantized_input(self, x, layer, kind):
+        """The FP8 Quantize/Dequantize of a GEMM input, or None when that GEMM stays fp16."""
+        if self.quant_ctx is None or not self.quant_ctx.quantized(layer, kind):
+            return None
+        return self.quant_ctx.quantize_input(self.n, x, layer, kind)
+
+    def linear(self, x, name, *, bias=True, quantized=None):
+        """``x @ W.T + b``; ``quantized`` is the FP8 Quantize/Dequantize of ``x`` for an FP8 GEMM."""
         offset = self.weight(name + ".bias") if bias else None
         rank = len(x.shape)
-        rhs = self.work(w.T.reshape((1,) * (rank - 2) + w.T.shape))
-        y = self.n.add_matrix_multiply(
-            x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
-        ).get_output(0)
+        if quantized is not None:
+            y = self.quant_ctx.matmul(self.n, quantized, name)
+        else:
+            w = self.weight(name + ".weight")
+            rhs = self.work(w.T.reshape((1,) * (rank - 2) + w.T.shape))
+            y = self.n.add_matrix_multiply(
+                x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
+            ).get_output(0)
         if offset is not None:
             y = self.add(y, self.work(offset.reshape((1,) * (rank - 1) + (-1,))))
         return y
@@ -226,9 +241,13 @@ class Graph:
             p = f"encoder.layer.{i}"
             x = self.attention(x, bbox, mask, p + ".attention")
             y = self.n.add_activation(
-                self.linear(x, p + ".intermediate.dense"), trt.ActivationType.GELU_ERF
+                self.linear(
+                    x, p + ".intermediate.dense", quantized=self.quantized_input(x, i, "fc1")
+                ),
+                trt.ActivationType.GELU_ERF,
             ).get_output(0)
-            x = self.norm(self.add(x, self.linear(y, p + ".output.dense")), p + ".output.LayerNorm")
+            y = self.linear(y, p + ".output.dense", quantized=self.quantized_input(y, i, "fc2"))
+            x = self.norm(self.add(x, y), p + ".output.LayerNorm")
             if self.debug:
                 self.output(x, f"layer_{i}")
         self.output(x, "token_features")
@@ -239,14 +258,21 @@ class Graph:
         self.output(pooled, "pooled_features")
 
 
-def compile_engine(config, weights, verbose=False, cap=128, debug=False, precision="fp32"):
+def compile_engine(
+    config, weights, verbose=False, cap=128, debug=False, precision="fp32", quant_ctx=None
+):
+    """Serialize the encoder plan; ``quant_ctx`` (fp16 only) makes the encoder linears FP8."""
+    if quant_ctx is not None and precision != "fp16":
+        raise ValueError("bros FP8 quantization needs precision fp16")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, cap, debug, precision)
+    if quant_ctx is not None:
+        quant_ctx.configure(options)
+    graph = Graph(network, config, weights, cap, debug, precision, quant_ctx)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -281,8 +307,11 @@ def build(request, writer):
             raise NotImplementedError(f"bros does not support {field}")
     if request.max_sequence_length not in (None, 128):
         raise ValueError("bros supports a 128-token capacity")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("bros does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, *QUANTIZATIONS):
+        raise NotImplementedError(f"bros does not support quantization={request.quantization!r}")
+    if quantization is not None and request.precision != "fp16":
+        raise ValueError(f"bros quantization={quantization!r} needs precision fp16")
     root = Path(request.model_dir)
     c = validate_config(json.loads((root / "config.json").read_text()))
     if (
@@ -299,9 +328,17 @@ def build(request, writer):
 
     raw = torch.load(root / "pytorch_model.bin", map_location="cpu", weights_only=True)
     weights = {k: v.detach().float().numpy() for k, v in raw.items()}
+    quant_ctx = None
+    if quantization is not None:
+        quant_ctx = build_quant_context(
+            c, weights, quantization, model_dir=root, capacity=128
+        )
     writer.set_header(family="bros", task=request.task, backend=request.backend)
     writer.add_bytes(
-        "encoder.plan", compile_engine(c, weights, request.verbose, precision=request.precision)
+        "encoder.plan",
+        compile_engine(
+            c, weights, request.verbose, precision=request.precision, quant_ctx=quant_ctx
+        ),
     )
     writer.add_json(
         "runtime.json",
