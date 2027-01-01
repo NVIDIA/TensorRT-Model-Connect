@@ -36,3 +36,23 @@ suppression radius 4, border 4). bf16 is worse (score map error 0.10,
 descriptor min cosine 0.82) and is not offered. The fp16 E2E case checks
 score map error <= 0.03, descriptor error <= 0.05 and descriptor cosine >= 0.99
 (measured 0.0075, 0.013 and 0.998).
+
+## FP8 quantization (not shipped)
+
+`--quantization` accepts only `none`. No FP8 or NVFP4 checkpoint of SuperPoint
+is published, so FP8 was measured with self-quantized convolutions on top of
+the fp16 build: FP8 weights with per-output-channel scales computed from the
+checkpoint, static per-tensor activation scales (maximum over 24 calibration
+images), every convolution except the first one (one input channel).
+TensorRT 11.5, one 480 × 640 image, against the PyTorch FP32 model on the same
+67 images as above:
+
+| Build | B200 time | B300 time | Engine | Score map max error | Descriptor min cosine | Keypoint F1 mean (min) |
+|---|---|---|---|---|---|---|
+| fp16 (default) | 0.140 ms | 0.135 ms | 2.8 MiB | 0.027 | 0.988 | 0.981 (0.926) |
+| FP8 convolutions | 0.148 ms (0.95x) | 0.139 ms (0.97x) | 1.8 MiB | 0.39 | 0.63 | 0.60 (0.40) |
+
+FP8 is not faster than fp16 on either GPU and loses about 40% of the
+keypoints; keeping the two output convolutions of the heads in fp16 does not
+change this (keypoint F1 0.60). NVFP4 was not measured: it does not support
+convolutions, and FP8 already fails the accuracy check.
