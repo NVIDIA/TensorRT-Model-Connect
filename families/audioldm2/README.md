@@ -53,6 +53,44 @@ both measured against the FP32 reference with the FP64 UNet:
 | FP32 build | 0.002 / 0.007 dB | 75.0 dB |
 | Same prompt, other seed (scale) | 22.0 / 29.5 dB | -5.7 dB |
 
+## FP8 quantization study (not shipped)
+
+No FP8 or NVFP4 checkpoint of AudioLDM2 exists on the Hub, so FP8 was measured
+by quantizing the published UNet at build time on top of the fp16 build. Recipe
+(public ModelOpt recipe for diffusion UNets): every Conv2d and Linear layer of
+the UNet (530 layers) except `conv_in`, `conv_out`, `conv_shortcut`, the time
+embedding and the attention output projections; per-tensor weight scales
+`amax / 448`; static activation scales `amax / 448` calibrated during the build
+on 24 fixed requests (2, 4 and 8 DDIM steps); fp16 Dequantize. The text
+encoders, GPT-2, the VAE and HiFi-GAN stay 16-bit. The engine inspector shows
+388 fused kernels with FP8 activations and FP8 weights; the UNet plan shrinks
+from 670 to 382 MiB.
+
+TensorRT 11.5, same 16 held-out requests and reference as the fp16 table
+(log-spectral distance mean / max, min SNR; GPU time of one default request):
+
+| Build | B200 request | B300 request | Bundle | B200 quality | B300 quality |
+|---|---|---|---|---|---|
+| fp16 (default) | 14.0 ms | 15.0 ms | 1.86 GiB | 1.70 / 3.81 dB, 7.6 dB | 1.57 / 3.57 dB, 12.5 dB |
+| FP8 UNet, 530 layers | 13.8 ms (1.01x) | 16.2 ms (0.93x) | 1.58 GiB | 7.62 / 9.59 dB, -2.2 dB | 7.56 / 9.33 dB, -1.8 dB |
+| FP8 UNet feed-forward only, 96 layers | 14.4 ms (0.97x) | 15.8 ms (0.95x) | 1.75 GiB | 5.26 / 6.10 dB, 0.6 dB | 5.13 / 5.72 dB, 1.5 dB |
+
+Why it is not shipped:
+
+- No speed gain. The UNet runs on a 64x16 latent with batch 2, so its GEMMs and
+  convolutions are small; the UNet call goes from 3.97 to 3.89 ms on B200 and
+  from 4.71 to 5.31 ms on B300.
+- Quality. One FP8 UNet call is 2% to 3% (relative L2) away from the FP32 UNet,
+  the same as a PyTorch simulation with the same scales, so the loss comes from
+  the 8-bit format, not from TensorRT. Two guided DDIM steps amplify it: the
+  waveforms are about 4.5 times further from the reference than the fp16
+  build (3 times with the feed-forward layers only). No output was non-finite.
+  Weight-only FP8 (FP8 weights, fp16 activations) was checked in the same
+  simulation: 1.5% per UNet call (0.7% for the feed-forward layers only),
+  still 5 to 11 times the 0.13% of the fp16 engine, so it was not built.
+- NVFP4 was not measured: FP8 already fails on quality, NVFP4 is lossier, and
+  TensorRT has no FP4 convolution.
+
 For local E2E validation, install the family dependencies, stage the pinned
 checkpoint in the Hub cache, and build the native CLI and consumers.
 
