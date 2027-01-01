@@ -82,3 +82,71 @@ def test_index_rejects_missing_tensors_and_unsafe_shard_paths(tmp_path):
     index.write_text(json.dumps({"weight_map": {name: "../weights.safetensors" for name in names}}))
     with pytest.raises(ValueError, match="unsafe"):
         load_weights(tmp_path, config, names)
+
+
+def test_builds_reject_other_precisions():
+    from families.exaone4.model import compile_engine
+
+    config = _config()
+    for precision in ("fp16", "int8"):
+        with pytest.raises(ValueError, match="exaone4"):
+            compile_engine(config, {}, 8, "head", precision=precision)
+
+
+def test_bf16_blocks_follow_the_fp32_block():
+    import ml_dtypes
+    import numpy as np
+    import tensorrt as trt
+    import torch
+
+    from families.exaone4.model import compile_engine
+
+    config = _config() | {"hidden_size": 64, "head_dim": 16, "intermediate_size": 96}
+    rng = np.random.default_rng(7)
+    weights = {
+        name: (
+            rng.standard_normal(shape, dtype=np.float32) / np.sqrt(shape[-1])
+            if len(shape) == 2
+            else 1 + 0.1 * rng.standard_normal(shape, dtype=np.float32)
+        )
+        .astype(ml_dtypes.bfloat16)
+        .astype(np.float32)
+        for name, shape in required_shapes(config).items()
+        if name.startswith("model.layers.")
+    }
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    inputs = {
+        "hidden": torch.from_numpy(rng.standard_normal((1, 64), dtype=np.float32)).cuda(),
+        "position": torch.tensor([5], dtype=torch.int32, device="cuda"),
+    }
+    for layer in range(4):
+        for component in "kv":
+            inputs[f"past_{component}_{layer}"] = torch.randn(16, 32, device="cuda")
+    outputs = []
+    for precision in ("fp32", "bf16"):
+        engine = runtime.deserialize_cuda_engine(
+            compile_engine(
+                config,
+                weights,
+                16,
+                "block",
+                0,
+                4,
+                precision=precision,
+            )
+        )
+        context = engine.create_execution_context()
+        output = torch.empty(1, 64, device="cuda")
+        tensors = dict(inputs, next_hidden=output)
+        for layer in range(4):
+            for component in "kv":
+                tensors[f"present_{component}_{layer}"] = torch.empty(16, 32, device="cuda")
+        for name, tensor in tensors.items():
+            assert context.set_tensor_address(name, tensor.data_ptr())
+        assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        outputs.append(output[0].cpu())
+    reference, actual = outputs
+    assert torch.isfinite(actual).all()
+    assert torch.nn.functional.cosine_similarity(actual, reference, dim=0) > 0.99
+    assert not torch.equal(actual, reference)
