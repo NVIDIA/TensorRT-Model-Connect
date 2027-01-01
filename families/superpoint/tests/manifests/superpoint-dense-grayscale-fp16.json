@@ -1,0 +1,19 @@
+{
+  "name": "superpoint-dense-grayscale-fp16",
+  "hf_id": "magic-leap-community/superpoint",
+  "hf_revision": "734450e9ffe229074f5998494ddc615475cdb20a",
+  "family": "superpoint",
+  "task": "image_to_spatial_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "superpoint-dense-grayscale-fp16.bundle",
+  "testcases": [
+    {
+      "name": "superpoint-dense-grayscale-fp16",
+      "premerge": true,
+      "score_atol": 0.03,
+      "descriptor_atol": 0.05,
+      "min_descriptor_cosine": 0.99
+    }
+  ]
+}
