@@ -25,8 +25,8 @@ TINY = {
 }
 
 
-@pytest.mark.trt
-def test_tiny_cohere_engine_matches_transformers_prefill_and_decode(tmp_path):
+def _tiny_engine_logits(tmp_path, quantization=None):
+    """Prefill and decode logits of a tiny random engine, the Transformers model and logits."""
     import tensorrt as trt
     import torch
     from transformers import CohereConfig, CohereForCausalLM
@@ -46,7 +46,7 @@ def test_tiny_cohere_engine_matches_transformers_prefill_and_decode(tmp_path):
     model.save_pretrained(tmp_path)
     config = load_config(tmp_path)
     capacity = 48
-    weights = load_weights(tmp_path, config)
+    weights = load_weights(tmp_path, config, quantization)
     plan = build_engine(config, weights, max_cache_length=capacity, verbose=False)
 
     ids = [5, 17, 250, 3, 99, 42, 42, 7, 120, 64, 11]
@@ -92,7 +92,15 @@ def test_tiny_cohere_engine_matches_transformers_prefill_and_decode(tmp_path):
 
     prefill = run(0, prefix, 0)
     decode = run(1, [next_token], len(prefix))
-    for actual, row in ((prefill, len(prefix) - 1), (decode, len(ids) - 1)):
+    return prefill, decode, expected, ids, caches, engine, reference
+
+
+@pytest.mark.trt
+def test_tiny_cohere_engine_matches_transformers_prefill_and_decode(tmp_path):
+    import torch
+
+    prefill, decode, expected, ids, caches, _, _ = _tiny_engine_logits(tmp_path)
+    for actual, row in ((prefill, len(ids) - 2), (decode, len(ids) - 1)):
         assert torch.isfinite(actual).all()
         torch.testing.assert_close(actual, expected[row], rtol=0, atol=2e-3)
         assert int(actual.argmax()) == int(expected[row].argmax())
@@ -101,3 +109,56 @@ def test_tiny_cohere_engine_matches_transformers_prefill_and_decode(tmp_path):
     # Only the rows of the processed tokens were written in place.
     written = caches["cache_k_0"][0].float().abs().sum(dim=(0, 2)).cpu().numpy()
     assert np.all(written[: len(ids)] > 0) and np.all(written[len(ids) :] == 0)
+
+
+def _fp8_reference_logits(model, prefix, next_token):
+    """Transformers prefill and decode logits with the FP8 build's math.
+
+    Each projection gets the FP8-rounded weight, and its input is rounded to FP8 with
+    the scale ``max(abs(input)) / 448`` of the call, as the engine does per profile run.
+    """
+    import torch
+
+    from families.cohere.quantization import PROJECTIONS, SCALE_FLOOR, quantize_fp8_weight
+
+    def round_input(module, args):
+        scale = (args[0].abs().amax() / 448).clamp(min=SCALE_FLOOR)
+        return ((args[0] / scale).to(torch.float8_e4m3fn).float() * scale,)
+
+    hooks = []
+    with torch.no_grad():
+        for name, module in model.named_modules():
+            if name.rsplit(".", 1)[-1] in PROJECTIONS:
+                weight = quantize_fp8_weight(module.weight.half().cpu().numpy())
+                decoded = torch.from_numpy(weight.packed).view(torch.float8_e4m3fn).float()
+                module.weight.copy_(decoded * weight.scale)
+                hooks.append(module.register_forward_pre_hook(round_input))
+    try:
+        with torch.inference_mode():
+            first = model(torch.tensor([prefix], device="cuda"), use_cache=True)
+            second = model(
+                torch.tensor([[next_token]], device="cuda"), past_key_values=first.past_key_values
+            )
+    finally:
+        for hook in hooks:
+            hook.remove()
+    return first.logits[0, -1].float(), second.logits[0, -1].float()
+
+
+@pytest.mark.trt
+def test_tiny_cohere_fp8_engine_runs_fp8_gemms_and_tracks_transformers(tmp_path):
+    import tensorrt as trt
+    import torch
+
+    prefill, decode, expected, ids, _, engine, model = _tiny_engine_logits(tmp_path, "fp8")
+    simulated = _fp8_reference_logits(model, ids[:-1], ids[-1])
+    cosine = torch.nn.functional.cosine_similarity
+    for actual, fp8, row in ((prefill, simulated[0], len(ids) - 2), (decode, simulated[1], -1)):
+        assert torch.isfinite(actual).all()
+        # The engine follows the FP8 math closely; the FP8 rounding itself moves the logits.
+        assert float(cosine(actual, fp8, dim=0)) > 0.999
+        assert float(cosine(actual, expected[row], dim=0)) > 0.97
+        assert not torch.allclose(actual, expected[row], rtol=0, atol=2e-3)
+    info = engine.create_engine_inspector().get_engine_information(trt.LayerInformationFormat.JSON)
+    # 2 layers x 7 projections, with q/k/v/gate/up of a layer possibly fused into one GEMM.
+    assert info.lower().count("fp8") >= 4

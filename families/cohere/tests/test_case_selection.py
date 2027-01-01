@@ -21,7 +21,7 @@ def request_for(models, cases, extra_cases=()):
 
 
 def test_case_filter_intersects_the_cohere_model_filter():
-    english, chat, _ = _CASES
+    english, chat = list(_CASES)[:2]
     request = request_for(["cohere"], [english])
     _require_selected(english, request)
     with pytest.raises(pytest.skip.Exception):

@@ -1,0 +1,22 @@
+{
+  "name": "c4ai-command-r-v01-fp8",
+  "bundle": "c4ai-command-r-v01-fp8.bundle",
+  "hf_id": "CohereLabs/c4ai-command-r-v01",
+  "hf_revision": "760ddb6c203d87ebdbe3c9785b49570e1bf95585",
+  "family": "cohere",
+  "task": "text_continuation",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "max_sequence_length": 2048,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "c4ai-command-r-v01-fp8",
+      "premerge": true,
+      "prompt": "The capital of France is Paris, and the capital of Japan is",
+      "max_new_tokens": 16,
+      "teacher_forced_prompt": "The history of astronomy is one of the oldest of the natural sciences. Early civilizations",
+      "teacher_forced_tokens": 96
+    }
+  ]
+}
