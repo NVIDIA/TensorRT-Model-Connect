@@ -50,8 +50,15 @@ def test_checkpoint_tied_head_and_required_latent_norm(tmp_path):
         load_weights(tmp_path, config.to_dict())
 
 
+@pytest.mark.parametrize("precision", ["fp16", "fp32"])
+def test_cached_decoder_matches_upstream(precision):
+    from families.youtu.tests.decoder_check import check_cached_decoder
+
+    check_cached_decoder(precision)
+
+
 def test_unsupported_profiles_fail_before_weights(tmp_path):
-    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "youtu", "text_generation", "fp32")
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "youtu", "text_generation", "fp16")
     for update in ({"precision": "bf16"}, {"task": "encoding"}, {"tensor_parallel_size": 2},
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):

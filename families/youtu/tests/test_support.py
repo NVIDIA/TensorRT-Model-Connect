@@ -11,4 +11,7 @@ def test_youtu_owner():
     family, support = resolve_family(metadata)
     assert family == "youtu"
     assert support.default_task == "text_generation"
+    assert support.default_precision == "fp16"
+    assert {(variant.precision, variant.quantization) for variant in support.variants} == {
+        ("fp16", None), ("fp32", None)}
     assert describe(ModelMetadata(config={"model_type": "deepseek_v2"}, model_index={})) is None

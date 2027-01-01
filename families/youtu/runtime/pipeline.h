@@ -21,6 +21,8 @@ struct Config {
     std::int32_t max_sequence_length{0};
     std::int32_t bos_token_id{1};
     std::int32_t eos_token_id{2};
+    // KV-cache element type of the engine: kFloat16 (fp16 bundles) or kFloat32.
+    DType cache_dtype{DType::kFloat32};
 };
 
 class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
