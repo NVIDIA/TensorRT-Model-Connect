@@ -7,7 +7,8 @@ fp16 (the default) runs the projections, the SwiGLU, the attention and the atten
 float16. The residual stream, the RMS normalization statistics, the patch convolution, the
 learned positions and the final L2 normalization stay float32, and the engine input and output
 are float32 at every precision, so the runtime is the same. fp32 keeps the float32 engine with
-TF32 off.
+TF32 off. ``quantization="fp8"`` (with fp16) runs the attention and feed-forward projections of
+the blocks as FP8 GEMMs, see ``quantization.py``.
 """
 
 import json
@@ -18,6 +19,7 @@ import numpy as np
 import tensorrt as trt
 
 PRECISIONS = ("fp16", "fp32")
+QUANTIZATIONS = (None, "none", "fp8")
 
 
 def resolve(root):
@@ -99,19 +101,23 @@ def resolve(root):
     }
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
-    """Serialize the engine in ``precision`` (fp16 or fp32)."""
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant_ctx=None):
+    """Serialize the engine in ``precision`` (fp16 or fp32), FP8 projections with ``quant_ctx``."""
     if precision not in PRECISIONS:
         raise ValueError(f"aimv2 builds {' or '.join(PRECISIONS)}, got {precision!r}")
+    if quant_ctx is not None and precision != "fp16":
+        raise ValueError("aimv2 FP8 builds need fp16")
     # TensorRT keeps only a pointer to constant data until the engine is built, and a float16
     # copy of a float32 checkpoint tensor has no other owner: hold every buffer here.
     buffers = []
-    plan = _build_engine(weights, cfg, buffers, verbose=verbose, precision=precision)
+    plan = _build_engine(
+        weights, cfg, buffers, verbose=verbose, precision=precision, quant_ctx=quant_ctx
+    )
     buffers.clear()
     return plan
 
 
-def _build_engine(weights, cfg, buffers, *, verbose, precision):
+def _build_engine(weights, cfg, buffers, *, verbose, precision, quant_ctx):
     work, work_np = (trt.float16, np.float16) if precision == "fp16" else (trt.float32, np.float32)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -119,6 +125,8 @@ def _build_engine(weights, cfg, buffers, *, verbose, precision):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        quant_ctx.configure_build(settings)
     size, patch, width, heads = (
         cfg[k] for k in ("image_size", "patch_size", "hidden_size", "num_attention_heads")
     )
@@ -151,13 +159,17 @@ def _build_engine(weights, cfg, buffers, *, verbose, precision):
             layer.second_transpose = transpose
         return layer.get_output(0)
 
-    def linear(source, prefix):
+    def linear(source, prefix, quantized=None):
+        """``source @ weight.T + bias``; ``quantized`` is the FP8 Q/DQ of ``source``."""
         rank = len(source.shape)
-        weight = weights[prefix + ".weight"]
-        table = constant(weight.reshape((1,) * (rank - 2) + weight.shape), work_np)
-        output = network.add_matrix_multiply(
-            source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        if quantized is not None:
+            output = quant_ctx.matmul(network, quantized, prefix)
+        else:
+            weight = weights[prefix + ".weight"]
+            table = constant(weight.reshape((1,) * (rank - 2) + weight.shape), work_np)
+            output = network.add_matrix_multiply(
+                source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
+            ).get_output(0)
         if prefix + ".bias" in weights:
             output = add(
                 output,
@@ -180,6 +192,12 @@ def _build_engine(weights, cfg, buffers, *, verbose, precision):
         return multiply(
             normalized, constant(weights[prefix + ".weight"].reshape((1,) * (rank - 1) + (width,)))
         )
+
+    def quantize(source, prefixes):
+        """The shared FP8 Q/DQ of ``source`` when ``prefixes`` are quantized, else None."""
+        if quant_ctx is None or not all(quant_ctx.should_quantize(p) for p in prefixes):
+            return None
+        return quant_ctx.quantize_input(network, source, prefixes)
 
     def heads_layout(source, rows):
         return shuffle(source, (1, rows, heads, head_dim), (0, 2, 1, 3))
@@ -220,19 +238,23 @@ def _build_engine(weights, cfg, buffers, *, verbose, precision):
     for index in range(cfg["num_hidden_layers"]):
         prefix = f"vision_model.encoder.layers.{index}"
         source = cast(rms(hidden, prefix + ".rms_norm1"), work)
-        q, k, v = [
-            heads_layout(linear(source, prefix + f".attention.{name}_proj"), length)
-            for name in ("q", "k", "v")
-        ]
-        attended = linear(attention(q, k, v, length), prefix + ".attention.out_proj")
+        names = [prefix + f".attention.{name}_proj" for name in ("q", "k", "v")]
+        quantized = quantize(source, names)
+        q, k, v = [heads_layout(linear(source, name, quantized), length) for name in names]
+        context = attention(q, k, v, length)
+        name = prefix + ".attention.out_proj"
+        attended = linear(context, name, quantize(context, [name]))
         hidden = add(hidden, cast(attended, trt.float32))
         source = cast(rms(hidden, prefix + ".rms_norm2"), work)
-        gate = linear(source, prefix + ".ffn.gate_proj")
+        names = [prefix + ".ffn.gate_proj", prefix + ".ffn.up_proj"]
+        quantized = quantize(source, names)
+        gate = linear(source, names[0], quantized)
         gate = multiply(
             gate, network.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         )
-        inner = multiply(gate, linear(source, prefix + ".ffn.up_proj"))
-        hidden = add(hidden, cast(linear(inner, prefix + ".ffn.down_proj"), trt.float32))
+        inner = multiply(gate, linear(source, names[1], quantized))
+        name = prefix + ".ffn.down_proj"
+        hidden = add(hidden, cast(linear(inner, name, quantize(inner, [name])), trt.float32))
     hidden = cast(rms(hidden, "vision_model.rms_norm"), work)
     q = heads_layout(constant(weights["vision_model.head.cls_token"], work_np), 1)
     k, v = [
@@ -259,8 +281,11 @@ def _build_engine(weights, cfg, buffers, *, verbose, precision):
 def build(request, writer):
     if request.task != "image_to_embedding" or request.backend != "trt":
         raise ValueError("aimv2 supports image_to_embedding on TensorRT")
-    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
-        raise NotImplementedError("aimv2 supports unquantized fp16 and fp32")
+    if request.precision not in PRECISIONS or request.quantization not in QUANTIZATIONS:
+        raise NotImplementedError("aimv2 supports fp16 and fp32, and fp8 quantization with fp16")
+    quantized = request.quantization not in (None, "none")
+    if quantized and request.precision != "fp16":
+        raise NotImplementedError("aimv2 fp8 quantization requires fp16")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -288,7 +313,14 @@ def build(request, writer):
     from safetensors.numpy import load_file
 
     weights = load_file(str(Path(request.model_dir) / "model.safetensors"))
+    quant_ctx = None
+    if quantized:
+        from .quantization import build_quant_context
+
+        quant_ctx = build_quant_context(cfg, runtime, weights, request.quantization)
     writer.set_header(family="aimv2", task=request.task, backend=request.backend)
-    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    plan = build_engine(
+        weights, cfg, verbose=request.verbose, precision=request.precision, quant_ctx=quant_ctx
+    )
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)
