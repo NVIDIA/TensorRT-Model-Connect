@@ -7,9 +7,21 @@ from families.bros.model import Graph, build, validate_config
 
 
 def test_profile_rejections(tmp_path):
-    with pytest.raises(ValueError, match="FP32"):
+    with pytest.raises(ValueError, match="fp16 or FP32"):
         build(
-            BuildRequest(tmp_path, tmp_path / "test.bundle", "bros", "document_tokens_to_token_and_pooled_features", "fp16"),
+            BuildRequest(tmp_path, tmp_path / "test.bundle", "bros", "document_tokens_to_token_and_pooled_features", "bf16"),
+            None,
+        )
+    with pytest.raises(NotImplementedError, match="quantization"):
+        build(
+            BuildRequest(
+                tmp_path,
+                tmp_path / "test.bundle",
+                "bros",
+                "document_tokens_to_token_and_pooled_features",
+                "fp16",
+                quantization="int8",
+            ),
             None,
         )
     with pytest.raises(NotImplementedError, match="dynamic_kv_cache"):
@@ -74,3 +86,57 @@ def test_reference_optional_token_inputs(key):
     for invalid in ([1], "", {}, None):
         with pytest.raises(RequestError, match=key):
             dict(_optional_token_inputs({key: invalid}, 2, RequestError))
+
+
+def _tiny_engine_outputs(precision, mask_value):
+    import torch
+    import tensorrt as trt
+    from transformers import BrosConfig, BrosModel
+    from families.bros.model import compile_engine
+
+    torch.manual_seed(5)
+    config = BrosConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        intermediate_size=96,
+        num_hidden_layers=2,
+        vocab_size=127,
+        max_position_embeddings=128,
+    )
+    model = BrosModel(config).eval()
+    weights = {k: v.detach().numpy().copy() for k, v in model.state_dict().items()}
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    engine = runtime.deserialize_cuda_engine(
+        compile_engine(config.to_dict(), weights, cap=8, precision=precision)
+    )
+    context = engine.create_execution_context()
+    corners = torch.rand(1, 8, 4)
+    bbox = torch.cat((torch.minimum(corners[..., :2], corners[..., 2:]), torch.maximum(corners[..., :2], corners[..., 2:])), -1)
+    mask = torch.zeros(1, 1, 1, 8)
+    mask[..., 5:] = float(mask_value)
+    tensors = dict(
+        input_ids=torch.randint(127, (1, 8), dtype=torch.int32),
+        token_type_ids=torch.zeros(1, 8, dtype=torch.int32),
+        bbox=bbox,
+        attention_mask=mask,
+        token_features=torch.empty(1, 8, 64),
+        pooled_features=torch.empty(1, 64),
+    )
+    tensors = {name: value.cuda() for name, value in tensors.items()}
+    for name, value in tensors.items():
+        assert engine.get_tensor_dtype(name) == (trt.int32 if value.dtype == torch.int32 else trt.float32)
+        assert context.set_tensor_address(name, value.data_ptr())
+    assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    return tensors["token_features"][0, :5].cpu(), tensors["pooled_features"].cpu()
+
+
+def test_fp16_engine_matches_fp32_with_runtime_padding():
+    import torch
+
+    # The runtime pads with -FLT_MAX mask values; the fp16 graph must keep them finite.
+    expected = _tiny_engine_outputs("fp32", -np.finfo(np.float32).max)
+    actual = _tiny_engine_outputs("fp16", -np.finfo(np.float32).max)
+    for got, want in zip(actual, expected):
+        assert torch.isfinite(got).all()
+        torch.testing.assert_close(got, want, atol=0.05, rtol=0.02)

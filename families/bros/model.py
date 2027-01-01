@@ -7,6 +7,11 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+# Graph precision -> NumPy and TensorRT types of the work tensors.
+WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+# Lowest attention-mask value of a 16-bit graph; the runtime writes -FLT_MAX for padding.
+FP16_MASK_FLOOR = -60000.0
+
 
 def validate_config(raw):
     from transformers import BrosConfig
@@ -35,9 +40,10 @@ def validate_config(raw):
 
 
 class Graph:
-    def __init__(self, network, config, weights, cap=128, debug=False):
+    def __init__(self, network, config, weights, cap=128, debug=False, precision="fp32"):
         self.n, self.c, self.w, self.cap, self.debug = network, config, weights, cap, debug
         self.storage = []
+        self.work_np, self.work_trt = WORK_TYPES[precision]
 
     def weight(self, name):
         key = name
@@ -55,6 +61,13 @@ class Graph:
         value = np.ascontiguousarray(value, dtype=dtype)
         self.storage.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def work(self, value):
+        """Constant in the work type (fp16 or fp32) of the graph."""
+        return self.constant(value, self.work_np)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.n.add_cast(x, dtype).get_output(0)
 
     def reshape(self, x, shape, transpose=None):
         layer = self.n.add_shuffle(x)
@@ -76,28 +89,30 @@ class Graph:
         w = self.weight(name + ".weight")
         offset = self.weight(name + ".bias") if bias else None
         rank = len(x.shape)
-        rhs = self.constant(w.T.reshape((1,) * (rank - 2) + w.T.shape))
+        rhs = self.work(w.T.reshape((1,) * (rank - 2) + w.T.shape))
         y = self.n.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, rhs, trt.MatrixOperation.NONE
         ).get_output(0)
         if offset is not None:
-            y = self.add(y, self.constant(offset.reshape((1,) * (rank - 1) + (-1,))))
+            y = self.add(y, self.work(offset.reshape((1,) * (rank - 1) + (-1,))))
         return y
 
     def norm(self, x, name):
+        # Layer-norm statistics stay float32; the result returns to the work type.
         rank = len(x.shape)
         shape = (1,) * (rank - 1) + (-1,)
         layer = self.n.add_normalization(
-            x,
+            self.cast(x, trt.float32),
             self.constant(self.weight(name + ".weight").reshape(shape)),
             self.constant(self.weight(name + ".bias").reshape(shape)),
             1 << (rank - 1),
         )
         layer.epsilon = self.c["layer_norm_eps"]
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.work_trt)
 
     def output(self, x, name):
-        x = self.n.add_identity(x).get_output(0)
+        # Outputs stay float32 in every precision, so the runtime contract is unchanged.
+        x = self.n.add_identity(self.cast(x, trt.float32)).get_output(0)
         x.name = name
         self.n.mark_output(x)
 
@@ -132,8 +147,12 @@ class Graph:
             values.append(concat.get_output(0))
         concat = self.n.add_concatenation(values)
         concat.axis = 2
+        # Angles reach bbox_scale radians, so the sinusoids stay float32.
         projected = self.linear(
-            self.reshape(concat.get_output(0), (cap * cap, self.c["dim_bbox_sinusoid_emb_2d"])),
+            self.cast(
+                self.reshape(concat.get_output(0), (cap * cap, self.c["dim_bbox_sinusoid_emb_2d"])),
+                self.work_trt,
+            ),
             "bbox_embeddings.bbox_projection",
             bias=False,
         )
@@ -164,7 +183,7 @@ class Graph:
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
         spatial = self.reshape(spatial, (1, cap, heads, cap), (0, 2, 1, 3))
-        scores = self.mul(self.add(scores, spatial), self.constant([[[[d**-0.5]]]]))
+        scores = self.mul(self.add(scores, spatial), self.work([[[[d**-0.5]]]]))
         scores = self.add(scores, mask)
         probs = self.n.add_softmax(scores)
         probs.axes = 1 << 3
@@ -185,13 +204,19 @@ class Graph:
         segments = self.n.add_input("token_type_ids", trt.int32, (1, cap))
         boxes = self.n.add_input("bbox", trt.float32, (1, cap, 4))
         mask = self.n.add_input("attention_mask", trt.float32, (1, 1, 1, cap))
+        if self.work_trt != trt.float32:
+            # -FLT_MAX padding becomes a finite large negative value of the work type.
+            mask = self.cast(
+                self.binary(mask, self.constant([[[[FP16_MASK_FLOOR]]]]), trt.ElementWiseOperation.MAX),
+                self.work_trt,
+            )
         x = self.n.add_gather(
-            self.constant(self.weight("embeddings.word_embeddings.weight")), ids, 0
+            self.work(self.weight("embeddings.word_embeddings.weight")), ids, 0
         ).get_output(0)
         segment_emb = self.n.add_gather(
-            self.constant(self.weight("embeddings.token_type_embeddings.weight")), segments, 0
+            self.work(self.weight("embeddings.token_type_embeddings.weight")), segments, 0
         ).get_output(0)
-        positions = self.constant(self.weight("embeddings.position_embeddings.weight")[:cap][None])
+        positions = self.work(self.weight("embeddings.position_embeddings.weight")[:cap][None])
         x = self.norm(self.add(self.add(x, segment_emb), positions), "embeddings.LayerNorm")
         bbox = self.geometry(boxes)
         if self.debug:
@@ -214,14 +239,14 @@ class Graph:
         self.output(pooled, "pooled_features")
 
 
-def compile_engine(config, weights, verbose=False, cap=128, debug=False):
+def compile_engine(config, weights, verbose=False, cap=128, debug=False, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, cap, debug)
+    graph = Graph(network, config, weights, cap, debug, precision)
     graph.build()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -236,10 +261,12 @@ def build(request, writer):
         raise NotImplementedError("bros does not support max_prefill_tokens")
     if (
         request.task != "document_tokens_to_token_and_pooled_features"
-        or request.precision != "fp32"
+        or request.precision not in WORK_TYPES
         or request.backend != "trt"
     ):
-        raise ValueError("bros requires document_tokens_to_token_and_pooled_features, FP32 and backend=trt")
+        raise ValueError(
+            "bros requires document_tokens_to_token_and_pooled_features, fp16 or FP32 and backend=trt"
+        )
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -273,7 +300,9 @@ def build(request, writer):
     raw = torch.load(root / "pytorch_model.bin", map_location="cpu", weights_only=True)
     weights = {k: v.detach().float().numpy() for k, v in raw.items()}
     writer.set_header(family="bros", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", compile_engine(c, weights, request.verbose))
+    writer.add_bytes(
+        "encoder.plan", compile_engine(c, weights, request.verbose, precision=request.precision)
+    )
     writer.add_json(
         "runtime.json",
         dict(

@@ -13,7 +13,16 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/bros-base-uncased.json").read_text())
+MANIFESTS = {
+    case["name"]: (manifest, case)
+    for manifest in (
+        json.loads(path.read_text())
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+    for case in manifest["testcases"]
+}
+# Every manifest pins the same checkpoint revision.
+MANIFEST = MANIFESTS["bros-base-uncased-fp32"][0]
 
 
 def pytest_generate_tests(metafunc):
@@ -29,13 +38,13 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"bros", MANIFEST["name"], case["name"]}):
+    for name, (manifest, case) in MANIFESTS.items():
+        if models and not models.intersection({"bros", manifest["name"], name}):
             continue
         if cases and case["name"] not in cases:
             continue
         marks = [] if selected else [pytest.mark.skip(reason="select BROS E2E explicitly")]
-        parameters.append(pytest.param(case["name"], id=case["name"], marks=marks))
+        parameters.append(pytest.param(name, id=name, marks=marks))
     metafunc.parametrize("case_name", parameters)
 
 
@@ -178,10 +187,55 @@ def reference(root, requests, tmp_path):
     return results
 
 
+def _row_relative_error(observed, wanted):
+    """Largest L2 error of one token row relative to the reference row's norm."""
+    observed = np.asarray(observed, dtype=np.float64).reshape(-1, 768)
+    wanted = np.asarray(wanted, dtype=np.float64).reshape(-1, 768)
+    difference = np.linalg.norm(observed - wanted, axis=1)
+    return float((difference / np.linalg.norm(wanted, axis=1)).max())
+
+
+def _compare(case, observed, wanted):
+    """Check one request's token and pooled features against the FP32 reference."""
+    assert observed["tokens"] == wanted["tokens"] and observed["dim"] == wanted["dim"]
+    if "max_row_relative_error" not in case:
+        np.testing.assert_allclose(
+            observed["token_features"],
+            wanted["token_features"],
+            atol=case["features_atol"],
+            rtol=case["features_rtol"],
+        )
+        np.testing.assert_allclose(
+            observed["pooled_features"],
+            wanted["pooled_features"],
+            atol=case["pooled_atol"],
+            rtol=case["features_rtol"],
+        )
+        return None
+    # A 16-bit or quantized bundle is bounded per token row, per element and on the pooled vector.
+    tokens = np.asarray(observed["token_features"], dtype=np.float64)
+    pooled = np.asarray(observed["pooled_features"], dtype=np.float64)
+    wanted_pooled = np.asarray(wanted["pooled_features"], dtype=np.float64)
+    errors = dict(
+        max_abs_error=float(np.abs(tokens - np.asarray(wanted["token_features"])).max()),
+        max_row_relative_error=_row_relative_error(tokens, wanted["token_features"]),
+        pooled_relative_error=float(
+            np.linalg.norm(pooled - wanted_pooled) / np.linalg.norm(wanted_pooled)
+        ),
+    )
+    print(f"bros {case['name']} {observed['tokens']} tokens: {errors}", flush=True)
+    assert np.isfinite(tokens).all() and np.isfinite(pooled).all()
+    assert errors["max_abs_error"] <= case["max_abs_error"], errors
+    assert errors["max_row_relative_error"] <= case["max_row_relative_error"], errors
+    assert errors["pooled_relative_error"] <= case["max_pooled_relative_error"], errors
+    return errors
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.bros.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = MANIFESTS[case_name]
+    assert manifest["hf_revision"] == MANIFEST["hf_revision"]
     assert case["reference_precision"] == "fp32"
     check_stages()
     root, revision = checkpoint()
@@ -195,7 +249,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_bros.so").is_file()
     requests = fixtures(root)
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case, requests=requests))
+    record_evidence("inputs", dict(manifest=manifest, case=case, requests=requests))
     record_evidence(
         "checkpoint",
         dict(model_dir=str(root), hf_id=MANIFEST["hf_id"] if revision else None,
@@ -206,16 +260,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         expected = reference(root, requests, tmp_path)
     record_evidence("reference", expected)
     assert expected[0] == expected[-1]
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     path = tmp_path / "requests.json"
@@ -247,20 +302,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
     assert len(actual) == len(expected) and actual[0] == actual[-1]
-    for observed, wanted in zip(actual, expected):
-        assert observed["tokens"] == wanted["tokens"] and observed["dim"] == wanted["dim"]
-        np.testing.assert_allclose(
-            observed["token_features"],
-            wanted["token_features"],
-            atol=case["features_atol"],
-            rtol=case["features_rtol"],
-        )
-        np.testing.assert_allclose(
-            observed["pooled_features"],
-            wanted["pooled_features"],
-            atol=case["pooled_atol"],
-            rtol=case["features_rtol"],
-        )
+    comparisons = [_compare(case, observed, wanted) for observed, wanted in zip(actual, expected)]
+    if comparisons[0] is not None:
+        record_evidence("comparison", dict(errors=comparisons, bounds=case))
     path = tmp_path / "document.json"
     path.write_text(json.dumps(requests[0]))
     with evidence_stage("cli"):
@@ -276,17 +320,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
         observed = json.loads(completed.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
-        assert observed["tokens"] == expected[0]["tokens"] and observed["dim"] == 768
-        np.testing.assert_allclose(
-            observed["token_features"],
-            expected[0]["token_features"],
-            atol=case["features_atol"],
-            rtol=case["features_rtol"],
-        )
-        np.testing.assert_allclose(
-            observed["pooled_features"],
-            expected[0]["pooled_features"],
-            atol=case["pooled_atol"],
-            rtol=case["features_rtol"],
-        )
+        assert observed["dim"] == 768
+        _compare(case, observed, expected[0])
     record_evidence("native", actual)
