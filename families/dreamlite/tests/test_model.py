@@ -10,7 +10,7 @@ from families.dreamlite.model import build
 @pytest.mark.parametrize(
     "change",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"dynamic_kv_cache": True},
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
@@ -30,3 +30,17 @@ def test_unimplemented_profiles_are_rejected(tmp_path, change):
     )
     with pytest.raises(NotImplementedError):
         build(replace(request, **change), None)
+
+
+def test_fp16_and_fp32_builds_pass_validation(tmp_path):
+    for precision in ("fp16", "FP16", "fp32"):
+        request = BuildRequest(
+            model_dir=tmp_path,
+            output_path=tmp_path / "model.bundle",
+            family="dreamlite",
+            task="text_to_image",
+            precision=precision,
+        )
+        # Validation passes; the build then stops at the missing pipeline index.
+        with pytest.raises(FileNotFoundError):
+            build(request, None)

@@ -11,8 +11,9 @@ import tempfile
 def build(request, writer):
     if request.task != "text_to_image":
         raise ValueError("dreamlite supports text_to_image")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("dreamlite builds backend=trt with precision=fp32")
+    precision = (request.precision or "").lower()
+    if request.backend != "trt" or precision not in ("fp16", "fp32"):
+        raise NotImplementedError("dreamlite builds backend=trt with precision fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("dreamlite does not support dynamic_kv_cache")
     if (
@@ -22,7 +23,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("dreamlite builds one image on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("dreamlite builds unquantized FP32")
+        raise NotImplementedError("dreamlite builds unquantized fp16 or fp32")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("dreamlite accepts image generation requests")
     if request.max_sequence_length not in (None, 200):
@@ -39,7 +40,11 @@ def build(request, writer):
     from diffusers import FlowMatchEulerDiscreteScheduler
     from . import graph
 
-    pipeline = graph.load_pipeline(directory)
+    # fp16 builds run the text backbone, the UNet and the decoder in fp16; every engine
+    # input and output stays fp32, so the runtime is the same for both precisions.
+    pipeline = graph.load_pipeline(
+        directory, torch.float16 if precision == "fp16" else torch.float32
+    )
     pipeline.text_encoder.eval()
     pipeline.text_encoder.set_attn_implementation("eager")
     pipeline.unet.eval()
