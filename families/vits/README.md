@@ -69,3 +69,34 @@ same conditioning and noise as the FP32 engine: waveform SNR against the FP32
 engine is 27.5 dB at the lowest and 38.1 dB on average, log-mel L1 distance
 0.11, no non-finite sample. Transformers fp16 against Transformers FP32 on the
 same inputs gives 30.8 dB, 39.8 dB and 0.10.
+
+## FP8 quantization study (not shipped)
+
+FP8 was measured on the fp16 synthesis engine with TensorRT 11.5 on B200 and
+B300 and is not shipped: it is not faster than fp16 and the waveform quality
+drops far below the fp16 level.
+
+Recipe: FP8 (e4m3) on dense (one-group) convolutions, with a static per-tensor
+input scale (largest input over 16 calibration sentences through Transformers
+FP32, divided by 448), an FP8 weight with one scale per output channel and an
+fp16 Dequantize. The transposed upsampling convolutions, the last HiFi-GAN
+convolution (one output channel) and the conditioning engine stay unquantized.
+The plan inspector shows FP8 convolutions for every quantized layer. Quality on
+the 12 held-out sentences with 2 seeds each from the Precision section, against
+the FP32 engine with the same conditioning and noise:
+
+| Variant | Convolutions | B200 ms at 256 / 1024 frames | B300 ms at 256 / 1024 frames | Plan MiB | SNR dB (mean / lowest) | Log-mel L1 |
+|---|---|---|---|---|---|---|
+| fp16 (default) | 0 | 1.05 / 2.18 | 1.02 / 2.10 | 44.5 | 38.1 / 27.5 | 0.11 |
+| FP8 HiFi-GAN | 73 | 1.04 / 2.12 | 1.02 / 2.10 | 36.5 | 14.6 / 7.4 | 0.43 |
+| FP8 HiFi-GAN, first two stages | 37 | 1.03 / 2.02 | - | 36.6 | 14.7 / 7.4 | 0.23 |
+| FP8 flows | 40 | 1.05 / 2.13 | 1.03 / 2.09 | 38.2 | 2.7 / -2.0 | 0.30 |
+| FP8 flows and HiFi-GAN | 113 | 1.01 / 2.08 | 0.99 / 2.03 | 30.2 | 2.7 / -1.9 | 0.51 |
+
+Times are the synthesis engine alone (CUDA events). Dropping the 8 HiFi-GAN
+convolutions whose input scale is more than 10 times the median of their kind
+gives 15.9 / 8.3 dB. The flows are coupling layers that run in reverse, so an
+error in one flow shifts the input of the next one and of HiFi-GAN. The
+synthesis convolutions are narrow (32 to 512 channels), so FP8 saves at most 7% of the
+synthesis time. NVFP4 was not tried: TensorRT does not support it on
+convolutions, and FP8 already gives no gain.
