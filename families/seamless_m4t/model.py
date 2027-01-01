@@ -7,7 +7,11 @@ import math
 from pathlib import Path
 import numpy as np
 import tensorrt as trt
-from .graph import Graph
+from .graph import WORK_DTYPES, Graph
+
+# Additive mask value per work dtype. The runtime sends -1e30 for padding; FP16 graphs clamp it
+# to a finite value, as TensorRT can silently mis-handle -inf in FP16 attention.
+MASK_VALUES = {"fp32": -1e30, "fp16": -3e4}
 
 
 def _open_torch_checkpoint(root):
@@ -75,10 +79,20 @@ def ffn(g, x, p):
     return g.linear(g.relu(g.linear(x, p + ".fc1")), p + ".fc2")
 
 
-def encoder(g, c, capacity, debug):
+def mask_input(g, capacity, mask_value):
+    """The FP32 additive padding mask input in the work dtype, clamped to ``mask_value``."""
+    mask = g.n.add_input("attention_mask", trt.float32, (1, 1, 1, capacity))
+    if g.dtype == trt.float32:
+        return mask
+    floor = g.constant(np.full((1, 1, 1, 1), mask_value, np.float32), np.float32)
+    mask = g.n.add_elementwise(mask, floor, trt.ElementWiseOperation.MAX).get_output(0)
+    return g.cast(mask, g.dtype)
+
+
+def encoder(g, c, capacity, debug, mask_value):
     p = "text_encoder"
     x = embedding(g, c, capacity, p)
-    mask = g.n.add_input("attention_mask", trt.float32, (1, 1, 1, capacity))
+    mask = mask_input(g, capacity, mask_value)
     if debug:
         g.output(x, "encoder_embedding")
     for i in range(c["encoder_layers"]):
@@ -91,13 +105,14 @@ def encoder(g, c, capacity, debug):
     g.output(g.norm(x, p + ".layer_norm", 1e-5), "encoder_hidden")
 
 
-def decoder(g, c, capacity, debug):
+def decoder(g, c, capacity, debug, mask_value):
     p = "text_decoder"
     x = embedding(g, c, capacity, p)
     memory = g.n.add_input("encoder_hidden", trt.float32, (1, capacity, c["hidden_size"]))
-    mask = g.n.add_input("attention_mask", trt.float32, (1, 1, 1, capacity))
+    memory = g.cast(memory, g.dtype)
+    mask = mask_input(g, capacity, mask_value)
     last = g.n.add_input("last_index", trt.int32, (1,))
-    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
+    causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), mask_value, np.float32), 1))
     if debug:
         g.output(x, "decoder_embedding")
     for i in range(c["decoder_layers"]):
@@ -117,18 +132,22 @@ def decoder(g, c, capacity, debug):
     g.output(g.linear(x, "lm_head", False), "logits")
 
 
-def compile_engine(weights, c, mode, capacity=256, verbose=False, debug=False):
+def compile_engine(weights, c, mode, capacity=256, verbose=False, debug=False, precision="fp32"):
+    """Build the encoder or decoder plan in ``precision`` (``fp16`` or ``fp32``).
+
+    Engine inputs and outputs stay FP32 at every precision, so the native runtime is the same.
+    """
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights)
+    g = Graph(network, weights, precision)
     if mode == "encoder":
-        encoder(g, c, capacity, debug)
+        encoder(g, c, capacity, debug, MASK_VALUES[precision])
     elif mode == "decoder":
-        decoder(g, c, capacity, debug)
+        decoder(g, c, capacity, debug, MASK_VALUES[precision])
     else:
         raise ValueError("seamless_m4t unknown engine")
     plan = builder.build_serialized_network(network, options)
@@ -155,8 +174,15 @@ def build(request, writer):
         raise NotImplementedError("seamless_m4t does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("seamless_m4t does not support max_prefill_tokens")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("seamless_m4t requires FP32 text_generation with backend=trt")
+    precision = str(request.precision).lower()
+    if (
+        request.task != "text_generation"
+        or precision not in WORK_DTYPES
+        or request.backend != "trt"
+    ):
+        raise ValueError(
+            "seamless_m4t requires FP16 (default) or FP32 text_generation with backend=trt"
+        )
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -214,7 +240,10 @@ def build(request, writer):
     weights = _open_torch_checkpoint(root)
     writer.set_header(family="seamless_m4t", task=request.task, backend=request.backend)
     for mode in ("encoder", "decoder"):
-        writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
+        writer.add_bytes(
+            mode + ".plan",
+            compile_engine(weights, c, mode, verbose=request.verbose, precision=precision),
+        )
     writer.add_bytes("tokenizer.model", tokenizer_model(root))
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(

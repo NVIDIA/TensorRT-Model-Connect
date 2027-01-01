@@ -4,6 +4,11 @@
 
 
 def check_stages():
+    for precision, tolerance in (("fp32", 5e-5), ("fp16", 2e-2)):
+        _check_stages(precision, tolerance)
+
+
+def _check_stages(precision, tolerance):
     import torch
     import tensorrt as trt
     from transformers import SeamlessM4TConfig, SeamlessM4TForTextToText
@@ -35,7 +40,7 @@ def check_stages():
     engines = {}
     for mode in ("encoder", "decoder"):
         e = runtime.deserialize_cuda_engine(
-            compile_engine(weights, c.to_dict(), mode, capacity=16, debug=True)
+            compile_engine(weights, c.to_dict(), mode, capacity=16, debug=True, precision=precision)
         )
         assert e is not None
         engines[mode] = e, e.create_execution_context()
@@ -89,8 +94,8 @@ def check_stages():
                 ),
             )
             for name, value in expected.items():
-                torch.testing.assert_close(actual[name], value, atol=5e-5, rtol=5e-5)
-                print(length, name, float((actual[name] - value).abs().max()))
+                torch.testing.assert_close(actual[name], value, atol=tolerance, rtol=tolerance)
+                print(precision, length, name, float((actual[name] - value).abs().max()))
             for handle in handles:
                 handle.remove()
             decoded = torch.randint(4, 97, (1, 16), device="cuda")
@@ -120,7 +125,7 @@ def check_stages():
                 ),
             )
             for name, value in expected.items():
-                torch.testing.assert_close(actual[name], value, atol=5e-5, rtol=5e-5)
-                print(length, name, float((actual[name] - value).abs().max()))
+                torch.testing.assert_close(actual[name], value, atol=tolerance, rtol=tolerance)
+                print(precision, length, name, float((actual[name] - value).abs().max()))
             for handle in handles:
                 handle.remove()

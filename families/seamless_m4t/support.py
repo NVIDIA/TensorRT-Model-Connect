@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("SeamlessM4TModel", "SeamlessM4TForTextToText"),
     tasks=("text_generation",),
     default_task="text_generation",
-    default_precision="fp32",
+    default_precision="fp16",
 )
