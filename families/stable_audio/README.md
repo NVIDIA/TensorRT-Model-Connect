@@ -122,3 +122,69 @@ checkpoint (GPU only; its text projection is a linear layer, the published one i
 identity). On the CPU, `tests/cpp/test_sampling.cpp` checks the noise generator and the
 scheduler, `tests/cpp/test_request.cpp` the config fields, checks, sample window and
 token framing, and `tests/cpp/test_tokenizer.cpp` the tokenizer.
+
+## FP8 quantization study (not shipped)
+
+FP8 builds of the denoiser were built and measured with TensorRT 11.5.0.63 on B200 and
+B300. FP8 is not shipped: it is much faster than the default build, but its audio moves
+far from the official pipeline, much further than the default build or the official FP16
+pipeline. Builds accept only `quantization=none`.
+
+Recipe (no FP8 or NVFP4 checkpoint of Stable Audio Open 1.0 is published, so the DiT was
+self-quantized from the FP32 checkpoint):
+
+- Per-tensor FP8 e4m3 weights (`amax / 448`) and static per-tensor input scales. The
+  scales came from forward pre-hooks (`max(abs(input)) / 448`, the ModelOpt `max`
+  statistic) on the official FP32 pipeline over 16 calibration prompts (music and sound
+  effects, 100 steps, none of them in the measurement set). Graph: input -> Quantize ->
+  Dequantize (FP16) -> MatMul, FP8 weight -> Dequantize (FP16) -> MatMul, bias in FP16.
+- Study graph: the transformer-block projections and the attention run in FP16 (FP16
+  GEMMs); the residual stream, layer norms, rotary embedding and the embedders stay as in
+  the default build. The "FP16 GEMMs" row is this graph without FP8; it is the control for
+  the FP8 rows.
+- Subsets, per DiT block: the feed-forward network (`ff.net.0.proj` value and gate halves
+  and `ff.net.2`, always together), the feed-forward network plus self-attention q / k / v
+  and cross-attention q, the feed-forward network with per-output-channel weight scales,
+  and FP8 weights only (W8A16, FP16 activations) on the feed-forward network.
+  Quantizing the attention output projections as well fails to build on TensorRT 11.5
+  (FP8 Quantize after the fused attention). Calibrated input amax: `ff.net.2` 9 to 74
+  (median 18), the other inputs 1.4 to 47.
+- The conditioner and the decoder stay as in the default build.
+
+Measurement: 10 prompts (the three E2E cases plus 7 others; 6 to 20 s, the case's step
+count, 100 for most), the family noise for the seed, native CLI. Quality: waveform SNR
+and the log-spectrogram correlation against the official FP32 pipeline driven by the same
+noise (mean / worst prompt), and the teacher-forced relative L2 of each denoiser call of
+the hammer case on the official FP32 inputs (median / max). Time: DiT call with both
+guidance branches (batch 2) and request = 2 conditioner calls + 100 DiT calls + decoder
+(GPU time of each engine, median of 20 to 30 runs), all builds on the same GPU.
+
+| GPU | Build | DiT plan MiB | DiT call ms | Request ms | SNR dB mean / worst | Spectral corr. mean / worst | Per-call rel. L2 median / max |
+|---|---|---|---|---|---|---|---|
+| B200 | FP32 | 4145 | 101.9 | 10313 | 92.0 / 83.7 | 1.000 / 1.000 | |
+| B200 | FP16 (default) | 12427 | 39.2 | 3945 | 49.0 / 33.6 | 0.985 / 0.952 | |
+| B200 | FP16 GEMMs (control) | 2163 | 7.02 | 722 | 29.5 / 18.8 | 0.985 / 0.951 | 3.2e-4 / 3.9e-3 |
+| B200 | FP8 feed-forward | 1515 | 5.67 | 587 | 10.0 / -2.2 | 0.953 / 0.832 | 5.9e-3 / 4.0e-2 |
+| B200 | FP8 feed-forward + q / k / v | 1301 | 5.26 | 546 | 8.6 / -1.8 | 0.953 / 0.829 | 7.4e-3 / 4.6e-2 |
+| B200 | FP8 feed-forward, per-channel weights | 1516 | 5.63 | 584 | 6.6 / -2.9 | 0.946 / 0.897 | 8.4e-3 / 4.6e-2 |
+| B200 | FP8 weights only (W8A16) feed-forward | 1947 | 6.76 | 697 | 12.2 / -2.3 | 0.966 / 0.917 | 2.7e-3 / 2.4e-2 |
+| B300 | FP32 | 4145 | 98.0 | 9918 | 90.7 / 75.0 | 1.000 / 1.000 | |
+| B300 | FP16 (default) | 12427 | 36.1 | 3628 | 48.4 / 34.2 | 0.985 / 0.952 | 3.5e-5 / 2.3e-4 |
+| B300 | FP16 GEMMs (control) | 2163 | 6.38 | 658 | 27.1 / 9.7 | 0.984 / 0.951 | 3.9e-4 / 4.2e-3 |
+| B300 | FP8 feed-forward | 1515 | 5.38 | 557 | 10.8 / -2.2 | 0.967 / 0.919 | 5.9e-3 / 4.1e-2 |
+| B300 | FP8 feed-forward + q / k / v | 1301 | 5.10 | 529 | 9.5 / -2.0 | 0.957 / 0.903 | 7.4e-3 / 4.6e-2 |
+| B300 | FP8 feed-forward, per-channel weights | 1516 | 5.45 | 565 | 6.0 / -2.8 | 0.944 / 0.886 | 8.5e-3 / 4.6e-2 |
+| B300 | FP8 weights only (W8A16) feed-forward | 1947 | 6.48 | 668 | 12.6 / -2.3 | 0.966 / 0.917 | 2.7e-3 / 2.4e-2 |
+
+For scale: the official FP16 pipeline is 29.3 dB (B200) and 27.8 dB (B300) from the
+official FP32 audio on average, with a mean correlation of 0.983. No FP8 build gave a
+non-finite value. The engine inspector shows FP8 e4m3 GEMM kernels for the quantized
+projections (24 `ff.net.2` GEMMs and 24 fused gate / value GEMMs in the feed-forward
+plan), and the plan shrinks by the expected 647 MiB.
+
+Every FP8 subset loses about 16 to 23 dB of mean SNR against the FP16 GEMM control and
+its worst prompts end at or below 0 dB, while it is only 1.19x to 1.33x faster per DiT
+call than that control. FP8 weights alone (W8A16, no activation quantization) lose about
+as much, so most of the loss comes from 8-bit weights over the 100 sampler steps, not
+from the activation scales; per-output-channel weight scales do not help. NVFP4 was not
+measured, since FP8 weights already lose too much.
