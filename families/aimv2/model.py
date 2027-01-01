@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""AIMv2 vision branch, learned attention pooling, and visual projection."""
+"""AIMv2 vision branch, learned attention pooling, and visual projection.
+
+fp16 (the default) runs the projections, the SwiGLU, the attention and the attention pooling in
+float16. The residual stream, the RMS normalization statistics, the patch convolution, the
+learned positions and the final L2 normalization stay float32, and the engine input and output
+are float32 at every precision, so the runtime is the same. fp32 keeps the float32 engine with
+TF32 off.
+"""
 
 import json
 import math
@@ -9,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 import tensorrt as trt
+
+PRECISIONS = ("fp16", "fp32")
 
 
 def resolve(root):
@@ -90,7 +99,20 @@ def resolve(root):
     }
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    """Serialize the engine in ``precision`` (fp16 or fp32)."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"aimv2 builds {' or '.join(PRECISIONS)}, got {precision!r}")
+    # TensorRT keeps only a pointer to constant data until the engine is built, and a float16
+    # copy of a float32 checkpoint tensor has no other owner: hold every buffer here.
+    buffers = []
+    plan = _build_engine(weights, cfg, buffers, verbose=verbose, precision=precision)
+    buffers.clear()
+    return plan
+
+
+def _build_engine(weights, cfg, buffers, *, verbose, precision):
+    work, work_np = (trt.float16, np.float16) if precision == "fp16" else (trt.float32, np.float32)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -102,12 +124,16 @@ def build_engine(weights, cfg, *, verbose=False):
     )
     length, head_dim = (size // patch) ** 2, width // heads
 
-    def constant(values):
-        values = np.ascontiguousarray(values, dtype=np.float32)
+    def constant(values, dtype=np.float32):
+        values = np.ascontiguousarray(values, dtype=dtype)
+        buffers.append(values)
         return network.add_constant(values.shape, values).get_output(0)
 
-    def scalar(value, rank):
-        return constant(np.full((1,) * rank, value, dtype=np.float32))
+    def scalar(value, rank, dtype=np.float32):
+        return constant(np.full((1,) * rank, value), dtype)
+
+    def cast(source, dtype):
+        return source if source.dtype == dtype else network.add_cast(source, dtype).get_output(0)
 
     def operation(a, b, op):
         return network.add_elementwise(a, b, op).get_output(0)
@@ -128,17 +154,19 @@ def build_engine(weights, cfg, *, verbose=False):
     def linear(source, prefix):
         rank = len(source.shape)
         weight = weights[prefix + ".weight"]
-        table = constant(weight.reshape((1,) * (rank - 2) + weight.shape))
+        table = constant(weight.reshape((1,) * (rank - 2) + weight.shape), work_np)
         output = network.add_matrix_multiply(
             source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         if prefix + ".bias" in weights:
             output = add(
-                output, constant(weights[prefix + ".bias"].reshape((1,) * (rank - 1) + (-1,)))
+                output,
+                constant(weights[prefix + ".bias"].reshape((1,) * (rank - 1) + (-1,)), work_np),
             )
         return output
 
     def rms(source, prefix):
+        """RMS normalization of a float32 tensor, computed in float32."""
         rank = len(source.shape)
         squared = multiply(source, source)
         mean = network.add_reduce(
@@ -157,10 +185,11 @@ def build_engine(weights, cfg, *, verbose=False):
         return shuffle(source, (1, rows, heads, head_dim), (0, 2, 1, 3))
 
     def attention(q, k, v, rows):
+        # Scale the query before the product so large scores cannot overflow float16.
+        q = multiply(q, scalar(head_dim**-0.5, 4, work_np))
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = multiply(scores, scalar(head_dim**-0.5, 4))
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
         output = network.add_matrix_multiply(
@@ -187,30 +216,32 @@ def build_engine(weights, cfg, *, verbose=False):
     depth = {int(k.split(".")[3]) for k in weights if k.startswith("vision_model.encoder.layers.")}
     if depth != set(range(cfg["num_hidden_layers"])):
         raise ValueError("aimv2 encoder depth disagrees with its checkpoint")
+    # The residual stream stays float32; the branches of the blocks run in the work precision.
     for index in range(cfg["num_hidden_layers"]):
         prefix = f"vision_model.encoder.layers.{index}"
-        source = rms(hidden, prefix + ".rms_norm1")
+        source = cast(rms(hidden, prefix + ".rms_norm1"), work)
         q, k, v = [
             heads_layout(linear(source, prefix + f".attention.{name}_proj"), length)
             for name in ("q", "k", "v")
         ]
-        hidden = add(hidden, linear(attention(q, k, v, length), prefix + ".attention.out_proj"))
-        source = rms(hidden, prefix + ".rms_norm2")
+        attended = linear(attention(q, k, v, length), prefix + ".attention.out_proj")
+        hidden = add(hidden, cast(attended, trt.float32))
+        source = cast(rms(hidden, prefix + ".rms_norm2"), work)
         gate = linear(source, prefix + ".ffn.gate_proj")
         gate = multiply(
             gate, network.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         )
         inner = multiply(gate, linear(source, prefix + ".ffn.up_proj"))
-        hidden = add(hidden, linear(inner, prefix + ".ffn.down_proj"))
-    hidden = rms(hidden, "vision_model.rms_norm")
-    q = heads_layout(constant(weights["vision_model.head.cls_token"]), 1)
+        hidden = add(hidden, cast(linear(inner, prefix + ".ffn.down_proj"), trt.float32))
+    hidden = cast(rms(hidden, "vision_model.rms_norm"), work)
+    q = heads_layout(constant(weights["vision_model.head.cls_token"], work_np), 1)
     k, v = [
         heads_layout(linear(hidden, f"vision_model.head.{name}_proj"), length)
         for name in ("k", "v")
     ]
     pooled = shuffle(attention(q, k, v, 1), (1, width))
     pooled = linear(pooled, "vision_model.head.output_proj")
-    projected = linear(pooled, "visual_projection")
+    projected = cast(linear(pooled, "visual_projection"), trt.float32)
     if tuple(projected.shape) != (1, cfg["projection_dim"]):
         raise ValueError("aimv2 visual projection disagrees with its metadata")
     squared = multiply(projected, projected)
@@ -228,8 +259,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_embedding" or request.backend != "trt":
         raise ValueError("aimv2 supports image_to_embedding on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("aimv2 supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("aimv2 supports unquantized fp16 and fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -258,5 +289,6 @@ def build(request, writer):
 
     weights = load_file(str(Path(request.model_dir) / "model.safetensors"))
     writer.set_header(family="aimv2", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)
