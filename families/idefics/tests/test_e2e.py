@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the exact checkpoint with the independent Transformers implementation."""
+"""Compare the exact checkpoint with the independent Transformers implementation.
+
+The BF16 bundle must reproduce the Transformers BF16 greedy tokens and text
+exactly. A quantized bundle (``quantization`` in its manifest) must give the
+expected text, and the Transformers BF16 model, forced through the native
+tokens, must rank every native token within ``near_tie_logit_tolerance`` of its
+top logit (``thresholds/<case>.json``).
+"""
 
 import json
 import os
@@ -15,7 +22,12 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 FAMILY = "idefics"
 TASKS = frozenset({"images_text_to_text"})
 TESTS = Path(__file__).resolve().parent
-MANIFEST = json.loads((TESTS / "manifests/idefics-80b-instruct.json").read_text("utf-8"))
+MANIFESTS = [
+    json.loads(path.read_text("utf-8")) for path in sorted((TESTS / "manifests").glob("*.json"))
+]
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "idefics-80b-instruct")
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS}) == 1
 
 
 def _selection(config, name):
@@ -41,11 +53,11 @@ def pytest_generate_tests(metafunc):
             if line.strip() and not line.lstrip().startswith("#")
         )
     params = []
-    for case in MANIFEST["testcases"]:
+    for manifest, case in CASES.values():
         name = case["name"]
         if cases and name not in cases:
             continue
-        if models and not models.intersection({FAMILY, MANIFEST["name"], name}):
+        if models and not models.intersection({FAMILY, manifest["name"], name}):
             continue
         marks = (
             []
@@ -57,7 +69,7 @@ def pytest_generate_tests(metafunc):
             ]
         )
         params.append(pytest.param(name, id=name, marks=marks))
-    owned = {FAMILY, MANIFEST["name"], *(case["name"] for case in MANIFEST["testcases"])}
+    owned = {FAMILY, *(m["name"] for m in MANIFESTS), *CASES}
     if models.intersection(owned) and not params:
         raise pytest.UsageError("The IDEFICS family was selected but no testcase matched")
     metafunc.parametrize("case_name", params)
@@ -75,23 +87,32 @@ def checkpoint():
 
 
 @pytest.fixture(scope="session")
-def bundle(checkpoint, tmp_path_factory):
+def bundles(checkpoint, tmp_path_factory):
+    """Build each manifest's bundle once, when a case first needs it."""
     from tensorrt_model_connect import BuildRequest, build
 
-    output = tmp_path_factory.mktemp("idefics") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=output,
-                family=FAMILY,
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return output
+    built = {}
+
+    def get(manifest):
+        if manifest["name"] not in built:
+            output = tmp_path_factory.mktemp(manifest["name"]) / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=output,
+                        family=FAMILY,
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        quantization=manifest.get("quantization"),
+                        max_sequence_length=manifest["max_sequence_length"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = output
+        return built[manifest["name"]]
+
+    return get
 
 
 def _native(bundle, prompt, image, max_new_tokens):
@@ -182,7 +203,31 @@ def _reference_inputs(checkpoint, prompt, image_path):
     return processor, inputs
 
 
-def _reference(checkpoint, processor, inputs, max_new_tokens):
+def _forced_gaps(model, inputs, forced):
+    """Top logit minus the logit of each forced token, Transformers forced through ``forced``."""
+    import torch
+
+    extra = torch.tensor([forced], device="cuda")
+    ids = torch.cat([inputs["input_ids"], extra], 1)
+    attention = torch.cat([inputs["attention_mask"], torch.ones_like(extra)], 1)
+    image_mask = inputs["image_attention_mask"]
+    image_mask = torch.cat([image_mask, image_mask[:, -1:].expand(-1, len(forced), -1)], 1)
+    with torch.inference_mode():
+        logits = (
+            model(
+                input_ids=ids,
+                attention_mask=attention,
+                pixel_values=inputs["pixel_values"],
+                image_attention_mask=image_mask,
+            )
+            .logits[0, inputs["input_ids"].shape[1] - 1 : -1]
+            .float()
+        )
+    chosen = logits.gather(1, extra[0, :, None])[:, 0]
+    return (logits.max(1).values - chosen).tolist()
+
+
+def _reference(checkpoint, processor, inputs, max_new_tokens, forced=None):
     import torch
     from transformers import IdeficsForVisionText2Text
 
@@ -203,14 +248,20 @@ def _reference(checkpoint, processor, inputs, max_new_tokens):
         )
     ids = output[0, inputs["input_ids"].shape[1] :].tolist()
     decoded = processor.tokenizer.decode(ids, skip_special_tokens=True)
+    gaps = _forced_gaps(model, inputs, forced) if forced else None
     del model
     torch.cuda.empty_cache()
-    return ids, decoded
+    return ids, decoded, gaps
 
 
 @pytest.mark.gpu
-def test_e2e(case_name, bundle, checkpoint, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+def test_e2e(case_name, bundles, checkpoint, tmp_path):
+    manifest, case = CASES[case_name]
+    quantized = manifest.get("quantization") not in (None, "none")
+    tolerance = None
+    if quantized:
+        thresholds = json.loads((TESTS / "thresholds" / f"{case_name}.json").read_text("utf-8"))
+        tolerance = thresholds["threshold_overrides"]["near_tie_logit_tolerance"]
     image = TESTS / case["test_image"]
     prompt = case["prompt"]
     count = case["max_new_tokens"]
@@ -220,12 +271,19 @@ def test_e2e(case_name, bundle, checkpoint, tmp_path):
         {
             "hf_id": MANIFEST["hf_id"],
             "hf_revision": MANIFEST["hf_revision"],
-            "precision": "bf16",
+            "precision": manifest["precision"],
+            "quantization": manifest.get("quantization"),
         },
     )
-    record_evidence("bundle", {"path": str(bundle), "manifest": MANIFEST})
+    bundle = bundles(manifest)
+    record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
     record_evidence(
-        "thresholds", {"token_ids": "exact equality", "expected_text": case["expected_text"]}
+        "thresholds",
+        {
+            "token_ids": "near_tie_logit_tolerance" if quantized else "exact equality",
+            "near_tie_logit_tolerance": tolerance,
+            "expected_text": case["expected_text"],
+        },
     )
     with evidence_stage("preprocessing"):
         processor, inputs = _reference_inputs(checkpoint, prompt, image)
@@ -234,10 +292,19 @@ def test_e2e(case_name, bundle, checkpoint, tmp_path):
         native = _native(bundle, prompt, image, count)
     record_evidence("native", native)
     with evidence_stage("reference"):
-        reference_ids, reference_text = _reference(checkpoint, processor, inputs, count)
-    record_evidence("reference", {"reference_ids": reference_ids, "reference_text": reference_text})
+        reference_ids, reference_text, gaps = _reference(
+            checkpoint, processor, inputs, count, native["token_ids"] if quantized else None
+        )
+    record_evidence(
+        "reference",
+        {"reference_ids": reference_ids, "reference_text": reference_text, "logit_gaps": gaps},
+    )
     native_ids = native["token_ids"]
     native_text = native["text"]
-    assert native_ids == reference_ids
-    assert native_text == reference_text
+    if quantized:
+        print(f"{case_name}: native {native_text!r}, largest logit gap {max(gaps):.3f}")
+        assert max(gaps) <= tolerance, gaps
+    else:
+        assert native_ids == reference_ids
+        assert native_text == reference_text
     assert native_text == case["expected_text"]
