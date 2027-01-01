@@ -140,3 +140,34 @@ def test_an_explicit_bundle_built_for_the_testcase_task_is_its_bundle(tmp_path, 
     info["task"] = "initial_image_text_to_audio_video"
     with pytest.raises(BenchmarkError, match="checkpoint mismatch"):
         prepare("i2av")
+
+
+def test_chat_template_controls_are_read_from_inputs(tmp_path):
+    image = tmp_path / "image.png"
+    image.write_bytes(b"x")
+    case = {
+        "prompt": "Describe this image.",
+        "image_path": str(image),
+        "inputs": {"use_chat_template": True, "enable_thinking": False},
+    }
+    request = resolve_task_case("vision_language_generation", case, tmp_path).request
+    assert request["use_chat_template"] is True and request["enable_thinking"] is False
+    top = {**case, "use_chat_template": False}
+    assert resolve_task_case("vision_language_generation", top, tmp_path).request[
+        "use_chat_template"
+    ] is False
+    bare = {"prompt": "Describe this image.", "image_path": str(image)}
+    request = resolve_task_case("vision_language_generation", bare, tmp_path).request
+    assert request["use_chat_template"] is False and request["enable_thinking"] is True
+
+
+def test_image_edit_passes_a_stated_image_format(tmp_path, image):
+    case = {"prompt": "Edit", "inputs": {"image_path": str(image), "image_format": "uint8"}}
+    request = resolve_task_case("images_text_to_image_edit", case, tmp_path).request
+    assert request["image_format"] == "uint8" and request["image_path"] == str(image)
+    bare = {"prompt": "Edit", "image_path": str(image)}
+    assert "image_format" not in resolve_task_case("images_text_to_image_edit", bare, tmp_path).request
+    with pytest.raises(BenchmarkError, match="image_format must be"):
+        resolve_task_case(
+            "images_text_to_image_edit", {**bare, "inputs": {"image_format": "uint16"}}, tmp_path
+        )

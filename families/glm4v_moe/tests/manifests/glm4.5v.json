@@ -15,7 +15,7 @@
   "testcases": [
     {
       "name": "glm4.5v-bf16",
-      "inputs": {"image_path": "data/test_img.jpeg"},
+      "inputs": {"image_path": "data/test_img.jpeg", "image_size": [224, 224]},
       "premerge": true,
       "reference_precision": "bf16",
       "max_new_tokens": [

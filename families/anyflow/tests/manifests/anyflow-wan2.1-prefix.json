@@ -14,6 +14,7 @@
   "testcases": [
     {
       "name": "anyflow-wan2.1-prefix-four-step",
+      "inputs": {"image_path": {"noise_image": {"size": [448, 256], "seed": 0}}, "num_frames": 5},
       "premerge": true,
       "prompt": "A red rubber ball is rolling from the left side of a light wooden tabletop toward the right.",
       "seed": 7,

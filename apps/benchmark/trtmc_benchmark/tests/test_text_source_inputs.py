@@ -211,6 +211,16 @@ def test_transcription_reads_output_budget_and_language_spellings(tmp_path):
 
 
 @pytest.mark.parametrize("task", ["text_continuation", "text_to_token_features"])
+def test_e2e_token_id_sequences_use_the_first_sequence(tmp_path, task):
+    case = {"token_ids": [[101, 7, 102], [101, 8, 9, 102]]}
+    assert resolve_task_case(task, case, tmp_path).request == {"token_ids": [101, 7, 102]}
+    with pytest.raises(BenchmarkError, match="int32 array"):
+        resolve_task_case(task, {"token_ids": [[1], 2]}, tmp_path)
+    with pytest.raises(BenchmarkError, match="int32 array"):
+        resolve_task_case(task, {"token_ids": [[1.5]]}, tmp_path)
+
+
+@pytest.mark.parametrize("task", ["text_continuation", "text_to_token_features"])
 def test_testcase_input_selects_ids_or_text(tmp_path, task):
     # E2E testcases keep the text they tokenize next to the IDs they send.
     case = {"prompt": "hello", "token_ids": [1, 2]}

@@ -10,7 +10,7 @@
   "max_sequence_length": 512,
   "testcases": [{
     "name": "ernie-4.5-vl-28b-a3b-thinking-video",
-    "inputs": {"image_path": "../../deepseek_vl/tests/data/park-sign.png"},
+    "inputs": {"image_path": {"noise_image": {"size": [336, 252], "seed": 0}}, "num_frames": 2},
     "premerge": true,
     "prompt": "What color is the moving square? Answer with only the color.",
     "expected_answer": "red",

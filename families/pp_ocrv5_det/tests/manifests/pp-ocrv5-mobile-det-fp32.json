@@ -11,12 +11,14 @@
     {
       "name": "pp-ocrv5-det-hello",
       "image": "fixtures/hello.png",
+      "inputs": {"image_crop": [0, 0, 960, 960]},
       "threshold": 0.3,
       "premerge": true
     },
     {
       "name": "pp-ocrv5-det-connect",
       "image": "fixtures/connect.png",
+      "inputs": {"image_crop": [0, 0, 960, 960]},
       "threshold": 0.5,
       "premerge": true
     }

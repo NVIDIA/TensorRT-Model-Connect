@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 
 from trtmc_benchmark.operations import operation_for_name
@@ -52,3 +54,34 @@ def test_document_and_media_order_are_preserved(tmp_path):
 def test_invalid_decision_request_fails_before_execution(tmp_path, inputs):
     with pytest.raises(BenchmarkError):
         resolve_task_case("structured_decision", {"inputs": inputs}, tmp_path)
+
+
+def test_record_pictures_move_to_image_paths(tmp_path):
+    # The CLI reads a record's "images" field; the Task takes decoded images instead.
+    record = {"state": None, "images": ["shapes.png"], "questions": {"q": {"type": "noul"}}}
+    (tmp_path / "record.json").write_text(json.dumps(record))
+    noise = {"noise_image": {"size": [64, 48], "seed": 0}}
+    resolved = resolve_task_case(
+        "structured_decision",
+        {"inputs": {"document_path": "record.json", "image_paths": [noise]}},
+        tmp_path,
+    )
+    assert json.loads(resolved.request["document"]) == {
+        "state": None,
+        "questions": {"q": {"type": "noul"}},
+    }
+    assert resolved.request["image_paths"] == [
+        {"prepare": {"kind": "noise_image", "spec": noise["noise_image"]}}
+    ]
+
+
+@pytest.mark.parametrize("image_paths", [[], ["a.png", "a.png"]])
+def test_record_pictures_need_one_image_each(tmp_path, image_paths):
+    (tmp_path / "a.png").write_bytes(b"fixture")
+    document = json.dumps({"state": None, "images": ["a.png"], "questions": {"q": {}}})
+    with pytest.raises(BenchmarkError, match="one image_paths entry per picture"):
+        resolve_task_case(
+            "structured_decision",
+            {"inputs": {"document": document, "image_paths": image_paths}},
+            tmp_path,
+        )

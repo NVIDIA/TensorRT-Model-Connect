@@ -11,7 +11,7 @@
   "testcases": [
     {
       "name": "red-square",
-      "inputs": {"image_path": "fixtures/red-square/source.png"},
+      "inputs": {"image_path": "fixtures/red-square/source.png", "image_format": "uint8"},
       "prompt": "Change the gray square to red.",
       "seed": 7,
       "num_steps": 2,
@@ -21,7 +21,7 @@
     },
     {
       "name": "blue-circle",
-      "inputs": {"image_path": "fixtures/blue-circle/source.png"},
+      "inputs": {"image_path": "fixtures/blue-circle/source.png", "image_format": "uint8"},
       "prompt": "Change the gray circle to blue.",
       "seed": 13,
       "num_steps": 3,

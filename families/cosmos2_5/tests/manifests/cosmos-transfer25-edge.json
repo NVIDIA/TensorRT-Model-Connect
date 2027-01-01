@@ -25,6 +25,7 @@
   "testcases": [
     {
       "name": "cosmos-transfer25-edge-robot",
+      "inputs": {"image_path": {"noise_image": {"size": [448, 256], "seed": 0}}, "num_frames": 9},
       "premerge": true,
       "model_height": 704,
       "model_width": 960,

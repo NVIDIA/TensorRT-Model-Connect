@@ -4764,17 +4764,46 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
             });
     }
     if (edit) {
+        // Some edit runtimes take 8-bit RGB only (Chrono SDNQ), as their SDK consumers
+        // send it. The 8-bit copy is made with the assets, outside the timed call.
+        const auto image_format = request.value("image_format", std::string{"float32"});
+        if (image_format != "float32" && image_format != "uint8")
+            throw std::invalid_argument("image_format must be float32 or uint8");
+        const bool uint8 = image_format == "uint8";
+        std::vector<std::vector<std::uint8_t>> bytes;
+        auto to_bytes = [&](const std::vector<Image>& images) {
+            bytes.clear();
+            for (const auto& image : images) {
+                auto& values = bytes.emplace_back(image.pixels.size());
+                for (std::size_t i = 0; i < values.size(); ++i)
+                    values[i] = static_cast<std::uint8_t>(
+                        std::lround(std::clamp(image.pixels[i], 0.0F, 1.0F) * 255.0F));
+            }
+        };
+        if (uint8 && cached)
+            to_bytes(cached->first);
         const auto task = task_for_operation<trtmc::ImagesTextToImageEdit>(model, task_id);
-        const auto config = sdk_config(request, task.config_fields(),
-                                       {"prompt", "image_path", "image_paths", "batch_size",
-                                        "media_type", "initial_latents_path", "_artifact_prefix"});
+        const auto config =
+            sdk_config(request, task.config_fields(),
+                       {"prompt", "image_path", "image_paths", "batch_size", "media_type",
+                        "initial_latents_path", "image_format", "_artifact_prefix"});
         return run(
             task, config,
             [&](const auto& assets) {
+                if (uint8 && !cached)
+                    to_bytes(assets.first);
                 trtmc::ImagesTextToImageEditRequest input{
                     {}, prompt, {assets.second.data(), assets.second.size()}};
-                for (const auto& image : assets.first)
-                    input.images.push_back(sdk_image_view(image));
+                for (std::size_t i = 0; i < assets.first.size(); ++i) {
+                    const auto& image = assets.first[i];
+                    if (uint8)
+                        input.images.emplace_back(
+                            trtmc::Span<const std::uint8_t>{bytes[i].data(), bytes[i].size()},
+                            static_cast<std::uint32_t>(image.height),
+                            static_cast<std::uint32_t>(image.width));
+                    else
+                        input.images.push_back(sdk_image_view(image));
+                }
                 return input;
             },
             observe_image);

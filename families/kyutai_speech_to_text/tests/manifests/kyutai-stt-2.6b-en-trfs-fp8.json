@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "kyutai-stt-2.6b-en-trfs-fp8-text-window",
+      "inputs": {"audio_sample_rate": 24000, "audio_repeat": 2, "audio_join_silence_s": 1.0},
       "premerge": true,
       "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
       "test_audio_repetitions": 2,

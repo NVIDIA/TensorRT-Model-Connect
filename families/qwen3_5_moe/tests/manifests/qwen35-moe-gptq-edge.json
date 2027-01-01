@@ -9,6 +9,7 @@
   "testcases": [
     {
       "name": "qwen35-moe-gptq-edge-vlm",
+      "inputs": {"use_chat_template": true, "enable_thinking": false},
       "premerge": true,
       "prompt": "Describe this image.",
       "max_new_tokens": 32,

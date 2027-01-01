@@ -487,6 +487,26 @@ def _video_inputs(
     return result
 
 
+def _split_record_images(request: dict[str, Any]) -> None:
+    """A decision record file may name its pictures in ``images``; only the CLI reads that field.
+    The Task takes decoded images instead, so the testcase supplies them in ``image_paths`` (one per
+    named picture, in order) and the record sent to the worker drops the field, as the CLI does."""
+    try:
+        record = json.loads(request["document"])
+    except ValueError:
+        return  # The Task reports an invalid record itself.
+    if not isinstance(record, dict) or "images" not in record:
+        return
+    names = record["images"]
+    if not isinstance(names, list) or len(names) != len(request["image_paths"]):
+        raise BenchmarkError(
+            "the decision record names its pictures in images; give one image_paths entry per "
+            "picture, in order"
+        )
+    del record["images"]
+    request["document"] = json.dumps(record, ensure_ascii=False, indent=2)
+
+
 def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task == "structured_decision":
         inputs = _inputs(case)
@@ -509,9 +529,12 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             if not isinstance(paths, list):
                 raise BenchmarkError(f"{name} must be an array")
             if name == "image_paths":
-                if not all(isinstance(p, str) and p for p in paths):
+                if not all((isinstance(p, str) and p) or isinstance(p, Mapping) for p in paths):
                     raise BenchmarkError("image_paths must contain nonempty paths")
-                result[name] = [str(_asset(p, root)) for p in paths]
+                result[name] = [
+                    generated_input(p, name) if isinstance(p, Mapping) else str(_asset(p, root))
+                    for p in paths
+                ]
             else:
                 if not all(
                     isinstance(frames, list)
@@ -523,6 +546,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
                         "video_frame_paths must contain nonempty arrays of frame paths"
                     )
                 result[name] = [[str(_asset(p, root)) for p in frames] for frames in paths]
+        _split_record_images(result)
         return result
     if task in _PERCEPTION_TASKS:
         return _perception_request(task, case, root)
@@ -963,6 +987,14 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if _explicit(case, "token_ids") is not _MISSING:
             raise BenchmarkError("token_ids is not a vision-language text input")
         request = _text_request(case, root)
+        # Image requests of some runtimes need the chat template; a testcase whose E2E
+        # test does not read these controls states them under inputs.
+        inputs = _inputs(case)
+        for name in ("use_chat_template", "enable_thinking"):
+            if name not in case and name in inputs:
+                if not isinstance(inputs[name], bool):
+                    raise BenchmarkError(f"inputs.{name} must be a boolean")
+                request[name] = inputs[name]
         if not _text_only(case):
             request["image_path"] = _image_path(case, root)
         return request
@@ -1390,6 +1422,9 @@ def _text_source_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         )
     ):
         raise BenchmarkError("text source requires exactly one text or token_ids input")
+    if isinstance(token_ids, list) and token_ids and all(isinstance(ids, list) for ids in token_ids):
+        # An E2E testcase may list one ID sequence per request; time the first, as for texts.
+        token_ids = token_ids[0]
     if not isinstance(token_ids, list) or any(
         isinstance(value, bool) or not isinstance(value, int) or not -(1 << 31) <= value < (1 << 31)
         for value in token_ids
@@ -1795,6 +1830,12 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
     if task == "images_text_to_image_edit":
         # An in-context edit states the task its example images show as a Config string.
         _copy_explicit(request, case, "task_prompt")
+        # Some edit runtimes take 8-bit RGB only, as their SDK consumers send it.
+        image_format = _explicit(case, "image_format")
+        if image_format is not _MISSING:
+            if image_format not in ("float32", "uint8"):
+                raise BenchmarkError("image_format must be float32 or uint8")
+            request["image_format"] = image_format
         if images is not _MISSING:
             if (
                 not isinstance(images, list)
