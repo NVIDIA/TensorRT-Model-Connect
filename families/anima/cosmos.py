@@ -9,14 +9,15 @@ from .text import rotate_angles, head_norm
 
 def layer_norm(g, x):
     shape = (1,) * (len(x.shape) - 1) + (x.shape[-1],)
+    dtype, x = x.dtype, g.cast(x, trt.float32)
     layer = g.n.add_normalization(
         x,
-        g.constant(np.ones(shape, np.float32)),
-        g.constant(np.zeros(shape, np.float32)),
+        g.constant(np.ones(shape), np.float32),
+        g.constant(np.zeros(shape), np.float32),
         1 << (len(x.shape) - 1),
     )
     layer.epsilon = 1e-6
-    return layer.get_output(0)
+    return g.cast(layer.get_output(0), dtype)
 
 
 def modulation(g, x, embedded, temb, prefix, hidden, output=False):
@@ -55,13 +56,11 @@ def denoiser(g, c, latent_side=8, conditioning_length=512, debug=False):
         raise ValueError("anima image profile requires temporal patch one")
     size = latent_side
     h, w = size // ph, size // pw
-    x = g.n.add_input("latents", trt.float32, (1, channels, 1, size, size))
+    x = g.input("latents", (1, channels, 1, size, size))
     timestep = g.n.add_input("timestep", trt.float32, (1,))
-    conditioning = g.n.add_input(
-        "conditioning", trt.float32, (1, conditioning_length, c["text_embed_dim"])
-    )
+    conditioning = g.input("conditioning", (1, conditioning_length, c["text_embed_dim"]))
     if c["concat_padding_mask"]:
-        x = g.cat([x, g.constant(np.zeros((1, 1, 1, size, size), np.float32))], 1)
+        x = g.cat([x, g.constant(np.zeros((1, 1, 1, size, size)))], 1)
         channels += 1
     x = g.reshape(x, (1, channels, 1, 1, h, ph, w, pw))
     x = g.transpose(x, (0, 2, 4, 6, 1, 3, 5, 7))
@@ -72,10 +71,12 @@ def denoiser(g, c, latent_side=8, conditioning_length=512, debug=False):
     frequencies = np.exp(
         -np.log(10000) * np.arange(half, dtype=np.float32) / np.float32(half)
     ).astype(np.float32)[None]
-    angle = g.mul(g.reshape(timestep, (1, 1)), g.constant(frequencies))
+    # The sinusoidal timestep projection stays FP32, as in the reference.
+    angle = g.mul(g.reshape(timestep, (1, 1)), g.constant(frequencies, np.float32))
     time = g.cat(
         [g.unary(angle, trt.UnaryOperation.COS), g.unary(angle, trt.UnaryOperation.SIN)], 1
     )
+    time = g.cast(time, g.dtype)
     temb = g.linear(
         g.silu(g.linear(time, "time_embed.t_embedder.linear_1", False)),
         "time_embed.t_embedder.linear_2",

@@ -24,3 +24,10 @@ def test_image_profile_is_rejected(tmp_path):
     )
     with pytest.raises(ValueError, match="64x64"):
         build(request, None)
+
+
+@pytest.mark.parametrize("precision", ["fp16"])
+def test_unsupported_precision_is_rejected(tmp_path, precision):
+    request = BuildRequest(tmp_path, tmp_path / "image.bundle", "anima", "text_to_image", precision)
+    with pytest.raises(ValueError, match="BF16 or FP32"):
+        build(request, None)

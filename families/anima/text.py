@@ -39,7 +39,7 @@ def qwen(g, c, capacity=64, debug=False):
         c["num_key_value_heads"],
     )
     ids = g.n.add_input("input_ids", trt.int32, (1, capacity))
-    mask = g.n.add_input("attention_mask", trt.float32, (1, capacity))
+    mask = g.input("attention_mask", (1, capacity))
     additive = g.mul(g.sub(g.reshape(mask, (1, 1, 1, capacity)), 1), 1e30)
     causal = g.constant(np.triu(np.full((1, 1, capacity, capacity), -1e30, np.float32), 1))
     additive = g.add(additive, causal)

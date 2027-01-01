@@ -20,10 +20,10 @@ def attention(g, x, source, c, prefix, mask):
 
 
 def conditioner(g, c, capacity=64, debug=False):
-    source = g.n.add_input("source_hidden", trt.float32, (1, capacity, c["source_dim"]))
+    source = g.input("source_hidden", (1, capacity, c["source_dim"]))
     ids = g.n.add_input("target_ids", trt.int32, (1, capacity))
-    source_mask = g.n.add_input("source_mask", trt.float32, (1, capacity))
-    target_mask = g.n.add_input("target_mask", trt.float32, (1, capacity))
+    source_mask = g.input("source_mask", (1, capacity))
+    target_mask = g.input("target_mask", (1, capacity))
     sm = g.mul(g.sub(g.reshape(source_mask, (1, 1, 1, capacity)), 1), 1e30)
     tm = g.mul(g.sub(g.reshape(target_mask, (1, 1, 1, capacity)), 1), 1e30)
     x = g.n.add_gather(g.constant(g.weight("embed.weight")), ids, 0).get_output(0)
@@ -47,9 +47,7 @@ def conditioner(g, c, capacity=64, debug=False):
         x = g.cat(
             [
                 x,
-                g.constant(
-                    np.zeros((1, c["min_sequence_length"] - capacity, c["target_dim"]), np.float32)
-                ),
+                g.constant(np.zeros((1, c["min_sequence_length"] - capacity, c["target_dim"]))),
             ],
             1,
         )

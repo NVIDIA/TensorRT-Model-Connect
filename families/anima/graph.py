@@ -2,15 +2,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """Family-private TensorRT graph primitives."""
 
+import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
+NUMPY_TYPES = {trt.float32: np.float32, trt.bfloat16: ml_dtypes.bfloat16}
+
 
 class Graph:
-    def __init__(self, network, weights):
+    """Graph builder whose weights, constants and activations use one compute type.
+
+    ``dtype`` is ``trt.float32`` or ``trt.bfloat16``. Engine inputs and outputs stay
+    FP32 either way (``input`` and ``output`` cast), and RMS and layer normalization
+    run in FP32 islands.
+    """
+
+    def __init__(self, network, weights, dtype=trt.float32):
         self.n = network
         self.w = weights
         self.storage = []
+        self.dtype = dtype
 
     def weight(self, name):
         if name not in self.w:
@@ -21,17 +32,30 @@ class Graph:
         self.storage.append(value)
         return value
 
-    def constant(self, value, dtype=np.float32):
-        value = np.asarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        value = np.asarray(value, dtype=NUMPY_TYPES[self.dtype] if dtype is None else dtype)
         if not value.ndim:
             value = value.reshape(1)
         value = np.ascontiguousarray(value)
         self.storage.append(value)
+        if value.dtype == ml_dtypes.bfloat16:
+            # trt.Weights holds a raw pointer; ``storage`` keeps the buffer alive.
+            weights = trt.Weights(trt.DataType.BF16, value.ctypes.data, value.size)
+            return self.n.add_constant(value.shape, weights).get_output(0)
         return self.n.add_constant(value.shape, value).get_output(0)
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
+
+    def input(self, name, shape):
+        """FP32 engine input, cast to the compute type."""
+        return self.cast(self.n.add_input(name, trt.float32, tuple(shape)), self.dtype)
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            y = self.constant(np.full((1,) * len(x.shape), y), NUMPY_TYPES.get(x.dtype, np.float32))
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -95,24 +119,28 @@ class Graph:
 
     def norm(self, x, name, eps):
         shape = (1,) * (len(x.shape) - 1) + (-1,)
+        dtype, x = x.dtype, self.cast(x, trt.float32)
         layer = self.n.add_normalization(
             x,
-            self.constant(self.weight(name + ".weight").reshape(shape)),
-            self.constant(self.weight(name + ".bias").reshape(shape)),
+            self.constant(self.weight(name + ".weight").reshape(shape), np.float32),
+            self.constant(self.weight(name + ".bias").reshape(shape), np.float32),
             1 << (len(x.shape) - 1),
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), dtype)
 
     def rms(self, x, name, eps):
+        dtype, x = x.dtype, self.cast(x, trt.float32)
         mean = self.n.add_reduce(
             self.mul(x, x), trt.ReduceOperation.AVG, 1 << (len(x.shape) - 1), True
         ).get_output(0)
         root = self.unary(self.add(mean, eps), trt.UnaryOperation.SQRT)
         shape = (1,) * (len(x.shape) - 1) + (-1,)
-        return self.mul(
-            self.div(x, root), self.constant(self.weight(name + ".weight").reshape(shape))
+        y = self.mul(
+            self.div(x, root),
+            self.constant(self.weight(name + ".weight").reshape(shape), np.float32),
         )
+        return self.cast(y, dtype)
 
     def silu(self, x):
         return self.mul(x, self.activate(x, trt.ActivationType.SIGMOID))
@@ -126,7 +154,7 @@ class Graph:
         )
 
     def output(self, x, name):
-        x = self.n.add_identity(x).get_output(0)
+        x = self.n.add_identity(self.cast(x, trt.float32)).get_output(0)
         x.name = name
         self.n.mark_output(x)
 

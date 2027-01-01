@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Family-owned FP32 TensorRT engine construction for Anima."""
+"""Family-owned BF16 and FP32 TensorRT engine construction for Anima."""
 
 import json
 from pathlib import Path
@@ -16,6 +16,11 @@ from .cosmos import denoiser
 from .vae import vae
 
 
+# The text encoder, conditioner and denoiser run in the requested type; the VAE
+# decode (one small call per image) and the Euler step stay FP32.
+PRECISIONS = {"bf16": trt.bfloat16, "fp32": trt.float32}
+
+
 def compile_engine(
     weights,
     config,
@@ -26,6 +31,7 @@ def compile_engine(
     debug=False,
     verbose=False,
     apply_unnormalization=False,
+    dtype=trt.float32,
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -33,7 +39,7 @@ def compile_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, weights)
+    g = Graph(network, weights, dtype)
     if mode == "text":
         qwen(g, config, capacity, debug)
     elif mode == "conditioner":
@@ -91,10 +97,10 @@ def build(request, writer):
         raise NotImplementedError("anima does not support dynamic_kv_cache")
     if (
         request.task != "text_to_image"
-        or request.precision != "fp32"
+        or request.precision not in PRECISIONS
         or request.backend != "trt"
     ):
-        raise ValueError("anima requires FP32 text_to_image with backend=trt")
+        raise ValueError("anima requires BF16 or FP32 text_to_image with backend=trt")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -202,6 +208,7 @@ def build(request, writer):
                 mode,
                 verbose=request.verbose,
                 apply_unnormalization=mode == "vae",
+                dtype=trt.float32 if mode == "vae" else PRECISIONS[request.precision],
             ),
         )
     writer.add_bytes("step.plan", compile_engine({}, {}, "step", verbose=request.verbose))
