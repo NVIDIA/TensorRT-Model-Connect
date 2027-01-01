@@ -36,6 +36,34 @@ identity), so these numbers check the numerics of the engine, not the accuracy
 of a trained Pixio. The largest residual-stream value over the 128 images is
 10, far from the fp16 limit.
 
+## FP8 quantization study (not shipped)
+
+`--quantization fp8` stays unsupported. No FP8 or NVFP4 checkpoint of Pixio
+exists, so the study quantized the pinned weights at build time: one weight
+scale per projection (`max(abs(weight)) / 448`) and one static activation
+scale per projection input (largest input value / 448 over 256 ImageNet
+validation images through the Transformers model), with fp16 Dequantize
+unless noted. Measured with TensorRT 11.5 on the same 128 held-out images as
+above:
+
+| Variant | B200 | B300 | Plan | Relative L2 error | Smallest token cosine |
+|---|---|---|---|---|---|
+| fp16 default | 1.53 ms | 1.76 ms | 1,212 MiB | 0.0023 to 0.0026 | 0.99999 |
+| q, k, v, attention output, fc1, fc2 | 1.41 ms | 1.34 ms | 613 MiB | 0.074 | 0.995 |
+| the same, FP32 Dequantize | 1.75 ms | 1.55 ms | 613 MiB | 0.074 | 0.995 |
+| q, k, v, fc1, fc2 | 1.38 ms (1.11x) | 1.30 ms (1.36x) | 662 MiB | 0.058 | 0.996 |
+| fc1, fc2 | 1.47 ms | 1.35 ms | 811 MiB | 0.045 | 0.998 |
+
+The plans hold real FP8 GEMMs (8-bit weights, half the fp16 plan) and no
+output is non-finite. FP8 is not shipped because its accuracy cannot be
+judged: the pinned checkpoint holds randomly initialized weights, so the
+error above says nothing about a trained Pixio, and activation scales taken
+from it do not transfer to trained weights of the same model config. Scales
+taken from 64 generated patterns instead of images give the same error
+(relative L2 0.058), another sign that the random weights do not tell the
+data apart. The trained Pixio checkpoints are gated and were not available
+for this study. NVFP4 was not measured.
+
 Build `trtmc`, `trtmc_backend_trt`, `trtmc_model_pixio`, and
 `test_pixio_image_preprocess` from the repository root. After caching the
 manifest's pinned checkpoint, run:
