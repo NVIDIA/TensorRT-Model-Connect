@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "edgetam-hf-fp16",
+      "inputs": {"frame_paths": ["data/test_img.png", "data/test_img.png", "data/test_img.png", "data/test_img.png"], "points": [[422.5, 211.5, 1]]},
       "premerge": true
     }
   ]

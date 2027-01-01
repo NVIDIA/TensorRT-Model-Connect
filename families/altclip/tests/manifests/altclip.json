@@ -7,5 +7,5 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "bundle": "altclip.bundle",
-  "testcases": [{"name": "altclip", "premerge": true}]
+  "testcases": [{"name": "altclip", "inputs": {"image_path": "data/test_img.jpeg"}, "premerge": true}]
 }

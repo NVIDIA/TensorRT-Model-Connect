@@ -13,6 +13,8 @@
   "testcases": [
     {
       "name": "nemotron-omni-nvfp4-text-image",
+      "use_chat_template": true,
+      "enable_thinking": false,
       "premerge": false,
       "prompt": "List the colors of the three small vases on the table, from left to right. Reply only with the colors separated by commas.",
       "max_new_tokens": 96,

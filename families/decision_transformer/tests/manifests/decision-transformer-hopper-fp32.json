@@ -11,6 +11,7 @@
   "testcases": [
     {
       "name": "single-step",
+      "inputs": {"state_dim": 11, "action_dim": 3},
       "length": 1,
       "seed": 17,
       "start_timestep": 999,
@@ -19,6 +20,7 @@
     },
     {
       "name": "partial-history",
+      "inputs": {"state_dim": 11, "action_dim": 3},
       "length": 7,
       "seed": 31,
       "start_timestep": 100,
@@ -35,6 +37,7 @@
     },
     {
       "name": "full-context",
+      "inputs": {"state_dim": 11, "action_dim": 3},
       "length": 20,
       "seed": 61,
       "start_timestep": 0,

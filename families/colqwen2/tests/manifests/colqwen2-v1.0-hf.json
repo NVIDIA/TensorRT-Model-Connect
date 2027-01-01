@@ -14,6 +14,7 @@
   "testcases": [
     {
       "name": "colqwen2-v1.0-hf-fp32",
+      "inputs": {"query": "What is shown in the picture?"},
       "premerge": true,
       "reference_precision": "fp32",
       "embedding_atol": 0.0002,

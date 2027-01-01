@@ -8,5 +8,5 @@
   "quantization": "fp8",
   "tensor_parallel_size": 1,
   "bundle": "altclip-fp8.bundle",
-  "testcases": [{"name": "altclip-fp8", "premerge": true, "tolerance": 0.04, "min_cosine": 0.98}]
+  "testcases": [{"name": "altclip-fp8", "inputs": {"image_path": "data/test_img.jpeg"}, "premerge": true, "tolerance": 0.04, "min_cosine": 0.98}]
 }

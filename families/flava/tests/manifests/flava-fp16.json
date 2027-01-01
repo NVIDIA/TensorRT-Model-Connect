@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "flava-fp16",
+      "inputs": {"image_path": "data/test_img.jpeg"},
       "premerge": true,
       "min_cosine": 0.9999,
       "max_abs_error": 0.003

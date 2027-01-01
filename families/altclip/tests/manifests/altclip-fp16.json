@@ -7,5 +7,5 @@
   "precision": "fp16",
   "tensor_parallel_size": 1,
   "bundle": "altclip-fp16.bundle",
-  "testcases": [{"name": "altclip-fp16", "premerge": true, "tolerance": 0.005, "min_cosine": 0.9995}]
+  "testcases": [{"name": "altclip-fp16", "inputs": {"image_path": "data/test_img.jpeg"}, "premerge": true, "tolerance": 0.005, "min_cosine": 0.9995}]
 }

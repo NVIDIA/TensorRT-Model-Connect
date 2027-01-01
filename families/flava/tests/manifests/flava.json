@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "flava",
+      "inputs": {"image_path": "data/test_img.jpeg"},
       "premerge": true
     }
   ]
