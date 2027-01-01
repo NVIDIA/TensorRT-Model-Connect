@@ -10,7 +10,9 @@
         {"name": "model", "type": "string", "help": "Hugging Face model ID or local snapshot"},
         {"name": "output", "flags": ["-o", "--output"], "type": "path", "required": true},
         {"name": "revision", "flags": ["--revision"], "type": "string"},
-        {"name": "max_sequence_length", "flags": ["--max-sequence-length"], "type": "int"}
+        {"name": "max_sequence_length", "flags": ["--max-sequence-length"], "type": "int"},
+        {"name": "quantization", "flags": ["--quantization"], "type": "string", "choices": ["none", "fp8"],
+         "help": "none (default) or fp8: FP8 language decoder, calibrated while it is built"}
       ]
     },
     {
