@@ -1,0 +1,7 @@
+MiniCPM5-15B-A2.5B checkpoint and tokenizer artifacts are distributed by
+OpenBMB under the Apache License, Version 2.0, as declared in the pinned
+model repository README:
+https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B/blob/7fb38b9e63b56bf2bf9558a961bccca65fc2d2b6/README.md
+
+The model files are downloaded from that revision when building a bundle.
+No model weights are stored in this source repository.
