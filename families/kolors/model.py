@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Kolors full ChatGLM prompt encoder with family-owned TensorRT semantics."""
+"""Kolors full ChatGLM prompt encoder with family-owned TensorRT semantics.
+
+The default fp16 build stores the weights in fp16 (the checkpoint's own
+values) and runs the projections, rotary positions, attention and SwiGLU in
+fp16. The residual stream and the RMS normalizations stay FP32, and the engine
+returns FP32 features. The FP32 build keeps all arithmetic in FP32.
+"""
 
 import json
 import math
@@ -9,6 +15,12 @@ from pathlib import Path
 
 import numpy as np
 import tensorrt as trt
+
+PRECISIONS = ("fp16", "fp32")
+# fp16 attention scores take a finite causal-mask value: the FP32 minimum
+# becomes -inf in fp16, and TensorRT 11.5 can return wrong fp16 attention for a
+# -inf mask value. exp(-30000) is zero in fp16 as well.
+FP16_MASK_VALUE = -30000.0
 
 
 def resolve(root, max_sequence_length=None):
@@ -72,7 +84,12 @@ def resolve(root, max_sequence_length=None):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, precision="fp32", verbose=False):
+    if precision not in PRECISIONS:
+        raise ValueError(f"kolors precision must be one of {PRECISIONS}")
+    compute, stored = (
+        (trt.float16, np.float16) if precision == "fp16" else (trt.float32, np.float32)
+    )
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -103,6 +120,13 @@ def build_engine(weights, cfg, *, verbose=False):
             values.shape, np.ascontiguousarray(values).reshape(values.shape)
         ).get_output(0)
 
+    def tensor(values):
+        """A weight-like constant in the compute precision."""
+        return constant(values, stored)
+
+    def cast(source, dtype):
+        return source if source.dtype == dtype else network.add_cast(source, dtype).get_output(0)
+
     def multiply(a, b):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
@@ -124,16 +148,17 @@ def build_engine(weights, cfg, *, verbose=False):
     def linear(source, prefix):
         weight = weights[prefix + ".weight"]
         rank = len(source.shape)
-        table = constant(weight.reshape((1,) * (rank - 2) + weight.shape))
+        table = tensor(weight.reshape((1,) * (rank - 2) + weight.shape))
         result = network.add_matrix_multiply(
             source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         bias = weights.get(prefix + ".bias")
         if bias is not None:
-            result = add(result, constant(bias.reshape((1,) * (rank - 1) + (-1,))))
+            result = add(result, tensor(bias.reshape((1,) * (rank - 1) + (-1,))))
         return result
 
     def norm(source, prefix):
+        """FP32 RMS normalization of the FP32 residual stream."""
         rank = len(source.shape)
         variance = network.add_reduce(
             multiply(source, source), trt.ReduceOperation.AVG, 1 << (rank - 1), True
@@ -168,7 +193,8 @@ def build_engine(weights, cfg, *, verbose=False):
 
     position_rows = shuffle(positions, (-1,))
     distance = np.arange(maximum)[:, None] - np.arange(maximum)[None, :]
-    mask = constant(np.where(distance < 0, np.finfo(np.float32).min, 0.0))
+    masked = np.finfo(np.float32).min if precision == "fp32" else FP16_MASK_VALUE
+    mask = tensor(np.where(distance < 0, masked, 0.0))
     mask = network.add_gather(mask, position_rows, 0).get_output(0)
     mask = network.add_gather(mask, position_rows, 1).get_output(0)
     dimensions = concatenate(
@@ -188,10 +214,10 @@ def build_engine(weights, cfg, *, verbose=False):
     angles = np.repeat(angles, 2, axis=1)
     rotary = []
     for table in (np.cos(angles), np.sin(angles)):
-        values = network.add_gather(constant(table), position_rows, 0).get_output(0)
+        values = network.add_gather(tensor(table), position_rows, 0).get_output(0)
         rotary.append(shuffle(values, (1, 1, -1, rotary_dim)))
     rotation_order = np.arange(rotary_dim, dtype=np.int32) ^ 1
-    signs = constant(np.tile([-1.0, 1.0], rotary_dim // 2).reshape(1, 1, 1, rotary_dim))
+    signs = tensor(np.tile([-1.0, 1.0], rotary_dim // 2).reshape(1, 1, 1, rotary_dim))
     repeated = constant(np.repeat(np.arange(kv_heads, dtype=np.int32), heads // kv_heads), np.int32)
 
     def rotate(source):
@@ -213,7 +239,7 @@ def build_engine(weights, cfg, *, verbose=False):
         score = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        score = add(multiply(score, constant(np.full((1, 1, 1, 1), head_dim**-0.5))), mask)
+        score = add(multiply(score, tensor(np.full((1, 1, 1, 1), head_dim**-0.5))), mask)
         probability = network.add_softmax(score)
         probability.axes = 1 << 3
         context = network.add_matrix_multiply(
@@ -225,23 +251,24 @@ def build_engine(weights, cfg, *, verbose=False):
         return linear(merged.get_output(0), prefix + ".o_proj")
 
     hidden = network.add_gather(
-        constant(weights["embedding.word_embeddings.weight"]), ids, 0
+        tensor(weights["embedding.word_embeddings.weight"]), ids, 0
     ).get_output(0)
+    hidden = cast(hidden, trt.float32)
     found = {int(k.split(".")[2]) for k in weights if k.startswith("encoder.layers.")}
     if found != set(range(cfg["num_layers"])):
         raise ValueError("kolors encoder depth disagrees with checkpoint")
     for index in range(cfg["num_layers"]):
         prefix = f"encoder.layers.{index}"
-        hidden = add(
-            hidden, attention(norm(hidden, prefix + ".input_layernorm"), prefix + ".self_attention")
-        )
-        source = norm(hidden, prefix + ".post_attention_layernorm")
+        source = cast(norm(hidden, prefix + ".input_layernorm"), compute)
+        hidden = add(hidden, cast(attention(source, prefix + ".self_attention"), trt.float32))
+        source = cast(norm(hidden, prefix + ".post_attention_layernorm"), compute)
         projected = linear(source, prefix + ".mlp.dense_h_to_4h")
         gate, value = (
             part(projected, 0, cfg["ffn_hidden_size"]),
             part(projected, cfg["ffn_hidden_size"], cfg["ffn_hidden_size"]),
         )
-        hidden = add(hidden, linear(multiply(silu(gate), value), prefix + ".mlp.dense_4h_to_h"))
+        projected = linear(multiply(silu(gate), value), prefix + ".mlp.dense_4h_to_h")
+        hidden = add(hidden, cast(projected, trt.float32))
     hidden = norm(hidden, "encoder.final_layernorm")
     hidden.name = "last_hidden_state"
     network.mark_output(hidden)
@@ -254,8 +281,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "text_to_token_features" or request.backend != "trt":
         raise ValueError("kolors supports text_to_token_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("kolors supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("kolors supports unquantized fp16 and fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("kolors does not support dynamic_kv_cache")
     if (
@@ -306,7 +333,10 @@ def build(request, writer):
                 weights[prefix + f".{name}_proj." + suffix] = packed[start : start + length]
         weights[prefix + ".o_proj.weight"] = weights.pop(prefix + ".dense.weight")
     writer.set_header(family="kolors", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, precision=request.precision, verbose=request.verbose),
+    )
     writer.add_json(
         "runtime.json", {k: cfg[k] for k in ("hidden_size", "vocab_size", "max_sequence_length")}
     )
