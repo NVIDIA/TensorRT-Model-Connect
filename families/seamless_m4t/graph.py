@@ -6,11 +6,16 @@ import numpy as np
 import tensorrt as trt
 
 
+# Work dtype per build precision: (TensorRT type, NumPy type).
+WORK_DTYPES = {"fp32": (trt.float32, np.float32), "fp16": (trt.float16, np.float16)}
+
+
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, precision="fp32"):
         self.n = network
         self.w = weights
         self.storage = []
+        self.dtype, self.np_dtype = WORK_DTYPES[precision]
 
     def weight(self, name):
         if name not in self.w:
@@ -21,8 +26,9 @@ class Graph:
         self.storage.append(value)
         return value
 
-    def constant(self, value, dtype=np.float32):
-        value = np.asarray(value, dtype=dtype)
+    def constant(self, value, dtype=None):
+        """A constant in ``dtype``; floating values default to the work dtype."""
+        value = np.asarray(value, dtype=self.np_dtype if dtype is None else dtype)
         if not value.ndim:
             value = value.reshape(1)
         value = np.ascontiguousarray(value)
@@ -31,7 +37,7 @@ class Graph:
 
     def binary(self, x, y, op):
         if not isinstance(y, trt.ITensor):
-            y = self.constant(np.full((1,) * len(x.shape), y, dtype=np.float32))
+            y = self.constant(np.full((1,) * len(x.shape), y))
         return self.n.add_elementwise(x, y, op).get_output(0)
 
     def add(self, x, y):
@@ -93,16 +99,22 @@ class Graph:
             )
         return y
 
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.n.add_cast(x, dtype).get_output(0)
+
     def norm(self, x, name, eps):
+        """Layer norm with FP32 statistics at every work dtype."""
         shape = (1,) * (len(x.shape) - 1) + (-1,)
         layer = self.n.add_normalization(
-            x,
-            self.constant(self.weight(name + ".weight").reshape(shape)),
-            self.constant(self.weight(name + ".bias").reshape(shape)),
+            self.cast(x, trt.float32),
+            self.constant(self.weight(name + ".weight").reshape(shape), np.float32),
+            self.constant(self.weight(name + ".bias").reshape(shape), np.float32),
             1 << (len(x.shape) - 1),
         )
         layer.epsilon = eps
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.dtype)
 
     def rms(self, x, name, eps):
         mean = self.n.add_reduce(
@@ -126,7 +138,7 @@ class Graph:
         )
 
     def output(self, x, name):
-        x = self.n.add_identity(x).get_output(0)
+        x = self.n.add_identity(self.cast(x, trt.float32)).get_output(0)
         x.name = name
         self.n.mark_output(x)
 

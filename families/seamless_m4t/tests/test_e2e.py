@@ -13,7 +13,12 @@ from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/hf-seamless-m4t-medium.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+assert len(CASES) == sum(len(manifest["testcases"]) for manifest in MANIFESTS)
 
 
 def pytest_generate_tests(metafunc):
@@ -29,8 +34,8 @@ def pytest_generate_tests(metafunc):
         cases.update(value.split(","))
     selected = bool(models or cases)
     parameters = []
-    for case in MANIFEST["testcases"]:
-        if models and not models.intersection({"seamless_m4t", MANIFEST["name"], case["name"]}):
+    for name, (manifest, case) in CASES.items():
+        if models and not models.intersection({"seamless_m4t", manifest["name"], name}):
             continue
         if cases and case["name"] not in cases:
             continue
@@ -39,14 +44,14 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def checkpoint():
+def checkpoint(manifest):
     if path := os.environ.get("TRTMC_SEAMLESS_M4T_MODEL_DIR"):
         return Path(path)
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
 
@@ -104,7 +109,7 @@ def check_inputs(root, native_build, tmp_path):
         assert actual["decoded"][i] == tokenizer.decode(decoded[i], skip_special_tokens=True)
 
 
-def reference(root, case):
+def reference(root, manifest, case):
     import torch
     from transformers import SeamlessM4TForTextToText, AutoTokenizer
     from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -119,7 +124,7 @@ def reference(root, case):
         root,
         dtype=torch.float32,
         attn_implementation="eager",
-        trust_remote_code=MANIFEST["trust_remote_code"],
+        trust_remote_code=manifest["trust_remote_code"],
         output_loading_info=True,
     )
     assert not info["missing_keys"] and not info["mismatched_keys"] and not info["error_msgs"]
@@ -139,7 +144,7 @@ def reference(root, case):
         for request in case["requests"]:
             tokenizer.src_lang = request["source_language"]
             inputs = tokenizer(request["prompt"], return_tensors="pt").to("cuda")
-            assert inputs.input_ids.shape[1] <= MANIFEST["max_sequence_length"]
+            assert inputs.input_ids.shape[1] <= manifest["max_sequence_length"]
             output = model.generate(
                 **inputs,
                 tgt_lang=request["target_language"],
@@ -165,10 +170,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from transformers import AutoTokenizer
     from families.seamless_m4t.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    manifest, case = CASES[case_name]
     assert case["reference_precision"] == "fp32" and case["exact_tokens"]
     check_stages()
-    root = checkpoint()
+    root = checkpoint(manifest)
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "seamless_m4t"
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
@@ -180,28 +185,28 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
     check_inputs(root, native_build, tmp_path)
-    record_evidence("inputs", dict(manifest=MANIFEST, case=case))
+    record_evidence("inputs", dict(manifest=manifest, case=case))
     checkpoint_evidence = {"model_dir": str(root), "source": "local_override"}
     if not os.environ.get("TRTMC_SEAMLESS_M4T_MODEL_DIR"):
         checkpoint_evidence.update(
-            source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
+            source="hub_snapshot", hf_id=manifest["hf_id"], hf_revision=manifest["hf_revision"]
         )
     record_evidence("checkpoint", checkpoint_evidence)
     with evidence_stage("reference"):
-        expected = reference(root, case)
+        expected = reference(root, manifest, case)
     assert expected[0] == expected[-1] and expected[0] != expected[1]
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
             )
         )
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)

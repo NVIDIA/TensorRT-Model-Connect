@@ -7,7 +7,7 @@ from families.seamless_m4t.model import build
 
 def test_invalid_profiles(tmp_path):
     for extra, error, message in (
-        (dict(precision="fp16"), ValueError, "FP32"),
+        (dict(precision="bf16"), ValueError, "FP16"),
         (dict(dynamic_kv_cache=True), NotImplementedError, "dynamic_kv_cache"),
         (dict(max_sequence_length=64), ValueError, "256-token"),
     ):
