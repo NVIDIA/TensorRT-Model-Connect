@@ -14,6 +14,7 @@ import pytest
 from families.reformer.config import load_config
 from families.reformer.tests.synthetic import default_raw_config, write_synthetic_checkpoint
 from families.reformer.weights import load_weights
+from tools.variant_coverage import covers_variant
 
 
 @pytest.fixture
@@ -101,6 +102,7 @@ def _run_trt_steps(plan: bytes, config, prompt_ids: list[int], decode_ids: list[
 
 @pytest.mark.gpu
 @pytest.mark.trt
+@covers_variant(precision="fp32")
 @pytest.mark.parametrize("axial", [True, False])
 def test_synthetic_trt_matches_transformers_across_local_chunks_and_lsh(
     tmp_path: Path, axial: bool, _fp32_cuda_torch
@@ -200,3 +202,70 @@ def test_negative_controls_detect_broken_local_window_and_missing_self_mask(
     no_self_rows = _run_trt_steps(no_self_plan, cfg, prefill, decode, torch)
     for row, ref_row in zip(no_self_rows, ref_rows):
         assert float(np.max(np.abs(row - ref_row))) > 1e-2
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@covers_variant(precision="fp16")
+def test_fp16_engine_tracks_transformers_and_keeps_lsh_query_key_fp32(
+    tmp_path: Path, monkeypatch, _fp32_cuda_torch
+):
+    from transformers import ReformerModelWithLMHead
+
+    import families.reformer.graph as reformer_graph
+
+    torch = _fp32_cuda_torch
+    write_synthetic_checkpoint(tmp_path, raw_config=default_raw_config(axial=True), seed=23)
+    cfg = load_config(tmp_path)
+    weights = load_weights(tmp_path, cfg)
+    ref_model = (
+        ReformerModelWithLMHead.from_pretrained(tmp_path, local_files_only=True).to("cuda").eval()
+    )
+    prompt = [67, 68, 69, 70, 71, 72, 73, 74, 75, 76]
+    decode = [77, 78, 79, 80, 81, 82]
+    ref_rows, seq = [], list(prompt)
+    for step in range(len(decode) + 1):
+        with torch.inference_mode():
+            ref_rows.append(
+                ref_model(torch.tensor([seq], dtype=torch.long, device="cuda"), use_cache=False)
+                .logits[0, -1]
+                .cpu()
+                .numpy()
+            )
+        if step < len(decode):
+            seq.append(decode[step])
+
+    fp32_gemms = {}
+    linear = reformer_graph._Network.linear
+
+    def record(self, tensor, weight, bias=None, *, fp32=False):
+        fp32_gemms[id(weight)] = fp32
+        return linear(self, tensor, weight, bias, fp32=fp32)
+
+    monkeypatch.setattr(reformer_graph._Network, "linear", record)
+    plan = reformer_graph.build_engine(
+        cfg, weights, max_cache_length=16, verbose=False, precision="fp16"
+    )
+    query_keys = {id(layer.query_key_weight) for layer in weights.layers if layer.kind == "lsh"}
+    assert query_keys and all(fp32_gemms[key] for key in query_keys)
+    assert not any(flag for key, flag in fp32_gemms.items() if key not in query_keys)
+
+    scale = max(float(np.max(np.abs(row))) for row in ref_rows)
+    rows = _run_trt_steps(plan, cfg, prompt, decode, torch)
+    for step, (row, ref_row) in enumerate(zip(rows, ref_rows)):
+        assert np.isfinite(row).all()
+        max_diff = float(np.max(np.abs(row - ref_row)))
+        # fp16 GEMMs: not bit-equal to the float32 reference, but within fp16 rounding.
+        assert 0.0 < max_diff < 1e-2 * scale, f"step={step} max_diff={max_diff} scale={scale}"
+
+
+def test_build_engine_rejects_unknown_precision(tmp_path: Path):
+    pytest.importorskip("tensorrt")
+    from families.reformer.graph import build_engine
+
+    write_synthetic_checkpoint(tmp_path)
+    cfg = load_config(tmp_path)
+    with pytest.raises(ValueError, match="precision must be one of"):
+        build_engine(
+            cfg, load_weights(tmp_path, cfg), max_cache_length=16, verbose=False, precision="bf16"
+        )
