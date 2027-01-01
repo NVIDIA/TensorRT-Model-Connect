@@ -64,3 +64,88 @@ weight reads (numbers from #2075, B200 and B300, TensorRT 11.4):
 4-bit weights could save at most the weight-read time. The GEMMs at 128 to 512
 rows are compute bound, and NVFP4 adds one dynamic quantize kernel per
 projection.
+
+## Design study for single-label sequence classification
+
+For [#3893](https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3893),
+**build the classifier only when the caller requests `text_to_head_scores`**.
+Keep `encoding` as the default. This is a proposal. The current
+[task declaration](support.py) covers encoding and embedding only.
+
+### What the checkpoint computes
+
+[ProsusAI/finbert at 0bc2ac1](https://huggingface.co/ProsusAI/finbert/tree/0bc2ac10dda6929bcb1f77ccc43c7ec5c424f031)
+declares `BertForSequenceClassification`. Its [config](https://huggingface.co/ProsusAI/finbert/blob/0bc2ac10dda6929bcb1f77ccc43c7ec5c424f031/config.json)
+maps columns 0, 1 and 2 to **positive, negative, neutral**, respectively.
+Both label maps agree. All four tensors below are present in
+`model.safetensors` as FP32.
+
+| Operation | Weight and shape | Bias and shape |
+| --- | --- | --- |
+| Pooler | `bert.pooler.dense.weight` [768, 768] | `bert.pooler.dense.bias` [768] |
+| Classifier | `classifier.weight` [3, 768] | `classifier.bias` [3] |
+
+With the checkpoint's uncased WordPiece tokenizer, "Profits rose sharply."
+gives IDs `[101, 11372, 3123, 9249, 1012, 102]` including CLS and SEP.
+The attention mask is all ones and segment IDs are zero. For one input,
+take the final CLS row. Dropout is inactive in evaluation mode.
+Using the checkpoint's weight layout, the [reference](https://github.com/huggingface/transformers/blob/v5.2.0/src/transformers/models/bert/modeling_bert.py)
+computes
+
+```text
+cls    = last_hidden_state[:, 0, :]             # [1, 768]
+pooled = tanh(cls @ pooler_weight.T + pooler_bias)
+logits = pooled @ classifier_weight.T + classifier_bias  # [1, 3]
+```
+
+The CPU reference used PyTorch 2.14.0 and Transformers
+5.2.0. Each row is a separate call. Applying the equations to
+`model.bert(**inputs).last_hidden_state` with the stored tensors passed
+`torch.testing.assert_close` against `model(**inputs).logits` before rounding.
+Loading reported no missing or mismatched keys and one unexpected buffer,
+`bert.embeddings.position_ids`. This establishes a reference only.
+
+| Input | positive | negative | neutral |
+| --- | ---: | ---: | ---: |
+| Profits rose sharply. | 1.439316 | -0.433762 | -1.985973 |
+| Profits fell sharply. | -1.573366 | 2.943891 | -1.072301 |
+
+### Smallest family change
+
+The [loader](weights/__init__.py) already reads an optional pooler and
+transposes its weight. Require it for scoring and load the top-level
+classifier separately. In the [graph](model.py), branch from the final
+hidden state and expose only logits for this build. Bind the score Task
+in the [runtime](runtime/pipeline.h) only for a validated scoring bundle.
+Keep the existing feature paths unchanged.
+
+Including the head whenever weights exist would let one bundle serve both
+features and scores. It would also add another engine output and require
+the [pipeline](runtime/pipeline.cpp) to select outputs by name because it
+currently infers hidden width from the first output. Prefer separate builds
+until applications need both Tasks from one loaded model. Separate builds
+duplicate encoder storage for those applications.
+
+### What callers can recover
+
+The [head-score view](../../core/api/include/trtmc/features.h) can return
+three floats with rank 2, shape `[1, 3]`, kind `TRTMC_SCORE_LOGIT`,
+CLS dense/tanh pooling and no normalization. It has no field for class
+names. Store the ordered names with the scoring bundle and require callers
+to read that mapping alongside the scores. A caller with only the result
+cannot recover the names. If self-contained named scores are required,
+consult SDK maintainers about a versioned result using the existing
+[label-score view](../../core/api/include/trtmc/scores.h) before shipping.
+
+### Checks for a future implementation
+
+- Remove each of the four tensors in turn and test wrong dimensions.
+  Reject scoring with the offending key before building. An encoder-only
+  bundle must reject a score request and retain its original feature behavior.
+- Require one unique name per classifier row in numeric ID order and verify
+  the inverse map when supplied. Fail a named-score build on unknown order.
+  Swap two names in both maps together and check against the pinned ordered
+  names independently. Inverse consistency alone misses this error.
+- Compare every unrounded logit by index against the reference on both
+  inputs. Swap classifier rows and corresponding biases while leaving names
+  fixed and verify that parity fails even though the shape still matches.
