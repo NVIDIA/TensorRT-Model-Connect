@@ -94,12 +94,16 @@ def _deformable_attention(network, hidden, posed, reference, weights, prefix, sh
 
     # location = reference + offset / (W, H) of the sampled level; grid = 2 * location - 1.
     normalizer = np.asarray([[width_l, height_l] for height_l, width_l in shapes], dtype=np.float32)
-    scaled = g.div(network, offsets, g.constant(network, normalizer.reshape(1, 1, levels, 1, 2)))
-    location = g.add(network, g.constant(network, reference.reshape(tokens, 1, 1, 1, 2)), scaled)
+    scaled = g.div(
+        network, offsets, g.constant_like(network, normalizer.reshape(1, 1, levels, 1, 2), offsets)
+    )
+    location = g.add(
+        network, g.constant_like(network, reference.reshape(tokens, 1, 1, 1, 2), scaled), scaled
+    )
     grid = g.sub(
         network,
-        g.mul(network, location, g.scalar_like(network, 2.0, 5)),
-        g.scalar_like(network, 1.0, 5),
+        g.mul(network, location, g.scalar_like(network, 2.0, location)),
+        g.scalar_like(network, 1.0, location),
     )
 
     sampled = []
@@ -204,7 +208,7 @@ def build_pixel_decoder(network, features, weights, config: Mask2FormerConfig):
         ],
         axis=0,
     )
-    position = g.constant(network, position[None])
+    position = g.constant_like(network, position[None], hidden)
     reference = reference_points(shapes)
     for layer in range(config.encoder_layers):
         hidden = _encoder_layer(

@@ -66,19 +66,20 @@ def _attention_mask(network, logits, mask_shape, target):
     excluded = g.elementwise(
         network,
         g.sigmoid(network, resized),
-        g.scalar_like(network, 0.5, 4),
+        g.scalar_like(network, 0.5, resized),
         trt.ElementWiseOperation.LESS,
     )
     excluded = g.reshape(network, excluded, (1, 1, queries, height * width))
+    # Counted in float32: float16 holds whole numbers exactly only up to 2048.
     count = network.add_reduce(
-        network.add_cast(excluded, trt.float32).get_output(0), trt.ReduceOperation.SUM, 1 << 3, True
+        g.cast(network, excluded, trt.float32), trt.ReduceOperation.SUM, 1 << 3, True
     )
     if count is None:
         raise RuntimeError("TensorRT rejected the Mask2Former attention-mask count")
     complete = g.elementwise(
         network,
         count.get_output(0),
-        g.scalar_like(network, float(height * width), 4),
+        g.scalar_like(network, float(height * width), count.get_output(0)),
         trt.ElementWiseOperation.EQUAL,
     )
     keep = network.add_unary(complete, trt.UnaryOperation.NOT)
@@ -92,7 +93,7 @@ def _attend(network, query, key, value, excluded=None):
 
     scores = g.matmul(network, query, key, transpose_right=True)
     if excluded is not None:
-        blocked = g.constant(network, np.full((1, 1, 1, 1), -np.inf, dtype=np.float32))
+        blocked = g.constant_like(network, np.full((1, 1, 1, 1), -np.inf), scores)
         select = network.add_select(excluded, blocked, scores)
         if select is None:
             raise RuntimeError("TensorRT rejected the Mask2Former masked attention")
@@ -113,11 +114,8 @@ def _cross_attention(
     query = g.linear(
         network, g.add(network, hidden, query_position), in_weight[:width], in_bias[:width]
     )
-    query = g.mul(
-        network,
-        g.split_heads(network, query, heads),
-        g.scalar_like(network, math.sqrt(1.0 / (width // heads)), 4),
-    )
+    query = g.split_heads(network, query, heads)
+    query = g.mul(network, query, g.scalar_like(network, math.sqrt(1.0 / (width // heads)), query))
     key = g.split_heads(
         network,
         g.linear(network, key_input, in_weight[width : 2 * width], in_bias[width : 2 * width]),
@@ -140,7 +138,7 @@ def _self_attention(network, hidden, query_position, weights, prefix, heads):
     query = g.linear(
         network, posed, weights[f"{prefix}.q_proj.weight"], weights[f"{prefix}.q_proj.bias"]
     )
-    query = g.mul(network, query, g.scalar_like(network, (width // heads) ** -0.5, 3))
+    query = g.mul(network, query, g.scalar_like(network, (width // heads) ** -0.5, query))
     key = g.linear(
         network, posed, weights[f"{prefix}.k_proj.weight"], weights[f"{prefix}.k_proj.bias"]
     )
@@ -173,14 +171,16 @@ def build_semantic_scores(network, multi_scale, mask_features, weights, config: 
         memory = g.add(
             network,
             g.tokens_from_nchw(network, level),
-            g.constant(network, level_embed[index].reshape(1, 1, width)),
+            g.constant_like(network, level_embed[index].reshape(1, 1, width), level),
         )
         memories.append(memory)
         keys.append(
             g.add(
                 network,
                 memory,
-                g.constant(network, sine_position_embedding(height, width_l, width // 2)[None]),
+                g.constant_like(
+                    network, sine_position_embedding(height, width_l, width // 2)[None], memory
+                ),
             )
         )
 
@@ -189,8 +189,8 @@ def build_semantic_scores(network, multi_scale, mask_features, weights, config: 
     expected = (config.num_queries, width)
     if queries_weight.shape != expected or features_weight.shape != expected:
         raise ValueError("mask2former query embeddings do not match num_queries and hidden_dim")
-    query_position = g.constant(network, queries_weight[None])
-    hidden = g.constant(network, features_weight[None])
+    query_position = g.constant_like(network, queries_weight[None], mask_features)
+    hidden = g.constant_like(network, features_weight[None], mask_features)
 
     mask_shape = g.shape(mask_features)[2:]
     flat_masks = g.reshape(
