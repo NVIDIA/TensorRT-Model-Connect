@@ -10,4 +10,6 @@ def test_vits_speech_owner():
     )
     assert family == "vits"
     assert support.default_task == "text_to_speech"
+    assert support.default_precision == "fp16"
+    assert {variant.precision for variant in support.variants} == {"fp16", "fp32"}
     assert describe(ModelMetadata(config={"model_type": "bark"}, model_index={})) is None

@@ -9,14 +9,18 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+from .support import PRECISIONS
+
 
 class Graph:
     def __init__(self, network, config, weights, capacity):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
         self.constants = []
+        # Floating-point type of constants, convolution weights and activations.
+        self.dtype = np.float32
 
-    def constant(self, value, dtype=np.float32):
-        value = np.array(value, dtype=dtype, order="C")
+    def constant(self, value, dtype=None):
+        value = np.array(value, dtype=self.dtype if dtype is None else dtype, order="C")
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
 
@@ -109,12 +113,14 @@ class Graph:
         return self.reshape(values, (1, length, out), (0, 2, 1))
 
     def conv(self, x, name, dilation=1, groups=1, stride=1, transpose=False, padding=None):
-        weights = self.w[name + ".weight"]
+        weights = np.ascontiguousarray(self.w[name + ".weight"], dtype=self.dtype)
         length, kernel = x.shape[2], weights.shape[-1]
         inputs = self.reshape(x, (1, x.shape[1], length, 1))
         output_channels = weights.shape[1] * groups if transpose else weights.shape[0]
-        bias = self.w.get(name + ".bias", np.zeros(output_channels, np.float32))
-        self.constants.append(bias)
+        bias = np.ascontiguousarray(
+            self.w.get(name + ".bias", np.zeros(output_channels)), dtype=self.dtype
+        )
+        self.constants.extend((weights, bias))
         operation = self.n.add_deconvolution_nd if transpose else self.n.add_convolution_nd
         layer = operation(
             inputs,
@@ -447,7 +453,9 @@ def load_weights(root):
     return weights
 
 
-def compile_engine(config, weights, capacity, mode, verbose=False):
+def compile_engine(config, weights, capacity, mode, verbose=False, precision="fp32"):
+    if precision not in PRECISIONS:
+        raise ValueError("vits engines support fp16 and fp32")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(0)
@@ -487,9 +495,21 @@ def compile_engine(config, weights, capacity, mode, verbose=False):
                 graph.mul(noise, graph.unary(logs, trt.UnaryOperation.EXP)), config["noise_scale"]
             ),
         )
+        if precision == "fp16":
+            # Prior sampling stays FP32; the flows and HiFi-GAN run in fp16.
+            latents = network.add_cast(latents, trt.float16).get_output(0)
+            mask = network.add_cast(mask, trt.float16).get_output(0)
+            graph.dtype = np.float16
         spectrogram = graph.mul(graph.prior_flow(latents, mask), mask)
+        waveform = graph.vocoder(spectrogram)
+        if precision == "fp16":
+            # FP32 outputs keep the native runtime unchanged.
+            spectrogram, waveform = (
+                network.add_cast(value, trt.float32).get_output(0)
+                for value in (spectrogram, waveform)
+            )
         graph.output(spectrogram, "spectrogram")
-        graph.output(graph.vocoder(spectrogram), "waveform")
+        graph.output(waveform, "waveform")
     else:
         raise ValueError("vits unknown engine stage")
     options = builder.create_builder_config()
@@ -598,8 +618,12 @@ def build(request, writer):
         raise NotImplementedError("vits does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("vits does not support max_prefill_tokens")
-    if request.task != "text_to_speech" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("vits requires text_to_speech, precision=fp32, backend=trt")
+    if (
+        request.task != "text_to_speech"
+        or request.precision not in PRECISIONS
+        or request.backend != "trt"
+    ):
+        raise ValueError("vits requires text_to_speech, precision=fp16 or fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -626,9 +650,12 @@ def build(request, writer):
     if max(vocab.values()) >= weights["text_encoder.embed_tokens.weight"].shape[0]:
         raise ValueError("vits tokenizer ID exceeds the checkpoint embedding table")
     writer.set_header(family="vits", task=request.task, backend=request.backend)
-    for mode in ("conditioning", "synthesis"):
+    # Conditioning stays FP32 in every build: its integer durations (ceil) set the
+    # waveform length, and it is a small share of the request time.
+    for mode, precision in (("conditioning", "fp32"), ("synthesis", request.precision)):
         writer.add_bytes(
-            mode + ".plan", compile_engine(config, weights, capacity, mode, request.verbose)
+            mode + ".plan",
+            compile_engine(config, weights, capacity, mode, request.verbose, precision),
         )
     writer.add_json("tokenizer.json", vocab)
     writer.add_json(
