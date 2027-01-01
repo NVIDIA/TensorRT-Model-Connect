@@ -23,8 +23,9 @@ def test_ijepa_model_owns_image_feature_tasks():
         "image_to_pooled_features",
     )
     assert support.default_task == "image_to_token_and_pooled_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert [(variant.precision, variant.quantization) for variant in support.variants] == [
+        ("fp16", None),
         ("fp32", None),
     ]
 

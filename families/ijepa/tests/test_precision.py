@@ -130,3 +130,49 @@ def test_trt_centered_layernorm_avoids_catastrophic_cancellation():
     # At 1e4, float32 ULP is 2^-10 (~9.8e-4), bounding mean(x) accuracy to ~1e-3,
     # while uncentered E[x^2] - mu^2 fails by >1.0 (or produces NaN).
     assert float(np.max(np.abs(actual - expected))) < 2e-3
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_fp16_plan_matches_fp32_plan(tmp_path):
+    """The fp16 build keeps the residual stream, LayerNorm and GELU in FP32."""
+    trt = pytest.importorskip("tensorrt")
+    torch = pytest.importorskip("torch")
+    assert torch.cuda.is_available(), "TRT precision regression requires CUDA"
+
+    from families.ijepa.checkpoint import read_metadata, weight_shapes
+    from families.ijepa.model import build_engine
+    from families.ijepa.tests.test_config import _write_checkpoint
+
+    _write_checkpoint(tmp_path, {"hidden_size": 64, "intermediate_size": 256}, write_weights=False)
+    cfg = read_metadata(tmp_path)
+    rng = np.random.default_rng(5)
+    weights = {
+        name: (
+            1.0 + 0.1 * rng.standard_normal(shape)
+            if name.endswith(("layernorm.weight", "before.weight", "after.weight"))
+            else 0.1 * rng.standard_normal(shape)
+        ).astype(np.float32)
+        for name, shape in weight_shapes(cfg).items()
+    }
+    pixels = rng.uniform(-1.0, 1.0, (1, 3, cfg["input_image_h"], cfg["input_image_w"]))
+    pixels = torch.from_numpy(pixels.astype(np.float32)).cuda()
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    outputs = {}
+    for precision in ("fp32", "fp16"):
+        engine = runtime.deserialize_cuda_engine(build_engine(weights, cfg, precision=precision))
+        assert engine.get_tensor_dtype("pixel_values") == trt.float32
+        assert engine.get_tensor_dtype("last_hidden_state") == trt.float32
+        ctx = engine.create_execution_context()
+        out = torch.empty((cfg["num_patches"], cfg["hidden_size"]), dtype=torch.float32, device="cuda")
+        ctx.set_tensor_address("pixel_values", pixels.data_ptr())
+        ctx.set_tensor_address("last_hidden_state", out.data_ptr())
+        stream = torch.cuda.current_stream()
+        assert ctx.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        outputs[precision] = out.cpu().numpy().astype(np.float64)
+    half, full = outputs["fp16"], outputs["fp32"]
+    assert np.isfinite(half).all()
+    cosine = (half * full).sum(-1) / (np.linalg.norm(half, axis=-1) * np.linalg.norm(full, axis=-1))
+    assert cosine.min() > 0.999
+    assert float(np.max(np.abs(half - full))) < 0.05

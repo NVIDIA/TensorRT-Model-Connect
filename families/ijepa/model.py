@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build an I-JEPA image feature extractor bundle as one strongly typed FP32 TensorRT network."""
+"""Build an I-JEPA image feature extractor bundle as one strongly typed TensorRT network."""
 
 from __future__ import annotations
 
@@ -21,10 +21,26 @@ SUPPORTED_TASKS = (
 )
 
 
-def build_engine(weights: dict, cfg: dict, *, verbose: bool = False) -> bytes:
+def build_engine(
+    weights: dict,
+    cfg: dict,
+    *,
+    precision: str = "fp16",
+    verbose: bool = False,
+) -> bytes:
+    """Build the I-JEPA encoder plan.
+
+    ``precision="fp32"`` runs every layer in FP32 (TF32 off). ``precision="fp16"`` runs the
+    projections and the attention in fp16; the pixel input, the patch embedding, the residual
+    stream, every layer norm, GELU and the output stay FP32.
+    """
     import tensorrt as trt
 
     from . import graph as g
+
+    if precision not in ("fp32", "fp16"):
+        raise ValueError(f"ijepa supports precision fp16 or fp32, got {precision!r}")
+    compute = trt.float16 if precision == "fp16" else trt.float32
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -70,57 +86,40 @@ def build_engine(weights: dict, cfg: dict, *, verbose: bool = False) -> bytes:
     )
     hidden = g.add_sum(network, hidden, pos)
 
+    def layer_norm(x, name):
+        normed = g.add_layer_norm(
+            network,
+            x,
+            weights[f"{name}.weight"],
+            weights[f"{name}.bias"],
+            eps,
+        )
+        return g.add_cast(network, normed, compute)
+
+    def linear(x, name, bias=True):
+        bias_values = weights[f"{name}.bias"] if bias else None
+        return g.add_linear(network, x, weights[f"{name}.weight"], bias_values)
+
+    def residual_add(x, update):
+        return g.add_sum(network, x, g.add_cast(network, update, trt.float32))
+
     for index in range(cfg["num_hidden_layers"]):
         layer = f"encoder.layer.{index}"
+        attn_prefix = f"{layer}.attention.attention"
 
-        normed = g.add_layer_norm(
-            network,
-            hidden,
-            weights[f"{layer}.layernorm_before.weight"],
-            weights[f"{layer}.layernorm_before.bias"],
-            eps,
-        )
-        qkv = []
-        for proj in ("query", "key", "value"):
-            bias = weights[f"{layer}.attention.attention.{proj}.bias"] if qkv_bias else None
-            qkv.append(
-                g.add_linear(
-                    network,
-                    normed,
-                    weights[f"{layer}.attention.attention.{proj}.weight"],
-                    bias,
-                )
-            )
+        normed = layer_norm(hidden, f"{layer}.layernorm_before")
+        qkv = [
+            linear(normed, f"{attn_prefix}.{proj}", bias=qkv_bias)
+            for proj in ("query", "key", "value")
+        ]
         attn = g.add_attention(network, *qkv, num_heads=num_heads, head_dim=head_dim)
-        attn = g.add_linear(
-            network,
-            attn,
-            weights[f"{layer}.attention.output.dense.weight"],
-            weights[f"{layer}.attention.output.dense.bias"],
-        )
-        hidden = g.add_sum(network, hidden, attn)
+        attn = linear(attn, f"{layer}.attention.output.dense")
+        hidden = residual_add(hidden, attn)
 
-        normed = g.add_layer_norm(
-            network,
-            hidden,
-            weights[f"{layer}.layernorm_after.weight"],
-            weights[f"{layer}.layernorm_after.bias"],
-            eps,
-        )
-        mlp = g.add_linear(
-            network,
-            normed,
-            weights[f"{layer}.intermediate.dense.weight"],
-            weights[f"{layer}.intermediate.dense.bias"],
-        )
-        mlp = g.add_gelu(network, mlp)
-        mlp = g.add_linear(
-            network,
-            mlp,
-            weights[f"{layer}.output.dense.weight"],
-            weights[f"{layer}.output.dense.bias"],
-        )
-        hidden = g.add_sum(network, hidden, mlp)
+        normed = layer_norm(hidden, f"{layer}.layernorm_after")
+        mlp = g.add_gelu(network, linear(normed, f"{layer}.intermediate.dense"))
+        mlp = linear(mlp, f"{layer}.output.dense")
+        hidden = residual_add(hidden, mlp)
 
     hidden = g.add_layer_norm(
         network,
@@ -147,14 +146,15 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise NotImplementedError("ijepa does not support dynamic_kv_cache")
     if request.task not in SUPPORTED_TASKS:
         raise ValueError(f"ijepa supports only tasks {SUPPORTED_TASKS}, got {request.task!r}")
-    if request.precision.lower() != "fp32":
-        raise ValueError(f"ijepa requires FP32 precision, got {request.precision!r}")
+    precision = request.precision.lower()
+    if precision not in ("fp16", "fp32"):
+        raise ValueError(f"ijepa supports precision fp16 or fp32, got {request.precision!r}")
     if (
         request.backend != "trt"
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
-        or request.context_parallel_size != 1
         or request.quantization not in (None, "none")
+        or request.context_parallel_size != 1
         or request.fp32_layers
         or request.mtp_seq_len is not None
         or request.graph_transform is not None
@@ -176,7 +176,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         )
 
     weights = load_weights(model_dir, cfg)
-    plan = build_engine(weights, cfg, verbose=bool(request.verbose))
+    plan = build_engine(weights, cfg, precision=precision, verbose=bool(request.verbose))
 
     writer.set_header(family="ijepa", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)

@@ -1,0 +1,23 @@
+{
+  "name": "ijepa-vith14-1k-fp16",
+  "hf_id": "facebook/ijepa_vith14_1k",
+  "hf_revision": "f157467ea509bc356ff9f61fd3c0d840eec5e04e",
+  "bundle": "ijepa-vith14-1k-fp16.bundle",
+  "family": "ijepa",
+  "task": "image_to_token_and_pooled_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "thresholds": {
+    "token_max_abs": 4.0,
+    "pooled_max_abs": 0.05,
+    "token_cosine": 0.998,
+    "pooled_cosine": 0.9999
+  },
+  "testcases": [
+    {
+      "name": "ijepa-vith14-1k-fp16",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ]
+}
