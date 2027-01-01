@@ -25,12 +25,16 @@ MASKED_SCORE = -1.0e30
 class Graph:
     """A strongly typed network, the build precision and the checkpoint the weights come from."""
 
-    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType, checkpoint: Checkpoint) -> None:
+    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType, checkpoint: Checkpoint,
+                 quant=None) -> None:
         if work not in (trt.bfloat16, trt.float32):
             raise ValueError("audioflamingo3 graphs are built in bf16 or fp32")
         self.network = network
         self.work = work
         self.checkpoint = checkpoint
+        # FP8 context (quantization.QuantContext) of the projections it covers; None builds every product in
+        # the build precision.
+        self.quant = quant
         # TensorRT reads constant weights when the engine is built; keep their host arrays alive until then.
         self._storage: list[np.ndarray] = []
 
@@ -142,8 +146,12 @@ class Graph:
     def linear(self, x: trt.ITensor, name: str, out_width: int, in_width: int, bias: bool) -> trt.ITensor:
         """x [.., in] @ W[out, in]^T (+ b) in the build precision; the product accumulates in FP32."""
         rank = len(tuple(x.shape))
-        weight = self.weight(f"{name}.weight", (out_width, in_width), (1,) * (rank - 2) + (out_width, in_width))
-        y = self.matmul(self.to_work(x), weight, transpose_b=True)
+        if self.quant is not None and self.quant.covers(name):
+            y = self.quant.matmul(self.network, self.to_work(x), name,
+                                  self.checkpoint.tensor(f"{name}.weight", (out_width, in_width)))
+        else:
+            weight = self.weight(f"{name}.weight", (out_width, in_width), (1,) * (rank - 2) + (out_width, in_width))
+            y = self.matmul(self.to_work(x), weight, transpose_b=True)
         if bias:
             y = self.add(y, self.weight(f"{name}.bias", (out_width,), (1,) * (rank - 1) + (out_width,)))
         return y

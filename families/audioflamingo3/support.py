@@ -11,5 +11,5 @@ describe = family_support(
     tasks=("audio_text_to_text",),
     default_task="audio_text_to_text",
     default_precision="bf16",
-    variants=(Variant(precision="bf16"), Variant(precision="fp32")),
+    variants=(Variant(precision="bf16"), Variant(precision="fp32"), Variant(precision="bf16", quantization="fp8")),
 )

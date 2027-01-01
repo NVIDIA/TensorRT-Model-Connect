@@ -27,6 +27,7 @@ from .checkpoint_contract import (
 )
 from .decoder import PREFILL_CHUNK, build_decoder_engine
 from .encoder import build_audio_engine
+from .quantization import QUANTIZATIONS, decoder_quantization
 
 FAMILY = "audioflamingo3"
 TASK = "audio_text_to_text"
@@ -71,8 +72,11 @@ def build(request, writer) -> None:
         raise ValueError(f"{FAMILY} runs on one GPU without tensor or context parallelism")
     if request.max_batch_size != 1:
         raise ValueError(f"{FAMILY} supports max_batch_size 1 only")
-    if request.quantization not in (None, "none"):
-        raise ValueError(f"{FAMILY} does not support quantization")
+    quantization = "none" if request.quantization is None else str(request.quantization).lower()
+    if quantization not in ("none", *QUANTIZATIONS):
+        raise ValueError(f"{FAMILY} quantization must be none or fp8")
+    if quantization != "none" and precision != "bf16":
+        raise ValueError(f"{FAMILY} FP8 quantizes the BF16 decoder; use precision bf16")
     if request.fp32_layers:
         raise ValueError(f"{FAMILY} does not support fp32_layers")
     if request.dynamic_kv_cache:
@@ -103,10 +107,13 @@ def build(request, writer) -> None:
         raise ValueError(f"{FAMILY} max_sequence_length must be in (1, {text.max_position_embeddings}]")
     checkpoint = Checkpoint(model_dir)
     verbose = bool(request.verbose)
+    # Calibrate before the engines are built, so the Transformers model and the builder do not share the GPU.
+    quant = None if quantization == "none" else decoder_quantization(model_dir, text.num_layers, quantization)
 
     writer.set_header(family="audioflamingo3", task=request.task, backend=request.backend)
     writer.add_bytes("audio.plan", build_audio_engine(checkpoint, config, precision, verbose))
-    writer.add_bytes("decoder.plan", build_decoder_engine(checkpoint, config, precision, capacity, verbose))
+    writer.add_bytes("decoder.plan", build_decoder_engine(checkpoint, config, precision, capacity, verbose,
+                                                           quant))
     writer.add_bytes("mel_filters.bin", _mel_filters(audio).tobytes())
     writer.add_json("runtime.json", {
         "schema_version": 1,

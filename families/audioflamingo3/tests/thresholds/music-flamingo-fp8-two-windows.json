@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "near_tie_logit_tolerance": 1.5,
+    "max_guided_kl": 0.015
+  }
+}

@@ -123,12 +123,13 @@ def _layer(g: Graph, x, cache_k, cache_v, cos, sin, allowed, prefix: str, config
 
 
 def build_decoder_engine(checkpoint: Checkpoint, config: ModelConfig, precision: str, capacity: int,
-                         verbose: bool) -> bytes:
+                         verbose: bool, quant=None) -> bytes:
     """Profile 0 takes 1 .. PREFILL_CHUNK rows per call, profile 1 exactly one row; both share the weights and
-    take 1 .. ``capacity`` cache rows (the placeholder plus up to ``capacity - 1`` cached positions)."""
+    take 1 .. ``capacity`` cache rows (the placeholder plus up to ``capacity - 1`` cached positions). ``quant``
+    (a quantization.QuantContext) builds the projections it covers as FP8 GEMMs."""
     t = config.text
     builder, network, _ = new_network(verbose)
-    g = Graph(network, trt.bfloat16 if precision == "bf16" else trt.float32, checkpoint)
+    g = Graph(network, trt.bfloat16 if precision == "bf16" else trt.float32, checkpoint, quant)
     hidden, kv = t.hidden_size, t.kv_dim
 
     ids = network.add_input("input_ids", trt.int32, (-1,))
@@ -169,6 +170,8 @@ def build_decoder_engine(checkpoint: Checkpoint, config: ModelConfig, precision:
         network.mark_output(tensor)
 
     build_config = builder_config(builder, precision)
+    if quant is not None:
+        quant.configure(build_config)
     prefill = min(PREFILL_CHUNK, capacity)
     # The prefill tuning shape includes a full chunk and the largest cache
     # prefix it can legally append to, including the masked placeholder.
