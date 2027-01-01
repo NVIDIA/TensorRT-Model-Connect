@@ -6,9 +6,47 @@
 def check_stages():
     for precision, tolerance in (("fp32", 5e-5), ("fp16", 2e-2)):
         _check_stages(precision, tolerance)
+    # FP8 on FP16: every projection quantized, scales from this model's own inputs.
+    _check_stages("fp16", None, fp8=True)
 
 
-def _check_stages(precision, tolerance):
+def _compare(actual, expected, tolerance):
+    import torch
+
+    if tolerance is not None:
+        torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
+        return
+    assert torch.isfinite(actual).all()
+    cosine = torch.nn.functional.cosine_similarity(actual.flatten(), expected.flatten(), dim=0)
+    assert cosine > 0.98, float(cosine)
+
+
+def _fp8_context(model, c):
+    """A ``QuantContext`` with input scales ``amax / 448`` of this tiny model's projections."""
+    import torch
+    from families.seamless_m4t.quantization import QuantContext, projection_names
+
+    names = projection_names(c.to_dict())
+    modules = dict(model.named_modules())
+    amax = dict.fromkeys(names, 0.0)
+
+    def hook(name):
+        def record(module, inputs, output):
+            amax[name] = max(amax[name], float(inputs[0].abs().max()))
+
+        return record
+
+    handles = [modules[name].register_forward_hook(hook(name)) for name in names]
+    with torch.inference_mode():
+        for length in (7, 16):
+            ids = torch.randint(4, 97, (1, length))
+            model(input_ids=ids, decoder_input_ids=torch.randint(4, 97, (1, length)))
+    for handle in handles:
+        handle.remove()
+    return QuantContext({name: value / 448 for name, value in amax.items()})
+
+
+def _check_stages(precision, tolerance, fp8=False):
     import torch
     import tensorrt as trt
     from transformers import SeamlessM4TConfig, SeamlessM4TForTextToText
@@ -36,11 +74,20 @@ def _check_stages(precision, tolerance):
     )
     model = SeamlessM4TForTextToText(c).eval()
     weights = {k: v.detach().numpy().copy() for k, v in model.state_dict().items()}
+    quant = _fp8_context(model, c) if fp8 else None
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
     engines = {}
     for mode in ("encoder", "decoder"):
         e = runtime.deserialize_cuda_engine(
-            compile_engine(weights, c.to_dict(), mode, capacity=16, debug=True, precision=precision)
+            compile_engine(
+                weights,
+                c.to_dict(),
+                mode,
+                capacity=16,
+                debug=True,
+                precision=precision,
+                quant=quant,
+            )
         )
         assert e is not None
         engines[mode] = e, e.create_execution_context()
@@ -94,8 +141,8 @@ def _check_stages(precision, tolerance):
                 ),
             )
             for name, value in expected.items():
-                torch.testing.assert_close(actual[name], value, atol=tolerance, rtol=tolerance)
-                print(precision, length, name, float((actual[name] - value).abs().max()))
+                _compare(actual[name], value, tolerance)
+                print(precision, fp8, length, name, float((actual[name] - value).abs().max()))
             for handle in handles:
                 handle.remove()
             decoded = torch.randint(4, 97, (1, 16), device="cuda")
@@ -125,7 +172,7 @@ def _check_stages(precision, tolerance):
                 ),
             )
             for name, value in expected.items():
-                torch.testing.assert_close(actual[name], value, atol=tolerance, rtol=tolerance)
-                print(precision, length, name, float((actual[name] - value).abs().max()))
+                _compare(actual[name], value, tolerance)
+                print(precision, fp8, length, name, float((actual[name] - value).abs().max()))
             for handle in handles:
                 handle.remove()

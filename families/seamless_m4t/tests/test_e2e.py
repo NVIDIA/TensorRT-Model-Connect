@@ -1,11 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned multilingual translation through native Task and CLI."""
+"""Pinned multilingual translation through native Task and CLI.
+
+FP32 and FP16 bundles must reproduce the Hugging Face FP32 greedy tokens and text exactly. An
+FP8 bundle (``quantization`` in the manifest) must start with the reference's first
+``min_equal_prefix_tokens`` tokens, end with EOS and contain the expected word of each request;
+and, teacher-forced on the reference translation, the bundle's encoder and decoder plans must
+keep the mean KL(reference || bundle) of each request at most ``max_guided_kl``.
+"""
 
 import gc
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import numpy as np
 import pytest
@@ -109,7 +117,7 @@ def check_inputs(root, native_build, tmp_path):
         assert actual["decoded"][i] == tokenizer.decode(decoded[i], skip_special_tokens=True)
 
 
-def reference(root, manifest, case):
+def reference(root, manifest, case, log_probs=None):
     import torch
     from transformers import SeamlessM4TForTextToText, AutoTokenizer
     from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -160,10 +168,90 @@ def reference(root, manifest, case):
             results.append(
                 dict(token_ids=ids, text=tokenizer.decode(ids, skip_special_tokens=True))
             )
+            if log_probs is not None:
+                # Row j of the decoder predicts token j + 1; rows 1.. predict the generated ids.
+                logits = model(**inputs, decoder_input_ids=output[:, :-1], use_cache=False).logits
+                log_probs.append(torch.log_softmax(logits[0, 1:].float(), -1).cpu())
     del model, inputs, output
     gc.collect()
     torch.cuda.empty_cache()
     return results
+
+
+def bundle_sections(bundle, names):
+    """Raw bytes of named bundle sections (magic, u64 header size, JSON section table)."""
+    from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
+
+    with bundle.open("rb") as handle:
+        assert handle.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+        (size,) = struct.unpack("<Q", handle.read(8))
+        table = json.loads(handle.read(size))["sections"]
+        start = len(BUNDLE_MAGIC) + 8 + size
+        result = {}
+        for name in names:
+            handle.seek(start + table[name]["offset"])
+            result[name] = handle.read(table[name]["length"])
+    return result
+
+
+def guided_kl(bundle, sources, sequences, log_probs):
+    """Mean KL(reference || bundle) per request, the bundle's plans teacher-forced on
+    ``sequences`` (decoder start, target language, reference tokens), as the runtime feeds them."""
+    import torch
+    import tensorrt as trt
+
+    sections = bundle_sections(bundle, ("encoder.plan", "decoder.plan", "runtime.json"))
+    capacity = json.loads(sections["runtime.json"])["capacity"]
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    engines = [
+        runtime.deserialize_cuda_engine(sections[n]) for n in ("encoder.plan", "decoder.plan")
+    ]
+    contexts = [engine.create_execution_context() for engine in engines]
+    stream = torch.cuda.current_stream()
+
+    def padded(tokens):
+        ids = torch.zeros((1, capacity), dtype=torch.int32, device="cuda")
+        ids[0, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
+        valid = (ids != 0).to(torch.int32)
+        return ids, torch.cumsum(valid, 1, dtype=torch.int32) * valid
+
+    def run(context, tensors):
+        for name, tensor in tensors.items():
+            assert context.set_tensor_address(name, tensor.data_ptr()), name
+        assert context.execute_async_v3(stream.cuda_stream)
+
+    result = []
+    memory = torch.zeros((1, capacity, 1024), device="cuda")
+    logits = torch.zeros((1, 1, 256206), device="cuda")
+    for source, sequence, expected in zip(sources, sequences, log_probs, strict=True):
+        ids, positions = padded(source)
+        mask = torch.full((1, 1, 1, capacity), -1e30, device="cuda")
+        mask[..., : len(source)] = 0
+        run(
+            contexts[0],
+            dict(input_ids=ids, position_ids=positions, attention_mask=mask, encoder_hidden=memory),
+        )
+        rows = []
+        for step in range(len(sequence) - 2):
+            ids, positions = padded(sequence[: step + 2])
+            last = torch.tensor([step + 1], dtype=torch.int32, device="cuda")
+            tensors = dict(input_ids=ids, position_ids=positions, encoder_hidden=memory)
+            tensors.update(attention_mask=mask, last_index=last, logits=logits)
+            run(contexts[1], tensors)
+            rows.append(logits.reshape(-1).clone())
+        torch.cuda.synchronize()
+        native = torch.log_softmax(torch.stack(rows).float(), -1).cpu()
+        result.append(float((expected.exp() * (expected - native)).sum(-1).mean()))
+    return result
+
+
+def equal_prefix(left, right):
+    count = 0
+    for a, b in zip(left, right):
+        if a != b:
+            break
+        count += 1
+    return count
 
 
 def test_official_checkpoint_e2e(case_name, tmp_path):
@@ -171,7 +259,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.seamless_m4t.tests.math_check import check_stages
 
     manifest, case = CASES[case_name]
-    assert case["reference_precision"] == "fp32" and case["exact_tokens"]
+    quantized = manifest.get("quantization") not in (None, "none")
+    assert case["reference_precision"] == "fp32" and case["exact_tokens"] != quantized
     check_stages()
     root = checkpoint(manifest)
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
@@ -193,7 +282,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         )
     record_evidence("checkpoint", checkpoint_evidence)
     with evidence_stage("reference"):
-        expected = reference(root, manifest, case)
+        log_probs = [] if quantized else None
+        expected = reference(root, manifest, case, log_probs)
     assert expected[0] == expected[-1] and expected[0] != expected[1]
     record_evidence("reference", expected)
     bundle = tmp_path / manifest["bundle"]
@@ -207,6 +297,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 manifest["precision"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
                 max_sequence_length=manifest["max_sequence_length"],
+                quantization=manifest.get("quantization"),
             )
         )
     tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
@@ -231,7 +322,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
-    assert actual == expected
+    if quantized:
+        check_quantized(root, bundle, case, requests, expected, actual, log_probs)
+    else:
+        assert actual == expected
     with evidence_stage("cli"):
         for i in (0, 2):
             command = [
@@ -258,8 +352,52 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 command, check=True, capture_output=True, text=True, timeout=300
             )
             cli = json.loads(result.stdout.strip().splitlines()[-1])
-            assert (
-                cli["text"] == expected[i]["text"] and cli["token_ids"] == expected[i]["token_ids"]
-            )
+            # The CLI must give the native Task's result (the reference's, unless quantized).
+            assert cli["text"] == actual[i]["text"] and cli["token_ids"] == actual[i]["token_ids"]
             record_evidence("commands", dict(argv=command))
     record_evidence("native", actual)
+
+
+def check_quantized(root, bundle, case, requests, expected, actual, log_probs):
+    """FP8: equal leading tokens, EOS, the expected word and a small teacher-forced KL."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
+    sources, sequences = [], []
+    for request, item in zip(case["requests"], requests, strict=True):
+        tokenizer.src_lang = request["source_language"]
+        sources.append(tokenizer(request["prompt"]).input_ids)
+    for item, reference_result in zip(requests, expected, strict=True):
+        sequences.append([3, item["target_language_token_id"], *reference_result["token_ids"]])
+    with evidence_stage("comparison"):
+        kl = guided_kl(bundle, sources, sequences, log_probs)
+    record_evidence(
+        "thresholds",
+        dict(
+            min_equal_prefix_tokens=case["min_equal_prefix_tokens"],
+            max_guided_kl=case["max_guided_kl"],
+            expected_word="present",
+            ends_with_eos=True,
+        ),
+    )
+    for request, native, reference_result, value in zip(
+        case["requests"], actual, expected, kl, strict=True
+    ):
+        prefix = equal_prefix(native["token_ids"], reference_result["token_ids"])
+        print(
+            f"SeamlessM4T FP8 {request['source_language']}->{request['target_language']}: "
+            f"prefix={prefix} guided_kl={value:.5f} text={native['text']!r} "
+            f"(reference {reference_result['text']!r})"
+        )
+        record_evidence(
+            "comparison",
+            dict(prefix=prefix, guided_kl=value, native=native, reference=reference_result),
+        )
+        assert (
+            reference_result["token_ids"][-1] == 3
+            and request["expected_word"] in reference_result["text"]
+        )
+        assert prefix >= case["min_equal_prefix_tokens"], (native, reference_result)
+        assert native["token_ids"][-1] == 3, native
+        assert request["expected_word"] in native["text"], native
+        assert value <= case["max_guided_kl"], value
