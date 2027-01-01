@@ -16,7 +16,7 @@ _FP16_MASK_FLOOR = -1.0e4
 
 
 class Graph:
-    def __init__(self, network, config, weights, precision="fp32"):
+    def __init__(self, network, config, weights, precision="fp32", quant_ctx=None):
         if precision not in PRECISIONS:
             raise ValueError(f"VisualBERT builds precision {PRECISIONS}, got {precision!r}")
         self.network = network
@@ -27,6 +27,7 @@ class Graph:
         # heads. Layer norms take their statistics in float32; inputs and outputs stay float32.
         self.np_dtype = np.float16 if precision == "fp16" else np.float32
         self.dtype = trt.float16 if precision == "fp16" else trt.float32
+        self.quant_ctx = quant_ctx
 
     def constant(self, values, dtype=None):
         # TensorRT borrows the constant backing storage through build.
@@ -56,7 +57,18 @@ class Graph:
         rhs = trt.MatrixOperation.TRANSPOSE if transpose_rhs else trt.MatrixOperation.NONE
         return self.network.add_matrix_multiply(x, trt.MatrixOperation.NONE, y, rhs).get_output(0)
 
-    def linear(self, x, name, width):
+    def quantized_input(self, x, names):
+        if self.quant_ctx is None:
+            return None
+        return self.quant_ctx.quantize_input(self.network, x, names)
+
+    def linear(self, x, name, width, quantized=None):
+        if self.quant_ctx is not None and self.quant_ctx.should_quantize(name):
+            # ``quantized`` is the Quantize/Dequantize output shared by projections of ``x``.
+            if quantized is None:
+                quantized = self.quantized_input(x, [name])
+            product = self.cast(self.quant_ctx.matmul(self.network, quantized, name), self.dtype)
+            return self.add(product, self.parameter(f"{name}.bias", (width,), broadcast=True))
         matrix = self.parameter(f"{name}.weight", (width, x.shape[-1]))
         bias = self.parameter(f"{name}.bias", (width,), broadcast=True)
         return self.add(self.matmul(x, matrix, transpose_rhs=True), bias)
@@ -104,8 +116,10 @@ class Graph:
         config = self.config
         head_width = config.hidden // config.heads
         heads = []
-        for name in ("query", "key", "value"):
-            projected = self.linear(x, f"{prefix}.self.{name}", config.hidden)
+        names = [f"{prefix}.self.{name}" for name in ("query", "key", "value")]
+        shared = self.quantized_input(x, names)
+        for name in names:
+            projected = self.linear(x, name, config.hidden, shared)
             split = self.network.add_shuffle(projected)
             split.reshape_dims = (-1, config.heads, head_width)
             split.second_transpose = (1, 0, 2)
@@ -161,7 +175,7 @@ class Graph:
             self.network.mark_output(output)
 
 
-def build_plan(config, weights, text_limit, region_limit, *, precision="fp32", verbose):
+def build_plan(config, weights, text_limit, region_limit, *, precision="fp32", quant_ctx=None, verbose):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -170,7 +184,11 @@ def build_plan(config, weights, text_limit, region_limit, *, precision="fp32", v
     options.builder_optimization_level = 1 if precision == "fp32" else 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1024**3)
-    graph = Graph(network, config, weights, precision)
+    if quant_ctx is not None:
+        if precision != "fp16":
+            raise ValueError("VisualBERT FP8 needs precision fp16")
+        quant_ctx.configure_build(options)
+    graph = Graph(network, config, weights, precision, quant_ctx)
     graph.populate()
     profile = builder.create_optimization_profile()
     text_opt = min(32, text_limit)

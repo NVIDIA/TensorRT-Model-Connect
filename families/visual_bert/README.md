@@ -58,3 +58,65 @@ against the FP32 Transformers model with its own bounds: vocabulary logits
 within 1.0 and relationship logits within 0.05 of the reference (measured at
 most 0.28 and 0.013 on B200 and B300), and the same top masked token.
 
+## FP8 quantization
+
+No FP8 or NVFP4 checkpoint of this model exists, so `quantization="fp8"` (with
+`precision="fp16"`) quantizes the original checkpoint while the engine is
+built. The default stays unquantized fp16.
+
+- Quantized: query, key, value (one shared input Quantize), `intermediate.dense`
+  and `output.dense` of the 12 encoder layers (60 GEMMs). W8A8 with FP8 e4m3
+  weights, one per-tensor weight scale (`max(abs(weight)) / 448`) and one static
+  per-tensor input scale per projection; the Dequantize writes fp16.
+- Kept fp16: the attention output projection (faster but larger error), the
+  region projection, embeddings, layer norms, attention, GELU, the pooler and
+  both heads.
+- Every scale is computed at build time; no FP8 weight and no scale is stored.
+  The input scales are `max(abs(input)) / 448` over a fixed, seeded calibration
+  set run through an FP32 PyTorch copy of the encoder (about 4 s): 68 requests
+  of `[CLS]`, random word pieces with 15% `[MASK]`, `[SEP]` and synthetic region
+  features (64 short with 8 to 42 tokens and 1 to 36 regions, 4 long with 300 to
+  500 tokens and 100 to 400 regions). The per-tensor scales are set by the
+  layer-norm outlier channels and the GELU outputs of the checkpoint: this set
+  gives the same quality as calibration on WikiText-2 text.
+
+TensorRT 11.5, engine GPU time per call (median), `text tokens x regions`,
+against the fp16 default (a range is the spread over three builds):
+
+| GPU | Shape | fp16 | FP8 | Speedup |
+|---|---|---|---|---|
+| B200 | 16 x 36 | 0.40 ms | 0.38 ms | 1.06x |
+| B200 | 64 x 100 | 0.47 to 0.48 ms | 0.45 to 0.47 ms | 1.03x to 1.07x |
+| B200 | 512 x 512 | 1.05 to 1.06 ms | 1.01 ms | 1.04x to 1.06x |
+| B300 | 16 x 36 | 0.41 to 0.42 ms | 0.35 to 0.39 ms | 1.05x to 1.20x |
+| B300 | 64 x 100 | 0.50 to 0.51 ms | 0.43 to 0.44 ms | 1.17x to 1.20x |
+| B300 | 512 x 512 | 1.34 to 1.35 ms | 0.99 to 1.01 ms | 1.33x to 1.37x |
+
+The plan shrinks from 260 to 186 MiB. Quality against the FP32 Transformers
+model on the WikiText-2 test passages of the Precision section (3305 masks in
+400 short requests, 2286 in 32 long ones, synthetic region features):
+
+| GPU | Requests | Same top token | Mean KL | Masked-token accuracy (FP32) |
+|---|---|---|---|---|
+| B200 | short | 93.4% | 0.010 | 35.1% (35.3%) |
+| B200 | long | 92.3% | 0.013 | 20.4% (20.8%) |
+| B300 | short | 93.5% | 0.010 | 35.2% (35.3%) |
+| B300 | long | 92.4% | 0.013 | 20.4% (20.8%) |
+
+No output was non-finite. Region features in these measurements are synthetic
+(normal and rectified normal), as in the E2E tests; detector features were not
+available.
+
+The FP8 manifest (`visualbert-vqa-coco-pre-fp8`) runs the three E2E inputs
+with these bounds: relationship logits within 0.15, vocabulary logits within
+5.0 on rows whose mask is one and within 30 on every row, and the reference top
+masked token within the FP8 top 2 (the FP32 top two tokens of the first input
+differ by 0.02 logits). Builds with input scales x0.1 and x0.3 fail these
+bounds.
+
+NVFP4 was measured and not added (same build-time calibration, dynamic block-16
+FP4 activations): MLP-only NVFP4 (query, key and value FP8) and NVFP4 on all 60
+GEMMs were slower than FP8 and fp16 (16 x 36: 0.43 to 0.46 ms on B200 and 0.48 to
+0.49 ms on B300) and had 8x to 11x the mean KL of FP8 (0.085 to 0.19), with 75%
+to 82% of the masks keeping the FP32 top token.
+
