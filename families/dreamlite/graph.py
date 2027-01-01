@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 
-def load_pipeline(directory):
+def load_pipeline(directory, dtype=torch.float32):
     from diffusers import (
         DreamLitePipeline,
         DreamLiteUNetModel,
@@ -21,16 +21,16 @@ def load_pipeline(directory):
     # Load its same named official Diffusers implementation explicitly.
     return DreamLitePipeline(
         unet=DreamLiteUNetModel.from_pretrained(
-            directory / "unet", local_files_only=True, torch_dtype=torch.float32
+            directory / "unet", local_files_only=True, torch_dtype=dtype
         ),
         vae=AutoencoderTiny.from_pretrained(
-            directory / "vae", local_files_only=True, torch_dtype=torch.float32
+            directory / "vae", local_files_only=True, torch_dtype=dtype
         ),
         scheduler=FlowMatchEulerDiscreteScheduler.from_pretrained(
             directory / "scheduler", local_files_only=True
         ),
         text_encoder=Qwen3VLForConditionalGeneration.from_pretrained(
-            directory / "text_encoder", local_files_only=True, dtype=torch.float32
+            directory / "text_encoder", local_files_only=True, dtype=dtype
         ),
         tokenizer=Qwen2TokenizerFast.from_pretrained(
             directory / "tokenizer", local_files_only=True
@@ -43,38 +43,44 @@ class TextGraph(torch.nn.Module):
     def __init__(self, model):
         super().__init__()
         self.model = model
+        self.dtype = model.dtype
 
     def forward(self, input_ids):
         positions = torch.arange(input_ids.shape[1], device=input_ids.device)
         mask = torch.where(
-            positions[None, :] <= positions[:, None], 0.0, torch.finfo(torch.float32).min
-        )[None, None]
-        return self.model(
+            positions[None, :] <= positions[:, None], 0.0, torch.finfo(self.dtype).min
+        ).to(self.dtype)[None, None]
+        state = self.model(
             input_ids=input_ids.to(torch.int64),
             attention_mask=mask,
             position_ids=positions[None],
             use_cache=False,
             return_dict=True,
-        ).last_hidden_state[:, 34:]
+        ).last_hidden_state
+        # The conditioning output stays fp32; the backbone runs in its own type.
+        return state[:, 34:].float()
 
 
 class DenoisingGraph(torch.nn.Module):
     def __init__(self, model):
         super().__init__()
         self.model = model
-        self.register_buffer("size", torch.tensor([[512.0, 512.0]]))
+        self.dtype = model.dtype
+        self.register_buffer("size", torch.tensor([[512.0, 512.0]], dtype=self.dtype))
 
     def forward(self, sample, conditioning, timestep):
+        # Engine inputs and the prediction stay fp32; the UNet runs in its own type.
+        sample = sample.to(self.dtype)
         model_input = torch.cat((sample, torch.zeros_like(sample)), dim=3)
         mask = torch.ones((1, conditioning.shape[1]), dtype=torch.int32, device=sample.device)
         return self.model(
             model_input,
             timestep=timestep,
-            encoder_hidden_states=conditioning,
+            encoder_hidden_states=conditioning.to(self.dtype),
             encoder_attention_mask=mask,
             added_cond_kwargs={"time_ids": self.size},
             return_dict=False,
-        )[0][..., :64]
+        )[0][..., :64].float()
 
 
 class DecodeGraph(torch.nn.Module):
@@ -83,7 +89,7 @@ class DecodeGraph(torch.nn.Module):
         self.model = model
 
     def forward(self, latents):
-        image = self.model.decode(latents, return_dict=False)[0]
+        image = self.model.decode(latents.to(self.model.dtype), return_dict=False)[0].float()
         return (image / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 1)
 
 
