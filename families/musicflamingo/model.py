@@ -94,11 +94,16 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     weights = Checkpoint(model_dir)
     weights.validate(expected_tensors(config))
     precision = request.precision
+    quant = None
+    if request.quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(model_dir, config.text.num_hidden_layers, request.quantization)
     writer.set_header(family="musicflamingo", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", build_encoder(config, weights, precision,
                                                    verbose=request.verbose))
     writer.add_bytes("decoder.plan", build_decoder(config, weights, precision, capacity,
-                                                   prefill_rows, verbose=request.verbose))
+                                                   prefill_rows, verbose=request.verbose, quant=quant))
     _write_embeddings(writer, weights, config, precision)
     leftover = weights.unconsumed()
     if leftover:
