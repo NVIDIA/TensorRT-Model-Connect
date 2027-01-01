@@ -1,0 +1,46 @@
+{
+  "name": "exaone-4-5-33b-fp8",
+  "family": "exaone4_5",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 8192,
+  "tensor_parallel_size": 1,
+  "hf_id": "LGAI-EXAONE/EXAONE-4.5-33B",
+  "hf_revision": "570aa4b15a4f45ba1133072b45f50198f6e3b4fd",
+  "reference_environment": "isolated",
+  "bundle": "exaone-4-5-33b-fp8.bundle",
+  "testcases": [
+    {
+      "name": "exaone-4-5-33b-fp8-ocr-blue",
+      "image": "../../deepseek_vl/tests/data/park-sign.png",
+      "premerge": true,
+      "visible_text": "BLUE",
+      "size": [336, 224],
+      "prompt": "Read the one word printed in the image. Output only that word.",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "exaone-4-5-33b-fp8-ocr-park",
+      "image": "../../deepseek_vl/tests/data/park-sign.png",
+      "premerge": true,
+      "visible_text": "PARK",
+      "size": [351, 216],
+      "prompt": "Transcribe the sign exactly. Return just the word.",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "exaone-4-5-33b-fp8-teacher-forced",
+      "premerge": true,
+      "teacher_forced_prompts": [
+        "Explain in three sentences why the sky is blue.",
+        "서울에서 부산까지 기차로 가는 방법을 간단히 설명해 주세요.",
+        "Write a Python function that returns the n-th Fibonacci number iteratively.",
+        "A train travels 180 km in 2.5 hours. What is its average speed? Show the steps."
+      ],
+      "max_new_tokens": 48,
+      "teacher_forced_top1_min": 0.95,
+      "teacher_forced_kl_mean": 0.008
+    }
+  ]
+}

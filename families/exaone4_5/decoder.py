@@ -16,6 +16,7 @@ from .graph import (
     rows_to_heads,
     swiglu,
 )
+from .quantization import fp8_linear, quantize_activation
 from .rope import text_rope_tables
 
 PREFILL_CHUNK = 64
@@ -64,12 +65,19 @@ def _rotate(net, tensor, cos, sin, positions, dim):
     return layer.get_output(0)
 
 
-def _layer(net, ck, cfg, hidden, index, caches, geometry):
+def _layer(net, ck, cfg, hidden, index, caches, geometry, fp8=None):
     prefix = f"{TEXT}.layers.{index}"
     dim, width = cfg.head_dim, cfg.hidden_size
 
     def weight(name):
         return ck.get(f"{prefix}.{name}.weight")
+
+    def mlp(inputs, scale_name, names):
+        """BF16 GEMMs, or FP8 GEMMs sharing one static Quantize of their common input."""
+        if fp8 is None:
+            return [net.linear(inputs, weight(name)) for name in names]
+        quantized = quantize_activation(net, inputs, fp8.scale(index, scale_name))
+        return [fp8_linear(net, quantized, weight(name)) for name in names]
 
     q = net.reshape(net.linear(hidden, weight("self_attn.q_proj")), (0, cfg.heads, dim))
     k = net.reshape(net.linear(hidden, weight("self_attn.k_proj")), (0, cfg.kv_heads, dim))
@@ -98,16 +106,15 @@ def _layer(net, ck, cfg, hidden, index, caches, geometry):
     hidden = net.add(
         hidden, net.rms_norm(output, weight("post_attention_layernorm"), cfg.rms_eps, axis=1)
     )
-    activated = swiglu(
-        net, net.linear(hidden, weight("mlp.gate_proj")), net.linear(hidden, weight("mlp.up_proj"))
-    )
-    output = net.linear(activated, weight("mlp.down_proj"))
+    activated = swiglu(net, *mlp(hidden, "gate_up", ("mlp.gate_proj", "mlp.up_proj")))
+    (output,) = mlp(activated, "down", ("mlp.down_proj",))
     return net.add(
         hidden, net.rms_norm(output, weight("post_feedforward_layernorm"), cfg.rms_eps, axis=1)
     )
 
 
-def build_decoder(ck, config, capacity, verbose):
+def build_decoder(ck, config, capacity, verbose, fp8=None):
+    """``fp8`` is a :class:`.quantization.Fp8Context` for FP8 MLP projections, else BF16."""
     text = config.text
     dim, width = text.head_dim, text.hidden_size
     chunk = min(PREFILL_CHUNK, capacity)
@@ -140,7 +147,7 @@ def build_decoder(ck, config, capacity, verbose):
                 network.add_input(f"cache_{stem}_{index}", trt.bfloat16, cache_shape)
                 for stem in ("k", "v")
             ]
-            hidden = _layer(net, ck, text, hidden, index, caches, geometry)
+            hidden = _layer(net, ck, text, hidden, index, caches, geometry, fp8)
         normalized = net.rms_norm(
             last_row(net, hidden, width), ck.get(f"{TEXT}.norm.weight"), text.rms_eps, axis=1
         )
@@ -158,4 +165,4 @@ def build_decoder(ck, config, capacity, verbose):
         "position_id": ((1,), (chunk,), (chunk,)),
         "key_positions": ((1,), (min(256, capacity),), (capacity,)),
     }
-    return build_plan(populate, shapes, verbose)
+    return build_plan(populate, shapes, verbose, detailed=fp8 is not None)
