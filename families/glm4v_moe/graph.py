@@ -8,8 +8,8 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
-        self.n, self.w = network, weights
+    def __init__(self, network, weights, quant=None):
+        self.n, self.w, self.quant = network, weights, quant
         self.storage = []
 
     def weight(self, name, dtype=None):
@@ -182,9 +182,37 @@ class Graph:
         sigmoid = self.n.add_activation(x, trt.ActivationType.SIGMOID).get_output(0)
         return self.cast(self.mul(x, sigmoid), original)
 
-    def mlp(self, x, name):
-        gate = self.silu(self.linear(x, name + ".gate_proj"))
-        return self.linear(self.mul(gate, self.linear(x, name + ".up_proj")), name + ".down_proj")
+    def fp8_input(self, x, scale):
+        """``x`` through the static FP8 ``Quantize``/``Dequantize``; ``x`` when unquantized."""
+        if self.quant is None or scale is None:
+            return x
+        return self.quant.activation(self.n, x, scale)
+
+    def fp8_linear(self, x, name, scale, bias=False, quantized_input=None):
+        """A linear layer with FP8 weights and input; the BF16 ``linear`` when unquantized.
+
+        ``quantized_input`` reuses the ``Quantize``/``Dequantize`` output of ``x`` when
+        several projections share an input.
+        """
+        if self.quant is None or scale is None:
+            return self.linear(x, name, bias)
+        x = quantized_input if quantized_input is not None else self.fp8_input(x, scale)
+        weight = self.weight(name + ".weight", ml_dtypes.bfloat16)
+        weight = weight.reshape((1,) * (len(x.shape) - 2) + weight.shape)
+        out = self.matmul(x, self.quant.weight(self.n, weight, trt.bfloat16), transpose=True)
+        if bias:
+            bias = self.weight(name + ".bias", ml_dtypes.bfloat16)
+            out = self.add(out, self.constant(bias.reshape((1,) * (len(out.shape) - 1) + (-1,))))
+        return out
+
+    def mlp(self, x, name, scales=(None, None), quantized_input=None):
+        """SwiGLU MLP; ``scales`` are the FP8 gate/up and down input scales, if quantized."""
+        gate_up, down = scales
+        if gate_up is not None and quantized_input is None:
+            quantized_input = self.fp8_input(x, gate_up)
+        gate = self.silu(self.fp8_linear(x, name + ".gate_proj", gate_up, False, quantized_input))
+        up = self.fp8_linear(x, name + ".up_proj", gate_up, False, quantized_input)
+        return self.fp8_linear(self.mul(gate, up), name + ".down_proj", down)
 
     def output(self, x, name):
         x = self.n.add_identity(x).get_output(0)

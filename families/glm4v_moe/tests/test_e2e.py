@@ -14,11 +14,16 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.variant_coverage import covers_variant
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/glm4.5v.json").read_text())
+FP8_MANIFEST = json.loads((Path(__file__).parent / "manifests/glm4.5v-fp8.json").read_text())
 
 
 def pytest_generate_tests(metafunc):
+    if metafunc.function.__name__ == "test_quantized_checkpoint_e2e":
+        _parametrize(metafunc, FP8_MANIFEST, "case_name")
+        return
     if "case_name" not in metafunc.fixturenames:
         return
     models, cases = set(), set()
@@ -39,6 +44,27 @@ def pytest_generate_tests(metafunc):
         marks = [] if selected else [pytest.mark.skip(reason="select GLM-4.5V E2E explicitly")]
         parameters.append(pytest.param(case["name"], id=case["name"], marks=marks))
     metafunc.parametrize("case_name", parameters)
+
+
+def _parametrize(metafunc, manifest, fixture):
+    models, cases = set(), set()
+    for value in metafunc.config.getoption("--e2e-model"):
+        models.update(value.split(","))
+    file = metafunc.config.getoption("--e2e-models-file")
+    if file:
+        models.update(Path(file).read_text().splitlines())
+    for value in metafunc.config.getoption("--e2e-testcase"):
+        cases.update(value.split(","))
+    selected = bool(models or cases)
+    parameters = []
+    for case in manifest["testcases"]:
+        if models and not models.intersection({"glm4v_moe", manifest["name"], case["name"]}):
+            continue
+        if cases and case["name"] not in cases:
+            continue
+        marks = [] if selected else [pytest.mark.skip(reason="select GLM-4.5V E2E explicitly")]
+        parameters.append(pytest.param(case["name"], id=case["name"], marks=marks))
+    metafunc.parametrize(fixture, parameters)
 
 
 def checkpoint():
@@ -443,3 +469,154 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert cli["token_ids"] == expected[0]["token_ids"] and cli["text"] == expected[0]["text"]
         record_evidence("commands", {"argv": command})
     record_evidence("native", actual)
+
+
+def teacher_forced_reference(root, images, prompts, tokens, processor):
+    """Transformers BF16 greedy tokens of each image prompt and the logits along them."""
+    import torch
+    from PIL import Image
+    from transformers import Glm4vMoeForConditionalGeneration
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model = Glm4vMoeForConditionalGeneration.from_pretrained(
+        root,
+        dtype=torch.bfloat16,
+        attn_implementation="eager",
+        device_map="auto",
+        max_memory={0: "140GiB", "cpu": "90GiB"},
+        offload_buffers=True,
+    ).eval()
+    references = []
+    try:
+        with torch.inference_mode():
+            for image, prompt in zip(images, prompts):
+                text = prompt_text(processor, prompt, True, False)
+                inputs = processor(images=Image.fromarray(image), text=text, return_tensors="pt")
+                inputs = inputs.to("cuda")
+                start = inputs.input_ids.shape[1]
+                generated = model.generate(
+                    **inputs,
+                    max_new_tokens=tokens,
+                    do_sample=False,
+                    repetition_penalty=1.0,
+                    eos_token_id=[151329, 151336, 151338, model.config.image_token_id],
+                )
+                full = dict(inputs)
+                full["input_ids"] = generated
+                full["attention_mask"] = torch.ones_like(generated)
+                extra = generated.shape[1] - start
+                types = inputs.mm_token_type_ids
+                full["mm_token_type_ids"] = torch.cat(
+                    [types, torch.zeros((1, extra), dtype=types.dtype, device=types.device)], 1
+                )
+                logits = model(**full).logits[0, start - 1 : generated.shape[1] - 1]
+                references.append(
+                    dict(
+                        ids=generated[0].tolist(),
+                        start=start,
+                        pixels=inputs.pixel_values.float().cpu(),
+                        logits=logits.float().cpu(),
+                    )
+                )
+    finally:
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
+    return references
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16", quantization="fp8")
+def test_quantized_checkpoint_e2e(case_name, tmp_path):
+    """FP8 bundle: native generation, then teacher-forced scores against Transformers BF16.
+
+    The Transformers BF16 greedy tokens of each image prompt are fed through the bundle's
+    plans with the native positions; every generated step is scored by top-1 agreement and
+    KL(Transformers || engine).
+    """
+    from families.glm4v_moe.tests.teacher_forced import engine_logits, scores
+
+    manifest = FP8_MANIFEST
+    case = next(c for c in manifest["testcases"] if c["name"] == case_name)
+    assert case["reference_precision"] == "bf16" and case["oracle"] == "teacher_forced"
+    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    assert (runtime / "libtrtmc_model_glm4v_moe.so").is_file()
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence(
+        "checkpoint",
+        {
+            "model_dir": str(root),
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
+        },
+    )
+    processor = processor_for(root)
+    images = fixtures()[: len(case["prompts"])]
+    with evidence_stage("reference"):
+        references = teacher_forced_reference(
+            root, images, case["prompts"], case["teacher_forced_tokens"], processor
+        )
+        record_evidence(
+            "reference",
+            {"greedy_token_ids": [r["ids"][r["start"] :] for r in references]},
+        )
+    bundle = tmp_path / manifest["bundle"]
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                root,
+                bundle,
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                max_sequence_length=manifest["max_sequence_length"],
+                image_height=manifest["image_height"],
+                image_width=manifest["image_width"],
+                quantization=manifest["quantization"],
+            )
+        )
+    path = tmp_path / "image.png"
+    from PIL import Image
+
+    Image.fromarray(images[0]).save(path)
+    with evidence_stage("native"):
+        command = [
+            os.environ["TRTMC_BINARY"],
+            "run",
+            str(bundle),
+            "--runtime-root",
+            str(runtime),
+            "--image",
+            str(path),
+            "--prompt",
+            case["prompts"][0],
+            "--max-new-tokens",
+            str(case["max_new_tokens"]),
+            "--use-chat-template",
+            "true",
+            "--enable-thinking",
+            "false",
+        ]
+        record_evidence("commands", {"argv": command})
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=3600)
+        native = json.loads(result.stdout.strip().splitlines()[-1])
+        record_evidence("native", native)
+    reference_first = references[0]["ids"][references[0]["start"]]
+    assert native["token_ids"] and native["token_ids"][0] == reference_first
+    with evidence_stage("teacher_forced"):
+        agree, kl, finite = [], [], True
+        for reference, actual in zip(references, engine_logits(bundle, references)):
+            step_agree, step_kl, step_finite = scores(reference["logits"], actual)
+            agree += step_agree
+            kl += step_kl
+            finite = finite and step_finite
+    top1 = sum(agree) / len(agree)
+    kl_mean = sum(kl) / len(kl)
+    record_evidence(
+        "teacher_forced", {"steps": len(kl), "top1": top1, "kl_mean": kl_mean, "finite": finite}
+    )
+    print(f"GLM-4.5V fp8 teacher-forced over {len(kl)} steps: top-1 {top1:.4f}, KL {kl_mean:.5f}")
+    assert finite, "the FP8 engine produced non-finite logits"
+    assert top1 >= case["teacher_forced_top1_min"], f"top-1 agreement {top1:.4f}"
+    assert kl_mean <= case["teacher_forced_kl_mean"], f"KL mean {kl_mean:.5f}"

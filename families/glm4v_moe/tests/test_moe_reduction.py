@@ -6,9 +6,12 @@ import sys
 
 import pytest
 
+from tools.variant_coverage import covers_variant
+
 pytestmark = [pytest.mark.gpu, pytest.mark.trt]
 
 
+@covers_variant(precision="bf16")
 def test_grouped_expert_reduction_stays_fp32():
     trt = pytest.importorskip("tensorrt")
     torch = pytest.importorskip("torch")
