@@ -32,8 +32,15 @@ NO_CASE = "unmatched-visual-bert-testcase"
 # (token, relation) errors of (4.58e-5, 9.54e-6), (4.20e-5, 4.77e-7),
 # and (1.49e-4, 3.58e-7) for default, aligned, and profile-limit inputs.
 # Zeroed-region native controls on the same cases exceeded 9.35 and 0.0156.
-# An fp16 or quantized manifest states its own bounds in "thresholds".
-DEFAULT_LIMITS = {"token_max_abs": 5e-4, "relation_max_abs": 5e-4}
+# An fp16 or quantized manifest states its own bounds in "thresholds":
+# "valid_token_max_abs" bounds only the rows whose text or region mask is one, and
+# "masked_top_k" accepts the reference top masked token within the native top k.
+DEFAULT_LIMITS = {
+    "token_max_abs": 5e-4,
+    "relation_max_abs": 5e-4,
+    "valid_token_max_abs": float("inf"),
+    "masked_top_k": 1,
+}
 
 
 def _limits(manifest):
@@ -183,6 +190,8 @@ def _compare(case, manifest, native, native_logits, reference, tmp_path):
     mask_position = case["input_ids"].index(103)
     native_top = int(actual_tokens[mask_position].argmax())
     reference_top = int(expected_tokens[mask_position].argmax())
+    # Rank 0 is the native top token; ties do not lower the rank.
+    reference_rank = int((actual_tokens[mask_position] > actual_tokens[mask_position][reference_top]).sum())
     assert reference_top == case["expected_masked_token_id"]
     files = {"native": tmp_path / "native.npz", "reference": tmp_path / "reference.npz"}
     for name, tokens, relations, top in (
@@ -207,14 +216,29 @@ def _compare(case, manifest, native, native_logits, reference, tmp_path):
     relation_error = float(np.max(np.abs(actual_relations - expected_relations)))
     limits = _limits(manifest)
     token_limit, relation_limit = limits["token_max_abs"], limits["relation_max_abs"]
+    request = json.loads((tmp_path / "request.json").read_text(encoding="utf-8"))
+    valid = np.asarray(
+        request.get("attention_mask", [1] * len(request["input_ids"]))
+        + request.get("visual_attention_mask", [1] * len(request["visual_embeds"])),
+        dtype=bool,
+    )
+    valid_error = float(np.max(np.abs(actual_tokens[valid] - expected_tokens[valid])))
+    valid_limit, top_k = limits["valid_token_max_abs"], int(limits["masked_top_k"])
     checks = [
         _comparison("token_max_abs", "Vocabulary logits max absolute error",
                     token_error, "<=", token_limit, token_error <= token_limit),
         _comparison("relation_max_abs", "Relationship logits max absolute error",
                     relation_error, "<=", relation_limit, relation_error <= relation_limit),
-        _comparison("masked_top_token", "Top masked token ID",
-                    native_top, "==", reference_top, native_top == reference_top),
     ]
+    if np.isfinite(valid_limit):
+        checks.append(_comparison("valid_token_max_abs", "Vocabulary logits max absolute error on unmasked rows",
+                                  valid_error, "<=", valid_limit, valid_error <= valid_limit))
+    if top_k == 1:
+        checks.append(_comparison("masked_top_token", "Top masked token ID",
+                                  native_top, "==", reference_top, native_top == reference_top))
+    else:
+        checks.append(_comparison("masked_top_token_rank", "Rank of the reference top masked token",
+                                  reference_rank, "<", top_k, reference_rank < top_k))
     record_evidence("reference_comparison", {
         "label": case["name"],
         "scope": "independent_reference",
@@ -224,7 +248,8 @@ def _compare(case, manifest, native, native_logits, reference, tmp_path):
     })
     assert token_error <= token_limit
     assert relation_error <= relation_limit
-    assert native_top == reference_top
+    assert valid_error <= valid_limit
+    assert reference_rank < top_k and (top_k > 1 or native_top == reference_top)
 
 
 def _assert_native_rejections(command, request_file, tmp_path):
@@ -271,6 +296,7 @@ def _assert_native_rejections(command, request_file, tmp_path):
 @pytest.mark.trt
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 def test_e2e(case_name, request, tmp_path):
     _validate_selection(case_name, request)
     _, visual_width, tokenizer, model = request.getfixturevalue("checkpoint")

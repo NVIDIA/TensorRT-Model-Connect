@@ -101,8 +101,11 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("VisualBERT supports its multimodal pretraining Task on TensorRT at fp16 or fp32")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("VisualBERT requires batch size and parallel sizes of one")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("VisualBERT requires unquantized weights and one precision for every layer")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and (quantization != "fp8" or request.precision != "fp16"):
+        raise ValueError("VisualBERT supports quantization none, or fp8 with precision fp16")
+    if request.fp32_layers:
+        raise ValueError("VisualBERT builds one precision for every layer; fp32_layers does not apply")
     if request.dynamic_kv_cache:
         raise NotImplementedError("visual_bert does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None:
@@ -125,12 +128,18 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     if not isinstance(weights, dict):
         raise ValueError("VisualBERT checkpoint must contain a tensor state dictionary")
     weights = _complete_tied_weights(weights, config.tie_word_embeddings)
+    quant_ctx = None
+    if quantization is not None:
+        from .quantization import build_quant_context
+
+        quant_ctx = build_quant_context(config, weights, quantization)
     plan = build_plan(
         config,
         weights,
         text_limit,
         region_limit,
         precision=request.precision,
+        quant_ctx=quant_ctx,
         verbose=request.verbose,
     )
     writer.set_header(family="visual_bert", task=request.task, backend=request.backend)
