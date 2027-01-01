@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 graph for the MRA masked language model."""
+"""Strongly typed fp16 or FP32 graph for the MRA masked language model."""
 
 import math
 
@@ -9,6 +9,7 @@ import numpy as np
 import tensorrt as trt
 
 from .checkpoint import BLOCK_SIZE, HEADS, LAYERS, SELECTED_BLOCKS, SEQUENCE, WIDTH
+from .support import PRECISIONS
 
 EW = trt.ElementWiseOperation
 REDUCE = trt.ReduceOperation
@@ -16,17 +17,32 @@ MATMUL = trt.MatrixOperation
 
 
 class _Graph:
-    def __init__(self, network):
+    def __init__(self, network, precision):
         self.net = network
         self.constants = []
+        # GEMM precision: projections, attention products, GELU and the vocabulary
+        # projection. Block selection, exponentials, normalization, layer norms and
+        # the residual stream stay FP32.
+        self.dtype = trt.float16 if precision == "fp16" else trt.float32
+        self.np_dtype = np.float16 if precision == "fp16" else np.float32
 
     def constant(self, value, dtype=np.float32):
         data = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(data)
         return self.net.add_constant(data.shape, data).get_output(0)
 
-    def scalar(self, value, rank):
-        return self.constant(np.full((1,) * rank, value, dtype=np.float32))
+    def scalar(self, value, rank, dtype=np.float32):
+        return self.constant(np.full((1,) * rank, value), dtype)
+
+    def cast(self, value, dtype):
+        return value if value.dtype == dtype else self.net.add_cast(value, dtype).get_output(0)
+
+    def low(self, value):
+        """Cast to the GEMM precision."""
+        return self.cast(value, self.dtype)
+
+    def high(self, value):
+        return self.cast(value, trt.float32)
 
     def ew(self, op, first, second):
         return self.net.add_elementwise(first, second, op).get_output(0)
@@ -66,11 +82,13 @@ class _Graph:
         return self.net.add_matrix_multiply(first, MATMUL.NONE, second, mode).get_output(0)
 
     def linear(self, value, weights, prefix):
-        weight = self.constant(weights[f"{prefix}.weight"])
-        bias = self.constant(weights[f"{prefix}.bias"].reshape(1, -1))
-        return self.add(self.mm(value, weight, transpose=True), bias)
+        """Return the projection in the GEMM precision."""
+        weight = self.constant(weights[f"{prefix}.weight"], self.np_dtype)
+        bias = self.constant(weights[f"{prefix}.bias"].reshape(1, -1), self.np_dtype)
+        return self.add(self.mm(self.low(value), weight, transpose=True), bias)
 
     def norm(self, value, weights, prefix, epsilon):
+        value = self.high(value)
         width = value.shape[-1]
         scale = self.constant(weights[f"{prefix}.weight"].reshape(1, width))
         bias = self.constant(weights[f"{prefix}.bias"].reshape(1, width))
@@ -79,17 +97,18 @@ class _Graph:
         return layer.get_output(0)
 
     def gelu(self, value):
-        root_half = self.scalar(math.sqrt(0.5), 2)
+        dtype = self.np_dtype
+        root_half = self.scalar(math.sqrt(0.5), 2, dtype)
         scaled = self.mul(value, root_half)
         erf = self.net.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
-        return self.mul(self.mul(value, self.scalar(0.5, 2)), self.add(erf, self.scalar(1, 2)))
+        return self.mul(self.mul(value, self.scalar(0.5, 2, dtype)), self.add(erf, self.scalar(1, 2, dtype)))
 
 
 def _project(graph, hidden, weights, prefix, mask):
     head_width = WIDTH // HEADS
     value = graph.linear(hidden, weights, prefix)
     value = graph.reshape(value, (SEQUENCE, HEADS, head_width), after=(1, 0, 2))
-    return graph.mul(value, mask)
+    return graph.mul(graph.high(value), mask)
 
 
 def _attention(graph, projected, keep, keep_column):
@@ -129,7 +148,7 @@ def _attention(graph, projected, keep, keep_column):
     scatter.axis = 1
     fine_blocks = graph.net.add_cast(scatter.get_output(0), trt.bool).get_output(0)
     fine_blocks = graph.reshape(fine_blocks, (HEADS, blocks, 1, blocks, 1))
-    dense = graph.mul(graph.mm(query, key, transpose=True), scale)
+    dense = graph.mul(graph.high(graph.mm(graph.low(query), graph.low(key), transpose=True)), scale)
     grouped = graph.reshape(dense, (HEADS, blocks, BLOCK_SIZE, blocks, BLOCK_SIZE))
     selected = graph.select(fine_blocks, grouped, graph.scalar(-np.finfo(np.float32).max, 5))
     selected = graph.reshape(selected, (HEADS, SEQUENCE, SEQUENCE))
@@ -152,22 +171,25 @@ def _attention(graph, projected, keep, keep_column):
     maximum = graph.reshape(maximum, (HEADS, blocks, BLOCK_SIZE, 1))
     low = graph.mul(graph.exp(graph.sub(coarse, maximum)), count_by_key)
     low = graph.reshape(low, (HEADS, SEQUENCE, blocks))
-    numerator = graph.add(graph.mm(fine, value), graph.mm(low, coarse_value))
+    fine_values = graph.high(graph.mm(graph.low(fine), graph.low(value)))
+    numerator = graph.add(fine_values, graph.mm(low, coarse_value))
     total = graph.add(graph.reduce(REDUCE.SUM, fine, 2), graph.reduce(REDUCE.SUM, low, 2))
     context = graph.mul(graph.div(numerator, graph.add(total, graph.scalar(1e-6, 3))), keep_column)
     return graph.reshape(context, (SEQUENCE, WIDTH), before=(1, 0, 2))
 
 
-def build_network(network, weights, epsilon):
-    graph = _Graph(network)
+def build_network(network, weights, epsilon, precision="fp32"):
+    if precision not in PRECISIONS:
+        raise ValueError(f"MRA builds precision {PRECISIONS}, received {precision!r}")
+    graph = _Graph(network, precision)
     tokens = network.add_input("input_ids", trt.int32, (SEQUENCE,))
     mask = network.add_input("attention_mask", trt.int32, (SEQUENCE,))
     keep = network.add_cast(mask, trt.float32).get_output(0)
     keep_column = graph.reshape(keep, (1, SEQUENCE, 1))
 
     prefix = "mra.embeddings"
-    embedding = graph.constant(weights[f"{prefix}.word_embeddings.weight"])
-    hidden = network.add_gather(embedding, tokens, 0).get_output(0)
+    embedding = graph.constant(weights[f"{prefix}.word_embeddings.weight"], graph.np_dtype)
+    hidden = graph.high(network.add_gather(embedding, tokens, 0).get_output(0))
     token_type = graph.constant(weights[f"{prefix}.token_type_embeddings.weight"])
     positions = graph.constant(weights[f"{prefix}.position_embeddings.weight"][2:])
     hidden = graph.norm(graph.add(graph.add(hidden, token_type), positions),
@@ -179,18 +201,20 @@ def build_network(network, weights, epsilon):
             for name in ("query", "key", "value")
         ]
         attention = _attention(graph, projected, keep, keep_column)
-        projected_attention = graph.linear(attention, weights, f"{prefix}.attention.output.dense")
+        projected_attention = graph.high(
+            graph.linear(attention, weights, f"{prefix}.attention.output.dense")
+        )
         hidden = graph.norm(graph.add(hidden, projected_attention),
                             weights, f"{prefix}.attention.output.LayerNorm", epsilon)
         intermediate = graph.gelu(graph.linear(hidden, weights, f"{prefix}.intermediate.dense"))
-        output = graph.linear(intermediate, weights, f"{prefix}.output.dense")
+        output = graph.high(graph.linear(intermediate, weights, f"{prefix}.output.dense"))
         hidden = graph.norm(graph.add(hidden, output), weights, f"{prefix}.output.LayerNorm", epsilon)
 
     prefix = "cls.predictions"
     hidden = graph.gelu(graph.linear(hidden, weights, f"{prefix}.transform.dense"))
     hidden = graph.norm(hidden, weights, f"{prefix}.transform.LayerNorm", epsilon)
-    bias = graph.constant(weights[f"{prefix}.bias"].reshape(1, -1))
-    output = graph.add(graph.mm(hidden, embedding, transpose=True), bias)
+    bias = graph.constant(weights[f"{prefix}.bias"].reshape(1, -1), graph.np_dtype)
+    output = graph.high(graph.add(graph.mm(graph.low(hidden), embedding, transpose=True), bias))
     output.name = "prediction_logits"
     network.mark_output(output)
     return graph.constants
