@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Complete HyperCLOVAX Qwen2.5-style vision encoder, merger and linear projector."""
+"""Complete HyperCLOVAX Qwen2.5-style vision encoder, merger and linear projector.
+
+fp16 (the default) runs the attention and feed-forward projections, the rotary positions, the
+attention, the merger and the projector in float16. The patch projection, the residual stream
+and the RMS normalization statistics stay float32, and the engine input and output are float32
+at every precision, so the runtime is the same. fp32 keeps the float32 engine with TF32 off.
+"""
 
 import json
 import math
@@ -10,6 +16,10 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 from . import graph as g
+
+PRECISIONS = ("fp16", "fp32")
+# Power-of-two output scale of the float16 feed-forward down projection (see down_projection).
+DOWN_SCALE = 16.0
 
 
 def resolve(root):
@@ -98,7 +108,20 @@ def patch_order(grid=16, merge=2, window=4):
     return canonical[windows].reshape(-1).astype(np.int32), np.argsort(windows).astype(np.int32)
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+    """Serialize the engine in ``precision`` (fp16 or fp32)."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"hyperclovax_vision builds {' or '.join(PRECISIONS)}, got {precision!r}")
+    # TensorRT keeps only a pointer to constant data until the engine is built, and a float16
+    # copy of a float32 checkpoint tensor has no other owner: hold every buffer here.
+    buffers = []
+    plan = _build_engine(weights, cfg, buffers, verbose=verbose, precision=precision)
+    buffers.clear()
+    return plan
+
+
+def _build_engine(weights, cfg, buffers, *, verbose, precision):
+    work, work_np = (trt.float16, np.float16) if precision == "fp16" else (trt.float32, np.float32)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -110,7 +133,11 @@ def build_engine(weights, cfg, *, verbose=False):
 
     def constant(value, dtype=np.float32):
         value = np.ascontiguousarray(value, dtype=dtype)
+        buffers.append(value)
         return network.add_constant(value.shape, value).get_output(0)
+
+    def cast(source, dtype):
+        return source if source.dtype == dtype else network.add_cast(source, dtype).get_output(0)
 
     def add(a, b):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.SUM).get_output(0)
@@ -125,12 +152,22 @@ def build_engine(weights, cfg, *, verbose=False):
             layer.second_transpose = transpose
         return layer.get_output(0)
 
+    def matmul(source, kernel, bias=None):
+        """``source @ kernel.T + bias`` in the work precision."""
+        rank = len(source.shape)
+        table = constant(kernel.reshape((1,) * (rank - 2) + kernel.shape), work_np)
+        output = network.add_matrix_multiply(
+            source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        if bias is None:
+            return output
+        return add(output, constant(bias.reshape((1,) * (rank - 1) + (-1,)), work_np))
+
     def linear(source, prefix):
-        return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights.get(prefix + ".bias")
-        )
+        return matmul(source, weights[prefix + ".weight"], weights.get(prefix + ".bias"))
 
     def norm(source, prefix):
+        """RMS normalization of a float32 tensor, computed in float32."""
         squared = multiply(source, source)
         variance = network.add_reduce(squared, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
         denominator = network.add_unary(
@@ -143,6 +180,20 @@ def build_engine(weights, cfg, *, verbose=False):
             multiply(source, inverse), constant(weights[prefix + ".weight"].reshape(1, 1, -1))
         )
 
+    def down_projection(source, prefix):
+        """Float32 output of the feed-forward down projection.
+
+        The down projection of a few blocks writes values close to the float16 limit (about
+        49,000 in the last block of the released checkpoint on real images). In float16 its
+        product is taken with the weight scaled by ``1 / 16`` and is rescaled in float32.
+        """
+        if work == trt.float32:
+            return linear(source, prefix)
+        kernel = weights[prefix + ".weight"] / np.float32(DOWN_SCALE)
+        output = cast(matmul(source, kernel), trt.float32)
+        output = multiply(output, constant(np.full((1, 1, 1), DOWN_SCALE)))
+        return add(output, constant(weights[prefix + ".bias"].reshape(1, 1, -1)))
+
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, 224, 224))
     patches = shuffle(pixels, (1, 3, grid, patch, grid, patch), (0, 2, 4, 1, 3, 5))
     patches = shuffle(patches, (1, length, 3 * patch * patch))
@@ -154,6 +205,7 @@ def build_engine(weights, cfg, *, verbose=False):
     kernel = weights["vision.patch_embed.proj.weight"]
     if kernel.shape != (width, 3, 2, patch, patch):
         raise ValueError("hyperclovax_vision patch projection disagrees with metadata")
+    # The patch projection and the residual stream stay float32.
     hidden = g.add_linear(network, patches, kernel.reshape(width, -1))
     order, reverse = patch_order()
     hidden = network.add_gather(hidden, constant(order, np.int32), 1).get_output(0)
@@ -165,14 +217,16 @@ def build_engine(weights, cfg, *, verbose=False):
     ).astype(np.float32)
     angles = np.concatenate([angles, angles], axis=1)
     rotation = np.concatenate([np.arange(dim // 2, dim), np.arange(dim // 2)]).astype(np.int32)
-    signs = constant(np.concatenate([-np.ones(dim // 2), np.ones(dim // 2)]).reshape(1, 1, 1, dim))
+    signs = constant(
+        np.concatenate([-np.ones(dim // 2), np.ones(dim // 2)]).reshape(1, 1, 1, dim), work_np
+    )
 
     def rotate(source, batches, tokens):
         half = multiply(
             network.add_gather(source, constant(rotation, np.int32), 3).get_output(0), signs
         )
-        cosine = constant(np.cos(angles).reshape(batches, 1, tokens, dim))
-        sine = constant(np.sin(angles).reshape(batches, 1, tokens, dim))
+        cosine = constant(np.cos(angles).reshape(batches, 1, tokens, dim), work_np)
+        sine = constant(np.sin(angles).reshape(batches, 1, tokens, dim), work_np)
         return add(multiply(source, cosine), multiply(half, sine))
 
     found = {int(k.split(".")[2]) for k in weights if k.startswith("vision.blocks.")}
@@ -180,51 +234,49 @@ def build_engine(weights, cfg, *, verbose=False):
         raise ValueError("hyperclovax_vision checkpoint encoder depth disagrees with metadata")
     for index in range(cfg["depth"]):
         prefix = f"vision.blocks.{index}"
-        source = norm(hidden, prefix + ".norm1")
+        source = cast(norm(hidden, prefix + ".norm1"), work)
         kernel, bias = weights[prefix + ".attn.qkv.weight"], weights[prefix + ".attn.qkv.bias"]
         batches, tokens = (1, length) if index in cfg["fullatt_block_indexes"] else (4, 64)
         q, k, v = [
             shuffle(
-                g.add_linear(
-                    network,
-                    source,
-                    kernel[i * width : (i + 1) * width],
-                    bias[i * width : (i + 1) * width],
+                matmul(
+                    source, kernel[i * width : (i + 1) * width], bias[i * width : (i + 1) * width]
                 ),
                 (batches, tokens, heads, dim),
                 (0, 2, 1, 3),
             )
             for i in range(3)
         ]
-        q, k = rotate(q, batches, tokens), rotate(k, batches, tokens)
+        # Scale the query before the score product so the scores stay in the float16 range.
+        q = multiply(
+            rotate(q, batches, tokens), constant(np.full((1, 1, 1, 1), dim**-0.5), work_np)
+        )
+        k = rotate(k, batches, tokens)
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
-        scores = multiply(scores, constant(np.full((1, 1, 1, 1), dim**-0.5)))
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
         context = network.add_matrix_multiply(
             probability.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
         ).get_output(0)
         context = shuffle(context, (batches, heads, tokens, dim), (0, 2, 1, 3))
-        hidden = add(hidden, linear(shuffle(context, (1, length, width)), prefix + ".attn.proj"))
-        source = norm(hidden, prefix + ".norm2")
+        attended = linear(shuffle(context, (1, length, width)), prefix + ".attn.proj")
+        hidden = add(hidden, cast(attended, trt.float32))
+        source = cast(norm(hidden, prefix + ".norm2"), work)
         gate = linear(source, prefix + ".mlp.gate_proj")
         gate = multiply(
             gate, network.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         )
-        hidden = add(
-            hidden,
-            linear(
-                multiply(gate, linear(source, prefix + ".mlp.up_proj")), prefix + ".mlp.down_proj"
-            ),
-        )
-    hidden = shuffle(norm(hidden, "vision.merger.ln_q"), (1, length // 4, 4 * width))
+        inner = multiply(gate, linear(source, prefix + ".mlp.up_proj"))
+        hidden = add(hidden, down_projection(inner, prefix + ".mlp.down_proj"))
+    hidden = cast(norm(hidden, "vision.merger.ln_q"), work)
+    hidden = shuffle(hidden, (1, length // 4, 4 * width))
     hidden = linear(
-        g.add_gelu(network, linear(hidden, "vision.merger.mlp.0")), "vision.merger.mlp.2"
+        g.add_gelu(network, linear(hidden, "vision.merger.mlp.0"), work_np), "vision.merger.mlp.2"
     )
     hidden = network.add_gather(hidden, constant(reverse, np.int32), 1).get_output(0)
-    hidden = linear(hidden, "projector")
+    hidden = cast(linear(hidden, "projector"), trt.float32)
     output = shuffle(hidden, (1, 8, 8, cfg["projector_width"]), (0, 3, 1, 2))
     output.name = "image_features"
     network.mark_output(output)
@@ -237,8 +289,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("hyperclovax_vision supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("hyperclovax_vision supports unquantized fp32")
+    if request.precision not in PRECISIONS or request.quantization not in (None, "none"):
+        raise NotImplementedError("hyperclovax_vision supports unquantized fp16 and fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("hyperclovax_vision does not support dynamic_kv_cache")
     if (
@@ -283,5 +335,6 @@ def build(request, writer):
     if not weights:
         raise ValueError("hyperclovax_vision checkpoint has no vision weights")
     writer.set_header(family="hyperclovax_vision", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, verbose=request.verbose, precision=request.precision)
+    writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)

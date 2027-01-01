@@ -1,0 +1,19 @@
+{
+  "name": "hyperclovax-think-32b-vision-features-fp16",
+  "hf_id": "naver-hyperclovax/HyperCLOVAX-SEED-Think-32B",
+  "hf_revision": "3c2b6338613c4e5ede30788d868363125a262934",
+  "family": "hyperclovax_vision",
+  "task": "image_to_spatial_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "hyperclovax-think-32b-vision-features-fp16.bundle",
+  "testcases": [
+    {
+      "name": "hyperclovax-think-32b-vision-features-fp16",
+      "inputs": {"image_path": "../../llama4/tests/data/stop.png"},
+      "premerge": true,
+      "min_cosine": 0.9995,
+      "max_relative_l2": 0.03
+    }
+  ]
+}
