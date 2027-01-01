@@ -69,3 +69,46 @@ output is non-finite.
 The fp16 E2E case gates cosine >= 0.9995 and relative L2 <= 0.03 on each of
 its three images (measured 0.0042 to 0.0080); the fp32 case keeps its tighter
 gate.
+
+## FP8 quantization study (not shipped)
+
+No FP8 or NVFP4 checkpoint of this model exists, so FP8 was measured with the
+pinned checkpoint quantized while the engine is built (TensorRT 11.5): FP8
+e4m3 weights with one scale per projection (`max(abs(weight)) / 448`; the
+query, key and value rows of `attn.qkv` each with their own scale), static
+per-tensor activation scales (`max(abs(input)) / 448`) from a float32 PyTorch
+pass of the engine graph over 64 seeded synthetic images, and
+`Quantize -> Dequantize(fp16) -> MatMul`; the query, key and value share one
+Quantize, and so do gate and up. The plans run FP8 GEMMs. FP8 is not offered:
+every FP8 recipe that saves time moves the feature maps further from the
+float32 model than the bfloat16 run of the checkpoint (its own dtype) does,
+and the recipe that saves the most is about three times as far.
+
+500 ImageNet validation images against the float32 Transformers model,
+engine time with a CUDA graph, speedup against fp16 in the same run:
+
+| Build | FP8 projections | B200 | B300 | Plan | Mean relative L2 (largest) | Tokens below cosine 0.99 |
+|---|---|---|---|---|---|---|
+| fp16 (default) | 0 | 1.49 ms | 1.47 ms | 1369 MiB | 0.7% to 1.1% (8.1%) | 0.1% |
+| Transformers bfloat16 | - | - | - | - | 5.5% (20%) | 3.3% |
+| All block projections, merger, projector | 227 | 1.27 ms (1.18x) | 1.21 ms (1.21x) | 692 MiB | 15.8% (31%) | 25% |
+| Same, feed-forward network of blocks 15, 17, 31 in fp16 | 218 | 1.28 ms (1.17x) | 1.22 ms (1.20x) | 730 MiB | 15.6% (33%) | 23% |
+| Same with scales from 256 ImageNet images | 221 | 1.27 ms (1.18x) | 1.22 ms (1.21x) | 718 MiB | 14.5% (31%) | 20% |
+| Feed-forward network of blocks 18 to 30, merger, projector | 42 | 1.40 ms (1.06x) | 1.37 ms (1.07x) | 1131 MiB | 8.6% (23%) | 6.2% |
+| Merger and projector only | 3 | 1.46 ms (1.02x) | 1.44 ms (1.02x) | 1294 MiB | 3.7% (9.9%) | 0.1% |
+| FP8 weights only (W8A16), projections as with ImageNet scales | 221 | 1.80 ms (0.83x) | 1.75 ms (0.84x) | 1119 MiB | 7.8% (27%) | 5.3% |
+
+The rows with 218 and 221 projections keep a block's feed-forward network in
+fp16 when its down-projection input is above 20 times the median of all blocks
+(block 17 reaches about 11,000 against a median of 25 to 50). Every part of
+the encoder is sensitive on its own (200 to 500 images, ImageNet scales):
+query, key and value 9.8%, attention output 5.8%, feed-forward network 10.5%
+(blocks 0 to 14: 9.4%, 18 to 30: 5.6%). The loss comes from the 8-bit values
+themselves, not from the scales: FP8 weights alone give 7.8%,
+per-output-channel weight scales do not help (feed-forward network 12.5%, all
+projections 17%), and activation scales twice as large do not help
+(feed-forward network 11.0%). Only the merger and projector stay within the
+bfloat16 run, for 2% speed and 5% plan size. Mean-pooled features keep the
+reference leave-one-out 20-NN top-1 in every row (93.4% to 94.2% against
+93.6%), and no output is non-finite. NVFP4 was not measured, because it is
+lossier than FP8.
