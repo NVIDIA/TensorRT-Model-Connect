@@ -22,6 +22,7 @@ CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in ma
 THRESHOLDS = {
     ("fp32", None): (0.002, 0.001, 45.0),
     ("bf16", None): (None, 0.025, 22.0),
+    ("bf16", "fp8"): (None, 0.02, 23.0),
 }
 
 
