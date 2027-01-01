@@ -58,8 +58,8 @@ def self_attention(g, x, p, text, cos, sin):
     return g.linear(attended, p + "out_proj", bias=False)
 
 
-def backbone_network(network, weights, text):
-    g = Graph(network, weights)
+def backbone_network(network, weights, text, fp8=None):
+    g = Graph(network, weights, fp8)
     width = text["hidden_size"]
     dim = width // text["num_attention_heads"]
     eps = text["norm_eps"]

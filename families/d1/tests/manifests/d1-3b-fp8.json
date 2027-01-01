@@ -1,0 +1,19 @@
+{
+  "name": "d1-3b-fp8",
+  "hf_id": "LiquidAI/d1-3B",
+  "hf_revision": "05b80faf55536582ad5ffb2da7456f6a653acf71",
+  "family": "d1",
+  "task": "structured_decision",
+  "bundle": "d1-3b-fp8.bundle",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {"name": "d1-3b-fp8-card-triage", "premerge": true, "inputs": {"document_path": "fixtures/card-triage.json"}},
+    {"name": "d1-3b-fp8-json-routing", "premerge": true, "inputs": {"document_path": "fixtures/json-routing.json"}},
+    {"name": "d1-3b-fp8-shapes", "premerge": true, "inputs": {"document_path": "fixtures/shapes.json"}},
+    {"name": "d1-3b-fp8-tiles", "premerge": true, "inputs": {"document_path": "fixtures/tiles.json"}},
+    {"name": "d1-3b-fp8-long-state", "premerge": true, "inputs": {"document_path": "fixtures/long-state.json"}}
+  ]
+}
