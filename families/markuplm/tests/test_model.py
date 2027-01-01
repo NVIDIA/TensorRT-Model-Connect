@@ -72,7 +72,8 @@ def test_incompatible_xpath_or_encoder_topology_is_rejected(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
+        {"precision": "fp16", "quantization": "int8"},
         {"task": "text_generation"},
         {"backend": "trt_rtx"},
         {"dynamic_kv_cache": True},

@@ -12,5 +12,5 @@ def test_markup_checkpoint_resolves_to_default_xpath_token_features():
     family, support = resolve_family(metadata)
     assert family == "markuplm"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(dict(metadata.config, model_type="roberta"), {})) is None

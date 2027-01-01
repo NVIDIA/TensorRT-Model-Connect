@@ -6,5 +6,5 @@ from tensorrt_model_connect.model_support import FamilySupport
 
 def describe(metadata):
     if metadata.model_type == "markuplm" and metadata.architectures == ("MarkupLMForPretraining",):
-        return FamilySupport(("text_to_token_features",), "text_to_token_features", "fp32")
+        return FamilySupport(("text_to_token_features",), "text_to_token_features", "fp16")
     return None

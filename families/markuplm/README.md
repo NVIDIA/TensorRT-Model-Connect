@@ -2,7 +2,7 @@
 
 This family implements `microsoft/markuplm-base` at revision
 `7b1ef356189e6803bd5b58b305c783fd1d395ae6` as `text_to_token_features`
-in FP32 on one GPU. It consumes pretokenized IDs and returns every final
+on one GPU, in fp16 by default (`--precision fp32` for float32). It consumes pretokenized IDs and returns every final
 768-dimensional encoder row.
 
 The Task uses the reference's defaults for omitted auxiliary inputs:
@@ -28,3 +28,28 @@ Set `TRTMC_MARKUPLM_MODEL_DIR` to the pinned checkpoint,
 `TRTMC_BINARY` to `trtmc`, and `TRTMC_RUNTIME_ROOT` to the directory containing
 the backend and `libtrtmc_model_markuplm.so`. Without a model directory,
 the test requires the pinned checkpoint in the local Hugging Face cache.
+
+## Precision
+
+The engine builds in fp16 by default; `--precision fp32` builds the float32
+engine (TF32 off). In fp16 every weight, the embeddings with the default XPath
+projection, the projections, attention and GELU run in fp16, the layer-norm
+statistics stay float32 and the features are returned as float32, so the
+runtime is unchanged. Engine time (TensorRT 11.5, default 64-token profile,
+median of back-to-back enqueues):
+
+| GPU | fp32, 16 / 64 tokens | fp16 (default), 16 / 64 tokens |
+|---|---|---|
+| B200 | 1.34 / 1.43 ms | 0.35 / 0.35 ms |
+| B300 | 1.32 / 1.40 ms | 0.34 / 0.35 ms |
+
+The plan is 253 MiB instead of 503 MiB. On 128 held-out WikiText-2 test
+paragraphs (96 of 64 tokens and 32 shorter, 7,367 token rows; tokenized with
+the RoBERTa vocabulary and merges, each ending with the end token) the fp16
+features differ from the float32 Transformers model by at most 0.0035
+relative L2 per token row (median 0.0017, lowest cosine 0.99999, largest
+element error 0.05). The same 32 shorter sequences cut without the end token
+have two token rows at 0.08 to 0.12, as PyTorch in fp16 (0.11). The fp16 E2E
+case bounds the largest element error at 1.0 and the relative L2 error of
+every token row at 0.1 (measured at most 0.34 and 0.023 on B200 and B300);
+the fp32 case keeps `atol=0.001`, `rtol=0.0001`.
