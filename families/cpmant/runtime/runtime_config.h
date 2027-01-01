@@ -11,6 +11,9 @@
 
 namespace trtmc::cpmant {
 
+// The engine's KV-cache element type, from runtime.json "precision".
+enum class CachePrecision { kFloat32, kFloat16 };
+
 struct RuntimeConfig {
     std::int32_t vocab_size;
     std::int32_t num_layers;
@@ -20,6 +23,7 @@ struct RuntimeConfig {
     std::int32_t prompt_length;
     std::int32_t bos_token_id;
     std::int32_t eos_token_id;
+    CachePrecision cache_precision;
 };
 
 RuntimeConfig parse_runtime_config(std::string_view text);

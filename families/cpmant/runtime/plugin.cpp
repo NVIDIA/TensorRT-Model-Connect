@@ -34,12 +34,15 @@ ITask* create(const FamilyContext& context) {
     auto modules = context.backend.create_dual_profile_modules(plan.data(), plan.size(), {});
     if (!modules.prefill || !modules.prefill->ok() || !modules.decode || !modules.decode->ok())
         throw std::runtime_error("CPM-Ant could not create both execution contexts");
-    const EngineShape shape{config.vocab_size, config.num_layers, config.num_heads, config.head_dim,
-                            config.max_cache_length};
+    const auto cache_dtype =
+        config.cache_precision == CachePrecision::kFloat16 ? DType::kFloat16 : DType::kFloat32;
+    const EngineShape shape{config.vocab_size, config.num_layers,       config.num_heads,
+                            config.head_dim,   config.max_cache_length, cache_dtype};
     validate_engine(shape, *modules.prefill, config.max_cache_length);
     validate_engine(shape, *modules.decode, 1);
-    auto cache = std::make_unique<KvCache>(config.num_layers, config.num_heads, config.head_dim,
-                                           config.max_cache_length, modules.decode->stream());
+    auto cache =
+        std::make_unique<KvCache>(config.num_layers, config.num_heads, config.head_dim,
+                                  config.max_cache_length, cache_dtype, modules.decode->stream());
     if (!cache->ok())
         throw std::runtime_error("CPM-Ant KV cache allocation failed");
     cache->bind(*modules.prefill);

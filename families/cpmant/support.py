@@ -3,14 +3,15 @@
 
 """Identify CPM-Ant causal-language checkpoints."""
 
-from tensorrt_model_connect.model_support import ModelMetadata, family_support
+from tensorrt_model_connect.model_support import ModelMetadata, Variant, family_support
 
 _ARCHITECTURES = ("CPMAntForCausalLM", "CpmAntForCausalLM")
 _describe = family_support(
     model_types=("cpmant",),
     tasks=("text_continuation",),
     default_task="text_continuation",
-    default_precision="fp32",
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )
 
 

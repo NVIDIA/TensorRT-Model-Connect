@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPM-Ant builder for single-GPU FP32 text continuation."""
+"""CPM-Ant builder for single-GPU fp16 or FP32 text continuation."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 from .checkpoint import Config, load_weights
 
 _MAX_CAPACITY = 2048
+PRECISIONS = ("fp16", "fp32")
 
 
 def vocabulary(path: Path, config: Config) -> list[str]:
@@ -34,9 +35,9 @@ def build(request, writer) -> None:
     if (
         request.task != "text_continuation"
         or request.backend != "trt"
-        or request.precision != "fp32"
+        or request.precision not in PRECISIONS
     ):
-        raise ValueError("CPM-Ant requires text_continuation, TensorRT and FP32")
+        raise ValueError("CPM-Ant requires text_continuation, TensorRT and fp16 or FP32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -46,7 +47,7 @@ def build(request, writer) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("cpmant does not support dynamic_kv_cache")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("CPM-Ant uses an unquantized FP32 graph")
+        raise ValueError("CPM-Ant uses an unquantized graph")
     if (
         request.image_height is not None
         or request.image_width is not None
@@ -69,7 +70,13 @@ def build(request, writer) -> None:
     from .graph import build_engine
 
     weights = load_weights(model_dir, config)
-    plan = build_engine(config, weights, capacity=capacity, verbose=bool(request.verbose))
+    plan = build_engine(
+        config,
+        weights,
+        capacity=capacity,
+        verbose=bool(request.verbose),
+        precision=request.precision,
+    )
     del weights
     writer.set_header(family="cpmant", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)
@@ -81,7 +88,7 @@ def build(request, writer) -> None:
             "num_attention_heads": config.num_attention_heads,
             "head_dim": config.dim_head,
             "max_cache_length": capacity,
-            "precision": "fp32",
+            "precision": request.precision,
             "prompt_length": config.prompt_length,
             "bos_token_id": config.bos_token_id,
             "eos_token_id": config.eos_token_id,
