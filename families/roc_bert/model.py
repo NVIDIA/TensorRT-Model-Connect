@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from .checkpoint import load_weights
 from .config import load_config, load_tokenizer
-from .graph import build_engine
+from .graph import PRECISIONS, build_engine
 from .support import TASKS
 
 if TYPE_CHECKING:
@@ -19,17 +19,20 @@ if TYPE_CHECKING:
 
 
 def build(request: BuildRequest, writer: BundleWriter) -> None:
-    """Build one single-GPU FP32 RoCBert bundle serving MLM scores and encoder features."""
+    """Build one single-GPU fp16 or FP32 RoCBert bundle serving MLM scores and encoder features."""
     if request.task not in TASKS:
         raise ValueError(f"roc_bert supports only tasks {TASKS}, got {request.task!r}")
     if request.backend != "trt":
         raise ValueError(f"roc_bert supports only the trt backend, got {request.backend!r}")
-    if type(request.precision) is not str or request.precision.lower() != "fp32":
-        raise ValueError(f"roc_bert supports only fp32 precision, got {request.precision!r}")
+    if type(request.precision) is not str or request.precision.lower() not in PRECISIONS:
+        raise ValueError(f"roc_bert supports precision fp16 or fp32, got {request.precision!r}")
+    precision = request.precision.lower()
     if request.quantization not in (None, "none"):
         raise ValueError(f"roc_bert does not support quantization={request.quantization!r}")
     if request.fp32_layers:
-        raise ValueError("roc_bert builds in FP32 throughout; fp32_layers does not apply")
+        raise ValueError(
+            "roc_bert does not expose mixed-precision layers; fp32_layers does not apply"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("roc_bert does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
@@ -74,6 +77,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         cfg,
         weights,
         max_sequence_length=max_seq_len,
+        precision=precision,
         verbose=bool(request.verbose),
     )
 

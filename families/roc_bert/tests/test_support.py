@@ -20,7 +20,11 @@ def test_roc_bert_pretraining_resolves_to_single_owner():
         "text_to_pooled_features",
         "text_to_token_features",
     )
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert {(item.precision, item.quantization) for item in support.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+    }
     family, resolved = resolve_family(metadata)
     assert family == "roc_bert"
     assert resolved == support

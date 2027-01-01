@@ -26,9 +26,20 @@ from families.roc_bert.tests.conftest import (
 )
 
 FAMILY = "roc_bert"
-MANIFEST_PATH = Path(__file__).parent / "manifests" / "roc-bert-base-zh.json"
-MANIFEST = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFEST_DIR = Path(__file__).parent / "manifests"
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8")) for path in sorted(MANIFEST_DIR.glob("*.json"))
+    )
+}
+# The FP32 manifest pins the checkpoint; every manifest uses the same Hub revision.
+MANIFEST = MANIFESTS["roc-bert-base-zh"]
+CASES = {
+    case["name"]: (manifest, case)
+    for manifest in MANIFESTS.values()
+    for case in manifest["testcases"]
+}
 MLM_TASK = "masked_text_to_token_scores"
 POOL_TASK = "text_to_pooled_features"
 TOKEN_TASK = "text_to_token_features"
@@ -46,14 +57,29 @@ TOKEN_TASK = "text_to_token_features"
 MAX_LOGIT_ABS_DIFF = 1e-3
 MAX_RELATIVE_L2 = 1e-3
 MIN_COSINE = 0.99999
+# The FP32 bounds above; an fp16 or quantized manifest states its own in "thresholds".
+DEFAULT_LIMITS = {
+    "max_logit_abs_diff": MAX_LOGIT_ABS_DIFF,
+    "max_relative_l2": MAX_RELATIVE_L2,
+    "min_cosine": MIN_COSINE,
+    "min_top1_agreement": 1.0,
+    "max_contrastive_cosine_drift": 1e-4,
+}
+
+
+def _limits(manifest: dict) -> dict[str, float]:
+    extra = manifest.get("thresholds", {})
+    unknown = set(extra) - set(DEFAULT_LIMITS)
+    assert not unknown, f"unknown RoCBert E2E thresholds: {sorted(unknown)}"
+    return {**DEFAULT_LIMITS, **{key: float(value) for key, value in extra.items()}}
 
 
 def _resolve_selection(models: set[str], cases: set[str]) -> list[str]:
-    owned = {FAMILY, MANIFEST["name"], *CASES}
+    owned = {FAMILY, *MANIFESTS, *CASES}
     matched = [
         name
-        for name in CASES
-        if (not models or name in models or {FAMILY, MANIFEST["name"]} & models)
+        for name, (manifest, _) in CASES.items()
+        if (not models or name in models or {FAMILY, manifest["name"]} & models)
         and (not cases or name in cases)
     ]
     if not matched and models & owned:
@@ -126,22 +152,31 @@ def checkpoint() -> Path:
 
 
 @pytest.fixture(scope="module")
-def bundle(request, tmp_path_factory) -> Path:
-    model_dir = request.getfixturevalue("checkpoint")
-    path = tmp_path_factory.mktemp("roc_bert_bundle") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=model_dir,
-                output_path=path,
-                family=FAMILY,
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return path
+def bundles(request, tmp_path_factory):
+    """Build each manifest's bundle once, on first use."""
+    built: dict[str, Path] = {}
+
+    def get(manifest: dict) -> Path:
+        if manifest["name"] not in built:
+            model_dir = request.getfixturevalue("checkpoint")
+            path = tmp_path_factory.mktemp("roc_bert_bundle") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=model_dir,
+                        output_path=path,
+                        family=FAMILY,
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        quantization=manifest.get("quantization"),
+                        max_sequence_length=manifest["max_sequence_length"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = path
+        return built[manifest["name"]]
+
+    return get
 
 
 PINNED_WEIGHTS_BYTES = 471594271
@@ -329,6 +364,8 @@ def _compare_arrays(
     *,
     max_abs_limit: float | None = None,
     extra_checks: list[dict[str, object]] | None = None,
+    max_relative_l2: float = MAX_RELATIVE_L2,
+    min_cosine: float = MIN_COSINE,
 ) -> tuple[float, float, float]:
     assert actual.shape == expected.shape and actual.size > 0
     assert np.isfinite(actual).all() and np.isfinite(expected).all()
@@ -353,8 +390,8 @@ def _compare_arrays(
             "scope": "independent_reference",
             "actual": rel_l2,
             "operator": "<=",
-            "expected": MAX_RELATIVE_L2,
-            "passed": rel_l2 <= MAX_RELATIVE_L2,
+            "expected": max_relative_l2,
+            "passed": rel_l2 <= max_relative_l2,
         },
         {
             "name": "min_row_cosine",
@@ -362,8 +399,8 @@ def _compare_arrays(
             "scope": "independent_reference",
             "actual": min_cos,
             "operator": ">=",
-            "expected": MIN_COSINE,
-            "passed": min_cos >= MIN_COSINE,
+            "expected": min_cosine,
+            "passed": min_cos >= min_cosine,
         },
     ]
     if max_abs_limit is not None:
@@ -437,6 +474,7 @@ def _compare_contract_arrays(
 
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 def test_reference_e2e(case_name, request, tmp_path):
     if case_name is None:
         file_models = _models_from_file(request.config.getoption("--e2e-models-file"))
@@ -455,7 +493,8 @@ def test_reference_e2e(case_name, request, tmp_path):
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
 
-    case = CASES[case_name]
+    manifest, case = CASES[case_name]
+    limits = _limits(manifest)
     prompt = str(case["prompt"])
     expected_top1 = case.get("expected_top1")
     contrastive = case.get("contrastive_triplet")
@@ -464,7 +503,7 @@ def test_reference_e2e(case_name, request, tmp_path):
         initial_inputs["contrastive_triplet"] = list(contrastive)
     record_evidence("inputs", initial_inputs)
 
-    bundle_path = request.getfixturevalue("bundle")
+    bundle_path = request.getfixturevalue("bundles")(manifest)
     checkpoint_dir = request.getfixturevalue("checkpoint")
     runtime_cfg = json.loads((checkpoint_dir / "config.json").read_text(encoding="utf-8"))
     pad_id = int(runtime_cfg.get("pad_token_id", 0))
@@ -616,7 +655,7 @@ def test_reference_e2e(case_name, request, tmp_path):
     with evidence_stage("reference"), _disable_tf32(), torch.inference_mode():
         encoded = tokenizer(prompt, return_tensors="pt")
         ref_ids = encoded["input_ids"][0].tolist()
-        assert len(ref_ids) <= MANIFEST["max_sequence_length"]
+        assert len(ref_ids) <= manifest["max_sequence_length"]
         masked = [i for i, tid in enumerate(ref_ids) if tid == mask_id]
         selected_pos = masked or list(range(len(ref_ids)))
 
@@ -783,8 +822,8 @@ def test_reference_e2e(case_name, request, tmp_path):
                     "scope": "independent_reference",
                     "actual": cos_drift,
                     "operator": "<=",
-                    "expected": 1e-4,
-                    "passed": cos_drift <= 1e-4,
+                    "expected": limits["max_contrastive_cosine_drift"],
+                    "passed": cos_drift <= limits["max_contrastive_cosine_drift"],
                 },
             ],
         )
@@ -798,9 +837,9 @@ def test_reference_e2e(case_name, request, tmp_path):
             "label": "Top-1 predicted token agreement across selected positions",
             "scope": "independent_reference",
             "actual": top1_agreement,
-            "operator": "==",
-            "expected": 1.0,
-            "passed": top1_agreement == 1.0,
+            "operator": ">=",
+            "expected": limits["min_top1_agreement"],
+            "passed": top1_agreement >= limits["min_top1_agreement"],
         },
     ]
     if expected_top1 is not None:
@@ -837,10 +876,12 @@ def test_reference_e2e(case_name, request, tmp_path):
         "RoCBertOnlyMLMHead vocabulary logits (CLI --text)",
         native_mlm,
         ref_mlm,
-        max_abs_limit=MAX_LOGIT_ABS_DIFF,
+        max_abs_limit=limits["max_logit_abs_diff"],
         extra_checks=mlm_extra_checks,
+        max_relative_l2=limits["max_relative_l2"],
+        min_cosine=limits["min_cosine"],
     )
-    comparisons.append(("masked_logits", rel, cos, MAX_LOGIT_ABS_DIFF, diff))
+    comparisons.append(("masked_logits", rel, cos, limits["max_logit_abs_diff"], diff))
 
     rel, cos, diff = _compare_arrays(
         tmp_path,
@@ -848,9 +889,11 @@ def test_reference_e2e(case_name, request, tmp_path):
         "RoCBertOnlyMLMHead vocabulary logits (CLI --token-ids with padding)",
         native_raw_mlm,
         ref_raw_logits,
-        max_abs_limit=MAX_LOGIT_ABS_DIFF,
+        max_abs_limit=limits["max_logit_abs_diff"],
+        max_relative_l2=limits["max_relative_l2"],
+        min_cosine=limits["min_cosine"],
     )
-    comparisons.append(("raw_token_ids_logits", rel, cos, MAX_LOGIT_ABS_DIFF, diff))
+    comparisons.append(("raw_token_ids_logits", rel, cos, limits["max_logit_abs_diff"], diff))
 
     rel, cos, diff = _compare_arrays(
         tmp_path,
@@ -858,6 +901,8 @@ def test_reference_e2e(case_name, request, tmp_path):
         "RoCBertModel token hidden states (CLI --token-ids including padding rows)",
         native_raw_hidden,
         ref_raw_hidden,
+        max_relative_l2=limits["max_relative_l2"],
+        min_cosine=limits["min_cosine"],
     )
     comparisons.append(("raw_token_ids_hidden", rel, cos, None, diff))
 
@@ -876,7 +921,9 @@ def test_reference_e2e(case_name, request, tmp_path):
             f"Public {lang.upper()} SDK vocabulary logits vs Transformers reference",
             sdk_arr,
             ref_mlm,
-            max_abs_limit=MAX_LOGIT_ABS_DIFF,
+            max_abs_limit=limits["max_logit_abs_diff"],
+            max_relative_l2=limits["max_relative_l2"],
+            min_cosine=limits["min_cosine"],
             extra_checks=[
                 {
                     "name": "max_sdk_vs_cli_abs_diff",
@@ -889,7 +936,7 @@ def test_reference_e2e(case_name, request, tmp_path):
                 }
             ],
         )
-        comparisons.append((f"sdk_{lang}_logits", rel, cos, MAX_LOGIT_ABS_DIFF, diff))
+        comparisons.append((f"sdk_{lang}_logits", rel, cos, limits["max_logit_abs_diff"], diff))
 
         pool_cli_diff = _compare_contract_arrays(
             tmp_path,
@@ -916,6 +963,8 @@ def test_reference_e2e(case_name, request, tmp_path):
                     "passed": pool_cli_diff <= 1e-6,
                 }
             ],
+            max_relative_l2=limits["max_relative_l2"],
+            min_cosine=limits["min_cosine"],
         )
         comparisons.append((f"sdk_{lang}_pooler", rel, cos, None, diff))
 
@@ -944,6 +993,8 @@ def test_reference_e2e(case_name, request, tmp_path):
                     "passed": hid_cli_diff <= 1e-6,
                 }
             ],
+            max_relative_l2=limits["max_relative_l2"],
+            min_cosine=limits["min_cosine"],
         )
         comparisons.append((f"sdk_{lang}_hidden", rel, cos, None, diff))
 
@@ -953,6 +1004,8 @@ def test_reference_e2e(case_name, request, tmp_path):
         "RoCBertPooler CLS output",
         native_pool,
         ref_pool,
+        max_relative_l2=limits["max_relative_l2"],
+        min_cosine=limits["min_cosine"],
     )
     comparisons.append(("pooler_output", rel, cos, None, diff))
 
@@ -962,6 +1015,8 @@ def test_reference_e2e(case_name, request, tmp_path):
         "RoCBertModel token hidden states",
         native_hidden,
         ref_hidden,
+        max_relative_l2=limits["max_relative_l2"],
+        min_cosine=limits["min_cosine"],
     )
     comparisons.append(("last_hidden_state", rel, cos, None, diff))
 
@@ -973,21 +1028,23 @@ def test_reference_e2e(case_name, request, tmp_path):
             contrastive_pair[0],
             contrastive_pair[1],
             extra_checks=contrastive_pair[2],
+            max_relative_l2=limits["max_relative_l2"],
+            min_cosine=limits["min_cosine"],
         )
         comparisons.append(("contrastive_pooler", rel, cos, None, diff))
 
     # Enforce all comparisons only AFTER all outputs and reference_comparison records exist.
     for slug, rel_val, cos_val, abs_lim, abs_val in comparisons:
-        assert rel_val <= MAX_RELATIVE_L2, f"{slug} max relative L2={rel_val}"
-        assert cos_val >= MIN_COSINE, f"{slug} min cosine={cos_val}"
+        assert rel_val <= limits["max_relative_l2"], f"{slug} max relative L2={rel_val}"
+        assert cos_val >= limits["min_cosine"], f"{slug} min cosine={cos_val}"
         if abs_lim is not None:
             assert abs_val <= abs_lim, f"{slug} max abs diff={abs_val}"
     for sdk_label, cli_diff in sdk_cli_diffs:
         assert cli_diff <= 1e-6, f"{sdk_label} max abs diff={cli_diff}"
-    assert native_top1 == ref_top1
+    assert top1_agreement >= limits["min_top1_agreement"], f"top-1 agreement={top1_agreement}"
     if expected_top1 is not None:
         assert ref_top1 == list(expected_top1)
         assert native_top1 == list(expected_top1)
     if contrastive is not None:
         assert nat_margin >= 1e-4
-        assert cos_drift <= 1e-4
+        assert cos_drift <= limits["max_contrastive_cosine_drift"]

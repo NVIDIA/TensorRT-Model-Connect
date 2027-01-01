@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 FAMILY = "roc_bert"
-MANIFEST_PATH = Path(__file__).parent / "manifests" / "roc-bert-base-zh.json"
+MANIFEST_DIR = Path(__file__).parent / "manifests"
 
 
 def _selectors(values, flag_name: str | None = None) -> set[str]:
@@ -41,16 +41,21 @@ def _models_from_file(models_file: object) -> set[str]:
 
 
 def _validate_manifest_selection(models: set[str], cases: set[str]) -> tuple[list[str], bool]:
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    case_names = [str(case["name"]) for case in manifest["testcases"]]
-    owned = {FAMILY, str(manifest["name"]), *case_names}
-    targets_family = bool(models & owned)
-    matched = [
-        name
-        for name in case_names
-        if (not models or name in models or {FAMILY, str(manifest["name"])} & models)
-        and (not cases or name in cases)
+    manifests = [
+        json.loads(path.read_text(encoding="utf-8")) for path in sorted(MANIFEST_DIR.glob("*.json"))
     ]
+    owned = {FAMILY}
+    matched = []
+    for manifest in manifests:
+        case_names = [str(case["name"]) for case in manifest["testcases"]]
+        owned |= {str(manifest["name"]), *case_names}
+        matched += [
+            name
+            for name in case_names
+            if (not models or name in models or {FAMILY, str(manifest["name"])} & models)
+            and (not cases or name in cases)
+        ]
+    targets_family = bool(models & owned)
     if not matched and targets_family:
         raise pytest.UsageError(
             "The explicit RoCBert model and testcase selection matched no cases"
