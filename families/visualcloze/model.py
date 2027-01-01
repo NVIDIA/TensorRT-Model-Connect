@@ -23,8 +23,11 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise NotImplementedError("visualcloze builds one query on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("visualcloze builds unquantized bf16 or FP32")
+    if request.quantization not in (None, "none", "fp8") or request.fp32_layers:
+        raise NotImplementedError("visualcloze supports quantization none or fp8")
+    quantized = request.quantization == "fp8"
+    if quantized and request.precision != "bf16":
+        raise NotImplementedError("visualcloze fp8 builds with precision bf16")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("visualcloze accepts image editing requests")
     if request.max_sequence_length not in (None, 512):
@@ -40,7 +43,7 @@ def build(request, writer):
     import torch
     from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, FluxTransformer2DModel
     from transformers import AutoTokenizer, CLIPTextModel, T5EncoderModel
-    from . import graph
+    from . import graph, quantization
 
     # Every engine keeps FP32 inputs and outputs, so the native runtime is the same for
     # both precisions; bf16 runs the components themselves in bf16.
@@ -84,6 +87,8 @@ def build(request, writer):
         return edge(graph.EncodeGraph(model) if encode else graph.DecodeGraph(model))
 
     def denoising_graph():
+        # FP8: the activation maxima are calibrated on the GPU before the export copy loads.
+        maxima = quantization.calibrate(directory) if quantized else None
         model = FluxTransformer2DModel.from_pretrained(
             directory / "transformer", local_files_only=True, torch_dtype=dtype
         ).eval()
@@ -98,6 +103,9 @@ def build(request, writer):
             raise NotImplementedError(
                 "visualcloze requires its complete published fill transformer"
             )
+        if quantized:
+            quantization.split_projections(model)
+            quantization.apply(model, maxima)
         model.time_text_embed.cuda()
         return edge(graph.DenoisingGraph(model))
 
@@ -133,6 +141,7 @@ def build(request, writer):
         ),
         ("decoder", lambda: vae_graph(False), (torch.zeros(1, 16, 48, 96),), ("latents",), "image"),
     ]
+    translations = quantization.onnx_translations() if quantized else None
     with tempfile.TemporaryDirectory(prefix="visualcloze-") as temporary:
         for name, factory, inputs, names, output in components:
             writer.add_bytes(
@@ -144,6 +153,7 @@ def build(request, writer):
                     output,
                     Path(temporary) / name,
                     verbose=bool(request.verbose),
+                    translations=translations if name == "denoiser" else None,
                 ),
             )
     writer.add_bytes("clip_tokenizer.json", clip_tokenizer.backend_tokenizer.to_str().encode())

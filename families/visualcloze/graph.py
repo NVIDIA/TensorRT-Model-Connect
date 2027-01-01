@@ -138,11 +138,23 @@ class DecodeGraph(torch.nn.Module):
         return (image / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 1)
 
 
-def export_plan(module, inputs, names, output, directory: Path, *, verbose=False):
+def export_plan(
+    module, inputs, names, output, directory: Path, *, verbose=False, translations=None
+):
+    """Export ``module`` to ONNX and build one plan.
+
+    ``translations`` (the FP8 custom ops) selects the dynamo exporter, which lowers
+    them to QuantizeLinear / DequantizeLinear; the plan then keeps detailed layer
+    information so the FP8 kernels can be inspected.
+    """
     import tensorrt as trt
 
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "graph.onnx"
+    if translations is None:
+        options = {"opset_version": 17, "dynamo": False, "do_constant_folding": True}
+    else:
+        options = {"opset_version": 23, "dynamo": True, "custom_translation_table": translations}
     with torch.inference_mode():
         torch.onnx.export(
             module.cpu().eval(),
@@ -150,10 +162,8 @@ def export_plan(module, inputs, names, output, directory: Path, *, verbose=False
             str(path),
             input_names=list(names),
             output_names=[output],
-            opset_version=17,
-            dynamo=False,
             external_data=True,
-            do_constant_folding=True,
+            **options,
         )
     del module
     gc.collect()
@@ -171,6 +181,8 @@ def export_plan(module, inputs, names, output, directory: Path, *, verbose=False
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if translations is not None:
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("visualcloze TensorRT component build failed")
