@@ -93,7 +93,10 @@ class DecodeGraph(torch.nn.Module):
         return (image / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 1)
 
 
-def export_plan(module, inputs, names, output, directory: Path, *, mode, verbose=False):
+def export_plan(
+    module, inputs, names, output, directory: Path, *, mode, verbose=False, rewrite=None
+):
+    """Export ``module`` to ONNX and build a strongly typed plan; ``rewrite`` may edit the network."""
     import tensorrt as trt
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -131,6 +134,10 @@ def export_plan(module, inputs, names, output, directory: Path, *, mode, verbose
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if rewrite is not None:
+        # Keep the default profiling verbosity: detailed layer information doubles the host
+        # cost of every conditioning-length change between the two guidance branches.
+        rewrite(network)
     if mode != "decoder":
         profile = builder.create_optimization_profile()
         if mode == "text":

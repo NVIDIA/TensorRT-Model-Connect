@@ -22,8 +22,11 @@ def build(request, writer):
         or request.max_batch_size != 1
     ):
         raise NotImplementedError("dreamlite builds one image on one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("dreamlite builds unquantized fp16 or fp32")
+    quantization = (request.quantization or "none").lower()
+    if quantization not in ("none", "fp8") or request.fp32_layers:
+        raise NotImplementedError("dreamlite supports quantization none or fp8")
+    if quantization == "fp8" and precision != "fp16":
+        raise NotImplementedError("dreamlite FP8 builds need precision fp16")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("dreamlite accepts image generation requests")
     if request.max_sequence_length not in (None, 200):
@@ -67,6 +70,12 @@ def build(request, writer):
     if pipeline.prompt_template_encode_generate.count("{}") != 1:
         raise ValueError("dreamlite prompt template is malformed")
     prefix, suffix = pipeline.prompt_template_encode_generate.split("{}")
+    rewrite = None
+    if quantization == "fp8":
+        from . import quantization as fp8
+
+        names = fp8.projections(pipeline.unet)
+        rewrite = fp8.Fp8Rewrite(pipeline.unet, fp8.calibrate(pipeline, names))
     writer.set_header(family="dreamlite", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="dreamlite-") as temporary:
         root = Path(temporary)
@@ -96,6 +105,7 @@ def build(request, writer):
                 root / "denoiser",
                 mode="denoiser",
                 verbose=bool(request.verbose),
+                rewrite=rewrite,
             ),
         )
         writer.add_bytes(
