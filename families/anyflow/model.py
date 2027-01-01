@@ -23,8 +23,12 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         or request.context_parallel_size != 1
     ):
         raise ValueError("AnyFlow requires one batch item and one GPU")
-    if request.quantization not in (None, "none") or request.fp32_layers:
+    if request.fp32_layers:
         raise ValueError("AnyFlow requires its fixed mixed-precision policy")
+    from .quantization import normalize
+
+    # fp8 stores the text encoder weights as FP8 (quantization.py).
+    fp8 = normalize(request.quantization) == "fp8"
     if request.dynamic_kv_cache:
         raise NotImplementedError("anyflow does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None or request.graph_transform is not None:
@@ -68,7 +72,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         },
     )
     writer.add_bytes(
-        "text_encoder.plan", build_text_encoder(root / "text_encoder", verbose=request.verbose)
+        "text_encoder.plan",
+        build_text_encoder(root / "text_encoder", verbose=request.verbose, fp8=fp8),
     )
     writer.add_bytes(
         "denoiser.plan", build_denoiser(root / "transformer", profile, verbose=request.verbose)

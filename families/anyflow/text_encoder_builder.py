@@ -14,6 +14,7 @@ import tensorrt as trt
 
 from .checkpoint import load_tensor, open_weights
 from .model_config import TEXT_TOKENS
+from .quantization import fp8_weight
 
 
 @dataclass(frozen=True)
@@ -123,11 +124,20 @@ def _linear_bf16(
     weight: np.ndarray,
     refs: list[np.ndarray],
     trt: Any,
+    *,
+    fp8: bool = False,
 ) -> Any:
-    """Bias-free source linear using native PyTorch ``[out, in]`` weights."""
+    """Bias-free source linear using native PyTorch ``[out, in]`` weights.
+
+    With ``fp8`` the weight is stored as FP8 and dequantized to BF16 (W8A16).
+    """
 
     x = _cast(network, x, trt.bfloat16)
-    rhs = _bf16_constant(network, weight, refs, trt)
+    rhs = (
+        fp8_weight(network, weight, refs, trt)
+        if fp8
+        else _bf16_constant(network, weight, refs, trt)
+    )
     return network.add_matrix_multiply(
         x,
         trt.MatrixOperation.NONE,
@@ -312,10 +322,13 @@ def _self_attention_bf16(
     trt: Any,
     *,
     barrier_prefix: str,
+    fp8: bool = False,
 ) -> Any:
     projected = []
     for projection in ("q", "k", "v"):
-        value = _linear_bf16(network, x, weights[f"{prefix}.{projection}.weight"], refs, trt)
+        value = _linear_bf16(
+            network, x, weights[f"{prefix}.{projection}.weight"], refs, trt, fp8=fp8
+        )
         value = _native_bf16_barrier(
             network, value, f"{barrier_prefix}_{projection}_projection", trt
         )
@@ -347,7 +360,7 @@ def _self_attention_bf16(
     ).get_output(0)
     context = _native_bf16_barrier(network, context, f"{barrier_prefix}_pv_context", trt)
     context = _heads_to_rows(network, context, model, trt)
-    output = _linear_bf16(network, context, weights[f"{prefix}.o.weight"], refs, trt)
+    output = _linear_bf16(network, context, weights[f"{prefix}.o.weight"], refs, trt, fp8=fp8)
     return _native_bf16_barrier(network, output, f"{barrier_prefix}_attention_output", trt)
 
 
@@ -356,8 +369,12 @@ def build_umt5_encoder_engine(
     *,
     model: Umt5EncoderConfig = ANYFLOW_UMT5,
     verbose: bool = False,
+    fp8: bool = False,
 ) -> bytes:
-    """Build the fixed-shape, plugin-free UMT5 TensorRT plan."""
+    """Build the fixed-shape, plugin-free UMT5 TensorRT plan.
+
+    ``fp8`` stores the weights of every encoder linear as FP8 (``quantization.py``).
+    """
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -365,6 +382,9 @@ def build_umt5_encoder_engine(
     build_config = builder.create_builder_config()
     build_config.builder_optimization_level = 1
     build_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 32 << 30)
+    if fp8:
+        # Name the FP8 weights and kernels in the plan inspector.
+        build_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
 
     input_ids = network.add_input("input_ids", trt.int32, (1, model.sequence_length))
     attention_mask = network.add_input("attention_mask", trt.int32, (1, model.sequence_length))
@@ -428,6 +448,7 @@ def build_umt5_encoder_engine(
             weight_refs,
             trt,
             barrier_prefix=f"anyflow_umt5_layer_{index}",
+            fp8=fp8,
         )
         hidden = network.add_elementwise(
             hidden, attention_output, trt.ElementWiseOperation.SUM
@@ -454,9 +475,13 @@ def build_umt5_encoder_engine(
             f"anyflow_umt5_layer_{index}_ffn_norm",
             trt,
         )
-        fc1 = _linear_bf16(network, normed, weights[f"{prefix}.ffn.fc1.weight"], weight_refs, trt)
+        fc1 = _linear_bf16(
+            network, normed, weights[f"{prefix}.ffn.fc1.weight"], weight_refs, trt, fp8=fp8
+        )
         fc1 = _native_bf16_barrier(network, fc1, f"anyflow_umt5_layer_{index}_fc1", trt)
-        gate = _linear_bf16(network, normed, weights[f"{prefix}.ffn.gate.weight"], weight_refs, trt)
+        gate = _linear_bf16(
+            network, normed, weights[f"{prefix}.ffn.gate.weight"], weight_refs, trt, fp8=fp8
+        )
         gate = _gelu_bf16(
             network,
             gate,
@@ -472,6 +497,7 @@ def build_umt5_encoder_engine(
             weights[f"{prefix}.ffn.fc2.weight"],
             weight_refs,
             trt,
+            fp8=fp8,
         )
         ffn_output = _native_bf16_barrier(
             network, ffn_output, f"anyflow_umt5_layer_{index}_ffn_output", trt
@@ -505,7 +531,7 @@ def build_umt5_encoder_engine(
     return bytes(plan)
 
 
-def build_text_encoder(checkpoint, *, verbose=False) -> bytes:
+def build_text_encoder(checkpoint, *, verbose=False, fp8=False) -> bytes:
     model = ANYFLOW_UMT5
     width, ffn = model.hidden_size, model.ffn_size
     schema = {
@@ -543,4 +569,4 @@ def build_text_encoder(checkpoint, *, verbose=False) -> bytes:
         if set(readers) != {name for name, _ in schema.values()}:
             raise ValueError("UMT5 checkpoint tensor inventory does not match AnyFlow 1.3B")
         weights = {key: load_tensor(readers, name, shape) for key, (name, shape) in schema.items()}
-        return build_umt5_encoder_engine(weights, verbose=verbose)
+        return build_umt5_encoder_engine(weights, verbose=verbose, fp8=fp8)
