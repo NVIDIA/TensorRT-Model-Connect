@@ -6,6 +6,15 @@ layers, 30 Gated DeltaNet and 10 gated full-attention layers, 256 routed experts
 with top-8 routing and a shared expert in every layer), built at builder
 optimization level 1. Builds accept only `quantization=none`.
 
+## Dense 1B checkpoint
+
+The dense `openbmb/MiniCPM-V-4.7-1B` checkpoint is pinned in
+`tests/manifests/minicpm-v-4.7-1b.json`. Its FP32 cases use a strict zero
+logit-gap gate. Both cases passed the native CLI and official-reference E2E
+on an H200 with TensorRT 11.4.0.106 before this upstream integration.
+BF16 qualification and performance remain outstanding. The 35B BF16 thresholds
+are unchanged.
+
 ## FP8 and NVFP4 quantization study (not shipped)
 
 FP8 and NVFP4 builds of the decoder were built and measured against the BF16
