@@ -28,10 +28,12 @@ jobs:
       github.repository == 'NVIDIA/TensorRT-Model-Connect' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # A cold build (new toolchain, no cache) takes about 70 min at -j8.
+    # Give it room so the warmup can finish and save a cache.
+    timeout-minutes: 150
     cache-mode: write
     env:
-      CPP_BUILD_TIMEOUT: 60m
+      CPP_BUILD_TIMEOUT: 120m
     permissions:
       contents: read
     steps:
@@ -61,8 +63,10 @@ jobs:
           key: community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-${{ github.sha }}
           restore-keys: |
             community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-
+            community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build and verify full C++ units to populate ccache
+        id: build
         if: ${{ steps.ccache-restore.outputs.cache-hit != 'true' }}
         env:
           TRTMC_CI_CCACHE_HOST: ${{ runner.temp }}/trtmc-ccache
@@ -75,3 +79,12 @@ jobs:
         with:
           path: ${{ runner.temp }}/trtmc-ccache
           key: community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-${{ github.sha }}
+
+      # Keep the objects compiled before a timeout or test failure, so the
+      # next warmup continues from them instead of starting cold again.
+      - name: Save partial main C++ ccache
+        if: ${{ failure() && steps.build.outcome == 'failure' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/trtmc-ccache
+          key: community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-${{ github.sha }}-partial-${{ github.run_id }}-${{ github.run_attempt }}

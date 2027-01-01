@@ -644,6 +644,9 @@ jobs:
           echo "toolchain_hash=$toolchain_hash" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/trtmc-ccache"
 
+      # ccache hashes the compiler binary and the preprocessed source
+      # (compiler_check = content, direct_mode = false), so a cache from an
+      # older toolchain is safe to reuse: only the objects it changes miss.
       - name: Restore read-only C++ ccache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -651,6 +654,7 @@ jobs:
           key: community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-${{ needs.authorize.outputs.base_sha }}
           restore-keys: |
             community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.ccache-key.outputs.toolchain_hash }}-
+            community-cpp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run hardened source-only C++ units
         env:
