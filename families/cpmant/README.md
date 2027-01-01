@@ -44,3 +44,43 @@ fp16 gives KL 9e-6 on the same data.
 The fp16 graph masks attention with a finite score (-30000) instead of
 -inf: with -inf, TensorRT 11.5 computes this fp16 attention wrongly (KL 0.23,
 top-1 agreement 73%).
+
+## FP8 quantization
+
+`--precision fp16 --quantization fp8` builds the transformer projections as
+FP8 (e4m3) GEMMs. No FP8 or NVFP4 checkpoint of CPM-Ant exists, so the build
+quantizes the original checkpoint; nothing quantized and no scale is stored.
+
+- Quantized, in all 48 layers: query, key and value (one shared input
+  scale), attention output, the two FFN input projections (`w_0`, `w_1`,
+  one shared input scale) and the FFN output projection. Embeddings, norms,
+  attention products, position bias and LM head stay as in fp16.
+- Weights: one per-tensor scale per projection, `max(abs(weight)) / 448`,
+  computed from the checkpoint during the build.
+- Activations: one static per-tensor scale per projection input,
+  `max(abs(input)) / 448`. The build first builds an fp16 engine of the same
+  graph that also outputs the largest input of every projection, runs the
+  family's calibration text (`calibration_text.txt`, 24 Chinese paragraphs
+  written for this family, each as a prefill plus 16 greedy decode steps,
+  and windows of up to the engine capacity over all of them), then builds
+  the FP8 engine from those maxima. This adds about three minutes and a
+  second engine build; the FP8 build needs a CUDA device, as any build does.
+
+TensorRT 11.5.0.63, same measurement as above:
+
+| GPU | Build | Prefill | Decode step | Plan |
+|---|---|---|---|---|
+| B200 | fp16 | 7.22 ms | 5.79 ms | 17.8 GiB |
+| B200 | FP8 | 5.65 ms | 4.46 ms | 9.1 GiB |
+| B300 | fp16 | 8.50 ms | 5.95 ms | 17.8 GiB |
+| B300 | FP8 | 5.50 ms | 4.05 ms | 9.1 GiB |
+
+Quality on the same 40 passages against FP32 Transformers: mean KL
+0.0066 to 0.0067 (fp16: 3e-5), top-1 agreement 93.7 to 93.9%, perplexity
+437.7 to 438.0 vs 436.36. No output was non-finite. Keeping the FFN output projection of the
+layers with the largest inputs (0 to 5 and 47) in fp16 does not help (KL
+0.0063).
+
+NVFP4 was measured on B200 and is not offered: with the FFN in NVFP4
+(attention FP8) the decode step is 1.12x faster than FP8, but the mean KL
+is 0.048, 7x the FP8 loss (gate/up only: 0.030; every projection: 0.083).

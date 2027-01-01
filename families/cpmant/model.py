@@ -46,8 +46,11 @@ def build(request, writer) -> None:
         raise ValueError("CPM-Ant runs on a single GPU with batch size 1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("cpmant does not support dynamic_kv_cache")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("CPM-Ant uses an unquantized graph")
+    if request.quantization not in (None, "none", "fp8") or request.fp32_layers:
+        raise ValueError("CPM-Ant builds unquantized or with --quantization fp8")
+    quantized = request.quantization == "fp8"
+    if quantized and request.precision != "fp16":
+        raise ValueError("CPM-Ant FP8 quantization builds with --precision fp16")
     if (
         request.image_height is not None
         or request.image_width is not None
@@ -70,12 +73,23 @@ def build(request, writer) -> None:
     from .graph import build_engine
 
     weights = load_weights(model_dir, config)
+    input_scales = None
+    if quantized:
+        import tensorrt as trt
+        from transformers import CpmAntTokenizer
+
+        from .quantization import calibrate_input_scales
+
+        logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
+        tokenizer = CpmAntTokenizer(str(model_dir / "vocab.txt"))
+        input_scales = calibrate_input_scales(config, weights, capacity, tokenizer, logger)
     plan = build_engine(
         config,
         weights,
         capacity=capacity,
         verbose=bool(request.verbose),
         precision=request.precision,
+        input_scales=input_scales,
     )
     del weights
     writer.set_header(family="cpmant", task=request.task, backend=request.backend)
