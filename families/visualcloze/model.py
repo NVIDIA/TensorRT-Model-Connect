@@ -1,18 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the complete fixed two-row VisualCloze generation profile."""
+"""Build the complete fixed two-row VisualCloze generation profile in bf16 or FP32."""
 
 import json
 from pathlib import Path
 import tempfile
 
+from .support import PRECISIONS
+
 
 def build(request, writer):
     if request.task != "images_text_to_image_edit":
         raise ValueError("visualcloze supports images_text_to_image_edit")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("visualcloze builds backend=trt with precision=fp32")
+    if request.backend != "trt" or request.precision not in PRECISIONS:
+        raise NotImplementedError("visualcloze builds backend=trt with precision bf16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("visualcloze does not support dynamic_kv_cache")
     if (
@@ -22,7 +24,7 @@ def build(request, writer):
     ):
         raise NotImplementedError("visualcloze builds one query on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("visualcloze builds unquantized FP32")
+        raise NotImplementedError("visualcloze builds unquantized bf16 or FP32")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise NotImplementedError("visualcloze accepts image editing requests")
     if request.max_sequence_length not in (None, 512):
@@ -40,6 +42,13 @@ def build(request, writer):
     from transformers import AutoTokenizer, CLIPTextModel, T5EncoderModel
     from . import graph
 
+    # Every engine keeps FP32 inputs and outputs, so the native runtime is the same for
+    # both precisions; bf16 runs the components themselves in bf16.
+    dtype = torch.bfloat16 if request.precision == "bf16" else torch.float32
+
+    def edge(module):
+        return graph.Precision(module, dtype) if dtype != torch.float32 else module
+
     scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
         directory / "scheduler", local_files_only=True
     )
@@ -50,33 +59,33 @@ def build(request, writer):
 
     def clip_graph():
         model = CLIPTextModel.from_pretrained(
-            directory / "text_encoder", local_files_only=True, torch_dtype=torch.float32
+            directory / "text_encoder", local_files_only=True, torch_dtype=dtype
         ).eval()
         model.set_attn_implementation("eager")
         if model.config.hidden_size != 768:
             raise NotImplementedError("visualcloze requires its published CLIP backbone")
-        return graph.TextGraph(model, pooled=True)
+        return edge(graph.TextGraph(model, pooled=True))
 
     def text_graph():
         model = T5EncoderModel.from_pretrained(
-            directory / "text_encoder_2", local_files_only=True, torch_dtype=torch.float32
+            directory / "text_encoder_2", local_files_only=True, torch_dtype=dtype
         ).eval()
         model.set_attn_implementation("eager")
         if model.config.d_model != 4096:
             raise NotImplementedError("visualcloze requires its published T5 backbone")
-        return graph.TextGraph(model)
+        return edge(graph.TextGraph(model))
 
     def vae_graph(encode):
         model = AutoencoderKL.from_pretrained(
-            directory / "vae", local_files_only=True, torch_dtype=torch.float32
+            directory / "vae", local_files_only=True, torch_dtype=dtype
         ).eval()
         if model.config.latent_channels != 16 or len(model.config.block_out_channels) != 4:
             raise NotImplementedError("visualcloze requires its published VAE geometry")
-        return graph.EncodeGraph(model) if encode else graph.DecodeGraph(model)
+        return edge(graph.EncodeGraph(model) if encode else graph.DecodeGraph(model))
 
     def denoising_graph():
         model = FluxTransformer2DModel.from_pretrained(
-            directory / "transformer", local_files_only=True, torch_dtype=torch.float32
+            directory / "transformer", local_files_only=True, torch_dtype=dtype
         ).eval()
         cfg = model.config
         if (
@@ -90,7 +99,7 @@ def build(request, writer):
                 "visualcloze requires its complete published fill transformer"
             )
         model.time_text_embed.cuda()
-        return graph.DenoisingGraph(model)
+        return edge(graph.DenoisingGraph(model))
 
     writer.set_header(family="visualcloze", task=request.task, backend=request.backend)
     components = [

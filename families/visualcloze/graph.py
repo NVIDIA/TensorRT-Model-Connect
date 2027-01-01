@@ -69,7 +69,9 @@ class RootMeanSquareNorm(torch.nn.Module):
         self.epsilon = original.eps if original.eps is not None else torch.finfo(torch.float32).eps
 
     def forward(self, hidden):
-        normalized = hidden * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + self.epsilon)
+        exact = hidden.float()
+        normalized = exact * torch.rsqrt(exact.square().mean(-1, keepdim=True) + self.epsilon)
+        normalized = normalized.to(hidden.dtype)
         return normalized if self.weight is None else normalized * self.weight
 
 
@@ -109,6 +111,19 @@ class DenoisingGraph(torch.nn.Module):
             img_ids=self.image_ids,
             return_dict=False,
         )[0]
+
+
+class Precision(torch.nn.Module):
+    """Feed a model loaded in ``dtype``; floating inputs and the output stay FP32."""
+
+    def __init__(self, module, dtype):
+        super().__init__()
+        self.module = module
+        self.dtype = dtype
+
+    def forward(self, *inputs):
+        inputs = [value.to(self.dtype) if value.is_floating_point() else value for value in inputs]
+        return self.module(*inputs).float()
 
 
 class DecodeGraph(torch.nn.Module):

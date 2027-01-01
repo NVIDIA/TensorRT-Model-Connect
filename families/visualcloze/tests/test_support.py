@@ -9,6 +9,8 @@ def test_text_conditioned_images_have_a_meaningful_default():
     support = describe(ModelMetadata(config={}, model_index={"_class_name": "VisualClozePipeline"}))
     assert support.tasks == ("images_text_to_image_edit",)
     assert support.default_task == "images_text_to_image_edit"
+    assert support.default_precision == "bf16"
+    assert {variant.precision for variant in support.variants} == {"bf16", "fp32"}
 
 
 def test_other_image_pipelines_are_not_claimed():
