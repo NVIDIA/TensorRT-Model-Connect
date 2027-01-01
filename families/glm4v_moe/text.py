@@ -7,7 +7,11 @@ import numpy as np
 import tensorrt as trt
 
 
-def moe(g, x, p, c, debug=False):
+def _scale(g, layer, kind):
+    return None if g.quant is None else g.quant.input_scale(layer, kind)
+
+
+def moe(g, x, p, c, debug=False, layer=None):
     experts, topk, hidden = c["n_routed_experts"], c["num_experts_per_tok"], c["hidden_size"]
     flat = g.reshape(x, (-1, hidden))
     logits = g.linear(g.cast(flat, trt.float32), p + ".gate")
@@ -29,19 +33,26 @@ def moe(g, x, p, c, debug=False):
         g.output(indices, "expert_ids")
         g.output(weights, "expert_weights")
 
-    def projection(value, name):
+    def projection(value, name, scale):
         stack = np.stack(
             [
                 g.weight(p + f".experts.{i}.{name}.weight", ml_dtypes.bfloat16)
                 for i in range(experts)
             ]
         )
-        return g.matmul(value, g.constant(stack), transpose=True)
+        if scale is None:
+            return g.matmul(value, g.constant(stack), transpose=True)
+        weight = g.quant.weight(g.n, stack, trt.bfloat16)
+        return g.matmul(value, weight, transpose=True)
 
+    gate_up_scale = _scale(g, layer, "gate_up")
+    down_scale = _scale(g, layer, "experts_down")
+    x_in = g.fp8_input(x, gate_up_scale)
     # Keep weights expert-major. Gather activations so each token does not
     # materialize a copy of the full matrices for its selected experts.
-    gate, up = projection(x, "gate_proj"), projection(x, "up_proj")
-    outputs = projection(g.mul(g.silu(gate), up), "down_proj")
+    gate = projection(x_in, "gate_proj", gate_up_scale)
+    up = projection(x_in, "up_proj", gate_up_scale)
+    outputs = projection(g.fp8_input(g.mul(g.silu(gate), up), down_scale), "down_proj", down_scale)
     by_token = g.transpose(outputs, (1, 0, 2))
     gather = g.n.add_gather_v2(
         by_token, g.reshape(indices, (-1, topk, 1)), trt.GatherMode.ND
@@ -54,7 +65,9 @@ def moe(g, x, p, c, debug=False):
     if debug:
         g.output(out, "routed_sum")
     out = g.reshape(g.cast(out, trt.bfloat16), (1, -1, hidden))
-    return g.add(out, g.mlp(x, p + ".shared_experts"))
+    shared_scales = (gate_up_scale, _scale(g, layer, "down"))
+    quantized_input = x_in if gate_up_scale is not None else None
+    return g.add(out, g.mlp(x, p + ".shared_experts", shared_scales, quantized_input))
 
 
 def rope(g, value, positions, c):
@@ -103,25 +116,27 @@ def decoder(g, config, layer, debug=False):
     mask = g.n.add_input("attention_bias", trt.bfloat16, (1, 1, -1, -1))
     p = f"model.language_model.layers.{layer}"
     normal = g.rms(x, p + ".input_layernorm", c["rms_norm_eps"])
-    q, k = [
-        rope(
-            g,
-            g.linear(normal, p + ".self_attn." + name + "_proj", c["attention_bias"]),
-            positions,
-            c,
+    qkv_scale = _scale(g, layer, "qkv")
+    normal_in = g.fp8_input(normal, qkv_scale)
+
+    def qkv(name):
+        return g.fp8_linear(
+            normal, p + ".self_attn." + name + "_proj", qkv_scale, c["attention_bias"], normal_in
         )
-        for name in ("q", "k")
-    ]
-    v = g.linear(normal, p + ".self_attn.v_proj", c["attention_bias"])
-    attention = g.linear(g.attention(q, k, v, heads, kv, dim, mask), p + ".self_attn.o_proj")
+
+    q, k = [rope(g, qkv(name), positions, c) for name in ("q", "k")]
+    v = qkv("v")
+    attention = g.fp8_linear(
+        g.attention(q, k, v, heads, kv, dim, mask), p + ".self_attn.o_proj", _scale(g, layer, "o")
+    )
     x = g.add(x, attention)
     if debug:
         g.output(x, "after_attention")
     normal = g.rms(x, p + ".post_attention_layernorm", c["rms_norm_eps"])
     out = (
-        g.mlp(normal, p + ".mlp")
+        g.mlp(normal, p + ".mlp", (_scale(g, layer, "gate_up"), _scale(g, layer, "down")))
         if layer < c["first_k_dense_replace"]
-        else moe(g, normal, p + ".mlp", c, debug)
+        else moe(g, normal, p + ".mlp", c, debug, layer)
     )
     g.output(g.add(x, out), "next_hidden")
 

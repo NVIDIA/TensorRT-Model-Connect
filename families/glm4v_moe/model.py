@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+import numpy as np
 import tensorrt as trt
 from .graph import Graph
 from .vision import vision
@@ -39,7 +40,7 @@ def weights_for(root, prefixes):
 
 
 def compile_engine(
-    weights, config, mode, layer=0, capacity=128, size=224, debug=False, verbose=False
+    weights, config, mode, layer=0, capacity=128, size=224, debug=False, verbose=False, quant=None
 ):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -48,7 +49,9 @@ def compile_engine(
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 * 1024**3)
-    graph = Graph(network, weights)
+    if quant is not None:
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, weights, quant if mode in ("decoder", "moe") else None)
     if mode == "vision":
         vision(graph, config, size, debug)
     elif mode == "embedding":
@@ -60,7 +63,7 @@ def compile_engine(
     elif mode == "moe":
         x = network.add_input("hidden", trt.bfloat16, (1, -1, config["text_config"]["hidden_size"]))
         p = f"model.language_model.layers.{layer}.mlp"
-        graph.output(moe(graph, x, p, config["text_config"], debug), "next_hidden")
+        graph.output(moe(graph, x, p, config["text_config"], debug, layer), "next_hidden")
     else:
         raise ValueError("glm4v_moe unknown engine")
     profile = builder.create_optimization_profile()
@@ -117,12 +120,10 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("glm4v_moe supports one unsharded image request")
-    if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
-        or request.mtp_seq_len is not None
-    ):
-        raise NotImplementedError("glm4v_moe does not support quantization, layer overrides or MTP")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError("glm4v_moe supports quantization 'none' or 'fp8'")
+    if request.fp32_layers or request.mtp_seq_len is not None:
+        raise NotImplementedError("glm4v_moe does not support layer overrides or MTP")
     if request.max_sequence_length not in (None, 128):
         raise ValueError("glm4v_moe requires its 128-token prefix profile")
     if (
@@ -202,10 +203,18 @@ def build(request, writer):
     if processor.get("resample", 3) != 3 or processor.get("rescale_factor", 1 / 255) != 1 / 255:
         raise ValueError("glm4v_moe unsupported resize or rescale policy")
     description = runtime_tokenizer(root)
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import quantize_glm4v_moe_fp8
+
+        norm = weights_for(root, ("model.language_model.norm.",))[
+            "model.language_model.norm.weight"
+        ]
+        quant = quantize_glm4v_moe_fp8(root, c, norm.astype(np.float32))
     writer.set_header(family="glm4v_moe", task=request.task, backend=request.backend)
 
     def emit(name, weights, mode, layer=0):
-        plan = compile_engine(weights, config, mode, layer, verbose=request.verbose)
+        plan = compile_engine(weights, config, mode, layer, verbose=request.verbose, quant=quant)
         with writer.open_section(name) as output:
             output.write(memoryview(plan))
 
