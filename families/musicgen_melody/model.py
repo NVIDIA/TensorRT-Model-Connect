@@ -9,9 +9,10 @@ times) and the projected T5 text hidden states directly in front of the delayed
 audio codebook embeddings inside a decoder-only causal Transformer (no
 cross-attention).
 
-``precision="fp16"`` (the default) runs decoder linear projections in FP16 for
-layers outside ``TF32_LAYERS``. Attention scores/masks/softmax, LayerNorms,
-GELU, residual additions, embeddings, logits, T5, and EnCodec stay in FP32.
+``precision="fp16"`` (the default) runs the decoder self-attention projections in
+FP16 and the MLP (``fc1 -> GELU -> fc2``) in BF16 for layers outside
+``TF32_LAYERS``. Attention scores/masks/softmax, LayerNorms, residual additions,
+embeddings, logits, T5, and EnCodec stay in FP32.
 ``precision="fp32"`` builds an all-FP32 decoder without TF32.
 """
 
@@ -326,7 +327,7 @@ def build_decoder(state, config, length, verbose, precision="fp16"):
     if precision not in PRECISIONS:
         raise ValueError(f"Unsupported MusicGen Melody precision: {precision}")
     half = precision == "fp16"
-    g = Graph(verbose, tf32=half)
+    g = Graph(verbose, tf32=half, optimization_level=3 if half else 1)
     n = g.net
     c = config["decoder"]
     h = _field_or_default(c, "hidden_size", 1024)
@@ -393,6 +394,9 @@ def build_decoder(state, config, length, verbose, precision="fp16"):
     for i in range(num_layers):
         p = root + f".layers.{i}"
         dtype = trt.float16 if half and i not in TF32_LAYERS else trt.float32
+        # BF16 (FP32 accumulation, FP32 range) for the MLP: FP16 risks pre-GELU overflow
+        # and loses accuracy in the 6144-wide down projection.
+        mlp_dtype = trt.bfloat16 if half and i not in TF32_LAYERS else trt.float32
         y = g.norm(
             x,
             state[p + ".self_attn_layer_norm.weight"],
@@ -414,12 +418,10 @@ def build_decoder(state, config, length, verbose, precision="fp16"):
             state[p + ".final_layer_norm.bias"],
             epsilon=1e-5,
         )
-        # Keep MLP projections and GELU in FP32 (TF32 in fp16 builds) to avoid FP16 pre-GELU
-        # overflow and 6144-wide FP16 down-projection accumulation error.
-        y = g.linear(y, state[p + ".fc1.weight"], dtype=trt.float32)
+        y = g.linear(y, state[p + ".fc1.weight"], dtype=mlp_dtype)
         y = n.add_activation(y, trt.ActivationType.GELU_ERF).get_output(0)
-        y = g.linear(y, state[p + ".fc2.weight"], dtype=trt.float32)
-        x = g.op(x, y)
+        y = g.linear(y, state[p + ".fc2.weight"], dtype=mlp_dtype)
+        x = g.op(x, g.cast(y, trt.float32))
 
     x = g.norm(
         x, state[root + ".layer_norm.weight"], state[root + ".layer_norm.bias"], epsilon=1e-5

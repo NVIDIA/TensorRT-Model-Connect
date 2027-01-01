@@ -4,17 +4,19 @@
 """MusicGen Melody mathematical graph primitives; TensorRT owns lowering.
 
 Networks are strongly typed. Reductions (LayerNorm / RMSNorm), attention
-scores/masks/softmax, GELU, residuals, embeddings, and logits stay in FP32
-even when linear projections run in FP16.
+scores/masks/softmax, residuals, embeddings, and logits stay in FP32 even when
+linear projections run in FP16 or BF16.
 """
 
+import ml_dtypes
 import numpy as np
 import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, verbose=False, tf32=False):
+    def __init__(self, verbose=False, tf32=False, optimization_level=1):
         self.tf32 = tf32
+        self.optimization_level = optimization_level
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -62,6 +64,13 @@ class Graph:
             if not np.isfinite(arr16).all():
                 raise ValueError("MusicGen Melody FP16 constant overflowed to non-finite value")
             return self.const(arr16, np.float16)
+        if dtype == trt.bfloat16:
+            data = np.ascontiguousarray(
+                np.asarray(data, dtype=np.float32).astype(ml_dtypes.bfloat16)
+            )
+            self.weights.append(data)
+            weights = trt.Weights(trt.bfloat16, data.ctypes.data, data.size)
+            return self.net.add_constant(data.shape, weights).get_output(0)
         return self.cast(self.const(data), dtype)
 
     def scalar(self, x, value):
@@ -137,7 +146,7 @@ class Graph:
         output.name = name
         self.net.mark_output(output)
         config = self.builder.create_builder_config()
-        config.builder_optimization_level = 1
+        config.builder_optimization_level = self.optimization_level
         if self.tf32:
             config.set_flag(trt.BuilderFlag.TF32)
         else:

@@ -624,25 +624,29 @@ def test_decoder_matmul_types_keep_attention_and_logits_fp32(precision, monkeypa
     monkeypatch.setattr(Graph, "finish", finish)
     model.build_decoder(state, config, 11, False, precision=precision)
 
-    # Every layer: 4 attention projections + 2 FP32 attention matmuls + 2 FP32 MLP matmuls.
+    # Every layer: 4 attention projections + 2 FP32 attention matmuls + 2 MLP matmuls.
     # Plus 4 FP32 lm_head matmuls at the end.
     assert seen["output"] == trt.float32
     assert all(dtype == trt.float32 for dtype in seen["softmax_types"])
     assert len(seen["softmax_types"]) == layers
-    assert all(dtype == trt.float32 for dtype in seen["gelu_types"])
     assert len(seen["gelu_types"]) == layers
     fp32 = seen["mm_types"].count(trt.float32)
     fp16 = seen["mm_types"].count(trt.float16)
+    bf16 = seen["mm_types"].count(trt.bfloat16)
     if precision == "fp32":
-        assert (fp32, fp16, seen["tf32"]) == (layers * 8 + 4, 0, False)
+        assert all(dtype == trt.float32 for dtype in seen["gelu_types"])
+        assert (fp32, fp16, bf16, seen["tf32"]) == (layers * 8 + 4, 0, 0, False)
     else:
         kept = len(model.TF32_LAYERS)
-        # In FP16: 4 self-attention projections in (layers - kept) run in FP16;
-        # edge-layer attention projections, all attention matmuls, all MLP projections,
-        # and all 4 lm_heads stay in FP32.
-        assert (fp32, fp16, seen["tf32"]) == (
-            kept * 4 + layers * 4 + 4,
+        # In FP16: 4 self-attention projections in (layers - kept) run in FP16 and their
+        # MLP (fc1, GELU, fc2) in BF16; edge layers, all attention matmuls, and all 4
+        # lm_heads stay in FP32.
+        assert seen["gelu_types"].count(trt.bfloat16) == layers - kept
+        assert seen["gelu_types"].count(trt.float32) == kept
+        assert (fp32, fp16, bf16, seen["tf32"]) == (
+            kept * 6 + layers * 2 + 4,
             (layers - kept) * 4,
+            (layers - kept) * 2,
             True,
         )
 
