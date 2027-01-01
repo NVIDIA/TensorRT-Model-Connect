@@ -62,6 +62,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY and manifest["task"] == _TASK, path
         assert manifest["precision"] in _PRECISIONS, path
+        assert manifest.get("quantization") in (None, "fp8"), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert manifest["tensor_parallel_size"] == 1, path
         assert manifest["bundle"] == f"{manifest['name']}.bundle", path

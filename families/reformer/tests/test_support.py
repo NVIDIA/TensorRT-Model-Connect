@@ -18,7 +18,11 @@ def test_reformer_enwik8_has_one_owner_and_continues_text():
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
     assert support.default_precision == "fp16"
-    assert [variant.precision for variant in support.variants] == ["fp16", "fp32"]
+    assert [(variant.precision, variant.quantization) for variant in support.variants] == [
+        ("fp16", None),
+        ("fp32", None),
+        ("fp16", "fp8"),
+    ]
 
 
 def test_reformer_architecture_alone_resolves_to_the_family():

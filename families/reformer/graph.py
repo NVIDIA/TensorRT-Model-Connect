@@ -29,6 +29,9 @@ are fp32, so the runtime tensors are the same. The shared query-key projection o
 layers stays an fp32 GEMM in the fp16 build: with it in fp16 (or bf16), TensorRT 11.5 gives
 the ``google/reformer-enwik8`` engine wrong LSH attention (teacher-forced KL 0.10 against
 ``transformers``, where the same rounding in PyTorch changes nothing).
+
+Quantization: ``fp8`` (fp16 build only) runs the projections listed in ``quantization.py`` as
+FP8 GEMMs with build-time weight and activation scales; see that module for the recipe.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ import numpy as np
 import tensorrt as trt
 
 from .config import ReformerConfig
+from .quantization import QUANTIZATIONS, FP8Context
 from .weights import LayerWeights, ReformerWeights
 
 PREFILL_TOKENS_OPTIMUM = 64
@@ -54,13 +58,18 @@ class _Network:
     """TensorRT graph helpers that pin host weight buffers until serialization.
 
     ``gemm_dtype`` is the type of the projection GEMMs (fp16 or fp32); every other tensor is fp32.
+    ``fp8`` (fp16 GEMMs only) turns the projections it quantizes into FP8 GEMMs.
     """
 
     def __init__(
-        self, network: trt.INetworkDefinition, gemm_dtype: trt.DataType = trt.float32
+        self,
+        network: trt.INetworkDefinition,
+        gemm_dtype: trt.DataType = trt.float32,
+        fp8: FP8Context | None = None,
     ) -> None:
         self.network = network
         self.gemm_dtype = gemm_dtype
+        self.fp8 = fp8
         self._arrays: list[np.ndarray] = []
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
@@ -118,13 +127,14 @@ class _Network:
                 trt.MatrixOperation.TRANSPOSE,
             ).get_output(0)
         else:
-            half = self.constant(np.asarray(weight, dtype=np.float16))
-            out = self.network.add_matrix_multiply(
-                self.network.add_cast(tensor, trt.float16).get_output(0),
-                trt.MatrixOperation.NONE,
-                half,
-                trt.MatrixOperation.TRANSPOSE,
-            ).get_output(0)
+            activation = self.network.add_cast(tensor, trt.float16).get_output(0)
+            if self.fp8 is not None and self.fp8.quantizes(weight):
+                out = self.fp8.matmul(self.network, activation, weight)
+            else:
+                half = self.constant(np.asarray(weight, dtype=np.float16))
+                out = self.network.add_matrix_multiply(
+                    activation, trt.MatrixOperation.NONE, half, trt.MatrixOperation.TRANSPOSE
+                ).get_output(0)
             out = self.network.add_cast(out, trt.float32).get_output(0)
         if bias is not None:
             out = self.add(out, self.constant(bias, (1, -1)))
@@ -356,10 +366,17 @@ def build_engine(
     max_cache_length: int,
     verbose: bool,
     precision: str = "fp32",
+    quantization: str | None = None,
 ) -> bytes:
     """Serialize the prefill/decode engine for a cache of ``max_cache_length`` rows."""
     if precision not in PRECISIONS:
         raise ValueError(f"Reformer precision must be one of {PRECISIONS}, got {precision!r}")
+    if quantization is not None and quantization not in QUANTIZATIONS:
+        raise ValueError(
+            f"Reformer quantization must be one of {QUANTIZATIONS}, got {quantization!r}"
+        )
+    if quantization == "fp8" and precision != "fp16":
+        raise ValueError("Reformer quantization fp8 requires precision fp16")
     max_allowed = config.max_supported_sequence_length
     if not 1 <= max_cache_length <= max_allowed:
         raise ValueError(f"Reformer max_cache_length must be in [1, {max_allowed}]")
@@ -369,7 +386,11 @@ def build_engine(
     builder_config = builder.create_builder_config()
     builder_config.builder_optimization_level = 3
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network, trt.float16 if precision == "fp16" else trt.float32)
+    fp8 = None
+    if quantization == "fp8":
+        fp8 = FP8Context.calibrate(config, weights)
+        builder_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    net = _Network(network, trt.float16 if precision == "fp16" else trt.float32, fp8)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -435,7 +456,8 @@ def build_engine(
 
     if verbose:
         print(
-            f"[trtmc build] reformer {precision} engine: layers={config.num_hidden_layers} "
+            f"[trtmc build] reformer {precision} {quantization or 'unquantized'} engine: "
+            f"layers={config.num_hidden_layers} "
             f"hidden={config.hidden_size} cache={max_cache_length}",
             file=sys.stderr,
         )
