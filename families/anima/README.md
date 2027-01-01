@@ -75,3 +75,41 @@ tests cover prompt and negative-prompt changes, two step counts, repeated inputs
 invalid requests followed by recovery, seeded native repeatability, and CLI PNG
 output. Image editing, video generation, quantization, parallel sharding, and
 KV caching are outside this profile. Native builds require ICU and SentencePiece.
+
+## FP8 quantization study (not shipped)
+
+`--quantization` stays `none`. No FP8 or NVFP4 checkpoint of this model is
+published, so FP8 was measured by quantizing the BF16 denoiser weights at build
+time (one `amax / 448` scale per projection, FP8 W8A8 with BF16 Dequantize) on
+the BF16 default build, with TensorRT 11.5. Activations used static per-tensor
+scales (`max(abs(input)) / 448` over 24 calibration prompts that are not test
+prompts, 4 and 8 steps, both guidance halves, Diffusers FP32 pipeline). Only
+the denoiser was studied: it is about 80% of the BF16 request time.
+
+Denoiser call time (median of 200, CUDA events) and quality on the 12 held-out
+prompts of the BF16 section (LPIPS against the Diffusers FP32 pipeline):
+
+| Projections in FP8 (all 28 blocks unless noted) | Call B200 | Call B300 | Denoiser plan | LPIPS mean B200 / B300 |
+|---|---|---|---|---|
+| none (BF16 default) | 3.04 ms | 3.01 ms | 3.65 GiB | 0.052 / 0.058 |
+| self q/k/v, cross q/k/v, feed-forward | 2.71 ms (1.12x) | 2.71 ms (1.11x) | 2.23 GiB | 0.150 / - |
+| self q/k/v, cross k/v, feed-forward | 2.76 ms (1.10x) | 2.62 ms (1.15x) | 2.34 GiB | 0.137 / 0.118 |
+| same, blocks 0, 1, 26 and 27 left BF16 | 2.77 ms (1.10x) | 2.62 ms (1.15x) | 2.44 GiB | 0.140 / - |
+| feed-forward only | 2.81 ms (1.08x) | 2.68 ms (1.12x) | 2.78 GiB | 0.132 / 0.137 |
+| feed-forward up projection only | 2.95 ms (1.03x) | 2.87 ms (1.05x) | 3.21 GiB | 0.143 / - |
+| self q/k/v and cross k/v only | 2.95 ms (1.03x) | 3.00 ms (1.00x) | 3.22 GiB | 0.085 / 0.087 |
+
+The Diffusers BF16 pipeline is at LPIPS 0.064 from the FP32 pipeline. No output
+was non-finite. The plan sizes match 8-bit weights, and the profile shows FP8
+(e4m3) GEMMs. Quantizing the adaLN modulation projections as well made the
+denoiser slower (2.98 ms on B300). Activation scales computed in the engine for
+each call (`max(abs(input)) / 448`, no stored table) gave the same quality and a
+0.57x slower denoiser (5.35 ms on B200).
+
+Why not shipped: every recipe that is faster (feed-forward in FP8, up to 1.15x
+per denoiser call, 1.08x to 1.12x per request) moves the images 2.0 to 2.9 times
+further from the FP32 pipeline than the BF16 build (LPIPS 0.12 to 0.15 against
+0.052 to 0.058), more than the official BF16 pipeline. The guided 2 to 8 step
+trajectory at 64×64 amplifies the per-call FP8 error. The only recipe near the
+BF16 quality (attention projections only) is not faster. NVFP4 was not measured
+(it rounds more than FP8).
