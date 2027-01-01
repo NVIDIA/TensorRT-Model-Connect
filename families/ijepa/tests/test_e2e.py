@@ -18,13 +18,25 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import resolve_model
 from tools.e2e_evidence import record_evidence
+from tools.variant_coverage import covers_variant
 
 TEST_ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads(
-    (TEST_ROOT / "manifests" / "ijepa-vith14-1k.json").read_text(encoding="utf-8")
-)
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((TEST_ROOT / "manifests").glob("*.json"))
+    )
+}
+# The FP32 manifest pins the checkpoint; every manifest uses the same one.
+MANIFEST = MANIFESTS["ijepa-vith14-1k"]
 CASE = MANIFEST["testcases"][0]
 FAMILY = MANIFEST["family"]
+CASES = {
+    case["name"]: (manifest, case)
+    for manifest in MANIFESTS.values()
+    for case in manifest["testcases"]
+}
 
 # Measured on 1x NVIDIA B300 (TensorRT 11.4, FP32, TF32 disabled) against
 # Transformers IJepaModel FP32 on test_img.png (256 x 1280 patch tokens + 1280-dim
@@ -37,9 +49,23 @@ FAMILY = MANIFEST["family"]
 #                                  pooled max_abs 4.697,    cos -0.04189044
 # Max-abs bounds sit >10x above healthy FP32 noise and >80x below the tanh-GELU defect;
 # MIN_COSINE=0.9999 separates healthy (1.00000000) from tanh-GELU (0.9868 token, 0.99970 pooled).
-MAX_TOKEN_ABS_ERROR = 1e-2
-MAX_POOLED_ABS_ERROR = 1e-3
-MIN_COSINE = 0.9999
+# An fp16 or quantized manifest states its own bounds in "thresholds". fp16 (TensorRT 11.5,
+# test_img.png): token max_abs 1.12 / 1.83, cos 0.99980 / 0.99925; pooled max_abs 0.0124 /
+# 0.0167, cos 0.999990 / 0.999988 on B200 / B300. The bounds (4.0, 0.998, 0.05, 0.9999) sit
+# between those and the tanh-GELU defect above; an fp16 GELU gave token cos 0.995 on B300.
+DEFAULT_LIMITS = {
+    "token_max_abs": 1e-2,
+    "pooled_max_abs": 1e-3,
+    "token_cosine": 0.9999,
+    "pooled_cosine": 0.9999,
+}
+
+
+def _limits(manifest: dict) -> dict[str, float]:
+    extra = manifest.get("thresholds", {})
+    unknown = set(extra) - set(DEFAULT_LIMITS)
+    assert not unknown, f"unknown I-JEPA E2E thresholds: {sorted(unknown)}"
+    return {**DEFAULT_LIMITS, **{key: float(value) for key, value in extra.items()}}
 
 
 def _values(config, option: str) -> set[str]:
@@ -52,14 +78,16 @@ def _values(config, option: str) -> set[str]:
 
 
 def _selected_case_names(selected_models: set[str], selected_cases: set[str]) -> list[str]:
-    name = CASE["name"]
-    if selected_models and not {FAMILY, MANIFEST["name"], name} & selected_models:
-        return []
-    if selected_cases and name not in selected_cases:
-        if selected_models:
-            raise pytest.UsageError("I-JEPA selection matches none of its testcases")
-        return []
-    return [name]
+    names = []
+    for name, (manifest, _) in CASES.items():
+        if selected_models and not {FAMILY, manifest["name"], name} & selected_models:
+            continue
+        if selected_cases and name not in selected_cases:
+            continue
+        names.append(name)
+    if not names and selected_cases and ({FAMILY, *MANIFESTS} | CASES.keys()) & selected_models:
+        raise pytest.UsageError("I-JEPA selection matches none of its testcases")
+    return names
 
 
 def pytest_generate_tests(metafunc) -> None:
@@ -248,6 +276,8 @@ def _run_sdk_consumers(
 
 
 @pytest.mark.gpu
+@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
     requested = _values(request.config, "--e2e-testcase")
     if requested:
@@ -256,7 +286,8 @@ def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
             pytest.fail(f"--e2e-testcase names no E2E case of this session: {', '.join(missing)}")
     if case_name is None:
         pytest.skip("the E2E selection matches a different family")
-    assert case_name == CASE["name"]
+    manifest, case = CASES[case_name]
+    limits = _limits(manifest)
 
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
@@ -267,20 +298,21 @@ def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
 
     model_dir = _model_dir()
-    image_path = _required_path(str(TEST_ROOT / CASE["test_image"]), "test_image")
+    image_path = _required_path(str(TEST_ROOT / case["test_image"]), "test_image")
     record_evidence("inputs", {"image": image_path})
 
     ref_tokens, ref_pooled = _reference(model_dir, image_path)
 
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=model_dir,
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
+            task=manifest["task"],
+            precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
+            tensor_parallel_size=int(manifest["tensor_parallel_size"]),
         )
     )
 
@@ -355,11 +387,12 @@ def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
     pooled_max_abs = float(np.max(np.abs(native_pooled - ref_pooled)))
     pooled_cosine = _cosine(native_pooled, ref_pooled)
 
+    lim = limits
     checks = [
-        ("token_max_abs_error", "Token max abs error", token_max_abs, "<=", MAX_TOKEN_ABS_ERROR),
-        ("token_cosine", "Token cosine similarity", token_cosine, ">=", MIN_COSINE),
-        ("pooled_max_abs_error", "Pooled max abs error", pooled_max_abs, "<=", MAX_POOLED_ABS_ERROR),
-        ("pooled_cosine", "Pooled cosine similarity", pooled_cosine, ">=", MIN_COSINE),
+        ("token_max_abs_error", "Token max abs error", token_max_abs, "<=", lim["token_max_abs"]),
+        ("token_cosine", "Token cosine similarity", token_cosine, ">=", lim["token_cosine"]),
+        ("pooled_max_abs_error", "Pooled max abs error", pooled_max_abs, "<=", lim["pooled_max_abs"]),
+        ("pooled_cosine", "Pooled cosine similarity", pooled_cosine, ">=", lim["pooled_cosine"]),
     ]
 
     native_path = tmp_path / "native-features.npz"
@@ -410,13 +443,13 @@ def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
         },
     )
 
-    assert token_max_abs <= MAX_TOKEN_ABS_ERROR, f"token max abs {token_max_abs:.6g}"
-    assert token_cosine >= MIN_COSINE, f"token cosine {token_cosine:.8f}"
-    assert pooled_max_abs <= MAX_POOLED_ABS_ERROR, f"pooled max abs {pooled_max_abs:.6g}"
-    assert pooled_cosine >= MIN_COSINE, f"pooled cosine {pooled_cosine:.8f}"
+    assert token_max_abs <= limits["token_max_abs"], f"token max abs {token_max_abs:.6g}"
+    assert token_cosine >= limits["token_cosine"], f"token cosine {token_cosine:.8f}"
+    assert pooled_max_abs <= limits["pooled_max_abs"], f"pooled max abs {pooled_max_abs:.6g}"
+    assert pooled_cosine >= limits["pooled_cosine"], f"pooled cosine {pooled_cosine:.8f}"
 
     print(
-        f"I-JEPA FP32 parity: 256x1280 tokens max_abs={token_max_abs:.6g}, "
+        f"I-JEPA {manifest['name']} parity: 256x1280 tokens max_abs={token_max_abs:.6g}, "
         f"cosine={token_cosine:.8f}; pooled max_abs={pooled_max_abs:.6g}, "
         f"cosine={pooled_cosine:.8f}"
     )

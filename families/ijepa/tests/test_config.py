@@ -167,7 +167,7 @@ def test_build_rejects_unsupported_options(tmp_path: Path):
         precision="fp32",
     )
     for overrides in (
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"task": "image_to_class_scores"},
         {"backend": "trt_rtx"},
         {"max_batch_size": 2},
