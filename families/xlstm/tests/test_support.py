@@ -38,7 +38,7 @@ def test_owns_xlstm_checkpoint():
     assert family == "xlstm"
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
 
 
 def test_checkpoint_geometry():
@@ -74,7 +74,6 @@ def test_rejects_unsupported_checkpoint_layout(change):
     "option",
     [
         {"precision": "fp16"},
-        {"precision": "bf16"},
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
         {"context_parallel_size": 2},
