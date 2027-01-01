@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unmasked Hiera topology with mask-unit attention and max-pooled queries."""
+"""Unmasked Hiera topology with mask-unit attention and max-pooled queries.
+
+The encoder runs in the work precision: float16 (the default) or float32. The engine
+input and the pooled features stay float32 at both precisions, and the layer-norm
+statistics, the spatial mean and the pooler layer norm are float32 at both.
+"""
 
 import json
 import math
@@ -11,6 +16,9 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+
+# Encoder work type per build precision.
+WORK_DTYPES = {"fp16": np.float16, "fp32": np.float32}
 
 
 def unroll_indices(height, width, stages=3):
@@ -103,7 +111,12 @@ def resolve(root):
     }
 
 
-def build_engine(weights, cfg, *, verbose=False):
+def build_engine(weights, cfg, *, dtype=np.float32, verbose=False):
+    """Serialize the engine; ``dtype`` is the encoder work type (float32 or float16)."""
+    dtype = np.dtype(dtype).type
+    if dtype not in (np.float32, np.float16):
+        raise ValueError(f"hiera builds float32 or float16, got {dtype}")
+    work = trt.float16 if dtype == np.float16 else trt.float32
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -112,9 +125,19 @@ def build_engine(weights, cfg, *, verbose=False):
     settings.clear_flag(trt.BuilderFlag.TF32)
 
     def linear(source, prefix):
-        return g.add_linear(network, source, weights[prefix + ".weight"], weights[prefix + ".bias"])
+        return g.add_linear(
+            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype=dtype
+        )
+
+    def cast(source, kind):
+        if source.dtype == kind:
+            return source
+        return network.add_cast(source, kind).get_output(0)
 
     def norm(source, prefix):
+        """Layer norm with float32 statistics; the output keeps the type of ``source``."""
+        original = source.dtype
+        source = cast(source, trt.float32)
         shape = (1,) * (len(source.shape) - 1) + (int(source.shape[-1]),)
         scale = g.add_constant(network, shape, weights[prefix + ".weight"])
         bias = g.add_constant(network, shape, weights[prefix + ".bias"])
@@ -122,7 +145,7 @@ def build_engine(weights, cfg, *, verbose=False):
             source, scale, bias, 1 << (len(source.shape) - 1)
         )
         normalization.epsilon = cfg["layer_norm_eps"]
-        return normalization.get_output(0)
+        return cast(normalization.get_output(0), original)
 
     def shuffle(source, shape, transpose=None):
         layer = network.add_shuffle(source)
@@ -153,7 +176,7 @@ def build_engine(weights, cfg, *, verbose=False):
         if stride > 1:
             query = shuffle(query, (1, heads, windows, stride, length // stride, head_dim))
             query = network.add_reduce(query, trt.ReduceOperation.MAX, 1 << 3, False).get_output(0)
-        scale = g.add_constant(network, (1, 1, 1, 1, 1), np.asarray(head_dim**-0.5))
+        scale = g.add_constant(network, (1, 1, 1, 1, 1), np.asarray(head_dim**-0.5), dtype)
         query = network.add_elementwise(query, scale, trt.ElementWiseOperation.PROD).get_output(0)
         scores = network.add_matrix_multiply(
             query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE
@@ -168,12 +191,14 @@ def build_engine(weights, cfg, *, verbose=False):
 
     size = cfg["image_size"][0]
     source = network.add_input("pixel_values", trt.float32, (1, 3, size, size))
+    patch_weight = weights["embeddings.patch_embeddings.projection.weight"]
+    patch_bias = weights["embeddings.patch_embeddings.projection.bias"]
     patch = network.add_convolution_nd(
-        source,
+        cast(source, work),
         cfg["embed_dim"],
         (7, 7),
-        trt.Weights(np.ascontiguousarray(weights["embeddings.patch_embeddings.projection.weight"])),
-        trt.Weights(np.ascontiguousarray(weights["embeddings.patch_embeddings.projection.bias"])),
+        trt.Weights(np.ascontiguousarray(patch_weight, dtype=dtype)),
+        trt.Weights(np.ascontiguousarray(patch_bias, dtype=dtype)),
     )
     patch.stride_nd, patch.padding_nd = (4, 4), (3, 3)
     grid = size // 4
@@ -181,7 +206,7 @@ def build_engine(weights, cfg, *, verbose=False):
     hidden = g.add_sum(
         network,
         hidden,
-        g.add_constant(network, hidden.shape, weights["embeddings.position_embeddings"]),
+        g.add_constant(network, hidden.shape, weights["embeddings.position_embeddings"], dtype),
     )
     indices = unroll_indices(grid, grid)
     permutation = network.add_constant(indices.shape, indices).get_output(0)
@@ -218,11 +243,15 @@ def build_engine(weights, cfg, *, verbose=False):
             hidden = g.add_sum(network, residual, attended)
             inner = linear(
                 g.add_gelu(
-                    network, linear(norm(hidden, layer + ".layernorm_after"), layer + ".mlp.fc1")
+                    network,
+                    linear(norm(hidden, layer + ".layernorm_after"), layer + ".mlp.fc1"),
+                    dtype,
                 ),
                 layer + ".mlp.fc2",
             )
             hidden = g.add_sum(network, hidden, inner)
+    # The spatial mean and the pooler layer norm run in float32 at every precision.
+    hidden = cast(hidden, trt.float32)
     pooled = network.add_reduce(hidden, trt.ReduceOperation.AVG, 1 << 0, True).get_output(0)
     pooled = norm(pooled, "pooler.layernorm")
     pooled.name = "pooled_features"
@@ -236,8 +265,8 @@ def build_engine(weights, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_pooled_features" or request.backend != "trt":
         raise ValueError("hiera supports image_to_pooled_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("hiera supports unquantized fp32")
+    if request.precision not in WORK_DTYPES or request.quantization not in (None, "none"):
+        raise NotImplementedError("hiera supports unquantized fp16 and fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -263,5 +292,6 @@ def build(request, writer):
 
     weights = load_file(str(Path(request.model_dir) / "model.safetensors"))
     writer.set_header(family="hiera", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, verbose=request.verbose))
+    plan = build_engine(weights, cfg, dtype=WORK_DTYPES[request.precision], verbose=request.verbose)
+    writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", runtime)

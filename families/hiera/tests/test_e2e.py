@@ -16,7 +16,14 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "hiera"
 TASKS = frozenset({"image_to_pooled_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/hiera-tiny-224.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# FP32 bounds. A testcase may set its own (``max_abs_error``, ``min_cosine``), as the
+# fp16 case does.
+ATOL, RTOL = 0.001, 0.0001
 
 
 def _selected(config, case_name):
@@ -40,7 +47,7 @@ def _selected(config, case_name):
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select hiera with an explicit E2E selector")
@@ -48,26 +55,27 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from PIL import Image
     from transformers import AutoImageProcessor, HieraModel
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_HIERA_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_hiera.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=Path(model_dir),
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=int(manifest["tensor_parallel_size"]),
         )
     )
     processor = AutoImageProcessor.from_pretrained(model_dir, use_fast=False)
@@ -90,7 +98,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(path),
             ],
@@ -108,6 +116,15 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         record_evidence("native", native)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        if "max_abs_error" in case:
+            error = float(np.max(np.abs(native - expected)))
+            cosine = float(
+                np.dot(native, expected) / (np.linalg.norm(native) * np.linalg.norm(expected))
+            )
+            print(f"HIERA_E2E {case_name} max abs error {error:.4g} cosine {cosine:.6f}")
+            assert error <= case["max_abs_error"]
+            assert cosine >= case["min_cosine"]
+        else:
+            np.testing.assert_allclose(native, expected, atol=ATOL, rtol=RTOL)
         assert actual["pooling"] == "spatial_mean"
         assert actual["normalization"] == "layer_norm"
