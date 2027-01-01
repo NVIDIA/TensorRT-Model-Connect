@@ -1,0 +1,25 @@
+{
+  "name": "nystromformer-512-fp16",
+  "hf_id": "uw-madison/nystromformer-512",
+  "hf_revision": "405ccb83538dd58b90104d20af1a08d901c103cd",
+  "bundle": "nystromformer-512-fp16.bundle",
+  "family": "nystromformer",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp16",
+  "max_sequence_length": 510,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "nystromformer-512-fp16-single-mask",
+      "premerge": true,
+      "prompt": "[MASK] is the capital of France.",
+      "max_abs": 0.25
+    },
+    {
+      "name": "nystromformer-512-fp16-multiple-masks",
+      "premerge": true,
+      "prompt": "Look left, then [MASK], then left again before crossing the [MASK].",
+      "max_abs": 0.25
+    }
+  ]
+}

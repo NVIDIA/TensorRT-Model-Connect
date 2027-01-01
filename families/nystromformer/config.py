@@ -4,6 +4,8 @@
 import json
 from dataclasses import dataclass
 
+PRECISIONS = ("fp16", "fp32")
+
 
 def load_config(path):
     def unique_fields(items):

@@ -1,22 +1,43 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 graph for the checkpoint's full-attention path."""
+"""Strongly typed fp16 or FP32 graph for the checkpoint's full-attention path.
+
+In fp16 the weights, embeddings, residual stream, attention, convolution and GEMMs are
+float16; every layer norm takes its statistics in float32, and the logits leave the
+engine as float32 in both precisions.
+"""
 
 import numpy as np
 import tensorrt as trt
 
+from .config import PRECISIONS
+
 
 class Graph:
-    def __init__(self, network, weights, config):
+    def __init__(self, network, weights, config, precision="fp16"):
+        if precision not in PRECISIONS:
+            raise ValueError(f"nystromformer builds {PRECISIONS}, got {precision!r}")
         self.network = network
         self.weights = weights
         self.config = config
         self.used = set()
+        self.dtype = np.float16 if precision == "fp16" else np.float32
+        self.trt_type = trt.float16 if precision == "fp16" else trt.float32
+        # TensorRT reads constant data when the engine is built; keep every array alive.
+        self.arrays = []
 
-    def constant(self, data):
-        array = np.ascontiguousarray(data, dtype=np.float32)
+    def keep(self, data, dtype=None):
+        array = np.ascontiguousarray(data, dtype=dtype or self.dtype)
+        self.arrays.append(array)
+        return array
+
+    def constant(self, data, dtype=None):
+        array = self.keep(data, dtype)
         return self.network.add_constant(array.shape, array).get_output(0)
+
+    def cast(self, x, dtype):
+        return x if x.dtype == dtype else self.network.add_cast(x, dtype).get_output(0)
 
     def weight(self, name, shape=None):
         array = self.weights[name]
@@ -51,12 +72,13 @@ class Graph:
         return layer.get_output(0)
 
     def norm(self, x, name):
+        # Statistics in float32 for both precisions; the result returns to the network type.
         width = self.config.width
-        gamma = self.constant(self.weight(name + ".weight", (width,))[None, :])
-        beta = self.constant(self.weight(name + ".bias", (width,))[None, :])
-        layer = self.network.add_normalization_v2(x, gamma, beta, 1 << 1)
+        gamma = self.constant(self.weight(name + ".weight", (width,))[None, :], np.float32)
+        beta = self.constant(self.weight(name + ".bias", (width,))[None, :], np.float32)
+        layer = self.network.add_normalization_v2(self.cast(x, trt.float32), gamma, beta, 1 << 1)
         layer.epsilon = self.config.epsilon
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), self.trt_type)
 
     def gelu(self, x):
         return self.network.add_activation(x, trt.ActivationType.GELU_TANH).get_output(0)
@@ -98,7 +120,7 @@ class Graph:
         softmax = self.network.add_softmax(scores)
         softmax.axes = 1 << 2
         attention = self.matmul(softmax.get_output(0), value)
-        kernel = self.weight(name + ".conv.weight", (c.heads, 1, c.convolution, 1))
+        kernel = self.keep(self.weight(name + ".conv.weight", (c.heads, 1, c.convolution, 1)))
         conv = self.network.add_convolution_nd(
             self.reshape(value, (1, c.heads, -1, c.head_size)),
             c.heads,
@@ -126,4 +148,6 @@ class Graph:
         x = self.gelu(self.linear(x, name + ".transform.dense", c.width))
         x = self.norm(x, name + ".transform.LayerNorm")
         bias = self.constant(self.weight(name + ".bias", (c.vocabulary,))[None, :])
-        return self.add(self.matmul(x, embedding_table, transpose=True), bias)
+        return self.cast(
+            self.add(self.matmul(x, embedding_table, transpose=True), bias), trt.float32
+        )

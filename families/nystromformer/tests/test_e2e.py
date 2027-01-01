@@ -13,11 +13,23 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from families.nystromformer.tokenizer import export_tokenizer
 
 FAMILY = "nystromformer"
-MANIFEST = json.loads(
-    (Path(__file__).parent / "manifests" / "nystromformer-512.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+}
+CASES = {
+    case["name"]: (manifest, case)
+    for manifest in MANIFESTS.values()
+    for case in manifest["testcases"]
+}
+# Every manifest uses the same checkpoint snapshot and task.
+(MANIFEST,) = {(m["hf_id"], m["hf_revision"], m["task"]): m for m in MANIFESTS.values()}.values()
 TASKS = frozenset({MANIFEST["task"]})
+# FP32 bound; an fp16 case states its own.
+DEFAULT_MAX_ABS = 0.005
 
 
 def _filters(config, option):
@@ -42,11 +54,12 @@ def pytest_generate_tests(metafunc):
             for line in Path(models_file).read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         )
-    family_named = bool(models & {FAMILY, MANIFEST["name"]})
+    family_named = bool(models & ({FAMILY} | MANIFESTS.keys()))
     selected = [
         case
-        for case in CASES
-        if (family_named or not models or case in models) and (not cases or case in cases)
+        for case, (manifest, _) in CASES.items()
+        if (not models or bool(models & {FAMILY, manifest["name"], case}))
+        and (not cases or case in cases)
     ]
     if not models and not cases:
         selected = [
@@ -74,21 +87,29 @@ def checkpoint():
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    output = tmp_path_factory.mktemp(FAMILY) / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=output,
-                family=FAMILY,
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return output
+def bundles(checkpoint, tmp_path_factory):
+    """Build each manifest's bundle once, on first use."""
+    built = {}
+
+    def get(manifest):
+        if manifest["name"] not in built:
+            output = tmp_path_factory.mktemp(FAMILY) / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=output,
+                        family=FAMILY,
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        max_sequence_length=manifest["max_sequence_length"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = output
+        return built[manifest["name"]]
+
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -160,7 +181,7 @@ def tokenizer_parity(checkpoint, reference, tmp_path_factory):
         "ﬁancé",
         "<pad>hello[SEP]",
         "",
-        *(case["prompt"] for case in CASES.values()),
+        *(case["prompt"] for _, case in CASES.values()),
     ]
     serialized = tmp_path_factory.mktemp(FAMILY + "-tokenizer") / "tokenizer.json"
     serialized.write_text(
@@ -196,12 +217,19 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                 pytest.skip("this selection belongs to another collected family")
         pytest.fail(f"no collected E2E case matches {sorted(wanted)}", pytrace=False)
 
+    manifest, case = CASES[case_name]
+    max_abs = case.get("max_abs", DEFAULT_MAX_ABS)
     input_file = tmp_path / "input.txt"
-    input_file.write_text(CASES[case_name]["prompt"], encoding="utf-8")
+    input_file.write_text(case["prompt"], encoding="utf-8")
     prompt = input_file.read_text(encoding="utf-8")
     record_evidence("inputs", {"prompt": prompt, "input_file": input_file})
     record_evidence(
-        "checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"]}
+        "checkpoint",
+        {
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
+            "precision": manifest["precision"],
+        },
     )
     native_tokenization, reference_tokenization = request.getfixturevalue("tokenizer_parity")
     record_evidence(
@@ -211,7 +239,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             "reference_input_ids": reference_tokenization,
         },
     )
-    bundle = request.getfixturevalue("bundle")
+    bundle = request.getfixturevalue("bundles")(manifest)
     tokenizer, model = request.getfixturevalue("reference")
     with evidence_stage("native"):
         payload, sdk_ids = _native(bundle, input_file, prompt)
@@ -249,7 +277,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             "reference_ids": reference_ids,
         },
     )
-    record_evidence("thresholds", {"max_abs_logit_error": 0.005})
+    record_evidence("thresholds", {"max_abs_logit_error": max_abs})
     max_error = float(np.max(np.abs(native_logits - reference_logits)))
     native_path = tmp_path / "native-logits.npy"
     reference_path = tmp_path / "reference-logits.npy"
@@ -270,8 +298,8 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                     "scope": "independent_reference",
                     "actual": max_error,
                     "operator": "<=",
-                    "expected": 0.005,
-                    "passed": max_error <= 0.005,
+                    "expected": max_abs,
+                    "passed": max_error <= max_abs,
                 },
                 {
                     "name": "tokenizer_ids",
@@ -309,7 +337,8 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     assert native_tokenization == reference_tokenization
     assert native_ids == reference_ids
     assert sdk_ids == {"c": reference_ids, "cpp": reference_ids}
-    # Across the four prompts on one FP32 GB300/TensorRT 11.4 run, the
+    # FP32: across the four prompts on one FP32 GB300/TensorRT 11.4 run, the
     # largest absolute error was 2.29e-5. CPU negative controls were at least
     # 0.358 with shifted positions and 0.937 with a padded masked request.
-    assert max_error <= 0.005
+    # fp16 cases carry their own bound in the manifest.
+    assert max_error <= max_abs
