@@ -54,7 +54,7 @@ def validate_config(config):
         raise ValueError("minimax_m2 does not implement scaled RoPE or projection biases")
 
 
-def engine(kind, capacity, verbose=False):
+def engine(kind, capacity, verbose=False, compute="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -65,7 +65,7 @@ def engine(kind, capacity, verbose=False):
     # The head widens the BF16 vocabulary matrix to FP32 (2.5 GB) inside the engine.
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, (6 if kind == "head" else 2) << 30)
     profile = builder.create_optimization_profile()
-    graph = Graph(network, profile, capacity)
+    graph = Graph(network, profile, capacity, compute)
     for name, tensor in getattr(graph, kind)().items():
         tensor.name = name
         network.mark_output(tensor)
@@ -89,9 +89,11 @@ def build(request, writer):
         or request.context_parallel_size != 1
         or request.fp32_layers
         or request.mtp_seq_len is not None
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
     ):
-        raise ValueError("minimax_m2 supports one request, no KV cache, MTP or requantization")
+        raise ValueError("minimax_m2 supports one request, no KV cache or MTP, and fp8")
+    # fp8 runs the checkpoint's own E4M3 weights and block scales as FP8 GEMMs.
+    compute = "fp8" if request.quantization == "fp8" else "fp32"
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("minimax_m2 does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
@@ -120,7 +122,7 @@ def build(request, writer):
             raise FileNotFoundError(directory / shard)
     writer.set_header(family="minimax_m2", task=request.task, backend=request.backend)
     for kind in ("embedding", "attention", "route", "expert", "merge", "head"):
-        writer.add_bytes(kind + ".plan", engine(kind, capacity, request.verbose))
+        writer.add_bytes(kind + ".plan", engine(kind, capacity, request.verbose, compute))
     writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
     inventory = {}
     # A section per tensor permits bounded reads using the existing BundleReader.
@@ -152,6 +154,7 @@ def build(request, writer):
                 "hidden_size": 3072,
                 "vocab_size": 200064,
                 "precision": "fp32",
+                "quantization": "fp8" if compute == "fp8" else "none",
                 "weight_semantics": "fp8_e4m3_128x128_tensorrt_dequantized_fp32",
             }
         ).encode(),

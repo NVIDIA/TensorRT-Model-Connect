@@ -16,10 +16,15 @@ from .reference import Reference
 
 FAMILY = "minimax_m2"
 TASKS = frozenset({"text_continuation"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/minimax-m2.5-fp32.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def selected(config, name):
+    manifest = CASES[name][0]
     models, cases = set(), set()
     for option, values in [("--e2e-model", models), ("--e2e-testcase", cases)]:
         for raw in config.getoption(option) or []:
@@ -33,9 +38,14 @@ def selected(config, name):
         )
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, MANIFEST["name"], name}))
+        and (not models or bool(models & {FAMILY, manifest["name"], name}))
         and (not cases or name in cases)
     )
+
+
+def log_softmax(logits):
+    logits = logits.astype(np.float64)
+    return logits - np.logaddexp.reduce(logits)
 
 
 @pytest.fixture
@@ -60,15 +70,15 @@ def reference_settings():
 
 @pytest.mark.e2e
 @pytest.mark.gpu
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     if not selected(request.config, case_name):
         pytest.skip("select the MiniMax-M2 checkpoint E2E explicitly")
     from transformers import AutoTokenizer
     from huggingface_hub import snapshot_download
 
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "prompt": case["prompt"]})
+    manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case, "prompt": case["prompt"]})
     assert case["max_new_tokens"] == 1
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     # Build both consumers before the bundle so the case can run directly from a fresh build tree.
@@ -93,24 +103,28 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     directory = Path(
         os.environ.get("TRTMC_MINIMAX_M2_MODEL_DIR")
         or snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     artifacts = tmp_path / FAMILY / case_name
     artifacts.mkdir(parents=True, exist_ok=True)
     # Large bundles use local scratch selected by the caller; reports stay small.
-    bundle = Path(os.environ.get("TRTMC_MINIMAX_M2_BUNDLE", str(tmp_path / MANIFEST["bundle"])))
+    # A directory holds one bundle per manifest.
+    bundle = Path(os.environ.get("TRTMC_MINIMAX_M2_BUNDLE", str(tmp_path)))
+    if bundle.is_dir():
+        bundle = bundle / manifest["bundle"]
     if not bundle.is_file():
         build(
             BuildRequest(
                 model_dir=directory,
                 output_path=bundle,
                 family=FAMILY,
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
     tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
@@ -152,6 +166,12 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     )
     assert maximum <= case["max_abs_logits"]
     assert int(actual.argmax()) == next_token
+    if "max_kl" in case:
+        # Next-token KL(reference || native) bounds the whole distribution for fp8.
+        reference_log, native_log = log_softmax(expected), log_softmax(actual)
+        divergence = float(np.sum(np.exp(reference_log) * (reference_log - native_log)))
+        record_evidence("comparison", {"kl": divergence, "kl_limit": case["max_kl"]})
+        assert divergence <= case["max_kl"]
     record_reference_comparison(
         "Next-token logits", {"logits": actual}, {"logits": expected},
         [{"name": "max_abs_logits", "scope": "independent_reference", "actual": maximum,

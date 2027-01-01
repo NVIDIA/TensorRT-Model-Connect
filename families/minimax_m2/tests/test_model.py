@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import json
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
-from families.minimax_m2.model import validate_config
+from families.minimax_m2.model import build, validate_config
 
 CONFIG = json.loads((Path(__file__).parent / "fixtures/config.json").read_text())
 
@@ -27,3 +28,22 @@ def test_published_topology_is_accepted():
 def test_incompatible_checkpoint_is_rejected(field, value):
     with pytest.raises(ValueError):
         validate_config({**CONFIG, field: value})
+
+
+@pytest.mark.parametrize(
+    "precision,quantization", [("bf16", None), ("fp32", "nvfp4"), ("fp32", "int8")]
+)
+def test_unsupported_precision_or_quantization_is_rejected(precision, quantization):
+    request = SimpleNamespace(
+        task="text_continuation",
+        backend="trt",
+        precision=precision,
+        max_batch_size=1,
+        tensor_parallel_size=1,
+        context_parallel_size=1,
+        fp32_layers=None,
+        mtp_seq_len=None,
+        quantization=quantization,
+    )
+    with pytest.raises(ValueError):
+        build(request, writer=None)
