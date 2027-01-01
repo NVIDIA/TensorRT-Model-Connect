@@ -16,7 +16,7 @@ def test_discover_video_grounding():
     assert match is not None
     assert match.tasks == (TASK,)
     assert match.default_task == TASK
-    assert match.default_precision == "fp32"
+    assert match.default_precision == "fp16"
 
 
 def test_reject_unrelated_model():

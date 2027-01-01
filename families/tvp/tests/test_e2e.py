@@ -14,8 +14,10 @@ from tensorrt_model_connect.build import BuildRequest, build
 
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-MANIFEST = json.loads((Path(__file__).parent / "manifests/tvp-base.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [
+    json.loads(path.read_text()) for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 VIDEO_BYTES = 1156824
 
 
@@ -67,14 +69,16 @@ def _reference(checkpoint, frames, queries, duration):
     return np.asarray(result)
 
 
-@pytest.mark.parametrize("case_name", CASES)
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    manifest, case = CASES[case_name]
     models = pytestconfig.getoption("--e2e-model")
-    cases = pytestconfig.getoption("--e2e-testcase")
+    selected = pytestconfig.getoption("--e2e-testcase")
+    cases = {name.strip() for group in selected for name in group.split(",")} - {""}
     if not (
         case_name in cases
         or not cases and any(
-            name in {"tvp", "tvp-base", "all"} for group in models for name in group.split(",")
+            name in {"tvp", manifest["name"], "all"} for group in models for name in group.split(",")
         )
     ):
         pytest.skip("select tvp with an explicit E2E selector")
@@ -82,12 +86,11 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     import torch
     from huggingface_hub import snapshot_download
 
-    case = CASES[case_name]
     with evidence_stage("setup"):
         assert torch.cuda.is_available(), "TVP correctness proof requires CUDA"
         assert case["reference_precision"] == "fp32"
         checkpoint = Path(os.environ.get("TRTMC_TVP_CHECKPOINT") or snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         ))
         video = Path(os.environ["TRTMC_TVP_MODEL_DIR"]) / "tvp-demo.mp4"
         assert video.stat().st_size == VIDEO_BYTES
@@ -102,17 +105,17 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "timestamps": (indices / fps).tolist(), "queries": case["queries"],
         }))
         record_evidence("checkpoint", {
-            "hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"],
+            "hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"],
         })
         record_evidence("inputs", {
             "queries": case["queries"], "frame_indices": indices, "duration_seconds": duration,
-            "video_bytes": VIDEO_BYTES, "video_url": MANIFEST["external_files"][0]["url"],
+            "video_bytes": VIDEO_BYTES, "video_url": manifest["external_files"][0]["url"],
         })
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(
-            checkpoint, bundle, "tvp", MANIFEST["task"], MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            checkpoint, bundle, "tvp", manifest["task"], manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         ))
     with evidence_stage("native"):
         argv = [str(qualification), str(native_root), str(bundle), str(raw), str(metadata)]
@@ -128,6 +131,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         errors = np.abs(actual - expected)
         record_evidence("thresholds", {"absolute_endpoint_error_seconds": tolerance})
         record_evidence("compare", {"max_absolute_endpoint_error_seconds": float(errors.max())})
+        print(f"TVP_E2E {case_name} max_abs_endpoint_error_s={errors.max():.4f} "
+              f"query_gap_s={np.max(np.abs(expected[0] - expected[2])):.4f}")
         np.testing.assert_allclose(actual, expected, atol=tolerance, rtol=0)
         np.testing.assert_array_equal(actual[0], actual[1])
         assert np.max(np.abs(expected[0] - expected[2])) > tolerance
