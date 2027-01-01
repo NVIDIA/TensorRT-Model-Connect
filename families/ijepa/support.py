@@ -15,7 +15,11 @@ _ijepa_features = family_support(
     ),
     default_task="image_to_token_and_pooled_features",
     default_precision="fp16",
-    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+        Variant(precision="fp16", quantization="fp8"),
+    ),
 )
 
 

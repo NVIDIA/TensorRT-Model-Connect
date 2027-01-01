@@ -26,13 +26,15 @@ def build_engine(
     cfg: dict,
     *,
     precision: str = "fp16",
+    quant_ctx=None,
     verbose: bool = False,
 ) -> bytes:
     """Build the I-JEPA encoder plan.
 
     ``precision="fp32"`` runs every layer in FP32 (TF32 off). ``precision="fp16"`` runs the
     projections and the attention in fp16; the pixel input, the patch embedding, the residual
-    stream, every layer norm, GELU and the output stay FP32.
+    stream, every layer norm, GELU and the output stay FP32. ``quant_ctx`` (fp16 only) routes
+    the quantized projections through FP8 Quantize / Dequantize.
     """
     import tensorrt as trt
 
@@ -40,6 +42,8 @@ def build_engine(
 
     if precision not in ("fp32", "fp16"):
         raise ValueError(f"ijepa supports precision fp16 or fp32, got {precision!r}")
+    if quant_ctx is not None and precision != "fp16":
+        raise ValueError("ijepa FP8 quantization requires fp16 precision")
     compute = trt.float16 if precision == "fp16" else trt.float32
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -49,6 +53,8 @@ def build_engine(
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if quant_ctx is not None:
+        quant_ctx.configure_build(config)
 
     image_h = cfg["input_image_h"]
     image_w = cfg["input_image_w"]
@@ -98,7 +104,17 @@ def build_engine(
 
     def linear(x, name, bias=True):
         bias_values = weights[f"{name}.bias"] if bias else None
+        if quant_ctx is not None and quant_ctx.should_quantize(name):
+            out = quant_ctx.matmul(network, x, name)
+            return out if bias_values is None else g.add_bias(network, out, bias_values)
         return g.add_linear(network, x, weights[f"{name}.weight"], bias_values)
+
+    def quantized_input(x, names):
+        """Quantize / Dequantize ``x`` when one of ``names`` is FP8, else ``x`` unchanged."""
+        if quant_ctx is None:
+            return x
+        dequantized = quant_ctx.quantize_input(network, x, names)
+        return x if dequantized is None else dequantized
 
     def residual_add(x, update):
         return g.add_sum(network, x, g.add_cast(network, update, trt.float32))
@@ -106,19 +122,21 @@ def build_engine(
     for index in range(cfg["num_hidden_layers"]):
         layer = f"encoder.layer.{index}"
         attn_prefix = f"{layer}.attention.attention"
+        qkv_names = [f"{attn_prefix}.{proj}" for proj in ("query", "key", "value")]
 
-        normed = layer_norm(hidden, f"{layer}.layernorm_before")
-        qkv = [
-            linear(normed, f"{attn_prefix}.{proj}", bias=qkv_bias)
-            for proj in ("query", "key", "value")
-        ]
+        # Query, key and value share one input Quantize (the largest of their input scales).
+        normed = quantized_input(layer_norm(hidden, f"{layer}.layernorm_before"), qkv_names)
+        qkv = [linear(normed, name, bias=qkv_bias) for name in qkv_names]
         attn = g.add_attention(network, *qkv, num_heads=num_heads, head_dim=head_dim)
-        attn = linear(attn, f"{layer}.attention.output.dense")
+        out_name = f"{layer}.attention.output.dense"
+        attn = linear(quantized_input(attn, [out_name]), out_name)
         hidden = residual_add(hidden, attn)
 
-        normed = layer_norm(hidden, f"{layer}.layernorm_after")
-        mlp = g.add_gelu(network, linear(normed, f"{layer}.intermediate.dense"))
-        mlp = linear(mlp, f"{layer}.output.dense")
+        fc1 = f"{layer}.intermediate.dense"
+        fc2 = f"{layer}.output.dense"
+        normed = quantized_input(layer_norm(hidden, f"{layer}.layernorm_after"), [fc1])
+        mlp = g.add_gelu(network, linear(normed, fc1))
+        mlp = linear(quantized_input(mlp, [fc2]), fc2)
         hidden = residual_add(hidden, mlp)
 
     hidden = g.add_layer_norm(
@@ -149,11 +167,15 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     precision = request.precision.lower()
     if precision not in ("fp16", "fp32"):
         raise ValueError(f"ijepa supports precision fp16 or fp32, got {request.precision!r}")
+    quantization = (request.quantization or "none").lower()
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"ijepa supports quantization none or fp8, got {request.quantization!r}")
+    if quantization == "fp8" and precision != "fp16":
+        raise ValueError("ijepa FP8 quantization requires --precision fp16")
     if (
         request.backend != "trt"
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
-        or request.quantization not in (None, "none")
         or request.context_parallel_size != 1
         or request.fp32_layers
         or request.mtp_seq_len is not None
@@ -176,7 +198,14 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         )
 
     weights = load_weights(model_dir, cfg)
-    plan = build_engine(weights, cfg, precision=precision, verbose=bool(request.verbose))
+    quant_ctx = None
+    if quantization == "fp8":
+        from .quantization import build_quant_context
+
+        quant_ctx, _ = build_quant_context(cfg, weights, quantization)
+    plan = build_engine(
+        weights, cfg, precision=precision, quant_ctx=quant_ctx, verbose=bool(request.verbose)
+    )
 
     writer.set_header(family="ijepa", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)

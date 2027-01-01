@@ -53,6 +53,9 @@ CASES = {
 # test_img.png): token max_abs 1.12 / 1.83, cos 0.99980 / 0.99925; pooled max_abs 0.0124 /
 # 0.0167, cos 0.999990 / 0.999988 on B200 / B300. The bounds (4.0, 0.998, 0.05, 0.9999) sit
 # between those and the tanh-GELU defect above; an fp16 GELU gave token cos 0.995 on B300.
+# FP8 (same image, identical on B200 and B300): token max_abs 22.3, cos 0.95234; pooled
+# max_abs 0.120, cos 0.99907. Input scales x0.3: token cos 0.721, pooled max_abs 0.94, cos
+# 0.957; x0.1: token cos 0.057, pooled cos 0.001. Bounds: 40.0, 0.93, 0.3, 0.998.
 DEFAULT_LIMITS = {
     "token_max_abs": 1e-2,
     "pooled_max_abs": 1e-3,
@@ -278,6 +281,7 @@ def _run_sdk_consumers(
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
+@covers_variant(precision="fp16", quantization="fp8")
 def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
     requested = _values(request.config, "--e2e-testcase")
     if requested:
