@@ -24,7 +24,11 @@ def add_layer_norm(network, inp, gamma, beta, eps):
     Keep normalization as one semantic operation. Splitting its reductions and
     affine into separate elementwise nodes changes rounding when those nodes
     fuse with the following projections across this deep vision encoder.
+    A 16-bit input is normalized in float32 and cast back to its own type.
     """
+    original = inp.dtype
+    if original != trt.float32:
+        inp = network.add_cast(inp, trt.float32).get_output(0)
     axis = len(inp.shape) - 1
     shape = (1,) * axis + (int(inp.shape[-1]),)
     layer = network.add_normalization_v2(
@@ -34,7 +38,10 @@ def add_layer_norm(network, inp, gamma, beta, eps):
         1 << axis,
     )
     layer.epsilon = eps
-    return layer.get_output(0)
+    out = layer.get_output(0)
+    if original != trt.float32:
+        out = network.add_cast(out, original).get_output(0)
+    return out
 
 
 def add_linear(network, inp, weight, bias=None, dtype=np.float32, *, matmul=None):

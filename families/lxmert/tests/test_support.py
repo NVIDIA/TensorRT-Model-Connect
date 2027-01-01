@@ -10,7 +10,7 @@ def test_encoder_has_its_own_token_feature_task():
     family, support = resolve_family(metadata)
     assert family == "lxmert"
     assert support.default_task == "text_to_token_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_decoder_and_ordinary_bert_are_not_claimed():

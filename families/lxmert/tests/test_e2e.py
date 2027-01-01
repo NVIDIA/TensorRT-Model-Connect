@@ -16,7 +16,14 @@ from tools.e2e_evidence import record_allclose_comparison, record_evidence
 
 FAMILY = "lxmert"
 TASKS = frozenset({"text_to_token_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/lxmert-base.json").read_text())
+MANIFESTS = {
+    case["name"]: (manifest, case)
+    for manifest in (
+        json.loads(path.read_text())
+        for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+    )
+    for case in manifest["testcases"]
+}
 
 
 def _selected(config, case_name):
@@ -40,10 +47,17 @@ def _selected(config, case_name):
     )
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def _row_relative_error(native, expected):
+    """Largest L2 error of one token row relative to the reference row's norm."""
+    difference = np.linalg.norm(native.astype(np.float64) - expected, axis=1)
+    return float((difference / np.linalg.norm(expected.astype(np.float64), axis=1)).max())
+
+
+@pytest.mark.parametrize("case_name", sorted(MANIFESTS))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select lxmert with an explicit E2E selector")
+    MANIFEST, case = MANIFESTS[case_name]
     record_evidence("inputs", {"manifest": MANIFEST})
     import torch
     from transformers import LxmertModel
@@ -116,10 +130,29 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert actual["shape"] == list(expected.shape)
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
-        record_allclose_comparison(
-            f"Token features for {len(ids)} input IDs", native, expected, atol=0.001, rtol=0.0001
-        )
+        if "max_abs_error" in case:
+            # A 16-bit or quantized bundle is bounded per token row and per element.
+            maximum = float(np.abs(native - expected).max())
+            row = _row_relative_error(native, expected)
+            print(
+                f"lxmert {case_name} {length} IDs: max_abs={maximum:.4g}, "
+                f"max_row_relative={row:.4g}"
+            )
+            record_evidence(
+                "comparison",
+                {"max_abs_error": maximum, "max_row_relative_error": row, "bounds": case},
+            )
+            assert maximum <= case["max_abs_error"]
+            assert row <= case["max_row_relative_error"]
+        else:
+            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+            record_allclose_comparison(
+                f"Token features for {len(ids)} input IDs",
+                native,
+                expected,
+                atol=0.001,
+                rtol=0.0001,
+            )
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
@@ -134,7 +167,12 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         ["--text", "no tokenizer assets"],
     ):
         rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
-        record_evidence("negative_control", {
-            "arguments": arguments, "returncode": rejected.returncode, "stderr": rejected.stderr,
-        })
+        record_evidence(
+            "negative_control",
+            {
+                "arguments": arguments,
+                "returncode": rejected.returncode,
+                "stderr": rejected.stderr,
+            },
+        )
         assert rejected.returncode != 0
