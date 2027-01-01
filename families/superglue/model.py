@@ -6,7 +6,7 @@
 import json
 from pathlib import Path
 
-from .onnx_export import HEIGHT, WIDTH, MAX_POINTS, _networks
+from .onnx_export import HEIGHT, PRECISIONS, WIDTH, MAX_POINTS, _networks
 from .support import TASK
 
 
@@ -61,8 +61,9 @@ def _plan(builder, logger, graph, dynamic):
 
 
 def build(request, writer):
-    if request.task != TASK or request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("SuperGlue requires FP32 TensorRT keypoint matching")
+    precision = str(request.precision).lower()
+    if request.task != TASK or request.backend != "trt" or precision not in PRECISIONS:
+        raise ValueError("SuperGlue requires fp16 or fp32 TensorRT keypoint matching")
     if request.dynamic_kv_cache:
         raise NotImplementedError("superglue does not support dynamic_kv_cache")
     if (
@@ -88,7 +89,7 @@ def build(request, writer):
 
     import tensorrt as trt
 
-    detector, matcher = _networks(_load(root))
+    detector, matcher = _networks(_load(root), precision)
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     writer.set_header(family="superglue", task=request.task, backend=request.backend)
