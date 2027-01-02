@@ -67,29 +67,16 @@ def _relative_bias(weights, prefix: str, window: int, heads: int) -> np.ndarray:
     return table[index.reshape(-1)].reshape(tokens, tokens, heads).transpose(2, 0, 1)[None]
 
 
-def _window_attention(network, hidden, weights, prefix, *, heads, window, mask):
+def _window_attention(network, hidden, weights, prefix, *, heads, window, mask, quant):
     """Attention inside each window: hidden is (windows, window*window, C)."""
 
     windows, tokens, channels = g.shape(hidden)
     head_dim = channels // heads
-    query = g.split_heads(
-        network,
-        g.linear(
-            network, hidden, weights[f"{prefix}.query.weight"], weights[f"{prefix}.query.bias"]
-        ),
-        heads,
-    )
-    key = g.split_heads(
-        network,
-        g.linear(network, hidden, weights[f"{prefix}.key.weight"], weights[f"{prefix}.key.bias"]),
-        heads,
-    )
-    value = g.split_heads(
-        network,
-        g.linear(
-            network, hidden, weights[f"{prefix}.value.weight"], weights[f"{prefix}.value.bias"]
-        ),
-        heads,
+    query, key, value = (
+        g.split_heads(
+            network, g.checkpoint_linear(network, hidden, weights, f"{prefix}.{name}", quant), heads
+        )
+        for name in ("query", "key", "value")
     )
     scores = g.matmul(network, query, key, transpose_right=True)
     scores = g.div(network, scores, g.scalar_like(network, math.sqrt(head_dim), scores))
@@ -105,7 +92,7 @@ def _window_attention(network, hidden, weights, prefix, *, heads, window, mask):
 
 
 def _block(
-    network, hidden, weights, prefix, config: Mask2FormerConfig, *, resolution, heads, shift
+    network, hidden, weights, prefix, config: Mask2FormerConfig, *, resolution, heads, shift, quant
 ):
     height, width = resolution
     _, _, channels = g.shape(hidden)
@@ -132,7 +119,14 @@ def _block(
     windows = g.reshape(network, windows, (rows * columns, window * window, channels))
     mask = shifted_window_mask(height, width, window, shift) if shift else None
     attended = _window_attention(
-        network, windows, weights, f"{prefix}.attention.self", heads=heads, window=window, mask=mask
+        network,
+        windows,
+        weights,
+        f"{prefix}.attention.self",
+        heads=heads,
+        window=window,
+        mask=mask,
+        quant=quant,
     )
     attended = g.linear(
         network,
@@ -159,24 +153,13 @@ def _block(
         eps,
     )
     inner = g.gelu(
-        network,
-        g.linear(
-            network,
-            inner,
-            weights[f"{prefix}.intermediate.dense.weight"],
-            weights[f"{prefix}.intermediate.dense.bias"],
-        ),
+        network, g.checkpoint_linear(network, inner, weights, f"{prefix}.intermediate.dense", quant)
     )
-    inner = g.linear(
-        network,
-        inner,
-        weights[f"{prefix}.output.dense.weight"],
-        weights[f"{prefix}.output.dense.bias"],
-    )
+    inner = g.checkpoint_linear(network, inner, weights, f"{prefix}.output.dense", quant)
     return g.add(network, hidden, inner)
 
 
-def _patch_merging(network, hidden, weights, prefix, *, resolution):
+def _patch_merging(network, hidden, weights, prefix, *, resolution, quant):
     height, width = resolution
     _, _, channels = g.shape(hidden)
     grid = g.reshape(network, hidden, (1, height, width, channels))
@@ -192,11 +175,14 @@ def _patch_merging(network, hidden, weights, prefix, *, resolution):
     merged = g.layer_norm(
         network, merged, weights[f"{prefix}.norm.weight"], weights[f"{prefix}.norm.bias"], 1e-5
     )
-    return g.linear(network, merged, weights[f"{prefix}.reduction.weight"])
+    return g.checkpoint_linear(network, merged, weights, f"{prefix}.reduction", quant, bias=False)
 
 
-def build_backbone(network, pixels, weights, config: Mask2FormerConfig):
-    """Return the four normalized stage feature maps, each (1, C, H, W)."""
+def build_backbone(network, pixels, weights, config: Mask2FormerConfig, quant=None):
+    """Return the four normalized stage feature maps, each (1, C, H, W).
+
+    ``quant`` is the FP8 context of a quantized build; it owns the linears it quantizes.
+    """
 
     hidden = g.conv2d(
         network,
@@ -227,6 +213,7 @@ def build_backbone(network, pixels, weights, config: Mask2FormerConfig):
                 resolution=resolution,
                 heads=heads,
                 shift=0 if block % 2 == 0 else config.window_size // 2,
+                quant=quant,
             )
         name = f"stage{stage + 1}"
         normed = g.layer_norm(
@@ -244,5 +231,6 @@ def build_backbone(network, pixels, weights, config: Mask2FormerConfig):
                 weights,
                 f"{_PREFIX}.encoder.layers.{stage}.downsample",
                 resolution=resolution,
+                quant=quant,
             )
     return features

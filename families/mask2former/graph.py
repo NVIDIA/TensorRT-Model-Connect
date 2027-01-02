@@ -177,6 +177,26 @@ def linear(network, tensor, weight, bias=None):
     )
 
 
+def checkpoint_linear(network, tensor, weights, module: str, quant=None, *, bias: bool = True):
+    """The checkpoint linear ``module``, through its FP8 weight when the quantization context owns it."""
+
+    bias_values = weights[f"{module}.bias"] if bias else None
+    if quant is not None and quant.should_quantize(module):
+        return quant.linear(network, tensor, module, bias_values)
+    return linear(network, tensor, weights[f"{module}.weight"], bias_values)
+
+
+def checkpoint_conv2d(
+    network, tensor, weights, module: str, quant=None, *, bias: bool = True, padding: int = 0
+):
+    """The checkpoint convolution ``module`` (stride 1), through its FP8 weight when the quantization context owns it."""
+
+    bias_values = weights[f"{module}.bias"] if bias else None
+    if quant is not None and quant.should_quantize(module):
+        return quant.convolution(network, tensor, module, bias_values, padding=padding)
+    return conv2d(network, tensor, weights[f"{module}.weight"], bias_values, padding=padding)
+
+
 def layer_norm(network, tensor, gamma, beta, eps: float):
     """torch.nn.LayerNorm over the last axis (TensorRT computes the statistics in float32)."""
 

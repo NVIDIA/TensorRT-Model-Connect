@@ -62,7 +62,7 @@ def reference_points(shapes) -> np.ndarray:
     return np.concatenate(pieces, axis=0).astype(np.float32)
 
 
-def _deformable_attention(network, hidden, posed, reference, weights, prefix, shapes, heads):
+def _deformable_attention(network, hidden, posed, reference, weights, prefix, shapes, heads, quant):
     """One multi-scale deformable self-attention over the flattened levels: hidden is (1, tokens, width)."""
 
     _, tokens, width = g.shape(hidden)
@@ -70,12 +70,7 @@ def _deformable_attention(network, hidden, posed, reference, weights, prefix, sh
     head_dim = width // heads
     points = ENCODER_POINTS
 
-    value = g.linear(
-        network,
-        hidden,
-        weights[f"{prefix}.value_proj.weight"],
-        weights[f"{prefix}.value_proj.bias"],
-    )
+    value = g.checkpoint_linear(network, hidden, weights, f"{prefix}.value_proj", quant)
     offsets = g.linear(
         network,
         posed,
@@ -143,18 +138,13 @@ def _deformable_attention(network, hidden, posed, reference, weights, prefix, sh
     output = g.shuffle(
         network, reduced.get_output(0), reshape=(1, width, tokens), transpose=(0, 2, 1)
     )
-    return g.linear(
-        network,
-        output,
-        weights[f"{prefix}.output_proj.weight"],
-        weights[f"{prefix}.output_proj.bias"],
-    )
+    return g.checkpoint_linear(network, output, weights, f"{prefix}.output_proj", quant)
 
 
-def _encoder_layer(network, hidden, position, reference, weights, prefix, shapes, heads):
+def _encoder_layer(network, hidden, position, reference, weights, prefix, shapes, heads, quant):
     posed = g.add(network, hidden, position)
     attended = _deformable_attention(
-        network, hidden, posed, reference, weights, f"{prefix}.self_attn", shapes, heads
+        network, hidden, posed, reference, weights, f"{prefix}.self_attn", shapes, heads, quant
     )
     hidden = g.layer_norm(
         network,
@@ -163,11 +153,8 @@ def _encoder_layer(network, hidden, position, reference, weights, prefix, shapes
         weights[f"{prefix}.self_attn_layer_norm.bias"],
         NORM_EPS,
     )
-    inner = g.relu(
-        network,
-        g.linear(network, hidden, weights[f"{prefix}.fc1.weight"], weights[f"{prefix}.fc1.bias"]),
-    )
-    inner = g.linear(network, inner, weights[f"{prefix}.fc2.weight"], weights[f"{prefix}.fc2.bias"])
+    inner = g.relu(network, g.checkpoint_linear(network, hidden, weights, f"{prefix}.fc1", quant))
+    inner = g.checkpoint_linear(network, inner, weights, f"{prefix}.fc2", quant)
     return g.layer_norm(
         network,
         g.add(network, hidden, inner),
@@ -177,8 +164,11 @@ def _encoder_layer(network, hidden, position, reference, weights, prefix, shapes
     )
 
 
-def build_pixel_decoder(network, features, weights, config: Mask2FormerConfig):
-    """Return the three multi-scale feature maps (coarsest first) and the mask features, all (1, C, H, W)."""
+def build_pixel_decoder(network, features, weights, config: Mask2FormerConfig, quant=None):
+    """Return the three multi-scale feature maps (coarsest first) and the mask features, all (1, C, H, W).
+
+    ``quant`` is the FP8 context of a quantized build; it owns the layers it quantizes.
+    """
 
     width = config.feature_size
     levels = features[::-1][:FEATURE_LEVELS]
@@ -189,7 +179,7 @@ def build_pixel_decoder(network, features, weights, config: Mask2FormerConfig):
         projected.append(
             g.group_norm(
                 network,
-                g.conv2d(network, level, weights[f"{base}.0.weight"], weights[f"{base}.0.bias"]),
+                g.checkpoint_conv2d(network, level, weights, f"{base}.0", quant),
                 weights[f"{base}.1.weight"],
                 weights[f"{base}.1.bias"],
                 GROUP_NORM_GROUPS,
@@ -220,6 +210,7 @@ def build_pixel_decoder(network, features, weights, config: Mask2FormerConfig):
             f"{_PREFIX}.encoder.layers.{layer}",
             shapes,
             config.num_attention_heads,
+            quant,
         )
 
     outputs = []
@@ -233,7 +224,7 @@ def build_pixel_decoder(network, features, weights, config: Mask2FormerConfig):
     finest = features[0]
     lateral = g.group_norm(
         network,
-        g.conv2d(network, finest, weights[f"{_PREFIX}.adapter_1.0.weight"]),
+        g.checkpoint_conv2d(network, finest, weights, f"{_PREFIX}.adapter_1.0", quant, bias=False),
         weights[f"{_PREFIX}.adapter_1.1.weight"],
         weights[f"{_PREFIX}.adapter_1.1.bias"],
         GROUP_NORM_GROUPS,
@@ -245,17 +236,14 @@ def build_pixel_decoder(network, features, weights, config: Mask2FormerConfig):
         network,
         g.group_norm(
             network,
-            g.conv2d(network, fpn, weights[f"{_PREFIX}.layer_1.0.weight"], padding=1),
+            g.checkpoint_conv2d(
+                network, fpn, weights, f"{_PREFIX}.layer_1.0", quant, bias=False, padding=1
+            ),
             weights[f"{_PREFIX}.layer_1.1.weight"],
             weights[f"{_PREFIX}.layer_1.1.bias"],
             GROUP_NORM_GROUPS,
             NORM_EPS,
         ),
     )
-    mask_features = g.conv2d(
-        network,
-        fpn,
-        weights[f"{_PREFIX}.mask_projection.weight"],
-        weights[f"{_PREFIX}.mask_projection.bias"],
-    )
+    mask_features = g.checkpoint_conv2d(network, fpn, weights, f"{_PREFIX}.mask_projection", quant)
     return outputs, mask_features

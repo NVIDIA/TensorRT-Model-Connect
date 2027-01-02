@@ -40,8 +40,9 @@ torchvision-based fast processor, whose antialiased resize gives slightly differ
 No model weights are included in this repository. The validated checkpoint carries no license file and its Hugging
 Face license field is `other`; users obtain it separately under its publisher's terms.
 
-Build options: `precision=fp16` (the default) or `precision=fp32`, `backend=trt`, batch size 1, no quantization,
-parallelism or KV cache; `image_height` / `image_width` may only repeat the processor size.
+Build options: `precision=fp16` (the default) or `precision=fp32`, `quantization=none` (the default) or `fp8` (with
+fp16, see below), `backend=trt`, batch size 1, no parallelism or KV cache; `image_height` / `image_width` may only
+repeat the processor size.
 
 ## Precision
 
@@ -65,9 +66,53 @@ mean IoU against the ADE20K labels after the reference post-processing.
 
 The FP16 build takes 5 to 6 minutes instead of 1 to 1.5.
 
+## FP8 quantization
+
+`--quantization fp8` (with `--precision fp16`) builds an engine with FP8 weights; the default stays unquantized
+(`--quantization none`). No FP8 Mask2Former checkpoint exists, so the build quantizes the original weights on the fly
+and never stores FP8 weights. Activations stay float16 (weight-only FP8): the engine is smaller and a little slower
+than the FP16 default.
+
+| Choice | Decision |
+|---|---|
+| Quantized (153 layers) | per Swin block `attention.self.query`, `key`, `value`, `intermediate.dense`, `output.dense`; the three patch-merging `downsample.reduction`; per pixel-decoder encoder layer `self_attn.value_proj`, `self_attn.output_proj`, `fc1`, `fc2`; the dense pixel-decoder convolutions `input_projections.N.0`, `adapter_1.0`, `layer_1.0`, `mask_projection` |
+| fp16 | patch embedding, layer and group norms, window attention, Swin attention output projection, both deformable-attention sampling projections, the transformer decoder, mask embedder and class predictor |
+| Weight scale | `max(abs) / 448` per linear, per output channel for convolutions, at build time |
+| Graph | `FP8 weight -> Dequantize(fp16) -> MatMul / Convolution` with the float16 activation |
+| Refused | `fp32` precision, other methods, an already quantized checkpoint |
+
+Measured with TensorRT 11.5, batch 1, 384 x 384, as in the precision table. Quality: ADE20K validation images 400 to
+499 (100 images) and 400 to 699 (300 images).
+
+| Item | FP16 (default) | FP8 weights |
+|---|---|---|
+| Latency, B200 / B300 | 3.09 / 3.09 ms | 3.45 / 3.27 ms (0.90x / 0.94x) |
+| Plan size | 447 MiB | 320 MiB (-28%) |
+| Pixels equal to Transformers FP32, B200 / B300, 100 images | 99.74% / 99.71% | 98.79% / 98.85% |
+| Worst image, B200 / B300, 100 images | 96.6% / 94.2% | 88.5% / 88.7% |
+| Mean IoU against the ADE20K labels, B200 / B300, 100 images (Transformers FP32: 0.4272) | 0.4274 / 0.4271 | 0.4292 / 0.4311 |
+| Pixels equal to Transformers FP32, B200 / B300, 300 images | 99.72% / 99.79% | 98.71% / 98.69% |
+| Worst image, B200 / B300, 300 images | 80.8% / 96.6% | 68.3% / 68.2% |
+| Mean IoU against the ADE20K labels, B200 / B300, 300 images (Transformers FP32: 0.4702) | 0.4703 / 0.4705 | 0.4682 / 0.4657 |
+| Non-finite outputs | 0 | 0 |
+
+The FP8 E2E case asserts pixel accuracy >= 97% and mean IoU >= 0.80 against Transformers FP32 on the test image
+(measured 99.82% and 0.859 on B200 and B300); with every weight scale multiplied by 0.3 the case fails
+(89.3% and 0.50 on B200, 90.0% and 0.45 on B300).
+
+Measured and not included:
+
+- FP8 activations with static per-tensor scales (all 153 layers): 1.02x / 1.07x faster than FP16 on B200 / B300,
+  274 MiB, 98.5% of the pixels equal (300 images), but it needs a table of activation scales calibrated on images
+  and stored for each checkpoint.
+- FP8 activations with the scale computed in the graph for each input: 0.67x of FP16 on B200 (4.62 ms).
+- NVFP4 (block-16 FP4 weights and activations) in the Swin MLP linears: not smaller than the static FP8 build
+  (275 MiB), 2% / 8% slower than it on B200 / B300, 97.3% of the pixels equal and a worst image at 36% (300
+  images), and it also needs a calibrated activation scale; NVFP4 in every Swin linear drops to 83% of the pixels.
+
 ## Not supported
 
-- BF16 builds, quantization and batch sizes above 1.
+- BF16 builds, NVFP4, FP8 activations and batch sizes above 1.
 - Instance and panoptic segmentation (the reference's other post-processors), and the per-class score maps.
 - Swin windows that need padding (for example window 7 at a 384 x 384 input) and processors that resize by the
   shortest edge.

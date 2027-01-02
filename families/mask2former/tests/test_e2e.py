@@ -377,6 +377,12 @@ def test_official_checkpoint_fp16_e2e(case_name: str, tmp_path: Path) -> None:
     _check_case(case_name, tmp_path)
 
 
+@covers_variant(precision="fp16", quantization="fp8")
+@pytest.mark.trt
+def test_official_checkpoint_fp8_e2e(case_name: str, tmp_path: Path) -> None:
+    _check_case(case_name, tmp_path)
+
+
 def _check_case(case_name: str, tmp_path: Path) -> None:
     from PIL import Image
 
@@ -406,6 +412,7 @@ def _check_case(case_name: str, tmp_path: Path) -> None:
                 family=FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization") or "none",
                 tensor_parallel_size=int(manifest["tensor_parallel_size"]),
             )
         )
@@ -504,11 +511,17 @@ def _parametrized(options: dict, function=None) -> list:
     return metafunc.values
 
 
-def test_each_e2e_test_runs_the_cases_of_its_precision() -> None:
-    for function in (test_official_checkpoint_e2e, test_official_checkpoint_fp16_e2e):
-        precision = function.trtmc_variant[0]
+def test_each_e2e_test_runs_the_cases_of_its_variant() -> None:
+    functions = (
+        test_official_checkpoint_e2e,
+        test_official_checkpoint_fp16_e2e,
+        test_official_checkpoint_fp8_e2e,
+    )
+    for function in functions:
         expected = [
-            name for name, (manifest, _) in CASES.items() if manifest["precision"] == precision
+            name
+            for name, (manifest, _) in CASES.items()
+            if _variant(manifest) == function.trtmc_variant
         ]
         assert expected
         assert _parametrized({"--e2e-model": [FAMILY]}, function) == expected
