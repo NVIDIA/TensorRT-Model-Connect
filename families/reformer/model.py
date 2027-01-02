@@ -41,8 +41,11 @@ def build(request, writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     if precision not in PRECISIONS:
         raise ValueError(f"{FAMILY} builds at precision fp16 or fp32, got {precision}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(f"{FAMILY} does not support quantization={request.quantization!r}")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization != "fp8" and quantization is not None:
+        raise NotImplementedError(f"{FAMILY} does not support quantization={quantization!r}")
+    if quantization == "fp8" and precision != "fp16":
+        raise ValueError(f"{FAMILY} quantization fp8 requires precision fp16, got {precision}")
     for name, value in (
         ("image_height", request.image_height),
         ("image_width", request.image_width),
@@ -84,6 +87,7 @@ def build(request, writer: "BundleWriter") -> None:
         max_cache_length=max_cache_length,
         verbose=bool(request.verbose),
         precision=precision,
+        quantization=quantization,
     )
     del weights
     writer.set_header(family="reformer", task=request.task, backend=request.backend)
