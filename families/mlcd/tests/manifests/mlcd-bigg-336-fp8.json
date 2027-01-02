@@ -13,7 +13,8 @@
       "name": "mlcd-bigg-336-fp8",
       "premerge": true,
       "min_cosine": 0.995,
-      "max_relative_l2": 0.12
+      "max_relative_l2": 0.12,
+      "inputs": {"image_path": {"noise_image": {"size": [291, 173], "seed": 471}}}
     }
   ]
 }

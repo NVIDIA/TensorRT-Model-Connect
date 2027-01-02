@@ -13,7 +13,8 @@
       "name": "moonshine-tiny-greedy",
       "premerge": true,
       "reference_precision": "fp32",
-      "max_output_tokens": 96
+      "max_output_tokens": 96,
+      "inputs": {"audio": "data/speech.flac", "audio_sample_rate": 16000, "language": "en"}
     }
   ]
 }

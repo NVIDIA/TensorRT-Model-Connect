@@ -121,6 +121,44 @@ def test_noise_image_matches_numpy_default_rng_pixels(tmp_path):
         assert np.array_equal(np.asarray(image.convert("RGB")), expected)
 
 
+def test_image_generator_gives_each_image_input_its_own_controls(tmp_path):
+    root = tmp_path / "family"
+    (root / "data").mkdir(parents=True)
+    _image(root / "data/photo.png", (64, 32))
+    request = resolve_task_case(
+        "images_to_keypoint_matches",
+        {
+            "name": "pair",
+            "inputs": {
+                "first_image_path": {"image": {"source": "photo.png", "crop": [0, 0, 32, 32], "mode": "gray", "size": [8, 6]}},
+                "second_image_path": {"image": {"source": "photo.png", "crop": [32, 0, 64, 32], "mode": "gray", "size": [8, 6]}},
+            },
+        },
+        root,
+    ).request
+    assert request["first_image_path"]["prepare"]["spec"]["source"] == str(root / "data/photo.png")
+    materialize(request, tmp_path)
+    with Image.open(root / "data/photo.png") as original:
+        gray = original.convert("L").convert("RGB")
+        for name, box in (("first_image_path", (0, 0, 32, 32)), ("second_image_path", (32, 0, 64, 32))):
+            expected = gray.crop(box).resize((8, 6), Image.Resampling.BILINEAR)
+            with Image.open(request[name]) as prepared:
+                assert np.array_equal(np.asarray(prepared), np.asarray(expected))
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ({"crop": [0, 0, 2, 2]}, "source path"),
+        ({"source": "a.png", "scale": 2}, "takes source"),
+        ({"source": "a.png", "mode": "cmyk"}, "image_mode"),
+    ],
+)
+def test_invalid_image_generator_specs_are_rejected(spec, message):
+    with pytest.raises(BenchmarkError, match=message):
+        generated_input({"image": spec}, "first_image_path")
+
+
 def test_image_controls_crop_convert_and_resize_the_request_image(tmp_path):
     source = str(_image(tmp_path / "source.png", (64, 32)))
     request = {"image_path": source, "frame_paths": [source, source]}
@@ -186,6 +224,30 @@ def test_audio_is_resampled_linearly_from_an_offset(tmp_path):
     positions = (0.5 + np.arange(7) / 2000) * 1000
     expected = np.rint(np.interp(positions, np.arange(len(voice)), voice) * 32767)
     assert rate == 2000 and samples.tolist() == expected.astype(int).tolist()
+
+
+def test_a_flac_clip_is_decoded_with_soundfile_into_wav(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    calls = []
+
+    def read(path, dtype, always_2d):
+        calls.append((path, dtype, always_2d))
+        return np.array([[0.5, 0.5], [-0.25, -0.25], [0.0, 0.0]]), 8000
+
+    monkeypatch.setitem(sys.modules, "soundfile", types.SimpleNamespace(read=read))
+    source = tmp_path / "speech.flac"
+    source.write_bytes(b"fLaC")
+    request = {"audio_path": str(source)}
+    apply_media_controls(request, {"audio_sample_rate": 8000})
+    materialize(request, tmp_path)
+    samples, rate = _read_wav(request["audio_path"])
+    assert calls == [(str(source), "float64", True)] and rate == 8000
+    assert samples.tolist() == [16384, -8192, 0]
+    monkeypatch.setitem(sys.modules, "soundfile", None)
+    with pytest.raises(BenchmarkError, match="soundfile"):
+        materialize({"audio_path": audio_recipe(str(source), {"audio_sample_rate": 8000})}, tmp_path)
 
 
 def test_audio_clips_are_joined_with_silence_and_padded(tmp_path):

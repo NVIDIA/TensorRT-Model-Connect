@@ -10,7 +10,8 @@
   "testcases": [
     {
       "name": "unispeech-large-1500h-cv",
-      "premerge": true
+      "premerge": true,
+      "inputs": {"audio": "data/librispeech-test-clean-6930-75918-0003.wav", "audio_num_samples": 32000}
     }
   ]
 }

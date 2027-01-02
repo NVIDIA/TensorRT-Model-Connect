@@ -7,5 +7,5 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "bundle": "efficientloftr-middlebury-aloe.bundle",
-  "testcases": [{"name": "efficientloftr-middlebury-aloe", "premerge": true}]
+  "testcases": [{"name": "efficientloftr-middlebury-aloe", "premerge": true, "inputs": {"first_image_path": {"image": {"source": "data/aloe-left.jpg", "mode": "gray", "size": [640, 480]}}, "second_image_path": {"image": {"source": "data/aloe-right.jpg", "mode": "gray", "size": [640, 480]}}}}]
 }

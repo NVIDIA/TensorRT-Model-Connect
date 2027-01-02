@@ -13,7 +13,8 @@
     {
       "name": "bamba-9b-fp8-token-features",
       "premerge": true,
-      "text": "A small town library opened a new reading room last spring. Volunteers painted the walls, built wooden shelves and sorted thousands of donated books by subject. On weekday afternoons, students come to study, retired teachers help with homework, and a local baker brings bread for the evening book club. The librarian says the room is full almost every day."
+      "text": "A small town library opened a new reading room last spring. Volunteers painted the walls, built wooden shelves and sorted thousands of donated books by subject. On weekday afternoons, students come to study, retired teachers help with homework, and a local baker brings bread for the evening book club. The librarian says the room is full almost every day.",
+      "inputs": {"tokenize": {"text": "A small town library opened a new reading room last spring. Volunteers painted the walls, built wooden shelves and sorted thousands of donated books by subject. On weekday afternoons, students come to study, retired teachers help with homework, and a local baker brings bread for the evening book club. The librarian says the room is full almost every day.", "truncate": 64}}
     }
   ]
 }

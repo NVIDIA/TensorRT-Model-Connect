@@ -13,7 +13,8 @@
       "premerge": true,
       "max_relative_error": 0.02,
       "min_mean_cosine": 0.999,
-      "silence_max_relative_error": 0.3
+      "silence_max_relative_error": 0.3,
+      "inputs": {"audio": "data/librispeech-test-clean-6930-75918-0003.wav", "audio_num_samples": 32000}
     }
   ]
 }

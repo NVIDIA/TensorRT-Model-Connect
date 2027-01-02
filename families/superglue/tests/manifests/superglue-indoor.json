@@ -7,5 +7,5 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "bundle": "superglue-indoor-office-pair.bundle",
-  "testcases": [{"name": "superglue-indoor-office-pair", "premerge": true}]
+  "testcases": [{"name": "superglue-indoor-office-pair", "premerge": true, "inputs": {"first_image_path": {"image": {"source": "data/astronaut.png", "crop": [16, 48, 464, 384], "mode": "gray", "size": [640, 480]}}, "second_image_path": {"image": {"source": "data/astronaut.png", "crop": [32, 56, 480, 392], "mode": "gray", "size": [640, 480]}}}}]
 }

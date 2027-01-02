@@ -20,7 +20,8 @@
       "dim": 1024,
       "hop_length": 1920,
       "features_min_cosine": 0.99,
-      "features_max_relative": 0.1
+      "features_max_relative": 0.1,
+      "inputs": {"audio": "data/speech_16k_mono.wav", "audio_offset_s": 2.0, "audio_sample_rate": 48000, "audio_num_samples": 96000}
     }
   ]
 }

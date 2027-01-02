@@ -92,6 +92,13 @@ def test_repeated_text_pair_padded_to_length_with_mask_positions(tmp_path, fake_
     }
 
 
+def test_long_text_is_truncated_to_its_first_tokens(tmp_path, fake_tokenizer):
+    model = descriptor(tmp_path, "text_to_token_features",
+                       {"name": "case", "inputs": {"tokenize": {"text": "abcdef", "truncate": 4}}})
+    request = resolve_case(model, tmp_path / "example.bundle", case_name="case").request
+    assert request == {"token_ids": [1, 57, 58, 59]}
+
+
 def test_explicit_token_ids_still_select_with_input(tmp_path, fake_tokenizer):
     model = descriptor(tmp_path, "text_continuation",
                        {"name": "case", "prompt": "ab", "input": "token_ids", "token_ids": [5, 6]})
@@ -110,6 +117,7 @@ def test_explicit_token_ids_still_select_with_input(tmp_path, fake_tokenizer):
     ({"prompt": "ab", "inputs": {"tokenize": {"outputs": ["prediction_positions"]}}}, "no mask token"),
     ({"inputs": {"tokenize": {"text": [{"text": "a", "repeat": -1}]}}}, "count >= 0"),
     ({"inputs": {"tokenize": "yes"}}, "true or an object"),
+    ({"prompt": "ab", "inputs": {"tokenize": {"truncate": 0}}}, "truncate must be a positive integer"),
 ])
 def test_invalid_specs(tmp_path, fake_tokenizer, case, message):
     model = descriptor(tmp_path, "text_continuation", {"name": "case", **case})
