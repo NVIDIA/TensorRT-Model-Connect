@@ -91,13 +91,22 @@ def moe(g, x, p, c, debug=False):
         g.output(weights, "expert_weights")
 
     def projection(value, name):
-        stack = np.stack(
-            [
-                g.weight(p + f".experts.{i}.{name}.weight", ml_dtypes.bfloat16)
-                for i in range(experts)
-            ]
-        )
-        weight = g.n.add_gather(g.constant(stack), indices, 0).get_output(0)
+        stack = [
+            g.weight(p + f".experts.{i}.{name}.weight", ml_dtypes.bfloat16) for i in range(experts)
+        ]
+        if not g.fp8:
+            weight = g.n.add_gather(g.constant(np.stack(stack)), indices, 0).get_output(0)
+            return g.matmul(value, weight, transpose=True)
+        from .quantization import expert_grid
+
+        # Gather the FP8 grid values as FP16; Quantize(1.0) moves onto the constant, so
+        # the plan stores the experts as FP8.
+        grid, scale = expert_grid(stack)
+        weight = g.n.add_gather(g.constant(grid), indices, 0).get_output(0)
+        weight = g.n.add_quantize(weight, g.scalar(1.0), trt.fp8).get_output(0)
+        weight = g.n.add_dequantize(weight, g.scalar(scale), value.dtype).get_output(0)
+        # Weight-only: TensorRT has no FP8 kernel for the one-row batched products of
+        # the gathered experts, so their activations stay BF16.
         return g.matmul(value, weight, transpose=True)
 
     features = g.reshape(flat, (-1, 1, 1, hidden))
