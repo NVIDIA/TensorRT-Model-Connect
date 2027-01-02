@@ -49,3 +49,42 @@ error grows over the last encoder layers; fp32 attention scores and softmax did 
 The decoder numbers above include it.
 The fp16 E2E case checks the same exact greedy tokens as the fp32 case against the fp32
 Transformers reference.
+
+## FP8 quantization study (not shipped)
+
+No FP8 or NVFP4 checkpoint of this model exists on Hugging Face, so FP8 W8A8 self-quantization of
+the encoder and decoder projections was measured on top of the fp16 build with TensorRT 11.5. It
+is not shipped: no projection set that stays finite is faster than fp16 or close to it in quality,
+and FP8 in the decoder gives non-finite logits with fp16 Dequantize.
+
+Recipe (dense-model guideline, no official config exists): per-tensor weight scale
+`max(abs(weight)) / 448`, static per-tensor input scale `max(abs(input)) / 448` over 256
+CNN / DailyMail training articles run teacher-forced through Transformers fp32 (the max calibration
+statistic of ModelOpt `FP8_DEFAULT_CFG`), fp16 Dequantize unless noted; layer norms, residual
+stream, attention core and vocabulary projection unchanged. In the attention output projections
+and fc2 the fp16 divisor 8 is folded into the weight dequantize scale. The q/k/v input scale of
+encoder layer 0 is 22x the median of its kind (an outlier). Same harness as the precision table
+above (64 test articles, 128 source tokens, 64 target tokens teacher-forced, 32-token greedy
+requests timed on device buffers), B200 / B300:
+
+| Projections in FP8 | Request ms | KL mean / max | Top-1 | Greedy outputs equal to fp32 (of 64) |
+|---|---|---|---|---|
+| none (fp16) | 30.7 / 26.6 | 1.6e-5 / 3e-4, 1.6e-5 / 8e-4 | 99.9% / 99.8% | 62 / 62 |
+| all | 30.9 / 28.6 | non-finite | - | - |
+| all but the attention output projections | 31.2 / 27.5 | non-finite | - | - |
+| same, without encoder layer 0 q/k/v | 31.0 / 32.5 | non-finite | - | - |
+| decoder q/k/v, fc1, fc2 | 30.7 / 27.0 | 1.3e-2 / 0.34 (B200), non-finite (B300) | 94.8% / - | 30 / - |
+| decoder q/k/v, fc1, fc2, fp32 Dequantize | 40.1 / 53.5 | 1.3e-2 / 0.44 | 96.1% / 95.5% | 31 / 27 |
+| fc1 and fc2 | 31.3 / 27.5 | 3.9e-3 / 0.27 (B200), non-finite (B300) | 97.5% / - | 36 / - |
+| encoder q/k/v, fc1, fc2 | 30.7 / 26.1 | 2.3e-3 / 0.11, 2.4e-3 / 0.14 | 98.2% / 98.1% | 33 / 37 |
+| decoder cross-attention k/v | 30.3 / 26.9 | 1.1e-3 / 0.06, 1.1e-3 / 0.05 | 98.6% / 98.5% | 48 / 48 |
+| all but the attention output projections, fp32 Dequantize | 40.3 / 52.3 | 1.4 / 13 | 52% / 51% | 0 / 0 |
+
+No finite set is more than 2% faster than fp16 (0.50x to 1.02x): a 32-token request is 32 decoder steps of
+about 1 ms each at batch one, and FP8 shortens only the GEMMs. The non-finite logits come from FP8
+GEMMs with fp16 output in the decoder (a known TensorRT 11.5 limit). fp32 Dequantize is finite in
+the decoder but 1.3x to 2x slower, and in the encoder it gives wrong outputs (a known TensorRT 11.5
+problem of fp32 Dequantize inside an fp16 graph). Every other finite set raises the next-token KL
+against fp32 from 1.4e-5 - 4.1e-5 (fp16) to 1.1e-3 - 1.3e-2 and changes 25% to 58% of the greedy
+outputs. With every projection in FP8 the plans shrink from 575 to 385 MiB (encoder) and from 705 to 453
+MiB (decoder, B200; B300 892 to 639 MiB). NVFP4 was not measured: FP8 already fails the quality bar and gives no speed.
