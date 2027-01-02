@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "max_log_prob_gap": 1.5,
+    "mean_log_prob_gap": 0.3
+  }
+}

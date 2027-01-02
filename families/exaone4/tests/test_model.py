@@ -84,16 +84,43 @@ def test_index_rejects_missing_tensors_and_unsafe_shard_paths(tmp_path):
         load_weights(tmp_path, config, names)
 
 
-def test_builds_reject_other_precisions():
+def test_mxfp8_blocks_use_power_of_two_scales_without_clipping():
+    import ml_dtypes
+    import numpy as np
+
+    from families.exaone4.model import quantize_mxfp8_blocks
+
+    weight = np.random.default_rng(4).standard_normal((3, 96), dtype=np.float32)
+    weight[1, 32:64] = 0
+    weight[2, :32] *= 1e4
+    codes, exponents = quantize_mxfp8_blocks(weight)
+    assert codes.shape == weight.shape and exponents.shape == (3, 3)
+    assert exponents.dtype == np.uint8 and exponents[1, 1] == 127
+    scale = np.exp2(exponents.astype(np.float32) - 127)
+    values = codes.view(ml_dtypes.float8_e4m3fn).astype(np.float32).reshape(3, 3, 32)
+    assert np.isfinite(values).all() and np.abs(values).max() <= 448
+    decoded = (values * scale[..., None]).reshape(weight.shape)
+    assert np.all(
+        np.abs(decoded - weight) <= np.abs(weight) / 16 + np.repeat(scale, 32, 1) * 2.0**-9
+    )
+    with pytest.raises(ValueError, match="multiples of 32"):
+        quantize_mxfp8_blocks(np.ones((2, 48), np.float32))
+
+
+def test_quantized_builds_require_bf16_and_the_bf16_checkpoint():
     from families.exaone4.model import compile_engine
 
     config = _config()
-    for precision in ("fp16", "int8"):
+    for precision, quantization in (("fp32", "mxfp8"), ("fp16", "none"), ("bf16", "fp8")):
         with pytest.raises(ValueError, match="exaone4"):
-            compile_engine(config, {}, 8, "head", precision=precision)
+            compile_engine(config, {}, 8, "head", precision=precision, quantization=quantization)
+    config["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    with pytest.raises(ValueError, match="pre-quantized"):
+        validate_config(config)
 
 
-def test_bf16_blocks_follow_the_fp32_block():
+@pytest.mark.parametrize("quantization", ["none", "mxfp8"])
+def test_reduced_precision_blocks_follow_the_fp32_block(quantization):
     import ml_dtypes
     import numpy as np
     import tensorrt as trt
@@ -101,6 +128,7 @@ def test_bf16_blocks_follow_the_fp32_block():
 
     from families.exaone4.model import compile_engine
 
+    # MXFP8 needs at least two 32-wide blocks per projection input.
     config = _config() | {"hidden_size": 64, "head_dim": 16, "intermediate_size": 96}
     rng = np.random.default_rng(7)
     weights = {
@@ -123,7 +151,7 @@ def test_bf16_blocks_follow_the_fp32_block():
         for component in "kv":
             inputs[f"past_{component}_{layer}"] = torch.randn(16, 32, device="cuda")
     outputs = []
-    for precision in ("fp32", "bf16"):
+    for build_precision, build_quantization in (("fp32", "none"), ("bf16", quantization)):
         engine = runtime.deserialize_cuda_engine(
             compile_engine(
                 config,
@@ -132,7 +160,8 @@ def test_bf16_blocks_follow_the_fp32_block():
                 "block",
                 0,
                 4,
-                precision=precision,
+                precision=build_precision,
+                quantization=build_quantization,
             )
         )
         context = engine.create_execution_context()
