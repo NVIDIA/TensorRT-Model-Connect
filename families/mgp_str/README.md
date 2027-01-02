@@ -32,9 +32,20 @@ trtmc run mgp-str.bundle --image word.png --prompt ""
 | Input | Exactly one user image (grayscale, RGB, or RGBA; `uint8` or `float32` in `[0, 1]`) and empty text parts. Non-empty prompts, tools, multiple images, or other roles are rejected. |
 | Preprocessing | Reproduces `ViTImageProcessor` on 8-bit RGB (`32 x 128`, Pillow 13.0.0 bicubic or bilinear resize with 22-bit fixed-point weights, `1 / 255` rescaling, and optional channel normalization). |
 | Decoding | Multi-granularity confidence fusion across character (`vocab.json`), BPE (`openai-community/gpt2`), and WordPiece (`google-bert/bert-base-uncased`) predictions, matching `MgpstrProcessor.batch_decode`. `token_ids` is empty because fusion selects across three distinct vocabularies. |
-| Precisions | `fp32` (default, matching stored checkpoint weights), `fp16`, and `bf16`. Layer normalizations, projections (`qkv`, `proj`, `fc1`, `fc2`), pre-scaled attention scores/softmax, GELU, $A^3$ softmax pooling, residual streams, and classification head logits compute their reductions in `fp32` while storing projection weights in the target precision. |
+| Precisions | `fp16` (default), `fp32` (matching stored checkpoint weights), and `bf16`. The `fp16` build runs the encoder projections (`qkv`, `proj`, `fc1`, `fc2`), the attention, GELU, and the three classification heads in fp16; the patch embedding, residual stream, layer normalizations, $A^3$ token selection, and the output logits stay in `fp32`. `fp32` and `bf16` compute every reduction in `fp32`; `bf16` only stores the projection weights in `bf16`. |
 | Build options | Single-image, single-GPU TensorRT builds (`max_batch_size=1`, `tensor_parallel_size=1`, `context_parallel_size=1`). Quantization and KV-cache options are rejected. |
 | Trust boundary | Generated `.bundle` artifacts contain serialized TensorRT engine plans (executable code) and must only be loaded from trusted local builds, matching the repository-wide runtime contract. |
+
+## Performance
+
+TensorRT 11.5.0.63, engine GPU time per call (median), one 32 x 128 image:
+
+| GPU | fp32 | fp16 |
+|---|---|---|
+| B200 | 2.41 ms | 0.60 ms |
+| B300 | 2.26 ms | 0.64 ms |
+
+The plan shrinks from 565 to 285 MiB. On the IIIT5K test set (3000 words) and the ICDAR 2013 test set (1015 words), the fp16 engine reads 95.9% and 96.6% of the words correctly (`fp32`: 95.97% and 96.45%) and returns the same text as the FP32 Transformers model for 99.9% of the images in both sets. No output was non-finite.
 
 ## Assets and Provenance
 

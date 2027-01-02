@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed TensorRT graph for MGP-STR with explicit FP32 precision boundaries."""
+"""Strongly typed TensorRT graph for MGP-STR with explicit precision boundaries.
+
+fp32 and bf16 builds run every projection and the attention in FP32 (bf16 only stores the
+projection weights in bf16). The fp16 build runs the encoder projections, the attention
+and the three classification heads in fp16; the residual stream, every layer norm, the
+$A^3$ token selection and the output logits stay in FP32.
+"""
 
 from __future__ import annotations
 
@@ -27,6 +33,8 @@ class _Graph:
             if precision == "bf16"
             else trt.float32
         )
+        # fp16 runs projections and attention in fp16; fp32 and bf16 compute them in FP32.
+        self.compute_trt = trt.float16 if precision == "fp16" else trt.float32
         self._keepalive: list[np.ndarray] = []
 
     @staticmethod
@@ -124,6 +132,31 @@ class _Graph:
             out_fp32 = self.add_fp32(out_fp32, self.const_fp32(bias, (1, 1, int(bias.size))))
         return out_fp32
 
+    def linear(
+        self,
+        x: trt.ITensor,
+        weight: np.ndarray,
+        bias: np.ndarray | None,
+        name: str,
+        out_dtype: trt.DataType = trt.float32,
+    ) -> trt.ITensor:
+        """Projection in compute_trt (fp16 GEMM and bias for fp16 builds), cast to out_dtype."""
+        if self.compute_trt == trt.float32:
+            return self.cast(self.linear_fp32_accum(x, weight, bias, name), out_dtype)
+        w_work = self.const_work(weight, f"{name}.weight", (1, weight.shape[0], weight.shape[1]))
+        out = self.network.add_matrix_multiply(
+            self.cast(x, self.compute_trt),
+            trt.MatrixOperation.NONE,
+            w_work,
+            trt.MatrixOperation.TRANSPOSE,
+        ).get_output(0)
+        if bias is not None:
+            bias_work = self.const_work(bias, f"{name}.bias", (1, 1, int(bias.size)))
+            out = self.network.add_elementwise(
+                out, bias_work, trt.ElementWiseOperation.SUM
+            ).get_output(0)
+        return self.cast(out, out_dtype)
+
 
 def _encoder_block(
     g: _Graph,
@@ -145,8 +178,13 @@ def _encoder_block(
         cfg.layer_norm_eps,
     )
     qkv_bias = weights[f"{prefix}.attn.qkv.bias"] if cfg.qkv_bias else None
-    qkv = g.linear_fp32_accum(
-        norm1, weights[f"{prefix}.attn.qkv.weight"], qkv_bias, f"{prefix}.attn.qkv"
+    # The attention runs in compute_trt: FP32 for fp32/bf16 builds, fp16 for fp16 builds.
+    qkv = g.linear(
+        norm1,
+        weights[f"{prefix}.attn.qkv.weight"],
+        qkv_bias,
+        f"{prefix}.attn.qkv",
+        g.compute_trt,
     )
 
     # [1, seq_len, 3 * C] -> [3, heads, seq_len, head_dim]
@@ -167,9 +205,12 @@ def _encoder_block(
     k = slice_part(1)
     v = slice_part(2)
 
-    # Pre-scale query in FP32 before Q @ K^T and run QK^T -> softmax -> PV in FP32.
-    scale = g.const_fp32(np.array([[[head_dim**-0.5]]], dtype=np.float32))
-    q_scaled = g.mul_fp32(q, scale)
+    # Pre-scale the query before Q @ K^T, then QK^T -> softmax -> PV in compute_trt.
+    scale_np = np.array([[[head_dim**-0.5]]], dtype=np.float32)
+    if g.compute_trt == trt.float16:
+        scale_np = scale_np.astype(np.float16)
+    scale = g.network.add_constant(scale_np.shape, g.trt_weights(scale_np)).get_output(0)
+    q_scaled = g.network.add_elementwise(q, scale, trt.ElementWiseOperation.PROD).get_output(0)
     scores = g.network.add_matrix_multiply(
         q_scaled, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
     ).get_output(0)
@@ -183,7 +224,7 @@ def _encoder_block(
     merge = g.network.add_shuffle(ctx_heads)
     merge.first_transpose = (1, 0, 2)
     merge.reshape_dims = (1, seq_len, c)
-    attn_out = g.linear_fp32_accum(
+    attn_out = g.linear(
         merge.get_output(0),
         weights[f"{prefix}.attn.proj.weight"],
         weights[f"{prefix}.attn.proj.bias"],
@@ -197,14 +238,15 @@ def _encoder_block(
         weights[f"{prefix}.norm2.bias"],
         cfg.layer_norm_eps,
     )
-    fc1 = g.linear_fp32_accum(
+    fc1 = g.linear(
         norm2,
         weights[f"{prefix}.mlp.fc1.weight"],
         weights[f"{prefix}.mlp.fc1.bias"],
         f"{prefix}.mlp.fc1",
+        g.compute_trt,
     )
     gelu = g.network.add_activation(fc1, trt.ActivationType.GELU_ERF).get_output(0)
-    fc2 = g.linear_fp32_accum(
+    fc2 = g.linear(
         gelu,
         weights[f"{prefix}.mlp.fc2.weight"],
         weights[f"{prefix}.mlp.fc2.bias"],
@@ -289,7 +331,7 @@ def _a3_and_head(
         weights[f"{a3_prefix}.norm.bias"],
         cfg.layer_norm_eps,
     )
-    return g.linear_fp32_accum(
+    return g.linear(
         a3_out,
         weights[f"{head_prefix}.weight"],
         weights[f"{head_prefix}.bias"],
@@ -377,7 +419,8 @@ def configure_builder_options(builder: trt.Builder, *, precision: str) -> trt.IB
     if options is None:
         raise RuntimeError("mgp_str failed to create TensorRT BuilderConfig")
     options.builder_optimization_level = 3
-    # Clear TF32 across all precisions: fp16/bf16 builds also run FP32 projections and attention.
+    # Clear TF32 across all precisions: bf16 builds also run FP32 projections and attention, and
+    # fp16 builds keep FP32 layer norms and $A^3$ token selection.
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     return options
