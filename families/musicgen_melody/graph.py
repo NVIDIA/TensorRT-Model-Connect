@@ -14,9 +14,11 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, verbose=False, tf32=False, optimization_level=1):
+    def __init__(self, verbose=False, tf32=False, optimization_level=1, detailed=False):
         self.tf32 = tf32
         self.optimization_level = optimization_level
+        # Keep kernel names in the plan (quantized builds) so FP8 layers can be checked.
+        self.detailed = detailed
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -147,6 +149,8 @@ class Graph:
         self.net.mark_output(output)
         config = self.builder.create_builder_config()
         config.builder_optimization_level = self.optimization_level
+        if self.detailed:
+            config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
         if self.tf32:
             config.set_flag(trt.BuilderFlag.TF32)
         else:
