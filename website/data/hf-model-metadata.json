@@ -114,6 +114,17 @@
       "architecture_source": "config.architectures"
     },
     {
+      "hf_id": "Lightricks/LTX-2",
+      "revision": "64f65d09e0b76c96202b5bc09997673184cf9b5d",
+      "revision_source": "resolved",
+      "metadata_file": "model_index.json",
+      "model_type": null,
+      "architectures": [
+        "LTX2Pipeline"
+      ],
+      "architecture_source": "model_index._class_name"
+    },
+    {
       "hf_id": "Lightricks/LTX-Video",
       "revision": "8984fa25007f376c1a299016d0957a37a2f797bb",
       "revision_source": "resolved",

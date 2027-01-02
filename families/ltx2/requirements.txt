@@ -1,0 +1,5 @@
+diffusers==0.37.0
+transformers==5.2.0
+accelerate>=1.3
+onnx>=1.16
+sentencepiece>=0.1.99
