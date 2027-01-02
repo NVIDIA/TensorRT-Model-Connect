@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -70,7 +71,7 @@ def test_gpu_plan_rejects_malformed_or_inconsistent_selection(
 
 def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> None:
     """The runner passes explicit case names and immutable checkpoint inputs."""
-    _family(
+    root = _family(
         tmp_path,
         "alpha",
         [
@@ -79,6 +80,7 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
                 "hf_id": "example/alpha",
                 "hf_revision": "a" * 40,
                 "hf_dependencies": [{"repo_id": "example/reference", "revision": "b" * 40}],
+                "reference_environment": "isolated",
                 "testcases": [
                     {"name": "alpha-smoke", "premerge": True},
                     {"name": "alpha-nightly", "premerge": False},
@@ -90,6 +92,9 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
             },
         ],
     )
+    (root / "tests/reference-source.json").write_text(
+        json.dumps({"repository": "example/publisher", "revision": "c" * 40})
+    )
 
     plan = community_gpu_ci.family_plan(tmp_path, "alpha")
 
@@ -97,6 +102,17 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
     assert plan.testcases == ("alpha-local", "alpha-smoke")
     assert plan.checkpoints == (("example/alpha", "a" * 40),)
     assert plan.dependencies == (("example/reference", "b" * 40),)
+    assert plan.stage_reference_source
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_reference_source_preserves_provisioned_checkout(tmp_path: Path, opt_in: bool) -> None:
+    plan = community_gpu_ci.FamilyPlan("alpha", ("alpha-smoke",), (), stage_reference_source=opt_in)
+    supplied = tmp_path / "existing-checkout"
+    env = {"TRTMC_REFERENCE_SOURCE_DIR": str(supplied)} if opt_in else {}
+    destination = tmp_path / "reference-sources"
+    assert community_gpu_ci._stage_reference_source(tmp_path, plan, destination, env) == {}
+    assert not destination.exists()
 
 
 def test_nonpremerge_checkpoint_config_is_ignored_when_hf_id_is_present(tmp_path: Path) -> None:
@@ -177,7 +193,7 @@ def test_shared_staging_requires_checkpoint_metadata(tmp_path: Path, monkeypatch
     prepared = community_gpu_ci._stage_checkpoints((plan,), staged)
     assert prepared[0]["path"] == str(snapshot)
     (snapshot / "config.json").unlink()
-    with pytest.raises(CiError, match="no config.json or model_index.json"):
+    with pytest.raises(CiError, match="no declared family config source"):
         community_gpu_ci._stage_checkpoints((plan,), staged)
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):
@@ -572,7 +588,7 @@ def test_runtime_root_preserves_only_selected_family_cli(tmp_path: Path, state: 
     assert not (runtime / "libtrtmc_cli_beta.so").exists()
 
 
-@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json", "modular_model_index.json"])
 def test_checkpoint_staging_verifies_the_resolved_revision(
     metadata_name: str,
     tmp_path: Path,
@@ -617,7 +633,7 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
 
     metadata.unlink()
     (snapshot / "modeling_reference.py").write_text("# reference module\n", encoding="utf-8")
-    with pytest.raises(CiError, match="no config.json or model_index.json"):
+    with pytest.raises(CiError, match="no declared family config source"):
         community_gpu_ci._stage_checkpoints((plan,), staged)
 
     dependency = community_gpu_ci.FamilyPlan(
@@ -636,7 +652,7 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
         community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
 
 
-@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json", "modular_model_index.json"])
 def test_shared_smoke_plans_stage_checkpoint_metadata(
     metadata_name: str,
     tmp_path: Path,
@@ -702,6 +718,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     commands: list[list[str]] = []
     e2e_calls: list[tuple[dict[str, str], tuple[str, ...], tuple[str, ...]]] = []
     staged_families: list[str] = []
+    prepared: list[dict[str, str]] = []
 
     class FakeContext:
         """Record orchestration without requiring CUDA or a compiler."""
@@ -721,10 +738,16 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
             self.context = context
 
         def _run(self, families: tuple[str, ...], testcases: tuple[str, ...]) -> None:
+            assert prepared == [self.context.env]
             e2e_calls.append((self.context.env, families, testcases))
 
     monkeypatch.setattr(community_gpu_ci, "CiContext", FakeContext)
     monkeypatch.setattr(community_gpu_ci, "E2ERunner", FakeE2ERunner)
+    monkeypatch.setattr(
+        community_gpu_ci.ReferenceEnvironment,
+        "prepare_selected",
+        lambda reference: prepared.append(reference.context.env),
+    )
     monkeypatch.setattr(community_gpu_ci, "_install_family_requirements", lambda *_args: None)
     monkeypatch.setattr(
         community_gpu_ci,
@@ -752,6 +775,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
             "TRTMC_GPU_DIRECT_FAMILIES": json.dumps(["alpha"]),
             "TRTMC_GPU_ADDED_FAMILIES": "[]",
             "TRTMC_NATIVE_BUILD_DIR": str(build),
+            "CMAKE_PREFIX_PATH": "/existing-prefix",
         },
     )
 
@@ -772,6 +796,8 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     assert runtime["TRTMC_BINARY"] == str(build / "trtmc")
     assert runtime["TRTMC_RUNTIME_ROOT"] == str(build / "runtime")
     assert runtime["TRTMC_NATIVE_BUILD_DIR"] == str(build)
+    assert runtime["MODEL"] == "alpha"
+    assert runtime["CMAKE_PREFIX_PATH"] == f"{build}{os.pathsep}/existing-prefix"
     assert runtime["HF_HUB_OFFLINE"] == "1"
     assert runtime["HF_HUB_CACHE"] == str((tmp_path / "shared-hub-cache").resolve())
     assert staged_families == ["alpha"]

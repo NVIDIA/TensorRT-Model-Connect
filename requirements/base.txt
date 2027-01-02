@@ -4,3 +4,4 @@
 # Thin source-build delta over the pinned base image.
 build>=1.2
 conan-py-build==0.4.3
+nvidia-cutlass==4.2.0.0
