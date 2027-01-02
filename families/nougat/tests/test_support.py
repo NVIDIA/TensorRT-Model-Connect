@@ -34,7 +34,8 @@ def test_nougat_base_resolution(config):
     assert result is not None
     assert result.tasks == ("images_text_to_text",)
     assert result.default_task == "images_text_to_text"
-    assert result.default_precision == "fp32"
+    assert result.default_precision == "fp16"
+    assert {variant.precision for variant in result.variants} == {"fp16", "fp32"}
 
 
 @pytest.mark.parametrize(
@@ -62,3 +63,14 @@ def test_other_graphs_are_not_claimed(config, section, key, replacement):
 def test_rejects_wrong_types_inside_the_image_size(config, bad_size):
     config["encoder"]["image_size"] = bad_size
     assert describe(ModelMetadata(config, {})) is None
+
+
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
+def test_build_rejects_other_precisions_before_loading(precision):
+    from types import SimpleNamespace
+
+    from families.nougat.model import build
+
+    request = SimpleNamespace(task="images_text_to_text", backend="trt", precision=precision)
+    with pytest.raises(ValueError, match="fp16 or fp32"):
+        build(request, None)

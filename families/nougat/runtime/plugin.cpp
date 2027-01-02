@@ -51,12 +51,15 @@ RuntimeConfig parse_config(const std::vector<char>& data) {
          }) {
         integer(json.at(name), expected, expected, name);
     }
-    if (json.at("precision") != "fp32" ||
-        json.at("rescale_factor") != config.preprocess.rescale_factor ||
+    const auto& precision = json.at("precision");
+    if (precision == "fp16")
+        config.work_dtype = DType::kFloat16;
+    else if (precision != "fp32")
+        throw std::runtime_error("nougat runtime.json names an unsupported precision");
+    if (json.at("rescale_factor") != config.preprocess.rescale_factor ||
         json.at("image_mean") != nlohmann::json({0.485, 0.456, 0.406}) ||
         json.at("image_std") != nlohmann::json({0.229, 0.224, 0.225}))
-        throw std::runtime_error(
-            "nougat runtime.json names unsupported image settings or precision");
+        throw std::runtime_error("nougat runtime.json names unsupported image settings");
 
     config.max_sequence_length =
         integer(json.at("max_sequence_length"), 2, 4096, "max_sequence_length");

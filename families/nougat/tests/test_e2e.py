@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline end-to-end check using the family build path and the public native Task."""
+"""Offline end-to-end check using the family build path and the public native Task.
+
+FP32 cases must reproduce the FP32 Transformers tokens exactly. Other cases bound the
+token edit distance to the reference by ``max_token_edit_fraction`` and check the native
+SDK consumers against the bundle's own CLI tokens.
+"""
 
 import json
 import os
@@ -34,6 +39,19 @@ def _result(command: list[str], env: dict[str, str]) -> dict:
     lines = [line for line in run.stdout.splitlines() if line.startswith("{")]
     assert len(lines) == 1, run.stdout
     return json.loads(lines[0])
+
+
+def _edit_fraction(left: list[int], right: list[int]) -> float:
+    """Levenshtein distance between two token lists over the longer length."""
+    previous = list(range(len(right) + 1))
+    for row, token in enumerate(left, 1):
+        current = [row]
+        for column, other in enumerate(right, 1):
+            current.append(
+                min(previous[column] + 1, current[-1] + 1, previous[column - 1] + (token != other))
+            )
+        previous = current
+    return previous[-1] / max(len(left), len(right), 1)
 
 
 def test_nougat_e2e(case_name: str | None, tmp_path: Path, request):
@@ -96,14 +114,30 @@ def test_nougat_e2e(case_name: str | None, tmp_path: Path, request):
         payload = _result(command, env)
     native_ids, native_text = payload["token_ids"], payload["text"]
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
+    exact = manifest["precision"] == "fp32"
     with evidence_stage("compare"):
-        assert native_ids == reference_ids
-        assert native_text == reference_text
+        if exact:
+            assert native_ids == reference_ids
+            assert native_text == reference_text
+        else:
+            distance = _edit_fraction(native_ids, reference_ids)
+            record_evidence(
+                "thresholds",
+                {
+                    "token_edit_fraction": distance,
+                    "max_token_edit_fraction": case["max_token_edit_fraction"],
+                },
+            )
+            assert native_ids[-1] == 2
+            assert distance <= case["max_token_edit_fraction"], distance
         visible = " ".join(native_text.replace("**", "").split())
         assert visible == case["expected_text"]
 
     limited = _result(command + ["--set", "max_new_tokens=5"], env)
-    assert (limited["token_ids"], limited["text"]) == (short_ids, short_text)
+    if exact:
+        assert (limited["token_ids"], limited["text"]) == (short_ids, short_text)
+    else:
+        assert limited["token_ids"] == native_ids[:4] + [2]
 
     raw = tmp_path / "methods-page.rgb.f32"
     with Image.open(image) as source:
@@ -117,8 +151,8 @@ def test_nougat_e2e(case_name: str | None, tmp_path: Path, request):
             [str(consumer), str(bundle), str(runtime), "0", str(raw), str(height), str(width)], env
         )
         assert sdk["task"] == manifest["task"]
-        assert sdk["token_ids"] == reference_ids
-        assert bytes.fromhex(sdk["text_hex"]).decode("utf-8") == reference_text
+        assert sdk["token_ids"] == native_ids
+        assert bytes.fromhex(sdk["text_hex"]).decode("utf-8") == native_text
 
     refused = subprocess.run(
         command[:-1] + ["Summarize the page."], env=env, capture_output=True, text=True, timeout=60

@@ -3,9 +3,15 @@
 
 """Recognize the Nougat-base composition without claiming other Donut-Swin models."""
 
-from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata
+from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, Variant
 
-_SUPPORT = FamilySupport(tasks=("images_text_to_text",), default_task="images_text_to_text")
+PRECISIONS = ("fp16", "fp32")
+_SUPPORT = FamilySupport(
+    tasks=("images_text_to_text",),
+    default_task="images_text_to_text",
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
+)
 
 
 def _same_json_value(actual, expected) -> bool:

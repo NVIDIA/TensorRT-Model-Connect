@@ -45,7 +45,7 @@ def _attend_with_cache(network, query, key, value, previous_key, previous_value,
     _, heads, seq, _ = g.shape(previous_key)
     previous_scores = g.matmul(network, query, previous_key, transpose_right=True)
     masked = network.add_select(
-        valid, previous_scores, g.scalar_like(network, -np.inf, 4)
+        valid, previous_scores, g.scalar_like(network, -np.inf, 4, g.np_dtype(previous_scores))
     ).get_output(0)
     current = g.matmul(network, query, key, transpose_right=True)
     probs = g.softmax(network, g.concat(network, [masked, current], 3), 3)
@@ -78,7 +78,7 @@ def _decoder_layer(network, hidden, weights, dec, index, caches, valid):
     def heads(source, name):
         return g.split_heads(network, project(source, name), dec.num_heads)
 
-    scale = g.scalar_like(network, dec.head_dim**-0.5, 4)
+    scale = g.scalar_like(network, dec.head_dim**-0.5, 4, g.np_dtype(hidden))
     source = norm(hidden, "self_attn_layer_norm")
     query = g.mul(network, heads(source, "self_attn.q_proj"), scale)
     key = heads(source, "self_attn.k_proj")
@@ -99,23 +99,25 @@ def _decoder_layer(network, hidden, weights, dec, index, caches, valid):
     return hidden, key, value
 
 
-def decode(network, weights, dec: Decoder, encoder_seq: int, capacity: int) -> None:
+def decode(network, weights, dec: Decoder, encoder_seq: int, capacity: int, dtype) -> None:
+    """One greedy step; the caches and the residual stream use ``dtype``, logits stay FP32."""
+    work = g.TRT_DTYPES[dtype]
     token = network.add_input("token_id", trt.int32, (1,))
     position = network.add_input("position", trt.int32, (1,))
     cache_shape = (dec.num_layers, dec.num_heads, capacity, dec.head_dim)
     cross_shape = (dec.num_layers, dec.num_heads, encoder_seq, dec.head_dim)
     caches = (
-        network.add_input("cache_key", trt.float32, cache_shape),
-        network.add_input("cache_value", trt.float32, cache_shape),
-        network.add_input("cross_key", trt.float32, cross_shape),
-        network.add_input("cross_value", trt.float32, cross_shape),
+        network.add_input("cache_key", work, cache_shape),
+        network.add_input("cache_value", work, cache_shape),
+        network.add_input("cross_key", work, cross_shape),
+        network.add_input("cross_value", work, cross_shape),
     )
-    embeddings = g.constant(network, weights[f"{_PREFIX}.embed_tokens.weight"])
+    embeddings = g.constant(network, weights[f"{_PREFIX}.embed_tokens.weight"], dtype)
     embedded = network.add_gather(embeddings, token, 0).get_output(0)
-    embedded = g.mul(network, embedded, g.scalar_like(network, dec.hidden_size**0.5, 2))
+    embedded = g.mul(network, embedded, g.scalar_like(network, dec.hidden_size**0.5, 2, dtype))
     row = g.add(network, position, g.constant(network, [_POSITION_OFFSET], dtype=np.int32))
     all_positions = weights[f"{_PREFIX}.embed_positions.weight"]
-    positions = g.constant(network, all_positions[: capacity + _POSITION_OFFSET])
+    positions = g.constant(network, all_positions[: capacity + _POSITION_OFFSET], dtype)
     positioned = g.add(network, embedded, network.add_gather(positions, row, 0).get_output(0))
     hidden = g.layer_norm(
         network,
@@ -143,7 +145,9 @@ def decode(network, weights, dec: Decoder, encoder_seq: int, capacity: int) -> N
         dec.layer_norm_eps,
     )
     hidden = g.reshape(network, hidden, (1, dec.hidden_size))
-    logits = g.linear(network, hidden, weights["decoder.lm_head.weight"])
+    logits = g.cast(
+        network, g.linear(network, hidden, weights["decoder.lm_head.weight"]), trt.float32
+    )
     logits.name = "logits"
     network.mark_output(logits)
     for name, tensors in (("new_key", keys), ("new_value", values)):
