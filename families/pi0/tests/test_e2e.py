@@ -187,7 +187,9 @@ def test_pi0_action_chunk_e2e(case_name, tmp_path):
         result = rejections[case]
         assert result["code"] == "2" and expected_message in result["message"], (case, result)
 
-    malformed = tmp_path / "malformed-runtime.bundle"
+    # Not named *.bundle: the nightly perf step runs the bundles a passing
+    # case leaves behind, and this one is invalid on purpose.
+    malformed = tmp_path / "malformed-runtime.invalid"
     writer = BundleWriter(malformed)
     writer.set_header(family="pi0", task=manifest["task"], backend="trt")
     writer.add_bytes("runtime.json", b"{}\0unexpected")

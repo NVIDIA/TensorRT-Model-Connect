@@ -501,7 +501,9 @@ def _check_corrupt_bundle_rejected(binary: Path, runtime_root: Path, model_dir: 
         cfg, pre, tok, precision="bf16", max_sequence_length=64, max_patches=61
     )
     contract["patch_dim"] = 999  # Disagree with 3 * patch_size^2.
-    bad_bundle = tmp_path / "corrupt_neomme.bundle"
+    # Not named *.bundle: the nightly perf step runs the bundles a passing
+    # case leaves behind, and this one is invalid on purpose.
+    bad_bundle = tmp_path / "corrupt_neomme.invalid"
     writer = BundleWriter(bad_bundle)
     writer.set_header(family=FAMILY, task="text_to_token_features", backend="trt")
     writer.add_json("runtime.json", contract)

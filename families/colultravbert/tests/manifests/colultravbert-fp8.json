@@ -13,6 +13,7 @@
       "name": "colultravbert-fp8-revenue",
       "query": "What is the quarterly revenue?",
       "fixture": "revenue.png",
+      "inputs": {"image_path": "fixtures/revenue.png", "image_format": "uint8"},
       "premerge": true,
       "max_score_error": 0.5
     },
@@ -20,6 +21,7 @@
       "name": "colultravbert-fp8-landmarks",
       "query": "Where is the library on the map?",
       "fixture": "map.png",
+      "inputs": {"image_path": "fixtures/map.png", "image_format": "uint8"},
       "premerge": true,
       "max_score_error": 0.6
     }

@@ -171,3 +171,23 @@ def test_image_edit_passes_a_stated_image_format(tmp_path, image):
         resolve_task_case(
             "images_text_to_image_edit", {**bare, "inputs": {"image_format": "uint16"}}, tmp_path
         )
+
+
+def test_relevance_passes_a_stated_image_format(tmp_path, image):
+    # ColPali-style document runtimes take 8-bit RGB only.
+    case = {
+        "query": "What is the revenue?",
+        "inputs": {"image_path": str(image), "image_format": "uint8"},
+    }
+    request = resolve_task_case("text_image_to_relevance", case, tmp_path).request
+    assert request == {
+        "image_path": str(image),
+        "queries": ["What is the revenue?"],
+        "image_format": "uint8",
+    }
+    bare = {"query": "What is the revenue?", "image_path": str(image)}
+    assert "image_format" not in resolve_task_case("text_image_to_relevance", bare, tmp_path).request
+    with pytest.raises(BenchmarkError, match="image_format must be"):
+        resolve_task_case(
+            "text_image_to_relevance", {**bare, "inputs": {"image_format": "uint16"}}, tmp_path
+        )
