@@ -98,7 +98,7 @@ def test_tp_build_writes_rank_plans_and_builds_vision_once(monkeypatch, tmp_path
         backend="trt",
         dynamic_kv_cache=False,
         mtp_seq_len=None,
-        task="vision_language_generation",
+        task="images_text_to_text",
         precision="fp32",
         max_sequence_length=4096,
         tensor_parallel_size=2,
@@ -119,7 +119,7 @@ def test_tp_build_writes_rank_plans_and_builds_vision_once(monkeypatch, tmp_path
     assert len(vision_calls) == 1
     assert writer.header == {
         "family": "deepseek_ocr",
-        "task": "vision_language_generation",
+        "task": "images_text_to_text",
         "backend": "trt",
     }
     assert writer.bytes == {
@@ -188,7 +188,7 @@ def test_single_device_build_streams_each_decoder_plan_before_the_next_build(
         backend="trt",
         dynamic_kv_cache=False,
         mtp_seq_len=None,
-        task="vision_language_generation",
+        task="images_text_to_text",
         precision="fp16",
         max_sequence_length=4096,
         tensor_parallel_size=1,

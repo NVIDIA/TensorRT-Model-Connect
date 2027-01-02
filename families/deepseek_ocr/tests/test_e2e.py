@@ -18,7 +18,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "deepseek_ocr"
-TASKS = frozenset({"vision_language_generation"})
+TASKS = frozenset({"images_text_to_text"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -436,7 +436,7 @@ def test_full_hf_route_requires_substrings_and_full_text_parity() -> None:
     _assert_parity(
         {"text": required},
         {"text": required},
-        {"task": "vision_language_generation"},
+        {"task": "images_text_to_text"},
         {"name": "deepseek-ocr"},
         thresholds,
     )
@@ -444,7 +444,7 @@ def test_full_hf_route_requires_substrings_and_full_text_parity() -> None:
         _assert_parity(
             {"text": required.replace("Vision: SAM ViT-B + Qwen2 encoder", "")},
             {"text": required},
-            {"task": "vision_language_generation"},
+            {"task": "images_text_to_text"},
             {"name": "deepseek-ocr"},
             thresholds,
         )
@@ -452,7 +452,7 @@ def test_full_hf_route_requires_substrings_and_full_text_parity() -> None:
         _assert_parity(
             {"text": required + " unrelated" * len(required)},
             {"text": required},
-            {"task": "vision_language_generation"},
+            {"task": "images_text_to_text"},
             {"name": "deepseek-ocr"},
             thresholds,
         )

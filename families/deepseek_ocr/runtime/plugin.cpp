@@ -9,6 +9,7 @@
 #include "families/deepseek_ocr/runtime/plugin_helpers.h"
 #include "families/deepseek_ocr/runtime/runtime_config.h"
 #include "families/deepseek_ocr/runtime/tensor_names.h"
+#include "trtmc/internal/language.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
@@ -48,6 +49,8 @@ DeepseekOcrKvCacheNames build_kv_names(const DeepseekOcrRuntimeConfig& config) {
 } // namespace trtmc::deepseek_ocr_factory
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::IImagesTextToText::kTask)
+        throw std::invalid_argument("deepseek_ocr supports only task=images_text_to_text");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("deepseek_ocr does not support --kv-cache-size");
     using namespace trtmc;

@@ -46,13 +46,6 @@ class DeepseekOcrISampler {
     virtual void reset() {}
 };
 
-/// Build DeepseekOcrSamplingParams from TextGenerationConfig fields.
-/// Forward-declared here; defined in sampler.cpp alongside the factory.
-struct TextGenerationConfig; // defined in trtmc/pipeline.h
-
-DeepseekOcrSamplingParams deepseek_ocr_sampling_params_from_config(const TextGenerationConfig& cfg,
-                                                                   int32_t default_eos = -1);
-
 /// Factory: create sampler from DeepseekOcrSamplingParams.
 /// - top_k <= 1 && top_p/min_p disabled && seed == -1 => GreedySampler
 /// - otherwise => TopKSampler
