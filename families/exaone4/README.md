@@ -44,19 +44,20 @@ PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \
 
 Run the full checkpoint cases on the Internal premerge GPU lane or a local
 GB300-class GPU with room for about 128 GB of FP32 weights and the runtime
-buffers. The optional Community smoke GPU has 48 GB. The FP32 case and the
-bf16 case (`exaone4-32b-bf16.json`) are selected for Internal premerge.
+buffers. The optional Community smoke GPU has 48 GB. The FP32 case, the
+bf16 case (`exaone4-32b-bf16.json`), and the MXFP8 case
+(`exaone4-32b-mxfp8.json`) are selected for Internal premerge.
 
 The selected E2E checks two small engine groups against unmodified Transformers
 5.3.0 at FP32 absolute and relative tolerance `5e-5`, including all cache values,
 global NoPE, local RoPE, and sliding-window eviction. The real checkpoint must
 match upstream greedy token IDs and text exactly for multilingual inputs and
-repeated requests at FP32. The bf16 case may take another token where the
-FP32 model has a near tie, so each native token is scored under the FP32
-Transformers model instead: the first token must be the FP32 greedy token,
-and every token must be within the log-probability gaps of
-`tests/thresholds/exaone4-32b-bf16.json` of the FP32 best token (1.0 per
-token and 0.25 on average; measured at most 0.11 and 0.014). Native
+repeated requests at FP32. The bf16 and MXFP8 cases may take another token
+where the FP32 model has a near tie, so each native token is scored under the
+FP32 Transformers model instead: the first token must be the FP32 greedy
+token, and every token must be within the log-probability gaps of
+`tests/thresholds/<case>.json` of the FP32 best token (bf16: 1.0 per token and
+0.25 on average; measured at most 0.11 and 0.014). Native
 tokenization includes Unicode, special, whitespace, and empty inputs. Cache
 overflow must fail without affecting the next request.
 
@@ -82,3 +83,36 @@ the bf16 engines (15.0 ms on B200, 13.2 ms on B300 with the caches kept on
 the GPU). bf16 is the checkpoint dtype, so the bf16 weights are exact; no
 non-finite value was seen. fp16 is not offered: the residual stream is not
 normalized before the projections.
+
+## Quantization
+
+`--quantization mxfp8` (with the default bf16 precision) runs the query, key,
+value, output, gate, up, and down projections of every decoder layer as
+MXFP8 GEMMs: FP8 E4M3 values with one power-of-two (E8M0) scale per 32
+inputs. The build computes the weight values and scales from the BF16
+checkpoint; TensorRT quantizes each token's activations at run time. No
+scale file or calibration data is used. The embedding table and the output
+head stay bf16. The build accepts only the BF16 checkpoint; a checkpoint with
+a `quantization_config` is refused.
+
+TensorRT 11.5.0.63, measured as in the precision section (engine step = GPU
+time of one step with the caches kept on the GPU):
+
+| GPU | Build | Plans | Engine step | Native decode step | KL mean | Top-1 | Perplexity |
+|---|---|---|---|---|---|---|---|
+| B200 | bf16 | 59.6 GiB | 15.0 ms | 37.4 ms | 0.00105 | 98.4% | 4.892 |
+| B200 | MXFP8 | 31.7 GiB | 12.6 ms (1.19x) | 37.6 ms (0.99x) | 0.0066 | 97.3% | 4.939 |
+| B300 | bf16 | 59.6 GiB | 13.2 ms | 47.3 ms | 0.00115 | 98.2% | 4.885 |
+| B300 | MXFP8 | 31.7 GiB | 12.1 ms (1.09x) | 49.1 ms (0.96x) | 0.0066 | 97.3% | 4.939 |
+
+MXFP8 halves the GPU memory of the weights; the native step barely changes
+because the runtime copies the KV cache through host memory. The MXFP8 E2E
+case uses the bf16 scoring rule with a largest gap of 1.5 and a mean of 0.3
+(measured at most 0.49 and a mean of 0.10 on B200 and B300); builds whose
+MXFP8 weights are quantized from 0.1x or 0.3x the checkpoint weights fail it.
+
+Not offered: FP8 weight-only (per-channel E4M3 weights, bf16 activations) gave
+47.5 GiB of plans and a 1.35x slower engine step than bf16 on B200 (KL
+0.0038). NVFP4 needs a calibrated activation scale per projection in
+TensorRT 11.5; with calibrated scales and the MLP in NVFP4 the KL was 0.055
+(8.4x MXFP8) at a 1.36x faster engine step than MXFP8.

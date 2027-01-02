@@ -16,12 +16,32 @@ import tensorrt as trt
 import zstandard
 
 PRECISIONS = ("fp32", "bf16")
+QUANTIZATIONS = ("none", "mxfp8")
+_FP8_MAX = 448.0
+
+
+def quantize_mxfp8_blocks(weight):
+    """FP8 E4M3 codes and E8M0 power-of-two scales for each block of 32 inputs."""
+    weight = np.asarray(weight, dtype=np.float32)
+    rows, width = weight.shape
+    if width % 32:
+        raise ValueError("exaone4 MXFP8 needs input widths that are multiples of 32")
+    blocks = weight.reshape(rows, width // 32, 32)
+    amax = np.abs(blocks).max(axis=2)
+    if not np.isfinite(amax).all():
+        raise ValueError("exaone4 MXFP8 weights must be finite")
+    # The smallest power of two that keeps every block value within the FP8 range.
+    exponent = np.ceil(np.log2(np.maximum(amax, np.float32(2.0**-100)) / np.float32(_FP8_MAX)))
+    exponent = np.where(amax > 0, exponent, 0).clip(-127, 127).astype(np.int32)
+    codes = blocks / np.exp2(exponent).astype(np.float32)[..., None]
+    codes = codes.reshape(rows, width).astype(ml_dtypes.float8_e4m3fn)
+    return codes.view(np.uint8), (exponent + 127).astype(np.uint8)
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity, precision="fp32"):
+    def __init__(self, network, config, weights, capacity, precision="fp32", quantization="none"):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
-        self.precision = precision
+        self.precision, self.quantization = precision, quantization
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
@@ -37,6 +57,20 @@ class Graph:
 
     def cast(self, x, dtype):
         return self.n.add_cast(x, dtype).get_output(0)
+
+    def weight(self, name):
+        """A bf16 weight, or MXFP8 codes and block scales computed here from the bf16 weight."""
+        value = self.w[name + ".weight"]
+        if self.quantization == "none" or name == "lm_head":
+            return self.typed_constant(value.astype(ml_dtypes.bfloat16, copy=False), trt.bfloat16)
+        codes, scale = quantize_mxfp8_blocks(value)
+        decoded = self.n.add_dequantize(
+            self.typed_constant(codes, trt.fp8),
+            self.typed_constant(scale, trt.DataType.E8M0),
+            trt.bfloat16,
+        )
+        decoded.axis = 1
+        return decoded.get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -57,12 +91,17 @@ class Graph:
                 trt.MatrixOperation.TRANSPOSE,
             ).get_output(0)
         # bf16 GEMMs with fp32 accumulation; norms, attention, and the residual stay fp32.
-        weight = self.w[name + ".weight"].astype(ml_dtypes.bfloat16, copy=False)
+        x = self.cast(x, trt.bfloat16)
+        if self.quantization == "mxfp8" and name != "lm_head":
+            # Dynamic MXFP8 activations: one power-of-two scale per 32 inputs of each token.
+            quantized = self.n.add_dynamic_quantize(x, 1, 32, trt.fp8, trt.DataType.E8M0)
+            decoded = self.n.add_dequantize(
+                quantized.get_output(0), quantized.get_output(1), trt.bfloat16
+            )
+            decoded.axis = 1
+            x = decoded.get_output(0)
         product = self.n.add_matrix_multiply(
-            self.cast(x, trt.bfloat16),
-            trt.MatrixOperation.NONE,
-            self.typed_constant(weight, trt.bfloat16),
-            trt.MatrixOperation.TRANSPOSE,
+            x, trt.MatrixOperation.NONE, self.weight(name), trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         return self.cast(product, trt.float32)
 
@@ -244,16 +283,21 @@ def compile_engine(
     last=0,
     verbose=False,
     precision="fp32",
+    quantization="none",
 ):
-    if precision not in PRECISIONS:
-        raise ValueError("exaone4 precision must be fp32 or bf16")
+    if precision not in PRECISIONS or quantization not in QUANTIZATIONS:
+        raise ValueError("exaone4 precision must be fp32 or bf16, quantization none or mxfp8")
+    if quantization != "none" and precision != "bf16":
+        raise ValueError("exaone4 quantization requires precision=bf16")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity, precision)
+    if quantization != "none":
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, config, weights, capacity, precision, quantization)
     if mode == "embedding":
         graph.embedding()
     elif mode == "head":
@@ -273,6 +317,10 @@ def compile_engine(
 def validate_config(config):
     if config.get("model_type") != "exaone4":
         raise ValueError("exaone4 requires model_type=exaone4")
+    if config.get("quantization_config") is not None:
+        raise ValueError(
+            "exaone4 builds from the BF16 checkpoint; pre-quantized checkpoints are not supported"
+        )
     for name in (
         "hidden_size",
         "num_hidden_layers",
@@ -401,8 +449,11 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"exaone4 does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("exaone4 does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in QUANTIZATIONS:
+        raise NotImplementedError("exaone4 quantization must be none or mxfp8")
+    if quantization != "none" and request.precision != "bf16":
+        raise ValueError("exaone4 quantization requires precision=bf16")
     root = Path(request.model_dir)
     config = validate_config(json.loads((root / "config.json").read_text()))
     capacity = request.max_sequence_length or 128
@@ -426,6 +477,7 @@ def build(request, writer):
             last,
             request.verbose,
             request.precision,
+            quantization,
         )
         section += ".zst"
         plan_sizes[section] = len(plan)
