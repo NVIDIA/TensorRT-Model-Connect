@@ -46,3 +46,40 @@ instead of 19.4 ms on B300. On both GPUs the fp16 tokens of all 24 pages are
 identical to the FP32 Transformers reference. The fp16 E2E case bounds the token
 edit distance to that reference at 5% (measured 0) and checks the expected
 text; the FP32 case still requires identical tokens.
+
+## FP8 study (not shipped)
+
+FP8 was measured with TensorRT 11.5 and is not offered: it changes the greedy
+output enough to send several pages into repetition until the decode capacity,
+and it does not make decoding faster.
+
+The study quantized the original checkpoint while building (no FP8 checkpoint
+exists): per-tensor weight scales (amax / 448) and static per-tensor activation
+scales measured by greedy decoding of three synthetic pages with an fp16
+calibration engine. It quantized the decoder projections: the self-attention
+query, key, value and output, the cross-attention query and output, and `fc1`
+and `fc2` of all 10 layers. The Swin encoder, the cross-attention key and value
+projections, the embeddings and the vocabulary projection stayed fp16. Results
+on the 24 pages above against the FP32 Transformers reference (token edit
+distance over the longer sequence, mean over pages; repeating pages stop at the
+4096-token capacity):
+
+| Build | GPU | Decode per token | Bundle | Identical pages | Mean token edit | Repeating pages |
+|---|---|---|---|---|---|---|
+| fp16 (default) | B200 / B300 | 1.04 / 1.13 ms | 0.66 to 0.67 GiB | 24 / 24 | 0 | 0 |
+| FP8, 8 projections, `fc2` FP32 Dequantize | B200 | 1.03 ms | 0.53 GiB | 0 | 0.24 | 7 |
+| FP8, 8 projections, `fc2` FP32 Dequantize | B300 | 1.22 ms | 0.53 GiB | 1 | 0.31 | 8 |
+| FP8, 8 projections, all FP32 Dequantize | B200 | 1.05 ms | 0.53 GiB | 1 | 0.21 | 5 |
+| FP8, 6 attention projections | B300 | 1.16 ms | 0.61 GiB | 0 | 0.18 | 4 |
+
+The repeating pages make the summed request time longer than with fp16, for
+example 42.2 s against 23.9 s on B200. Activation scales calibrated on the 24
+evaluation pages themselves did not help (all FP32 Dequantize, B200: no
+identical page, mean edit 0.26, 6 repeating pages), so the loss comes from the
+8-bit precision, not from the calibration pages. A decode step takes about 1 ms
+in every build because it is bound by kernel launches rather than by reading
+the weights, so smaller weights do not make it faster. With fp16 Dequantize,
+TensorRT 11.5 gave non-finite logits at the first decode step whenever `fc1`
+and `fc2` were FP8 together with another projection of the layers, although
+each group alone was finite; FP32 Dequantize avoided it. NVFP4 was not built,
+since it is lossier than FP8.
