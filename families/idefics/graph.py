@@ -16,11 +16,16 @@ MATRIX = trt.MatrixOperation
 
 
 class Graph:
-    """Own the arrays referenced by TensorRT constants until serialization."""
+    """Own the arrays referenced by TensorRT constants until serialization.
 
-    def __init__(self, network, weights):
+    ``quant`` (a ``quantization.QuantContext``) replaces the matrix product of the
+    projections it lists.
+    """
+
+    def __init__(self, network, weights, quant=None):
         self.net = network
         self.weights = weights
+        self.quant = quant
         self.storage = []
 
     def constant(self, array, shape=None):
@@ -78,8 +83,11 @@ class Graph:
 
     def linear(self, x, name, *, bias=False):
         rank = len(x.shape)
-        weights = self.parameter(name, rank)
-        value = self.matrix(x, weights, MATRIX.TRANSPOSE)
+        if self.quant is not None and self.quant.quantized(name):
+            value = self.quant.project(self.net, x, self.weights(name + ".weight"), name)
+        else:
+            weights = self.parameter(name, rank)
+            value = self.matrix(x, weights, MATRIX.TRANSPOSE)
         if bias:
             value = self.binary(value, self.parameter(name, rank, suffix=".bias"), EW.SUM)
         return value

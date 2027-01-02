@@ -11,6 +11,7 @@ from safetensors import safe_open
 from .checkpoint import CheckpointConfig, CheckpointIndex, read_object, validate_weight_header
 from .decoder import add_profile, define_stage
 from .graph import BF16, Graph
+from .quantization import QUANTIZATIONS, language_quantization
 from .vision import define_vision
 
 
@@ -40,7 +41,7 @@ class Weights:
         return np.asarray(self._readers[name].get_tensor(name), dtype=BF16)
 
 
-def _plan(writer, name, weights, define, configure, verbose):
+def _plan(writer, name, weights, define, configure, verbose, quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -48,7 +49,9 @@ def _plan(writer, name, weights, define, configure, verbose):
     options.builder_optimization_level = 1
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
-    graph = Graph(network, weights)
+    if quant is not None:
+        quant.configure(options)
+    graph = Graph(network, weights, quant)
     define(graph)
     if configure is not None:
         configure(builder, options)
@@ -101,7 +104,6 @@ def build(request, writer):
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.image_width is not None
         or request.image_height is not None
@@ -109,6 +111,9 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("IDEFICS requires single-GPU BF16 images_text_to_text on TensorRT")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", *QUANTIZATIONS):
+        raise ValueError("IDEFICS quantization must be none or mxfp8")
     root = Path(request.model_dir)
     cfg = CheckpointConfig.from_dict(read_object(root / "config.json"))
     length = cfg.capacity(request.max_sequence_length)
@@ -154,6 +159,7 @@ def build(request, writer):
             lambda g: define_stage(g, cfg, start, end, length),
             lambda builder, options: add_profile(builder, options, length, cfg),
             request.verbose,
+            None if quantization == "none" else language_quantization(quantization),
         )
         stages.append(name)
     writer.add_json(
