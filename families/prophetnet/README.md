@@ -42,3 +42,32 @@ B200 and 5e-5 on B300 over 1,150 decoder steps, top-1 agreement 99.8% and 99.7%,
 output). Beam search can swap near-tied candidates, so fp16 returns the same tokens as the
 Transformers FP32 model for 78% (B200) and 84% (B300) of the articles; the FP32 plans match for
 98%.
+
+## FP8 quantization study (not shipped)
+
+FP8 is not offered: even the narrowest useful recipe changes the generated text too often, and
+the full recipe does not run correctly in TensorRT 11.5.
+
+Recipe tried (no FP8 checkpoint exists, so the build quantized the original weights): W8A8 with
+one weight scale per projection (`max(abs(weight)) / 448`) and one static activation scale per
+projection input, from the largest input value over 128 CNN/DailyMail validation articles run
+through the Transformers model with 4-beam generation. Projections: query, key, value, attention
+output, relative-position, and both feed-forward linears of all encoder and decoder layers.
+Embeddings, layer norms, the attention matmuls and the output logits stayed fp16. No projection
+was an outlier (largest input scale at most 2.8x the median of its kind). Baseline: the fp16
+default build. Same fixed decode schedule and test articles as the table above.
+
+| Variant | B200 time | B300 time | Top-1 vs FP32 plans | Same tokens as Transformers |
+|---|---|---|---|---|
+| fp16 default | 183 ms | 221 ms | 99.8% | 78% (B200) / 84% (B300) |
+| All projections, fp16 Dequantize | - | - | non-finite logits | - |
+| All projections, FP32 Dequantize | 213 ms | 299 ms | 17% | 0% |
+| All but attention output (B200) | 153 ms | non-finite on B300 | 93% (KL 0.034) | 22% |
+| Encoder feed-forward only | 186 ms | 228 ms | 96% (KL 0.013) | 39% (B200) / 38% (B300) |
+
+The loss is inherent to FP8 for this model: a PyTorch simulation with the same scales keeps the
+Transformers tokens for only 16% of the articles with all projections and 36% with the encoder
+feed-forward layers alone. The 1.2x speed-up appears only with the decoder projections
+quantized, where the quality is worst. The non-finite decoder output was not reduced to a
+standalone case: an FP8 GEMM and an FP8 feed-forward block alone are correct at 1 to 128 rows.
+NVFP4 was not measured because it is lossier than FP8.
