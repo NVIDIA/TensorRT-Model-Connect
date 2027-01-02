@@ -18,7 +18,18 @@ set(CMAKE_BUILD_RPATH_USE_ORIGIN TRUE)
 
 include(GNUInstallDirs)
 find_package(CUDAToolkit REQUIRED)
-find_package(nlohmann_json 3.11 REQUIRED)
+# Prefer an installed nlohmann_json. Fetch it only when none is found, so that
+# projects can build this SDK without installing the package first.
+find_package(nlohmann_json 3.11 QUIET)
+if(NOT nlohmann_json_FOUND)
+  include(FetchContent)
+  FetchContent_Declare(nlohmann_json
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG v3.11.3
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(nlohmann_json)
+endif()
 option(TRTMC_BUILD_SERVER "Build the optional text-generation server application" ON)
 find_package(Threads REQUIRED)
 
