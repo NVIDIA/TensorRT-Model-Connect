@@ -15,7 +15,8 @@ from tensorrt_model_connect.model_support import load_model_metadata, resolve_fa
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/exaone4-32b.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+MANIFEST = next(manifest for manifest in MANIFESTS if manifest["name"] == "exaone4-32b")
 
 
 def pytest_generate_tests(metafunc):
@@ -32,9 +33,11 @@ def pytest_generate_tests(metafunc):
         case_filters.update(value.split(","))
     enabled = bool(model_filters or case_filters)
     parameters = []
-    for case in MANIFEST["testcases"]:
+    for manifest, case in (
+        (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]
+    ):
         if model_filters and not model_filters.intersection(
-            {"exaone4", MANIFEST["name"], case["name"]}
+            {"exaone4", manifest["name"], case["name"]}
         ):
             continue
         if case_filters and case["name"] not in case_filters:
@@ -57,7 +60,12 @@ def _checkpoint():
     )
 
 
-def _reference(model_dir, prompts, max_new_tokens):
+def _reference(model_dir, prompts, max_new_tokens, scored=None):
+    """Greedy FP32 Transformers tokens; optionally score other continuations per step.
+
+    For each continuation in ``scored`` the result holds, per generated token, how far
+    its FP32 log-probability is below the best token at that step (0 for the argmax).
+    """
     import torch
     from transformers import AutoTokenizer, Exaone4ForCausalLM
 
@@ -71,6 +79,17 @@ def _reference(model_dir, prompts, max_new_tokens):
         attn_implementation="eager",
         device_map="cuda",
     ).eval()
+
+    def next_logits(sequence):
+        ids = torch.tensor([sequence], device="cuda")
+        with torch.inference_mode():
+            return model(
+                input_ids=ids,
+                attention_mask=torch.ones_like(ids),
+                use_cache=False,
+                logits_to_keep=1,
+            ).logits[0, -1]
+
     stop_ids = {model.config.eos_token_id}
     results = []
     for prompt in prompts:
@@ -78,15 +97,7 @@ def _reference(model_dir, prompts, max_new_tokens):
         source = list(sequence)
         generated = []
         for _ in range(max_new_tokens):
-            ids = torch.tensor([sequence], device="cuda")
-            with torch.inference_mode():
-                logits = model(
-                    input_ids=ids,
-                    attention_mask=torch.ones_like(ids),
-                    use_cache=False,
-                    logits_to_keep=1,
-                ).logits[0, -1]
-            token = int(logits.argmax())
+            token = int(next_logits(sequence).argmax())
             generated.append(token)
             if token in stop_ids:
                 break
@@ -100,7 +111,14 @@ def _reference(model_dir, prompts, max_new_tokens):
                 ),
             }
         )
-    del model, logits, ids
+    for result, continuation in zip(results, scored or []):
+        sequence, gaps = list(result["source_ids"]), []
+        for token in continuation:
+            log_probs = torch.log_softmax(next_logits(sequence).double(), -1)
+            gaps.append(float(log_probs.max() - log_probs[token]))
+            sequence.append(token)
+        result["native_log_prob_gaps"] = gaps
+    model = None
     torch.cuda.empty_cache()
     return results
 
@@ -143,9 +161,20 @@ def _check_native_tokenizer(model_dir, runtime, tmp_path):
     ]
 
 
+def _thresholds(case_name):
+    path = ROOT / "thresholds" / f"{case_name}.json"
+    return json.loads(path.read_text())["threshold_overrides"] if path.is_file() else {}
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
-    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    manifest, case = next(
+        (manifest, case)
+        for manifest in MANIFESTS
+        for case in manifest["testcases"]
+        if case["name"] == case_name
+    )
     assert case["reference_precision"] == "fp32"
+    exact = manifest["precision"] == "fp32"
     from families.exaone4.tests.decoder_check import check_cached_decoder
 
     check_cached_decoder()
@@ -181,30 +210,32 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     consumer = native_build / "exaone4_e2e"
     assert consumer.is_file()
     prompts = [*case["prompts"], case["prompts"][0]]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
     if not os.environ.get("TRTMC_EXAONE4_MODEL_DIR"):
         checkpoint.update(
-            source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]
+            source="hub_snapshot", hf_id=manifest["hf_id"], hf_revision=manifest["hf_revision"]
         )
     record_evidence("checkpoint", checkpoint)
-    with evidence_stage("reference"):
-        expected = _reference(model_dir, prompts, case["max_new_tokens"])
-    assert expected[0]["token_ids"] != expected[1]["token_ids"], (
-        "reference must respond to its source"
-    )
-    record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    if exact:
+        with evidence_stage("reference"):
+            expected = _reference(model_dir, prompts, case["max_new_tokens"])
+        assert expected[0]["token_ids"] != expected[1]["token_ids"], (
+            "reference must respond to its source"
+        )
+        record_evidence("reference", expected)
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 model_dir,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                max_sequence_length=manifest["max_sequence_length"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
     requests = tmp_path / "requests.json"
@@ -217,11 +248,31 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", {"argv": command})
         actual = json.loads(result.stdout.strip().splitlines()[-1])
     record_evidence("native", actual)
+    if not exact:
+        # 16-bit and FP8 GEMMs may flip near-tied greedy steps, so score every native token
+        # under the FP32 reference instead of requiring the FP32 greedy path.
+        with evidence_stage("reference"):
+            expected = _reference(
+                model_dir,
+                prompts,
+                case["max_new_tokens"],
+                [native["token_ids"] for native in actual],
+            )
+        record_evidence("reference", expected)
     with evidence_stage("compare"):
         assert len(actual) == len(expected)
+        limits = _thresholds(case_name)
         for native, reference in zip(actual, expected):
             assert reference["token_ids"] and reference["text"].strip()
-            assert native == reference
+            if exact:
+                assert native == reference
+                continue
+            assert native["source_ids"] == reference["source_ids"]
+            assert native["token_ids"][0] == reference["token_ids"][0]
+            gaps = reference["native_log_prob_gaps"]
+            print("exaone4 native log-prob gaps", case_name, [round(gap, 4) for gap in gaps])
+            assert max(gaps) <= limits["max_log_prob_gap"], gaps
+            assert sum(gaps) / len(gaps) <= limits["mean_log_prob_gap"], gaps
         assert actual[0] == actual[-1]
     # Also exercise application dispatch through the ordinary native CLI.
     command = [
@@ -237,6 +288,4 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     ]
     result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=180)
     record_evidence("commands", {"argv": command})
-    assert (
-        json.loads(result.stdout.strip().splitlines()[-1])["token_ids"] == expected[0]["token_ids"]
-    )
+    assert json.loads(result.stdout.strip().splitlines()[-1])["token_ids"] == actual[0]["token_ids"]

@@ -9,22 +9,34 @@ import gc
 import json
 from pathlib import Path
 
-import ml_dtypes  # noqa: F401
+import ml_dtypes
 import numpy as np
 from safetensors import safe_open
 import tensorrt as trt
 import zstandard
 
+PRECISIONS = ("fp32", "bf16")
+
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    def __init__(self, network, config, weights, capacity, precision="fp32"):
         self.n, self.c, self.w, self.capacity = network, config, weights, capacity
+        self.precision = precision
         self.constants = []
 
     def constant(self, value, dtype=np.float32):
         value = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(value)
         return self.n.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def typed_constant(self, value, dtype):
+        value = np.ascontiguousarray(value)
+        self.constants.append(value)
+        weights = trt.Weights(dtype, value.ctypes.data, value.size)
+        return self.n.add_constant(value.shape, weights).get_output(0)
+
+    def cast(self, x, dtype):
+        return self.n.add_cast(x, dtype).get_output(0)
 
     def binary(self, x, y, operation=trt.ElementWiseOperation.SUM):
         return self.n.add_elementwise(x, y, operation).get_output(0)
@@ -37,12 +49,22 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name):
-        return self.n.add_matrix_multiply(
-            x,
+        if self.precision == "fp32":
+            return self.n.add_matrix_multiply(
+                x,
+                trt.MatrixOperation.NONE,
+                self.constant(self.w[name + ".weight"]),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
+        # bf16 GEMMs with fp32 accumulation; norms, attention, and the residual stay fp32.
+        weight = self.w[name + ".weight"].astype(ml_dtypes.bfloat16, copy=False)
+        product = self.n.add_matrix_multiply(
+            self.cast(x, trt.bfloat16),
             trt.MatrixOperation.NONE,
-            self.constant(self.w[name + ".weight"]),
+            self.typed_constant(weight, trt.bfloat16),
             trt.MatrixOperation.TRANSPOSE,
         ).get_output(0)
+        return self.cast(product, trt.float32)
 
     def norm(self, x, name):
         square = self.binary(x, x, trt.ElementWiseOperation.PROD)
@@ -79,9 +101,14 @@ class Graph:
 
     def embedding(self):
         ids = self.n.add_input("input_ids", trt.int32, (1,))
-        hidden = self.n.add_gather(
-            self.constant(self.w["model.embed_tokens.weight"]), ids, 0
-        ).get_output(0)
+        table = self.w["model.embed_tokens.weight"]
+        if self.precision == "fp32":
+            table = self.constant(table)
+        else:
+            table = self.typed_constant(table.astype(ml_dtypes.bfloat16, copy=False), trt.bfloat16)
+        hidden = self.n.add_gather(table, ids, 0).get_output(0)
+        if self.precision != "fp32":
+            hidden = self.cast(hidden, trt.float32)
         self.output(hidden, "hidden")
 
     def head(self):
@@ -208,14 +235,25 @@ def rotary_tables(length, config):
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
 
 
-def compile_engine(config, weights, capacity, mode, first=0, last=0, verbose=False):
+def compile_engine(
+    config,
+    weights,
+    capacity,
+    mode,
+    first=0,
+    last=0,
+    verbose=False,
+    precision="fp32",
+):
+    if precision not in PRECISIONS:
+        raise ValueError("exaone4 precision must be fp32 or bf16")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, config, weights, capacity)
+    graph = Graph(network, config, weights, capacity, precision)
     if mode == "embedding":
         graph.embedding()
     elif mode == "head":
@@ -297,7 +335,7 @@ def required_shapes(config):
     return shapes
 
 
-def load_weights(root, config, names):
+def load_weights(root, config, names, dtype=np.float32):
     shapes, weights = required_shapes(config), {}
     index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
     names = set(names)
@@ -320,7 +358,7 @@ def load_weights(root, config, names):
                     raise ValueError(
                         f"exaone4 invalid checkpoint tensor {name}, expected {shapes[name]}"
                     )
-                weights[name] = source.get_tensor(name).astype(np.float32, copy=False)
+                weights[name] = source.get_tensor(name).astype(dtype, copy=False)
     return weights
 
 
@@ -345,8 +383,12 @@ def tokenizer_bytes(root):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("exaone4 does not support dynamic_kv_cache")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("exaone4 requires text_generation, precision=fp32, backend=trt")
+    if (
+        request.task != "text_generation"
+        or request.precision not in PRECISIONS
+        or request.backend != "trt"
+    ):
+        raise ValueError("exaone4 requires text_generation, precision fp32 or bf16, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -373,8 +415,18 @@ def build(request, writer):
     compressor = zstandard.ZstdCompressor(level=3, threads=2, write_checksum=True)
     # Bound build memory while preserving arithmetic, precision, and model state.
     for section, mode, first, last, names in engine_groups(config):
-        weights = load_weights(root, config, names)
-        plan = compile_engine(config, weights, capacity, mode, first, last, request.verbose)
+        dtype = np.float32 if request.precision == "fp32" else ml_dtypes.bfloat16
+        weights = load_weights(root, config, names, dtype)
+        plan = compile_engine(
+            config,
+            weights,
+            capacity,
+            mode,
+            first,
+            last,
+            request.verbose,
+            request.precision,
+        )
         section += ".zst"
         plan_sizes[section] = len(plan)
         writer.add_bytes(section, compressor.compress(plan))
