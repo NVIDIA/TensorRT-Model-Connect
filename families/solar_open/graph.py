@@ -8,8 +8,9 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, quantization=None):
         self.n, self.w = network, weights
+        self.quantization = quantization
         self.storage = []
 
     def weight(self, name, dtype=None):

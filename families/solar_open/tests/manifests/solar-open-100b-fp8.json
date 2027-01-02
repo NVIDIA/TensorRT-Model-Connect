@@ -1,0 +1,46 @@
+{
+  "name": "solar-open-100b-fp8",
+  "hf_id": "upstage/Solar-Open-100B",
+  "hf_revision": "1f591439b14055004d1a5d1a975608953a022fea",
+  "bundle": "solar-open-100b-fp8.bundle",
+  "family": "solar_open",
+  "task": "text_generation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "trust_remote_code": false,
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 72,
+  "transformers_version": "5.19.0",
+  "testcases": [
+    {
+      "name": "solar-open-100b-fp8",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompts": [
+        "Hello",
+        "Hi.",
+        "The capital of France is",
+        "Hello"
+      ],
+      "use_chat_template": [
+        false,
+        true,
+        false,
+        false
+      ],
+      "system_prompts": [
+        "",
+        "",
+        "",
+        ""
+      ],
+      "max_new_tokens": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "teacher_forced_text": "The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. It is named after the engineer Gustave Eiffel, whose company designed and built the tower from 1887 to 1889."
+    }
+  ]
+}

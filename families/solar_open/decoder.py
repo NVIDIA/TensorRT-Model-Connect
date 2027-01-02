@@ -99,19 +99,33 @@ def moe(g, x, p, c, debug=False):
         g.output(indices, "expert_ids")
         g.output(weights, "expert_weights")
 
-    def expert_weights(name):
-        return g.constant(
-            np.stack(
-                [
-                    g.weight(p + f".experts.{i}.{name}.weight", ml_dtypes.bfloat16)
-                    for i in range(experts)
-                ]
-            )
-        )
+    if g.quantization == "fp8":
+        from .quantization import expert_stack, run_time_one
 
-    gate_weights = expert_weights("gate_proj")
-    up_weights = expert_weights("up_proj")
-    down_weights = expert_weights("down_proj")
+        unit = run_time_one(g, indices)
+
+    def expert_weights(name):
+        stack = np.stack(
+            [
+                g.weight(p + f".experts.{i}.{name}.weight", ml_dtypes.bfloat16)
+                for i in range(experts)
+            ]
+        )
+        if g.quantization == "fp8":
+            # Weight-only FP8 experts, scales computed from the BF16 checkpoint (quantization.py).
+            return expert_stack(g, stack, unit)
+        return g.constant(stack), None
+
+    gate_weights, gate_scales = expert_weights("gate_proj")
+    up_weights, up_scales = expert_weights("up_proj")
+    down_weights, down_scales = expert_weights("down_proj")
+
+    def scaled(value, scales, selected):
+        if scales is None:
+            return value
+        scale = g.reshape(g.n.add_gather(scales, selected, 0).get_output(0), (-1, 1, 1))
+        return g.mul(value, scale)
+
     features = g.reshape(flat, (-1, 1, hidden))
     projections = []
     # Gather one expert slot per token. At 72 tokens the combined gather for
@@ -123,10 +137,11 @@ def moe(g, x, p, c, debug=False):
         gate = g.n.add_gather(gate_weights, selected, 0).get_output(0)
         up = g.n.add_gather(up_weights, selected, 0).get_output(0)
         down = g.n.add_gather(down_weights, selected, 0).get_output(0)
-        activated = g.mul(
-            g.silu(g.matmul(features, gate, transpose=True)), g.matmul(features, up, transpose=True)
-        )
-        projections.append(g.reshape(g.matmul(activated, down, transpose=True), (-1, 1, 1, hidden)))
+        gate = scaled(g.matmul(features, gate, transpose=True), gate_scales, selected)
+        up = scaled(g.matmul(features, up, transpose=True), up_scales, selected)
+        activated = g.mul(g.silu(gate), up)
+        down = scaled(g.matmul(activated, down, transpose=True), down_scales, selected)
+        projections.append(g.reshape(down, (-1, 1, 1, hidden)))
     value = projections[0] if len(projections) == 1 else g.cat(projections, 1)
     # The selected original grouped backend multiplies and reduces in FP32.
     value = g.mul(g.cast(value, trt.float32), g.reshape(weights, (-1, topk, 1, 1)))

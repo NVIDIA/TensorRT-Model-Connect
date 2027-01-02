@@ -9,16 +9,21 @@ import tensorrt as trt
 
 from .decoder import decoder, embedding, head
 from .graph import Graph
+from .quantization import SUPPORTED
 
 
-def compile_engine(weights, c, mode, layer=0, capacity=72, debug=False, verbose=False):
+def compile_engine(
+    weights, c, mode, layer=0, capacity=72, debug=False, verbose=False, quantization=None
+):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights)
+    if quantization:
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, weights, quantization)
     if mode == "embedding":
         embedding(graph, c)
     elif mode == "decoder":
@@ -88,14 +93,14 @@ def build(request, writer):
         or request.context_parallel_size != 1
     ):
         raise NotImplementedError("solar_open supports one unsharded request")
-    if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
-        or request.mtp_seq_len is not None
-    ):
+    if request.quantization not in (None, "none", *SUPPORTED):
         raise NotImplementedError(
-            "solar_open does not support quantization, layer overrides or MTP"
+            f"solar_open supports quantization {list(SUPPORTED)} or none; "
+            f"got {request.quantization!r}"
         )
+    if request.fp32_layers or request.mtp_seq_len is not None:
+        raise NotImplementedError("solar_open does not support layer overrides or MTP")
+    quantization = None if request.quantization in (None, "none") else request.quantization
     if request.max_sequence_length not in (None, 72):
         raise ValueError("solar_open requires its 72-token prefix profile")
     if (
@@ -168,7 +173,9 @@ def build(request, writer):
     writer.set_header(family="solar_open", task=request.task, backend=request.backend)
 
     def emit(name, weights, mode, layer=0):
-        plan = compile_engine(weights, c, mode, layer, verbose=request.verbose)
+        plan = compile_engine(
+            weights, c, mode, layer, verbose=request.verbose, quantization=quantization
+        )
         with writer.open_section(name) as section:
             section.write(memoryview(plan))
 
@@ -194,5 +201,6 @@ def build(request, writer):
             vocab_size=196608,
             eos_ids=[2, 24, 25],
             precision="bf16",
+            **({"quantization": quantization} if quantization else {}),
         ),
     )
