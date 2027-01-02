@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build an FP32 encoder and one-token mBART decoder for Nougat-base."""
+"""Build the encoder and one-token mBART decoder for Nougat-base in fp16 (default) or FP32."""
 
 import json
 
@@ -10,7 +10,10 @@ import tensorrt as trt
 from safetensors import safe_open
 
 from . import config, decoder, swin
+from .support import PRECISIONS
 from .weights import tensor_shapes, validate_header
+
+_DTYPES = {"fp16": np.float16, "fp32": np.float32}
 
 
 def _serialize(name, verbose, populate):
@@ -39,8 +42,9 @@ def _weights(model_dir, expected):
 
 
 def build(request, writer) -> None:
-    if (request.task, request.backend, request.precision) != ("images_text_to_text", "trt", "fp32"):
-        raise ValueError("nougat requires images_text_to_text, trt and fp32")
+    supported = (request.task, request.backend) == ("images_text_to_text", "trt")
+    if not supported or request.precision not in PRECISIONS:
+        raise ValueError("nougat requires images_text_to_text, trt and fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("nougat does not support dynamic_kv_cache")
     unsupported = {
@@ -69,14 +73,15 @@ def build(request, writer) -> None:
     if type(capacity) is not int or not 2 <= capacity <= dec.max_positions:
         raise ValueError(f"nougat max_sequence_length must be in [2, {dec.max_positions}]")
     weights = _weights(request.model_dir, tensor_shapes(enc, dec))
+    dtype = _DTYPES[request.precision]
 
     def encode(network):
         pixels = network.add_input("pixel_values", trt.float32, (1, 3, enc.height, enc.width))
-        states = swin.encode(network, pixels, weights, enc)
+        states = swin.encode(network, pixels, weights, enc, dtype)
         decoder.cross_attention_inputs(network, states, weights, dec)
 
     def decode(network):
-        decoder.decode(network, weights, dec, enc.sequence_length, capacity)
+        decoder.decode(network, weights, dec, enc.sequence_length, capacity, dtype)
 
     encoder_plan = _serialize("encoder", request.verbose, encode)
     decoder_plan = _serialize("decoder", request.verbose, decode)
@@ -86,7 +91,7 @@ def build(request, writer) -> None:
     writer.add_json(
         "runtime.json",
         {
-            "precision": "fp32",
+            "precision": request.precision,
             "image_height": enc.height,
             "image_width": enc.width,
             "resample": 2,

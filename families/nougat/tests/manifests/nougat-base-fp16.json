@@ -1,0 +1,20 @@
+{
+  "name": "nougat-base-fp16",
+  "hf_id": "facebook/nougat-base",
+  "hf_revision": "abfecedbb34367c820e233f710fdc7f54e6ab249",
+  "family": "nougat",
+  "task": "images_text_to_text",
+  "precision": "fp16",
+  "bundle": "nougat-base-fp16.bundle",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "testcases": [
+    {
+      "name": "nougat-base-fp16-methods-page",
+      "premerge": true,
+      "image": "data/measurement-note.png",
+      "max_token_edit_fraction": 0.05,
+      "expected_text": "A note on sample measurements Alex Miller Abstract We describe a simple procedure for reporting repeated measurements. The samples were kept at room temperature. Each sample was measured three times. The reported result is the arithmetic mean."
+    }
+  ]
+}

@@ -82,13 +82,16 @@ def _window_attention(network, hidden, weights, prefix, *, heads, window, mask):
         ),
         heads,
     )
-    query = g.mul(network, query, g.scalar_like(network, 1.0 / math.sqrt(head_dim), 4))
+    dtype = g.np_dtype(hidden)
+    query = g.mul(network, query, g.scalar_like(network, 1.0 / math.sqrt(head_dim), 4, dtype))
     scores = g.matmul(network, query, key, transpose_right=True)
     scores = g.add(
-        network, scores, g.constant(network, _relative_bias(weights, prefix, window, heads))
+        network,
+        scores,
+        g.constant(network, _relative_bias(weights, prefix, window, heads), dtype),
     )
     if mask is not None:
-        scores = g.add(network, scores, g.constant(network, mask[:, None]))
+        scores = g.add(network, scores, g.constant(network, mask[:, None], dtype))
     context = g.matmul(network, g.softmax(network, scores, 3), value)
     return g.merge_heads(network, context)
 
@@ -182,12 +185,12 @@ def _patch_merging(network, hidden, weights, prefix, *, resolution):
     return g.linear(network, merged, weights[f"{prefix}.reduction.weight"])
 
 
-def encode(network, pixels, weights, config: Encoder):
-    """Return the final Swin hidden states as a single page's token rows."""
+def encode(network, pixels, weights, config: Encoder, dtype):
+    """Return the final Swin hidden states as a single page's token rows in ``dtype``."""
     prefix = f"{_PREFIX}.embeddings"
     hidden = g.conv2d(
         network,
-        pixels,
+        g.cast(network, pixels, g.TRT_DTYPES[dtype]),
         weights[f"{prefix}.patch_embeddings.projection.weight"],
         weights[f"{prefix}.patch_embeddings.projection.bias"],
         stride=config.patch_size,
