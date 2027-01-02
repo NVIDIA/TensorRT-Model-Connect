@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass
 from copy import deepcopy
 from pathlib import Path
@@ -18,6 +19,7 @@ from .prepared_inputs import (
     audio_recipe,
     generated_input,
     is_recipe,
+    video_frame_recipe,
 )
 from .types import BenchmarkError, MeasurementSpec
 
@@ -2640,14 +2642,27 @@ def _recorded_frame_request(case: Mapping[str, Any], root: Path) -> dict[str, An
         }
     if not isinstance(named, Mapping) or not named:
         raise BenchmarkError(f"recorded frame {frame} has no camera image")
-    for name in named.values():
-        if not (frame / str(name)).is_file():
-            raise BenchmarkError(f"recorded frame {frame} has no camera image {name}")
-    return {
-        "images": [
+    video_frame = _input_value(case, "video_frame", target="images")
+    if video_frame is not None:
+        # Each camera is a recorded clip that the manifest stages as an external file; the run
+        # decodes frame video_frame of it before the worker starts.
+        images = [
+            {
+                "name": str(name),
+                "image_path": video_frame_recipe(str(_staged_external_file(root, str(file))), video_frame),
+            }
+            for name, file in named.items()
+        ]
+    else:
+        for name in named.values():
+            if not (frame / str(name)).is_file():
+                raise BenchmarkError(f"recorded frame {frame} has no camera image {name}")
+        images = [
             {"name": str(name), "image_path": str(frame / str(file))}
             for name, file in named.items()
-        ],
+        ]
+    return {
+        "images": images,
         "state": [float(value) for value in observation["state"]],
         "prompt": str(observation.get("task", "")),
     }
@@ -2696,7 +2711,48 @@ def _action_chunk_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]
         noise = array("f")
         noise.frombytes(Path(_required_asset(noise_inputs, ("noise",), root, "noise")).read_bytes())
         request["noise"] = [float(value) for value in noise]
+    shape = _input_value(case, "noise_shape", target="noise")
+    if shape is not None:
+        request["noise"] = _shaped_noise(case, request.get("noise"), shape)
     return request
+
+
+def _shaped_noise(case: Mapping[str, Any], noise: list[float] | None, shape: Any) -> list[float]:
+    """The ``noise_shape`` [rows, values per row] noise of a control testcase: drawn from ``noise_seed`` as the
+    family test draws it (numpy ``default_rng(seed).standard_normal(shape, float32)``), or the first rows of the
+    committed noise (``noise_prefix_rows``)."""
+    if not (isinstance(shape, list) and len(shape) == 2 and all(type(n) is int and n > 0 for n in shape)):
+        raise BenchmarkError("noise_shape must be [rows, values per row] positive integers")
+    seed = _input_value(case, "noise_seed", target="noise")
+    if seed is not None:
+        if noise is not None:
+            raise BenchmarkError("provide noise or noise_seed, not both")
+        if type(seed) is not int or seed < 0:
+            raise BenchmarkError("noise_seed must be a nonnegative integer")
+        import numpy as np
+
+        drawn = np.random.default_rng(seed).standard_normal(tuple(shape), dtype=np.float32)
+        return [float(value) for value in drawn.ravel()]
+    if noise is None:
+        raise BenchmarkError("noise_shape needs noise or noise_seed")
+    rows = _input_value(case, "noise_prefix_rows", target="noise")
+    if rows is not None and rows != shape[0]:
+        raise BenchmarkError("noise_prefix_rows must match the noise_shape rows")
+    count = shape[0] * shape[1]
+    if len(noise) < count or (rows is None and len(noise) != count):
+        raise BenchmarkError(f"noise has {len(noise)} values; noise_shape {shape} needs {count}")
+    return noise[:count]
+
+
+def _staged_external_file(root: Path, name: str) -> Path:
+    """A file the manifest stages with ``external_files``. Catalog CI puts them in TRTMC_<FAMILY>_MODEL_DIR, as
+    the family test reads them."""
+    variable = f"TRTMC_{root.parent.name.upper()}_MODEL_DIR"
+    directory = os.environ.get(variable)
+    path = Path(directory) / name if directory else None
+    if path is None or not path.is_file():
+        raise BenchmarkError(f"{name} is a staged external file; set {variable} to the directory that holds it")
+    return path
 
 
 _EMBEDDING_IMAGE_KEYS = ("image_path", "image", "test_image")

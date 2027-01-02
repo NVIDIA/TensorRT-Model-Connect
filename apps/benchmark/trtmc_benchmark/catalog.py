@@ -411,7 +411,7 @@ def resolve_case(
             request={**resolved.request, **values},
             sources={**resolved.sources, **{name: "external record" for name in values}},
         )
-    return apply_overrides(resolved, overrides or {})
+    return _cap_warmup(apply_overrides(resolved, overrides or {}), testcase)
 
 
 def selected_task_for_case(
@@ -451,6 +451,21 @@ def _select_testcase(model: ModelDescriptor, name: str | None) -> Mapping[str, A
     if len(matches) != 1:
         raise BenchmarkError(f"model {model.name!r} has no unique testcase {name!r}")
     return matches[0]
+
+
+def _cap_warmup(case: ResolvedCase, testcase: Mapping[str, Any]) -> ResolvedCase:
+    """Apply the testcase's ``inputs.max_warmup``: the most warm-up calls it runs, whatever --warmup asks.
+    A testcase sets it when one call takes so long that a warm-up call and a timed call do not both fit the
+    worker timeout (a runtime that loads its engines again on every call gains nothing from a warm-up call)."""
+    inputs = testcase.get("inputs")
+    if not isinstance(inputs, Mapping) or "max_warmup" not in inputs:
+        return case
+    cap = inputs["max_warmup"]
+    if type(cap) is not int or cap < 0:
+        raise BenchmarkError("inputs.max_warmup must be a nonnegative integer")
+    if case.measurement.warmup <= cap:
+        return case
+    return case.with_values(measurement=replace(case.measurement, warmup=cap))
 
 
 def _measurement_update(measurement: MeasurementSpec, field: str, value: Any) -> MeasurementSpec:

@@ -1372,7 +1372,12 @@ Json run_speech_session(trtmc::ITask& task, const Json& request, const Timing& t
         });
 }
 
-Json run_segment_video(trtmc::ITask& task, const Json& request, const Timing& timing) {
+// A runtime may allow only one video session per loaded Task (SAM2 moves its engines into it).
+// Each segment() call takes a whole clip, so the calls share one session: the worker Session
+// keeps it, opened before the first call, for every request on this Task.
+Json run_segment_video(trtmc::ITask& task,
+                       std::unique_ptr<trtmc::IVideoSegmentationSession>& session,
+                       const Json& request, const Timing& timing) {
     auto& seg = require_interface<trtmc::IVideoSegmentation>(task, "IVideoSegmentation");
     const std::string prompt = optional_value<std::string>(request, "prompt", "");
     const auto load_frames = [&]() -> std::vector<Image> {
@@ -1391,6 +1396,11 @@ Json run_segment_video(trtmc::ITask& task, const Json& request, const Timing& ti
     std::optional<std::vector<Image>> cached;
     if (!timing.asset_loading_included)
         cached = load_frames();
+    if (!session) {
+        session = seg.create_video_segmentation_session();
+        if (!session)
+            throw std::runtime_error("the Task did not create a video segmentation session");
+    }
     return measure(
         timing,
         [&]() {
@@ -1398,7 +1408,6 @@ Json run_segment_video(trtmc::ITask& task, const Json& request, const Timing& ti
             if (!cached)
                 loaded = load_frames();
             const auto& frames = cached ? *cached : *loaded;
-            auto session = seg.create_video_segmentation_session();
             trtmc::VideoSegmentationRequest seg_req;
             seg_req.text_prompt = prompt;
             seg_req.frames.reserve(frames.size());
@@ -6991,6 +7000,8 @@ struct Session {
     bool generate_with_optional_image{false};
     std::optional<trtmc::Model> model;
     std::unique_ptr<trtmc::ITask> task;
+    // The segment_video session of task; declared after it so that it is destroyed first.
+    mutable std::unique_ptr<trtmc::IVideoSegmentationSession> video_session;
 };
 
 Session open_session(const Json& request) {
@@ -7311,7 +7322,6 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             {"speech_session", run_speech_session},
             {"transcribe", run_transcribe},
             {"segment", run_segment},
-            {"segment_video", run_segment_video},
             {"segment_prompted", run_segment_prompted},
             {"classify", run_classify},
             {"classify_video", run_classify_video},
@@ -7336,9 +7346,13 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             {"embed_multi_vector", run_embed_multi_vector},
         };
         const auto runner = runners.find(operation);
-        if (runner == runners.end())
+        if (operation == "segment_video")
+            measured =
+                run_segment_video(*session.task, session.video_session, operation_request, timing);
+        else if (runner == runners.end())
             throw std::invalid_argument("unsupported operation: " + operation);
-        measured = runner->second(*session.task, operation_request, timing);
+        else
+            measured = runner->second(*session.task, operation_request, timing);
     }
     return measured;
 }

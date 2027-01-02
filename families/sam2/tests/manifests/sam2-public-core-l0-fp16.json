@@ -8,7 +8,16 @@
   "testcases": [
     {
       "name": "sam2-public-core-l0-fp16",
-      "premerge": true
+      "premerge": true,
+      "inputs": {
+        "image_path": "../../sam/tests/data/test_img.jpeg",
+        "image_size": [
+          1088,
+          1280
+        ],
+        "image_fit": "cover",
+        "num_frames": 5
+      }
     }
   ],
   "tensor_parallel_size": 1,

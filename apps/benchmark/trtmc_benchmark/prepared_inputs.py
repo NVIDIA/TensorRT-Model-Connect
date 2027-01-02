@@ -30,6 +30,8 @@ Testcase ``inputs`` spellings:
   (height, width, 3))``); ``{"words_image": {...}}`` draws words on a white image
   and, unless the request sets it, sets ``ocr_words_json`` to each word with its
   box on a 0..1000 grid.
+* A recorded camera clip becomes one still image: :func:`video_frame_recipe`
+  decodes frame ``index`` (0 is the first) with PyAV and writes it as RGB PNG.
 """
 
 from __future__ import annotations
@@ -85,6 +87,13 @@ def generated_input(value: Mapping[str, Any], name: str) -> dict[str, Any]:
     else:
         _words_image_spec(spec, name)
     return {PREPARE: {"kind": kind, "spec": json.loads(json.dumps(spec))}}
+
+
+def video_frame_recipe(source: str, index: int) -> dict[str, Any]:
+    """The recipe for frame ``index`` of the video file ``source``, written as an RGB image."""
+    if type(index) is not int or index < 0:
+        raise BenchmarkError("video_frame must be a nonnegative integer")
+    return {PREPARE: {"kind": "video_frame", "spec": {"source": source, "index": index}}}
 
 
 def apply_media_controls(request: dict[str, Any], inputs: Mapping[str, Any]) -> None:
@@ -371,6 +380,32 @@ def _write_words_image(spec: Mapping[str, Any], target: Path, effects: dict[str,
     return path
 
 
+def _write_video_frame(spec: Mapping[str, Any], target: Path, effects: dict[str, Any]) -> Path:
+    try:
+        import av
+    except ImportError as error:
+        raise BenchmarkError("preparing a video frame input requires PyAV (the av package)") from error
+    Image, _, _ = _pillow()
+    with av.open(str(spec["source"])) as container:
+        stream = container.streams.video[0]
+        decoder = None
+        if stream.codec_context.name == "av1":
+            # As the family tests do: not every FFmpeg build has a native AV1 decoder.
+            decoder = av.CodecContext.create("libdav1d", "r")
+            decoder.extradata = stream.codec_context.extradata
+        frames = (
+            frame
+            for packet in container.demux(stream)
+            for frame in (decoder.decode(packet) if decoder is not None else packet.decode())
+        )
+        for position, frame in enumerate(frames):
+            if position == spec["index"]:
+                path = target.with_suffix(".png")
+                Image.fromarray(frame.to_ndarray(format="rgb24")).save(path)
+                return path
+    raise BenchmarkError(f"video {spec['source']} has no frame {spec['index']}")
+
+
 def _read_wav(path: Path):
     import numpy as np
 
@@ -426,4 +461,5 @@ _WRITERS = {
     "words_image": _write_words_image,
     "image": _write_image,
     "audio": _write_audio,
+    "video_frame": _write_video_frame,
 }

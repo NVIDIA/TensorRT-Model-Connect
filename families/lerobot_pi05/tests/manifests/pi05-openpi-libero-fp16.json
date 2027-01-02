@@ -33,7 +33,11 @@
           10,
           7
         ],
-        "noise_prefix_rows": 10
+        "noise_prefix_rows": 10,
+        "noise_shape": [
+          10,
+          32
+        ]
       }
     }
   ],

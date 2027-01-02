@@ -41,6 +41,10 @@
         "action_shape": [
           15,
           8
+        ],
+        "noise_shape": [
+          15,
+          32
         ]
       }
     }
