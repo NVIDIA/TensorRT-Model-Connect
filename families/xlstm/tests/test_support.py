@@ -80,6 +80,8 @@ def test_rejects_unsupported_checkpoint_layout(change):
         {"max_sequence_length": 1},
         {"dynamic_kv_cache": True},
         {"quantization": "fp8"},
+        {"quantization": "nvfp4", "precision": "bf16"},
+        {"quantization": "fp8", "precision": "fp16"},
         {"backend": "trt_rtx"},
         {"task": "text_generation"},
     ],

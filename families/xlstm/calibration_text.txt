@@ -1,0 +1,65 @@
+The river town woke slowly on market days. Before sunrise the bakers lit their ovens, the fishermen pulled their boats onto the gravel bank, and the first carts rolled over the stone bridge with crates of apples, cabbages and cheese. By eight o'clock the square was full of voices, and the smell of fresh bread drifted down every lane.
+
+A recurrent neural network reads a sequence one element at a time and keeps a hidden state that summarizes what it has seen so far. Long short-term memory cells add gates that decide what to write, what to keep and what to forget, which lets the network carry information across hundreds of steps without the gradient vanishing during training.
+
+Question: What is the boiling point of water at sea level?
+Answer: Water boils at 100 degrees Celsius, or 212 degrees Fahrenheit, at standard atmospheric pressure. At higher altitudes the air pressure is lower, so water boils at a lower temperature, which is why cooking pasta in the mountains takes longer.
+
+def merge_sorted(left, right):
+    result = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        if left[i] <= right[j]:
+            result.append(left[i])
+            i += 1
+        else:
+            result.append(right[j])
+            j += 1
+    result.extend(left[i:])
+    result.extend(right[j:])
+    return result
+
+The committee met on Tuesday to review the budget for the coming year. Spending on road repairs will rise by 12 percent, while the library will receive an additional 45,000 dollars for new books and longer opening hours. Several members asked for a clearer plan for the old fire station, which has stood empty since 2019.
+
+Photosynthesis converts light energy into chemical energy. In the chloroplasts of plant cells, chlorophyll absorbs mostly red and blue light, splits water molecules and releases oxygen. The energy captured in this process is stored in sugars that the plant uses to grow, to repair its tissues and to produce seeds.
+
+Dear Ms. Alvarez, thank you for your letter of 3 March. I am pleased to confirm that your order of twenty folding chairs and four tables has been shipped and should arrive within five working days. If any item is damaged on arrival, please contact our customer service team and we will replace it free of charge.
+
+The first law of thermodynamics states that energy cannot be created or destroyed, only converted from one form to another. When a gas expands in a cylinder and pushes a piston, the work done by the gas equals the heat added minus the change in its internal energy. Engines, refrigerators and even living cells obey this balance.
+
+In 1869 the transcontinental railroad in the United States was completed when the last spike was driven at Promontory Summit in Utah. A journey that had taken months by wagon could now be made in about a week, and the railroad changed trade, migration and the settlement of the West.
+
+To make a simple tomato sauce, warm two tablespoons of olive oil in a pan, add a chopped onion and cook it gently for ten minutes. Add two cloves of garlic, a tin of crushed tomatoes, a pinch of salt and a few leaves of basil, then simmer for twenty minutes, stirring now and then, until the sauce thickens.
+
+The probability of rolling two sixes with a pair of fair dice is one in thirty-six. If the dice are rolled repeatedly, the expected number of rolls until the first double six is thirty-six, although in any single game it may take far fewer or many more rolls.
+
+Mount Everest, at 8,849 meters, is the highest mountain above sea level. Climbers usually attempt the summit in May, when the jet stream moves north and the winds weaken. Above 8,000 meters the air holds only a third of the oxygen found at sea level, and most climbers carry bottled oxygen.
+
+SELECT customer_id, COUNT(*) AS orders, SUM(total) AS revenue
+FROM orders
+WHERE created_at >= '2024-01-01'
+GROUP BY customer_id
+HAVING COUNT(*) > 3
+ORDER BY revenue DESC
+LIMIT 10;
+
+The old lighthouse keeper climbed the spiral stairs every evening at dusk. He polished the great lens, trimmed the wick and watched the beam sweep across the dark water. In forty years he had seen storms that tore roofs from houses, ships that ran aground on the reef and quiet nights when the sea lay flat as glass.
+
+Vaccines train the immune system to recognize a pathogen without causing the disease. Some contain a weakened or inactivated virus, others only a protein from its surface or the genetic instructions to make that protein. After vaccination the body keeps memory cells that respond quickly if the real pathogen appears later.
+
+La ciudad de Barcelona es famosa por la arquitectura de Antoni Gaudí. La Sagrada Familia, cuya construcción comenzó en 1882, todavía no está terminada. Cada año millones de visitantes recorren sus calles, sus mercados y sus playas.
+
+Die Donau ist nach der Wolga der zweitlängste Fluss Europas. Sie entspringt im Schwarzwald und fließt durch zehn Länder, bevor sie in das Schwarze Meer mündet. Wien, Bratislava, Budapest und Belgrad liegen an ihren Ufern.
+
+A balanced binary search tree keeps its height proportional to the logarithm of the number of keys. Insertions and deletions rotate nodes to restore the balance, so that lookups, inserts and deletes all take logarithmic time even in the worst case. Red-black trees and AVL trees are the most common examples.
+
+The quarterly report shows revenue of 4.2 billion dollars, up 8 percent from a year earlier, and an operating margin of 21 percent. Sales in Asia grew fastest, while sales in Europe were flat. The company expects higher costs for shipping and raw materials in the second half of the year.
+
+She opened the window and listened. Somewhere below, a dog barked twice and fell silent; a bicycle bell rang at the corner; the church clock struck eleven. Nothing in the street looked different, yet she felt certain that someone had been standing under the lamp a moment before, looking up at her room.
+
+1. Preheat the oven to 180 degrees Celsius.
+2. Mix 200 grams of flour, 150 grams of sugar and two teaspoons of baking powder.
+3. Beat in three eggs, 120 milliliters of milk and 100 grams of melted butter.
+4. Pour the batter into a greased tin and bake for 40 minutes.
+
+The speed of light in a vacuum is exactly 299,792,458 meters per second. Light from the Sun takes about eight minutes and twenty seconds to reach the Earth, and light from the nearest star beyond the Sun, Proxima Centauri, takes a little more than four years.
