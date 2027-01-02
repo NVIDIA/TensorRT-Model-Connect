@@ -46,8 +46,12 @@ bool translation_intent(const Command& command, const Model& model) {
 void validate_translation(const Command& command, bool translation) {
     if (has_option(command, "--translate") && translate(command) != translation)
         throw std::invalid_argument("--translate conflicts with the selected speech Task");
-    if (!translation && has_option(command, "--target-language"))
-        throw std::invalid_argument("--target-language requires a speech translation Task");
+    if (!translation && has_option(command, "--target-language")) {
+        const auto source = option(command, "--source-language");
+        if (!source || source->empty() || *source != require_option(command, "--target-language"))
+            throw std::invalid_argument(
+                "transcription requires matching explicit source and target languages");
+    }
 }
 Config transcription_config(const Command& command, const std::vector<ConfigField>& fields) {
     // Existing CLI spellings map to their existing option names, without
