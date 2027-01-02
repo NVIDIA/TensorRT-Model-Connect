@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FP32 TensorRT stages for the NLLB-MoE encoder and decoder."""
+"""TensorRT stages for the NLLB-MoE encoder and decoder.
+
+FP32 builds run every layer in FP32. fp16 builds keep the residual stream,
+layer norms, router, softmax and expert mixing in FP32 and run the projection
+and expert matrix multiplies with fp16 weights.
+"""
 
 import math
 
@@ -12,13 +17,20 @@ import tensorrt as trt
 _EXPERT_GROUP_SIZE = 8
 
 
+_COMPUTE_TYPES = {
+    "fp32": (trt.float32, np.float32),
+    "fp16": (trt.float16, np.float16),
+}
+
+
 class Graph:
-    def __init__(self, network, config, stack, weights):
+    def __init__(self, network, config, stack, weights, precision="fp32"):
         self.network = network
         self.config = config
         self.stack = stack
         self.weights = weights
         self.buffers = []
+        self.compute_type, self.compute_numpy = _COMPUTE_TYPES[precision]
 
     def constant(self, value):
         value = np.ascontiguousarray(value)
@@ -60,14 +72,32 @@ class Graph:
             trt.MatrixOperation.TRANSPOSE if transpose else trt.MatrixOperation.NONE,
         ).get_output(0)
 
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.network.add_cast(x, dtype).get_output(0)
+
+    def compute(self, x):
+        return self.cast(x, self.compute_type)
+
     def fp32_weight(self, name, shape):
         return self.weights.get(name, shape)
 
+    def compute_weight(self, name, shape):
+        weight = self.fp32_weight(name, shape)
+        if self.compute_numpy is np.float32:
+            return weight
+        converted = weight.astype(self.compute_numpy)
+        if not np.isfinite(converted).all():
+            raise ValueError(f"NLLB-MoE weight {name} overflows {np.dtype(self.compute_numpy)}")
+        return converted
+
     def linear(self, x, name, incoming, outgoing, *, bias=True):
-        weight = self.fp32_weight(f"{name}.weight", (outgoing, incoming))
+        """Project a compute-type input with compute-type weights."""
+        weight = self.compute_weight(f"{name}.weight", (outgoing, incoming))
         y = self.matmul(x, self.constant(weight[None]), transpose=True)
         if bias:
-            shift = self.fp32_weight(f"{name}.bias", (outgoing,))
+            shift = self.compute_weight(f"{name}.bias", (outgoing,))
             y = self.add(y, self.constant(shift.reshape(1, 1, outgoing)))
         return y
 
@@ -85,6 +115,7 @@ class Graph:
         return layer.get_output(0)
 
     def attention(self, x, memory, mask, name):
+        """Attend from compute-type inputs; return the FP32 residual update."""
         width = self.config.width
         heads = self.stack.attention_heads
         head_width = width // heads
@@ -96,7 +127,9 @@ class Graph:
         q = projection(x, "q")
         k = projection(memory, "k")
         v = projection(memory, "v")
-        scores = self.matmul(q, k, transpose=True)
+        # Scores, the mask and the softmax stay FP32: the mask uses the FP32
+        # lowest value, which has no 16-bit representation.
+        scores = self.cast(self.matmul(q, k, transpose=True), trt.float32)
         scores = self.mul(scores, self.scalar(head_width**-0.5, 4))
         zero = self.scalar(0, 4)
         legal = self.ew(mask, zero, trt.ElementWiseOperation.EQUAL)
@@ -105,13 +138,15 @@ class Graph:
         probabilities.axes = 1 << 3
         # A fully masked row has no keys to normalize over.
         weights = self.select(legal, probabilities.get_output(0), zero)
-        combined = self.matmul(weights, v)
+        combined = self.matmul(self.compute(weights), v)
         hidden = self.shape(combined, (0, 0, width), before=(0, 2, 1, 3))
-        return self.linear(hidden, f"{name}.out_proj", width, width)
+        return self.cast(self.linear(hidden, f"{name}.out_proj", width, width), trt.float32)
 
     def router(self, x, name, valid):
         experts = self.config.num_experts
-        logits = self.linear(x, f"{name}.router.classifier", self.config.width, experts, bias=False)
+        # The router stays FP32 in every build, like the checkpoint's router_dtype.
+        weight = self.fp32_weight(f"{name}.router.classifier.weight", (experts, self.config.width))
+        logits = self.matmul(x, self.constant(weight[None]), transpose=True)
         ids = self.constant(np.arange(experts, dtype=np.int32).reshape(1, 1, experts))
         sentinel = self.scalar(experts, 3, np.int32)
 
@@ -137,6 +172,7 @@ class Graph:
         return self.ew(gates, denominator, trt.ElementWiseOperation.DIV)
 
     def expert_group(self, x, gates, name, members):
+        """Run one expert group on compute-type ``x``; mix the outputs in FP32."""
         width = self.config.width
         inner = self.stack.ffn_width
 
@@ -144,7 +180,7 @@ class Graph:
             return self.constant(
                 np.stack(
                     [
-                        self.fp32_weight(f"{name}.experts.expert_{i}.{suffix}", shape)
+                        self.compute_weight(f"{name}.experts.expert_{i}.{suffix}", shape)
                         for i in members
                     ]
                 )
@@ -155,6 +191,7 @@ class Graph:
         activated = self.network.add_activation(up, trt.ActivationType.RELU).get_output(0)
         down = self.matmul(activated, weights("fc2.weight", (width, inner)), transpose=True)
         down = self.add(down, self.shape(weights("fc2.bias", (width,)), (len(members), 1, width)))
+        down = self.cast(down, trt.float32)
         indices = self.constant(np.asarray(members, dtype=np.int32))
         group_gates = self.network.add_gather(gates, indices, 2).get_output(0)
         group_gates = self.shape(group_gates, (len(members), 0, 1), before=(2, 1, 0))
@@ -166,20 +203,23 @@ class Graph:
         return self.reduce(self.mul(selected, group_gates), 0, trt.ReduceOperation.SUM)
 
     def ffn(self, x, name, layer_index, valid):
+        """Feed-forward block on the FP32 normalized input; returns an FP32 update."""
         width = self.config.width
         inner = self.stack.ffn_width
+        hidden = self.compute(x)
         if layer_index not in self.stack.sparse_layers:
-            y = self.linear(x, f"{name}.fc1", width, inner)
+            y = self.linear(hidden, f"{name}.fc1", width, inner)
             y = self.network.add_activation(y, trt.ActivationType.RELU).get_output(0)
-            return self.linear(y, f"{name}.fc2", inner, width)
+            return self.cast(self.linear(y, f"{name}.fc2", inner, width), trt.float32)
         # With capacity equal to sequence length, each expert can receive all
         # tokens. Top-one and top-two are distinct, so no assignment is dropped.
+        # The router reads the FP32 input, so routing matches the FP32 model.
         gates = self.router(x, name, valid)
         groups = range(0, self.config.num_experts, _EXPERT_GROUP_SIZE)
         result = None
         for start in groups:
             members = range(start, min(start + _EXPERT_GROUP_SIZE, self.config.num_experts))
-            contribution = self.expert_group(x, gates, name, members)
+            contribution = self.expert_group(hidden, gates, name, members)
             result = contribution if result is None else self.add(result, contribution)
         return self.mul(result, self.scalar(self.config.expert_scale, 3))
 
@@ -188,8 +228,9 @@ class Graph:
         token_name = f"{name}.embed_tokens.weight"
         if token_name not in self.weights.mapping:
             token_name = "shared.weight"
-        weight = self.fp32_weight(token_name, (self.config.vocab_size, width))
+        weight = self.compute_weight(token_name, (self.config.vocab_size, width))
         tokens = self.network.add_gather(self.constant(weight), ids, 0).get_output(0)
+        tokens = self.cast(tokens, trt.float32)
         if self.config.scale_embedding:
             tokens = self.mul(tokens, self.scalar(math.sqrt(width), 3))
         half = width // 2
@@ -206,7 +247,7 @@ class Graph:
         return self.add(tokens, position_features)
 
 
-def build_stage(config, name, start, end, weights, *, verbose=False):
+def build_stage(config, name, start, end, weights, *, precision="fp32", verbose=False):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -227,7 +268,7 @@ def build_stage(config, name, start, end, weights, *, verbose=False):
         return tensor
 
     stack = getattr(config, name)
-    graph = Graph(network, config, stack, weights)
+    graph = Graph(network, config, stack, weights, precision)
     if start == 0:
         ids = input_tensor("token_ids", trt.int32, (1, -1))
         positions = input_tensor("position_ids", trt.int32, (1, -1))
@@ -245,15 +286,15 @@ def build_stage(config, name, start, end, weights, *, verbose=False):
         valid_ids = input_tensor("valid", trt.int32, (1, -1, 1))
         valid = network.add_cast(valid_ids, trt.bool).get_output(0)
     if name == "decoder":
-        memory = input_tensor("encoder_hidden", trt.float32, (1, -1, config.width))
+        memory = graph.compute(input_tensor("encoder_hidden", trt.float32, (1, -1, config.width)))
         cross_mask = input_tensor("cross_mask", trt.float32, (1, 1, 1, -1))
     for layer in range(start, end):
         prefix = f"{name}.layers.{layer}"
-        normalized = graph.norm(hidden, f"{prefix}.self_attn_layer_norm")
+        normalized = graph.compute(graph.norm(hidden, f"{prefix}.self_attn_layer_norm"))
         self_attention = graph.attention(normalized, normalized, mask, f"{prefix}.self_attn")
         hidden = graph.add(hidden, self_attention)
         if name == "decoder":
-            normalized = graph.norm(hidden, f"{prefix}.cross_attention_layer_norm")
+            normalized = graph.compute(graph.norm(hidden, f"{prefix}.cross_attention_layer_norm"))
             cross_attention = graph.attention(
                 normalized, memory, cross_mask, f"{prefix}.cross_attention"
             )

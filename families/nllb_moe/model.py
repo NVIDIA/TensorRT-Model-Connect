@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build a single-GPU FP32 NLLB-MoE bundle."""
+"""Build a single-GPU NLLB-MoE bundle."""
 
 from pathlib import Path
 
@@ -21,8 +21,8 @@ def stage_ranges(stack):
 def build(request, writer):
     if request.task != "text_encoder_decoder_hidden_states" or request.backend != "trt":
         raise ValueError("NLLB-MoE supports text_encoder_decoder_hidden_states on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise ValueError("NLLB-MoE supports unquantized FP32")
+    if request.precision not in ("fp16", "fp32") or request.quantization not in (None, "none"):
+        raise ValueError("NLLB-MoE supports unquantized fp16 and fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -59,7 +59,13 @@ def build(request, writer):
         for index, (start, end) in enumerate(stage_ranges(stack)):
             section = f"{name}-{index}.plan"
             plan = build_stage(
-                config, name, start, end, Weights(root, weight_index), verbose=request.verbose
+                config,
+                name,
+                start,
+                end,
+                Weights(root, weight_index),
+                precision=request.precision,
+                verbose=request.verbose,
             )
             writer.add_bytes(section, memoryview(plan))
             del plan
