@@ -59,7 +59,7 @@ __global__ void prepare_model_latent_kernel(float* model_latent, const float* z,
     const bool masked = zero_condition && condition_mask[row] > 0.0F;
     const int32_t output_base = row * input_dim + column;
     model_latent[output_base] = masked ? 0.0F : z[index];
-    if (input_dim == 2 * text_dim) {
+    if (input_dim == 2LL * text_dim) {
         const float value = zero_self_condition || masked ? 0.0F : self_condition[index];
         model_latent[output_base + text_dim] = value;
     }
@@ -148,7 +148,7 @@ __global__ void argmax_rows_kernel(const float* logits, int32_t vocab_size, int3
 }
 
 int32_t block_count(int32_t numel) {
-    return (numel + kBlockSize - 1) / kBlockSize;
+    return numel / kBlockSize + (numel % kBlockSize != 0);
 }
 
 } // namespace

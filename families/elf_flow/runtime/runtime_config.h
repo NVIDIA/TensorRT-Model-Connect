@@ -9,6 +9,7 @@
 
 namespace trtmc::elf_flow {
 
+void validate_primary_task(std::string_view task);
 void validate_runtime_config_json(std::string_view json);
 
 } // namespace trtmc::elf_flow

@@ -12,7 +12,7 @@
   ],
   "bundle": "elf-b-owt-l0.bundle",
   "family": "elf_flow",
-  "task": "text_generation",
+  "task": "unconditional_text_generation",
   "precision": "fp32",
   "testcases": [
     {
@@ -23,13 +23,16 @@
         "dataset_contract": "OpenWebText-style unconditional samples",
         "num_samples": 1,
         "sampling_method": "ode",
-        "num_sampling_steps": 32,
-        "self_cond_cfg_scale": 3.0,
         "cfg_scale": 1.0,
         "elf_replay_artifact": "data/elf-b-owt-replay/artifact.json",
         "output_schema": "jsonl lines with id, generated, and token_ids"
       },
-      "prompt": "unconditional"
+      "config": {
+        "num_steps": 32,
+        "guidance_scale": 3.0,
+        "sde_gamma": 0.0,
+        "seed": 42
+      }
     }
   ],
   "tensor_parallel_size": 1,
