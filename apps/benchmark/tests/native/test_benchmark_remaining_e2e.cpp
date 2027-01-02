@@ -379,6 +379,21 @@ int main(int argc, char** argv) {
               "explicit secondary head-score selection also succeeds");
         request.erase("selected_task");
 
+        // 8-bit document images, for relevance runtimes that take only uint8 RGB (ColPali).
+        select("text_image_to_relevance", "features_fixture", "relevance",
+               {{"image_path", left.string()}, {"queries", {"ab"}}});
+        const auto float_scores = run().at("output_summary").at("scores");
+        request["request"]["image_format"] = "uint8";
+        const auto relevance_assets = request["measurement"]["asset_loading_included"];
+        for (bool include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            check(run().at("output_summary").at("scores") == float_scores,
+                  "uint8 relevance documents carry the same pixels as float32 ones");
+        }
+        request["measurement"]["asset_loading_included"] = relevance_assets;
+        request["request"]["image_format"] = "uint16";
+        run(false);
+
         select("text_to_embedding", "features_fixture", "encode", {{"token_ids", {77, 88}}});
         request["expected_family"] = "features_fixture";
         request["expected_task"] = "text_to_embedding";

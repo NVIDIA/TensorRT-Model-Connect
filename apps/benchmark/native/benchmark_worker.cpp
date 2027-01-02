@@ -2541,6 +2541,28 @@ trtmc::ImageInput sdk_image_view(const Image& image) {
             static_cast<std::uint32_t>(image.width)};
 }
 
+// Some runtimes take 8-bit RGB only (Chrono SDNQ edit, ColPali relevance), as their SDK
+// consumers send it. The request states it in image_format; float32 is the default.
+bool uint8_image_format(const Json& request) {
+    const auto image_format = request.value("image_format", std::string{"float32"});
+    if (image_format != "float32" && image_format != "uint8")
+        throw std::invalid_argument("image_format must be float32 or uint8");
+    return image_format == "uint8";
+}
+
+std::vector<std::uint8_t> rgb8_pixels(const Image& image) {
+    std::vector<std::uint8_t> values(image.pixels.size());
+    for (std::size_t i = 0; i < values.size(); ++i)
+        values[i] = static_cast<std::uint8_t>(
+            std::lround(std::clamp(image.pixels[i], 0.0F, 1.0F) * 255.0F));
+    return values;
+}
+
+trtmc::ImageInput sdk_image_view(const std::vector<std::uint8_t>& pixels, const Image& image) {
+    return {trtmc::Span<const std::uint8_t>{pixels.data(), pixels.size()},
+            static_cast<std::uint32_t>(image.height), static_cast<std::uint32_t>(image.width)};
+}
+
 template <class T>
 Json json_values(const T* data, std::size_t count) {
     auto result = Json::array();
@@ -3297,25 +3319,39 @@ Json run_relevance(const trtmc::Model& model, const Json& request, const Timing&
     if (task_id != trtmc::TextImageToRelevance::kTask)
         throw std::invalid_argument("relevance requires TextImageToRelevance");
     const auto task = task_for_operation<trtmc::TextImageToRelevance>(model, task_id);
-    const auto config = sdk_config(request, task.config_fields(), {"image_path", "queries"});
+    const auto config =
+        sdk_config(request, task.config_fields(), {"image_path", "queries", "image_format"});
     const auto path = request.at("image_path").get<std::string>();
     const auto queries = request.at("queries").get<std::vector<std::string>>();
     if (queries.empty())
         throw std::invalid_argument("relevance requires at least one query");
+    // Multi-vector document runtimes (ColPali) take 8-bit RGB only; the 8-bit copy belongs to
+    // asset loading.
+    const bool uint8 = uint8_image_format(request);
     std::optional<Image> cached;
-    if (!timing.asset_loading_included)
+    std::vector<std::uint8_t> cached_bytes;
+    if (!timing.asset_loading_included) {
         cached = read_image(path);
+        if (uint8)
+            cached_bytes = rgb8_pixels(*cached);
+    }
     return measure(
         timing,
         [&]() {
             std::optional<Image> loaded;
-            if (!cached)
+            std::vector<std::uint8_t> loaded_bytes;
+            if (!cached) {
                 loaded = read_image(path);
+                if (uint8)
+                    loaded_bytes = rgb8_pixels(*loaded);
+            }
             const Image& image = cached ? *cached : *loaded;
+            const auto view = uint8 ? sdk_image_view(cached ? cached_bytes : loaded_bytes, image)
+                                    : sdk_image_view(image);
             std::vector<float> scores;
             scores.reserve(queries.size());
             for (const auto& query : queries)
-                scores.push_back(task.run({query, sdk_image_view(image)}, config).score());
+                scores.push_back(task.run({query, view}, config).score());
             return scores;
         },
         [&queries](const std::vector<float>& scores) {
@@ -4764,21 +4800,13 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
             });
     }
     if (edit) {
-        // Some edit runtimes take 8-bit RGB only (Chrono SDNQ), as their SDK consumers
-        // send it. The 8-bit copy is made with the assets, outside the timed call.
-        const auto image_format = request.value("image_format", std::string{"float32"});
-        if (image_format != "float32" && image_format != "uint8")
-            throw std::invalid_argument("image_format must be float32 or uint8");
-        const bool uint8 = image_format == "uint8";
+        // The 8-bit copy for uint8-only runtimes is made with the assets, outside the timed call.
+        const bool uint8 = uint8_image_format(request);
         std::vector<std::vector<std::uint8_t>> bytes;
         auto to_bytes = [&](const std::vector<Image>& images) {
             bytes.clear();
-            for (const auto& image : images) {
-                auto& values = bytes.emplace_back(image.pixels.size());
-                for (std::size_t i = 0; i < values.size(); ++i)
-                    values[i] = static_cast<std::uint8_t>(
-                        std::lround(std::clamp(image.pixels[i], 0.0F, 1.0F) * 255.0F));
-            }
+            for (const auto& image : images)
+                bytes.push_back(rgb8_pixels(image));
         };
         if (uint8 && cached)
             to_bytes(cached->first);
@@ -4796,13 +4824,8 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
                     {}, prompt, {assets.second.data(), assets.second.size()}};
                 for (std::size_t i = 0; i < assets.first.size(); ++i) {
                     const auto& image = assets.first[i];
-                    if (uint8)
-                        input.images.emplace_back(
-                            trtmc::Span<const std::uint8_t>{bytes[i].data(), bytes[i].size()},
-                            static_cast<std::uint32_t>(image.height),
-                            static_cast<std::uint32_t>(image.width));
-                    else
-                        input.images.push_back(sdk_image_view(image));
+                    input.images.push_back(uint8 ? sdk_image_view(bytes[i], image)
+                                                 : sdk_image_view(image));
                 }
                 return input;
             },

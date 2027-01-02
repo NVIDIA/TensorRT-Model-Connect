@@ -487,6 +487,17 @@ def _video_inputs(
     return result
 
 
+def _copy_image_format(request: dict[str, Any], case: Mapping[str, Any]) -> None:
+    """Some image runtimes take 8-bit RGB only (Chrono SDNQ edit, ColPali relevance), as their
+    SDK consumers send it; the testcase states ``image_format`` and the worker converts."""
+    image_format = _explicit(case, "image_format")
+    if image_format is _MISSING:
+        return
+    if image_format not in ("float32", "uint8"):
+        raise BenchmarkError("image_format must be float32 or uint8")
+    request["image_format"] = image_format
+
+
 def _split_record_images(request: dict[str, Any]) -> None:
     """A decision record file may name its pictures in ``images``; only the CLI reads that field.
     The Task takes decoded images instead, so the testcase supplies them in ``image_paths`` (one per
@@ -676,10 +687,12 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             raise BenchmarkError(
                 "relevance requires a query (and optional negative_query) or a queries array"
             )
-        return {
+        request = {
             "image_path": _semantic_asset(case, root, "image_path", "image", "test_image"),
             "queries": list(queries),
         }
+        _copy_image_format(request, case)
+        return request
     if task == "masked_text_to_token_scores":
         if _explicit(case, "token_ids") is not _MISSING:
             # A checkpoint tokenizer's IDs (FlauBERT), for runtimes without a tokenizer.
@@ -1830,12 +1843,7 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
     if task == "images_text_to_image_edit":
         # An in-context edit states the task its example images show as a Config string.
         _copy_explicit(request, case, "task_prompt")
-        # Some edit runtimes take 8-bit RGB only, as their SDK consumers send it.
-        image_format = _explicit(case, "image_format")
-        if image_format is not _MISSING:
-            if image_format not in ("float32", "uint8"):
-                raise BenchmarkError("image_format must be float32 or uint8")
-            request["image_format"] = image_format
+        _copy_image_format(request, case)
         if images is not _MISSING:
             if (
                 not isinstance(images, list)

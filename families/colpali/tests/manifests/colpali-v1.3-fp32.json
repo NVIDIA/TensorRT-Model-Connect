@@ -12,12 +12,14 @@
       "name": "colpali-revenue",
       "query": "What is the quarterly revenue?",
       "fixture": "revenue.png",
+      "inputs": {"image_path": "fixtures/revenue.png", "image_format": "uint8"},
       "premerge": true
     },
     {
       "name": "colpali-landmarks",
       "query": "Where is the library in <image>?",
       "fixture": "map.png",
+      "inputs": {"image_path": "fixtures/map.png", "image_format": "uint8"},
       "premerge": true
     }
   ]
