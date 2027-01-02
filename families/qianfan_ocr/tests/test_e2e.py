@@ -84,7 +84,9 @@ def _check_rejects_padded_eos(binary, runtime_root, model_dir, image_path, direc
     assert padded_id < config.text.vocab_size
     contract = _runtime_contract(config, MANIFEST["precision"], MANIFEST["max_sequence_length"])
     contract["eos_token_ids"] = [padded_id]
-    invalid = directory / "padded-eos.bundle"
+    # Not named *.bundle: the nightly perf step runs the bundles a passing
+    # case leaves behind, and this one is invalid on purpose.
+    invalid = directory / "padded-eos.invalid"
     writer = BundleWriter(invalid)
     writer.set_header(family=FAMILY, task=MANIFEST["task"], backend="trt")
     writer.add_json("runtime.json", contract)

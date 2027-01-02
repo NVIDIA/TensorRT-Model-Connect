@@ -14,7 +14,7 @@
   "testcases": [
     {
       "name": "marigold-iid-appearance-v1-1-fp8",
-      "inputs": {"prompt": ""},
+      "inputs": {"prompt": "", "image_size": [640, 384]},
       "premerge": true,
       "image": "data/test_img.jpeg",
       "seed": 19,

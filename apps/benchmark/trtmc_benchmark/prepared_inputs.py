@@ -21,8 +21,9 @@ Testcase ``inputs`` spellings:
 * Audio controls, applied to ``audio_path``: a list of clips is joined with
   ``audio_join_silence_s`` seconds of silence; ``audio_sample_rate`` resamples
   linearly, ``audio_offset_s`` skips the start, ``audio_num_samples`` trims or
-  pads with silence. The result is 16-bit mono PCM WAV. A source other than WAV
-  (FLAC) is decoded with soundfile.
+  pads with silence, and ``audio_repeat`` plays the result N times with
+  ``audio_join_silence_s`` seconds of silence between. The result is 16-bit mono
+  PCM WAV. A source other than WAV (FLAC) is decoded with soundfile.
 * A file input may name a generator object in place of a path:
   ``{"tensor": {...}}`` writes a raw little-endian tensor (see :func:`_tensor`);
   ``{"json": value}`` writes a JSON document whose ``{"tensor": ...}`` leaves
@@ -54,6 +55,7 @@ _AUDIO_CONTROLS = (
     "audio_join_silence_s",
     "audio_num_samples",
     "audio_offset_s",
+    "audio_repeat",
     "audio_sample_rate",
 )
 _GENERATORS = ("tensor", "json", "noise_image", "image", "words_image")
@@ -138,7 +140,7 @@ def audio_recipe(sources: Any, controls: Mapping[str, Any]) -> dict[str, Any]:
         raise BenchmarkError("audio controls need an audio file input")
     for name, value in controls.items():
         key = name.removeprefix("audio_")
-        if key in ("sample_rate", "num_samples"):
+        if key in ("sample_rate", "num_samples", "repeat"):
             if type(value) is not int or value <= 0:
                 raise BenchmarkError(f"{name} must be a positive integer")
         elif not _number(value) or value < 0:
@@ -146,6 +148,8 @@ def audio_recipe(sources: Any, controls: Mapping[str, Any]) -> dict[str, Any]:
         spec[key] = value
     if len(spec["sources"]) > 1 and "join_silence_s" not in spec:
         raise BenchmarkError("a list of audio clips needs audio_join_silence_s")
+    if spec.get("repeat", 1) > 1 and "join_silence_s" not in spec:
+        raise BenchmarkError("audio_repeat needs audio_join_silence_s")
     return {PREPARE: {"kind": "audio", "spec": spec}}
 
 
@@ -471,6 +475,10 @@ def _write_audio(spec: Mapping[str, Any], target: Path, effects: dict[str, Any])
         audio = np.pad(audio[:count], (0, max(0, count - len(audio))))
     if not len(audio):
         raise BenchmarkError("prepared audio has no samples")
+    repeat = spec.get("repeat", 1)
+    if repeat > 1:
+        pause = np.zeros(round(spec["join_silence_s"] * output_rate))
+        audio = np.concatenate([np.concatenate([audio, pause])] * (repeat - 1) + [audio])
     path = target.with_suffix(".wav")
     with wave.open(str(path), "wb") as handle:
         handle.setnchannels(1)

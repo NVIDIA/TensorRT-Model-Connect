@@ -40,7 +40,7 @@
     },
     {
       "name": "nemotron-bolt-74b-media",
-      "inputs": {"image_path": "../../pixtral_mlx/tests/fixtures/CAT.png"},
+      "inputs": {"image_path": "../../pixtral_mlx/tests/fixtures/CAT.png", "use_chat_template": true, "enable_thinking": false},
       "premerge": false,
       "requests": [
         {

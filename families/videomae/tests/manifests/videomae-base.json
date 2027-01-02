@@ -11,12 +11,14 @@
       "name": "videomae-base-tube-mask",
       "premerge": true,
       "clip_image": "data/test_img.jpeg",
+      "inputs": {"image_crop": [100, 60, 324, 284]},
       "mask": {"kind": "tube", "ratio": 0.9, "seed": 0}
     },
     {
       "name": "videomae-base-box-mask",
       "premerge": true,
       "clip_image": "data/test_img.jpeg",
+      "inputs": {"image_crop": [100, 60, 324, 284]},
       "mask": {"kind": "box", "top": 64, "left": 96, "height": 96, "width": 80}
     }
   ],

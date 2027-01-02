@@ -11,8 +11,8 @@
   "testcases": [
     {"name": "d1-3b-card-triage", "premerge": true, "inputs": {"document_path": "fixtures/card-triage.json"}},
     {"name": "d1-3b-json-routing", "premerge": true, "inputs": {"document_path": "fixtures/json-routing.json"}},
-    {"name": "d1-3b-shapes", "premerge": true, "inputs": {"document_path": "fixtures/shapes.json"}},
-    {"name": "d1-3b-tiles", "premerge": true, "inputs": {"document_path": "fixtures/tiles.json"}},
+    {"name": "d1-3b-shapes", "premerge": true, "inputs": {"document_path": "fixtures/shapes.json", "image_paths": [{"noise_image": {"size": [640, 480], "seed": 0}}]}},
+    {"name": "d1-3b-tiles", "premerge": true, "inputs": {"document_path": "fixtures/tiles.json", "image_paths": [{"noise_image": {"size": [1600, 1200], "seed": 0}}]}},
     {"name": "d1-3b-long-state", "premerge": true, "inputs": {"document_path": "fixtures/long-state.json"}}
   ]
 }

@@ -1326,6 +1326,17 @@ int main(int argc, char** argv) {
                               {"image_paths", {one.string(), zero.string()}},
                               {"initial_latents_path", latents.string()}};
         run();
+        // 8-bit source images, for edit runtimes that take only uint8 RGB.
+        request["request"]["image_format"] = "uint8";
+        const auto asset_loading = request["measurement"]["asset_loading_included"];
+        for (bool include_assets : {false, true}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            run();
+        }
+        request["measurement"]["asset_loading_included"] = asset_loading;
+        request["request"]["image_format"] = "uint16";
+        run(false);
+        request["request"].erase("image_format");
         request["request"]["image_path"] = left.string();
         run(false);
         select("batch_text_to_image", "image_fixture", "generate_image",

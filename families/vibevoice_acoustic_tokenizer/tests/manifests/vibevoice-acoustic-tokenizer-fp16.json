@@ -10,6 +10,7 @@
   "testcases": [
     {
       "name": "vibevoice-acoustic-tokenizer-fp16-speech",
+      "inputs": {"sample_rate": 24000},
       "premerge": true,
       "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
       "source_frames": 149333,
@@ -18,6 +19,7 @@
     },
     {
       "name": "vibevoice-acoustic-tokenizer-fp16-sweep",
+      "inputs": {"sample_rate": 24000},
       "premerge": true,
       "sweep_frames": 3199,
       "relative_l2_max": 0.025,

@@ -14,6 +14,7 @@
       "name": "vitmatte-small-alpha",
       "premerge": true,
       "image": "test_img.jpeg",
+      "inputs": {"image_size": [512, 512]},
       "max_abs_error": 5e-05,
       "max_rmse": 1e-05
     }

@@ -263,6 +263,23 @@ def test_audio_clips_are_joined_with_silence_and_padded(tmp_path):
         audio_recipe([str(first), str(second)], {})
 
 
+def test_audio_repeat_plays_the_fitted_clip_with_pauses(tmp_path):
+    source = _write_wav(tmp_path / "a.wav", np.array([1000, 2000, 3000, 4000], np.int16), 2)
+    request = {"audio_path": str(source)}
+    apply_media_controls(
+        request, {"audio_sample_rate": 4, "audio_repeat": 2, "audio_join_silence_s": 0.5}
+    )
+    materialize(request, tmp_path)
+    samples, rate = _read_wav(request["audio_path"])
+    clip = np.rint(np.interp(np.arange(8) / 2, np.arange(4), np.arange(1, 5) * 1000 / 32768, right=0.0) * 32767)
+    assert rate == 4
+    assert samples.tolist() == clip.tolist() + [0, 0] + clip.tolist()
+    with pytest.raises(BenchmarkError, match="audio_repeat needs audio_join_silence_s"):
+        apply_media_controls({"audio_path": str(source)}, {"audio_repeat": 2})
+    with pytest.raises(BenchmarkError, match="audio_repeat must be a positive integer"):
+        apply_media_controls({"audio_path": str(source)}, {"audio_repeat": 0})
+
+
 def test_words_image_sets_the_ocr_words_unless_the_request_does(tmp_path):
     spec = {"words_image": {"size": [200, 60], "words": ["DATE:", "1/2/3"], "origin": [4, 10], "font_size": 20}}
     request = {"image_path": generated_input(spec, "image_path")}

@@ -17,6 +17,7 @@
   "video_num_frames": 5,
   "testcases": [{
     "name": "cosmos-predict2-2b-image-video",
+    "inputs": {"image_path": {"noise_image": {"size": [128, 128], "seed": 0}}},
     "premerge": true,
     "prompt": "A colorful landscape with a slowly moving camera.",
     "seed": 42,

@@ -34,6 +34,7 @@
   "testcases": [
     {
       "name": "cosmos-transfer25-edge-robot-93",
+      "inputs": {"image_path": {"noise_image": {"size": [960, 704], "seed": 0}}, "num_frames": 93},
       "premerge": true,
       "prompt": "Two robotic arms manipulate a blue cloth on a yellow cushion in a bright room.",
       "seed": 42,
