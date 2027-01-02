@@ -5,6 +5,8 @@
 
 #include "diffusion_helpers.h"
 
+#include "families/flux/runtime/profile_int.h"
+
 #include <iostream>
 #include <nlohmann/json.hpp>
 
@@ -26,10 +28,7 @@ const nlohmann::json& require_member(const nlohmann::json& document, const char*
 }
 
 int32_t require_int(const nlohmann::json& document, const char* key) {
-    const auto& value = require_member(document, key);
-    if (!value.is_number_integer() && !value.is_number_unsigned())
-        throw std::runtime_error(std::string("runtime.json '") + key + "' must be an integer");
-    return value.get<int32_t>();
+    return flux::profile_int(require_member(document, key), key);
 }
 
 int32_t optional_int(const nlohmann::json& document, const char* key, int32_t default_value) {
@@ -64,7 +63,7 @@ std::vector<int32_t> require_int_array(const nlohmann::json& document, const cha
         if (!element.is_number_integer() && !element.is_number_unsigned())
             throw std::runtime_error(std::string("runtime.json '") + key +
                                      "' must contain only integers");
-        result.push_back(element.get<int32_t>());
+        result.push_back(flux::profile_int(element, key));
     }
     return result;
 }
@@ -154,8 +153,13 @@ void finalize_preprocessor_weights(FluxPreprocessorWeights& w) {
         throw std::runtime_error(
             "FLUX preprocessor VAE batch normalization weights are incomplete");
     if (!w.patch_embed_weight.empty() && !w.patch_embed_bias.empty()) {
-        const auto dit_dim = static_cast<int32_t>(w.patch_embed_bias.size());
-        w.patch_dim = static_cast<int32_t>(w.patch_embed_weight.size()) / dit_dim;
+        const auto dit_dim = w.patch_embed_bias.size();
+        if (dit_dim > INT32_MAX)
+            throw std::runtime_error("FLUX patch embedding dimension exceeds int32");
+        const auto width = w.patch_embed_weight.size() / static_cast<std::size_t>(dit_dim);
+        if (width > INT32_MAX || w.patch_embed_weight.size() % static_cast<std::size_t>(dit_dim))
+            throw std::runtime_error("FLUX invalid patch embedding dimensions");
+        w.patch_dim = static_cast<int32_t>(width);
     }
     w.valid = !w.patch_embed_weight.empty() && !w.time_emb_0_weight.empty() &&
               !w.time_emb_2_weight.empty() && !w.context_embed_weight.empty();
@@ -216,35 +220,38 @@ FluxDiffusionConfig make_diffusion_config(const std::string& json) {
 }
 
 DiffusionParts load_diffusion_parts(IBackend* backend, const BundleReader& bundle,
-                                    const std::string& json, const ModuleCreateOptions& options,
+                                    const std::string& json, const flux::PlanSections& plans,
+                                    const ModuleCreateOptions& options,
                                     const std::string& denoiser_section_name,
                                     const ModuleCreateOptions* denoiser_options) {
     DiffusionParts parts;
 
     const ModuleCreateOptions& effective_denoiser_options =
         denoiser_options != nullptr ? *denoiser_options : options;
-    const auto denoiser_plan = bundle.read_section(denoiser_section_name);
-    parts.denoiser = load_trt_module_from_plan(
-        backend, &denoiser_plan, denoiser_section_name.c_str(), effective_denoiser_options);
-    const auto vae_plan = bundle.read_section("vae.plan");
-    parts.vae = load_trt_module_from_plan(backend, &vae_plan, "vae.plan", options);
+    const auto load_weights = [&] {
+        const auto* weights = bundle.find_section("preprocessor.weights");
+        if (weights && weights->length)
+            parts.weights = parse_preprocessor_weights(bundle.read_section("preprocessor.weights"));
+    };
+    if (plans.chunked()) {
+        load_weights();
+        if (parts.weights.vae_bn_mean.empty())
+            throw std::runtime_error("FLUX chunked plans require FLUX.2 preprocessor weights");
+    }
+    parts.denoiser = plans.load(backend, denoiser_section_name, effective_denoiser_options);
+    parts.vae = plans.load(backend, "vae.plan", options);
 
     const auto text_encoder_count =
-        nlohmann::json::parse(json).at("num_text_encoders").get<std::int32_t>();
-    if (text_encoder_count <= 0)
-        throw std::runtime_error("text_encoder_count must be positive");
-    for (std::int32_t index = 0; index < text_encoder_count; ++index) {
-        const std::string label = "text_encoder." + std::to_string(index) + ".plan";
-        const auto plan = bundle.read_section(label);
+        flux::profile_int(nlohmann::json::parse(json).at("num_text_encoders"), "num_text_encoders");
+    if (text_encoder_count <= 0 || text_encoder_count > 2)
+        throw std::runtime_error("FLUX requires one or two text encoders");
+    for (std::int32_t index = 0; index < text_encoder_count; ++index)
         parts.text_encoders.push_back(
-            load_trt_module_from_plan(backend, &plan, label.c_str(), options));
-    }
+            plans.load(backend, "text_encoder." + std::to_string(index) + ".plan", options));
 
     parts.config = make_diffusion_config(json);
-    const auto* weights = bundle.find_section("preprocessor.weights");
-    if (weights != nullptr && weights->length > 0)
-        parts.weights = parse_preprocessor_weights(bundle.read_section("preprocessor.weights"));
-
+    if (!plans.chunked())
+        load_weights();
     parts.tokenizer = create_tokenizer_from_bundle(bundle);
     return parts;
 }

@@ -8,6 +8,8 @@ add_library(trtmc_model_flux SHARED
   distributed_runtime.cpp
   gpu_matmul.cpp
   pipeline.cpp
+  plan_sections.cpp
+  task_api.cpp
   plugin.cpp
   plugin_helpers.cpp
 )
@@ -41,6 +43,29 @@ install(TARGETS trtmc_model_flux
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_flux_plan_sections ../tests/cpp/test_plan_sections.cpp)
+  target_include_directories(test_flux_plan_sections PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_flux_plan_sections SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_flux_plan_sections PRIVATE trtmc_model_flux trtmc_core nlohmann_json::nlohmann_json)
+  target_compile_options(test_flux_plan_sections PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME test_flux_plan_sections COMMAND test_flux_plan_sections)
+  set_tests_properties(test_flux_plan_sections PROPERTIES LABELS cpu)
+  add_executable(test_flux_semantic ../tests/cpp/test_semantic.cpp)
+  target_include_directories(test_flux_semantic PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_flux_semantic SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_flux_semantic PRIVATE trtmc_model_flux trtmc_core)
+  add_test(NAME test_flux_semantic COMMAND test_flux_semantic)
+  set_tests_properties(test_flux_semantic PROPERTIES LABELS cpu)
+  add_executable(test_flux_sdk_c ../tests/sdk_consumer.c)
+  target_link_libraries(test_flux_sdk_c PRIVATE trtmc_c)
+  set_target_properties(test_flux_sdk_c PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+
+  add_executable(test_flux_sdk_cpp ../tests/sdk_consumer.cpp)
+  target_link_libraries(test_flux_sdk_cpp PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_flux_sdk_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
   foreach(test_name IN ITEMS
       test_flux_batch_utils
       test_flux_denoising_step_seam

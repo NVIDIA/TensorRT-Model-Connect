@@ -4,7 +4,7 @@
   "hf_revision": "741f7c3ce8b383c54771c7003378a50191e9efe9",
   "bundle": "flux-schnell-l0-batch2.bundle",
   "family": "flux",
-  "task": "image_generation_batch",
+  "task": "batch_text_to_image",
   "precision": "fp16",
   "testcases": [
     {
@@ -20,11 +20,11 @@
         ],
         "expected_batch_size": 2
       },
-      "test_prompt": "A red cube on a white table",
       "test_type": "diffusion",
+      "height": 384,
+      "width": 384,
       "num_inference_steps": 20,
-      "reference_precision": "fp32",
-      "seed": 42
+      "reference_precision": "fp32"
     }
   ],
   "tensor_parallel_size": 1,

@@ -115,6 +115,11 @@ def test_reference_precision_matches_the_flux_variant_contract() -> None:
         assert case["reference_precision"] == expected
 
 
+def test_catalog_requests_match_the_bundled_image_size() -> None:
+    for name, (_, manifest, case) in e2e.CASES.items():
+        assert (case["height"], case["width"]) == (manifest["image_height"], manifest["image_width"]), name
+
+
 def test_native_receives_the_exact_raw_latents(monkeypatch, tmp_path: Path) -> None:
     _, manifest, case = e2e.CASES["flux-schnell-l0"]
     latents = e2e._initial_latents(manifest, case)
